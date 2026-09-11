@@ -27,7 +27,6 @@
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
-#include <folly/ScopeGuard.h>
 #include <cstring>
 
 ABSL_DECLARE_FLAG(bool, run_export_3d_animation);
