@@ -946,7 +946,8 @@ void ZVulkanPipelineCommandRecorder::recordGraphicsDraw(const ZVulkanGraphicsDra
 #endif
   }
   if (spec.blendConstants) {
-    m_commandBuffer.setBlendConstants(spec.blendConstants->data());
+    // Vulkan-Hpp accepts a float pointer in older SDKs and a std::array reference in newer ones.
+    m_commandBuffer.setBlendConstants(vk::ArrayWrapper1D<float, 4>{*spec.blendConstants});
 #ifndef NDEBUG
     m_debug.markBlendConstants();
 #endif

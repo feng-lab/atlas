@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 env:
-  VULKAN_SDK_VERSION: 1.4.350.1
+  VULKAN_SDK_VERSION: 1.4.363.1
   QT_VERSION: "6.9.3"
   # uv installs or reuses this managed interpreter, then creates a fresh per-run virtual environment.
   CI_PYTHON_VERSION: "3.14"
@@ -67,7 +67,7 @@ jobs:
         shell: bash -l {0}
         run: |
           set -euo pipefail
-          brew install p7zip git golang autoconf || true
+          brew install p7zip git golang autoconf nasm || true
 
       - name: Restore local 3rdparty build cache
         id: cache-extlibs

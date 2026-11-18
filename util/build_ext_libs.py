@@ -7,7 +7,6 @@ import os
 import re
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -2753,75 +2752,34 @@ def build_libsodium(src_dir: str, install_dir: str):
                 to_texts=["#define SODIUM_STATIC\n#ifdef SODIUM_STATIC"],
             )
         else:
-            env = get_env_for_config_make()
-            if is_mac():
-                env["CFLAGS"] += " -arch x86_64"
-                env["CXXFLAGS"] += " -arch x86_64"
-            subprocess.run(
-                [
+            def build_arch(active_install_dir: str, *, arm64_only: bool):
+                env = get_env_for_config_make(arm64_only=arm64_only)
+                configure_cmd = [
                     "./configure",
                     "--enable-shared=no",
                     "--enable-static=yes",
-                    "--prefix=" + install_dir,
-                ],
-                cwd=src_dir,
-                shell=False,
-                check=True,
-                env=env,
-            )
-            subprocess.run(
-                ["make", "-j" + str(os.cpu_count()), "install"],
-                cwd=src_dir,
-                shell=False,
-                check=True,
-                env=env,
-            )
-            subprocess.run(
-                ["make", "clean", "distclean"],
-                cwd=src_dir,
-                shell=False,
-                check=True,
-                env=env,
-            )
-
-            if is_mac():
-                env = get_env_for_config_make(arm64_only=True)
-                env["CFLAGS"] += " -arch arm64"
-                env["CXXFLAGS"] += " -arch arm64"
-                arm64_install_dir = create_arm64_install_dir(src_dir)
-
-                try:
-                    subprocess.run(
-                        [
-                            "./configure",
-                            "--host=aarch64-apple-darwin20.6.0",
-                            "--enable-shared=no",
-                            "--enable-static=yes",
-                            "--prefix=" + arm64_install_dir,
-                        ],
-                        cwd=src_dir,
-                        shell=False,
-                        check=True,
-                        env=env,
+                    "--prefix=" + active_install_dir,
+                ]
+                if is_mac():
+                    # Explicit triplets keep configure from running foreign-arch probes.
+                    build_triplet = subprocess.check_output(
+                        ["sh", "build-aux/config.guess"], cwd=src_dir, text=True
+                    ).strip()
+                    cpu = "aarch64" if arm64_only else "x86_64"
+                    _, platform = build_triplet.split("-", 1)
+                    configure_cmd.extend(
+                        [f"--build={build_triplet}", f"--host={cpu}-{platform}"]
                     )
-                    subprocess.run(
-                        ["make", "-j" + str(os.cpu_count()), "install"],
-                        cwd=src_dir,
-                        shell=False,
-                        check=True,
-                        env=env,
-                    )
-                    subprocess.run(
-                        ["make", "clean", "distclean"],
-                        cwd=src_dir,
-                        shell=False,
-                        check=True,
-                        env=env,
-                    )
+                subprocess.run(configure_cmd, cwd=src_dir, check=True, env=env)
+                subprocess.run(
+                    ["make", "-j" + str(os.cpu_count()), "install"],
+                    cwd=src_dir,
+                    check=True,
+                    env=env,
+                )
+                subprocess.run(["make", "distclean"], cwd=src_dir, check=True, env=env)
 
-                    create_universal_binaries(arm64_install_dir, install_dir)
-                finally:
-                    rm_tree(arm64_install_dir)
+            build_macos_split_or_single(src_dir, install_dir, build_arch)
     finally:
         logger.info("done")
 
@@ -3721,6 +3679,12 @@ def build_grpc(src_dir: str, install_dir: str):
                 "-DgRPC_DOWNLOAD_ARCHIVES:BOOL=OFF",
             ]
         )
+        if is_mac():
+            # c-ares checks SDK symbols such as pipe2 by linking. Reject probes
+            # that would require a newer macOS than the deployment target.
+            cmakecmd.append(
+                "-DCMAKE_REQUIRED_FLAGS:STRING=-Werror=unguarded-availability"
+            )
 
         cmakecmd.extend([src_dir])
         build_and_install_cmakecmd(cmakecmd, build_dir)
@@ -3779,77 +3743,37 @@ def build_and_install_libjpeg_cmakecmd(src_dir: str, cmakecmd: list, build_dir: 
         patch_manager.restore_files()
 
 
-def build_libjpeg(src_dir: str, install_dir: str, nasm_dir: str):
-    build_dir = create_build_dir(src_dir)
-
-    try:
-        cmakecmd = get_cmake_cmd_common_part(install_dir)
-        if is_windows():
-            cmakecmd.extend(
-                [
-                    "-DENABLE_SHARED:BOOL=OFF",
-                    "-DENABLE_STATIC:BOOL=ON",
-                    "-DWITH_TOOLS:BOOL=OFF",
-                    "-DWITH_SYSTEM_ZLIB:BOOL=ON",
-                    "-DCMAKE_ASM_NASM_COMPILER:FILEPATH=" + nasm_dir + "\\nasm.exe",
-                    "-DWITH_CRT_DLL:BOOL=ON",
-                    src_dir,
-                ]
-            )
-        elif is_linux():
-            cmakecmd.extend(
-                [
-                    "-DENABLE_SHARED:BOOL=OFF",
-                    "-DENABLE_STATIC:BOOL=ON",
-                    "-DWITH_TOOLS:BOOL=OFF",
-                    "-DWITH_SYSTEM_ZLIB:BOOL=ON",
-                    "-DCMAKE_ASM_NASM_COMPILER:FILEPATH=nasm",
-                    src_dir,
-                ]
-            )
-        else:
-            cmakecmd.extend(
-                [
-                    "-DENABLE_SHARED:BOOL=OFF",
-                    "-DENABLE_STATIC:BOOL=ON",
-                    "-DWITH_TOOLS:BOOL=OFF",
-                    "-DWITH_SYSTEM_ZLIB:BOOL=ON",
-                    "-DCMAKE_ASM_NASM_COMPILER:FILEPATH=" + nasm_dir + "/nasm",
-                    src_dir,
-                ]
-            )
-        build_and_install_libjpeg_cmakecmd(src_dir, cmakecmd, build_dir)
-    finally:
-        shutil.rmtree(build_dir, ignore_errors=False)
-
-    if is_mac():
+def build_libjpeg(src_dir: str, install_dir: str, nasm: str):
+    def build_arch(active_install_dir: str, *, arm64_only: bool):
         build_dir = create_build_dir(src_dir)
-        arm64_install_dir = create_arm64_install_dir(src_dir)
-
         try:
-            cmakecmd = get_cmake_cmd_common_part(arm64_install_dir, arm64_only=True)
+            cmakecmd = get_cmake_cmd_common_part(
+                active_install_dir, arm64_only=arm64_only
+            )
             cmakecmd.extend(
                 [
                     "-DENABLE_SHARED:BOOL=OFF",
                     "-DENABLE_STATIC:BOOL=ON",
                     "-DWITH_TOOLS:BOOL=OFF",
                     "-DWITH_SYSTEM_ZLIB:BOOL=ON",
-                    "-DCMAKE_ASM_NASM_COMPILER:FILEPATH=" + nasm_dir + "/nasm",
-                    src_dir,
                 ]
             )
+            if not arm64_only:
+                cmakecmd.append("-DREQUIRE_SIMD:BOOL=ON")
+                cmakecmd.append("-DCMAKE_ASM_NASM_COMPILER:FILEPATH=" + nasm)
+            if is_windows():
+                cmakecmd.append("-DWITH_CRT_DLL:BOOL=ON")
+            cmakecmd.append(src_dir)
             build_and_install_libjpeg_cmakecmd(src_dir, cmakecmd, build_dir)
-            create_universal_binaries(
-                arm64_install_dir=arm64_install_dir, final_install_dir=install_dir
-            )
         finally:
             shutil.rmtree(build_dir, ignore_errors=False)
-            rm_tree(arm64_install_dir)
 
-        build_macos_libturbojpeg_dylib(src_dir, install_dir, nasm_dir)
+    build_macos_split_or_single(src_dir, install_dir, build_arch)
+    if is_mac():
+        build_macos_libturbojpeg_dylib(src_dir, install_dir, nasm)
 
 
-def build_macos_libturbojpeg_dylib(src_dir: str, install_dir: str, nasm_dir: str):
+def build_macos_libturbojpeg_dylib(src_dir: str, install_dir: str, nasm: str):
     assert is_mac()
 
     def create_libturbojpeg_install_dir(arch: str) -> str:
@@ -3882,9 +3806,8 @@ def build_macos_libturbojpeg_dylib(src_dir: str, install_dir: str, nasm_dir: str
                 ]
             )
             if not arm64_only:
-                cmakecmd.append(
-                    "-DCMAKE_ASM_NASM_COMPILER:FILEPATH=" + nasm_dir + "/nasm"
-                )
+                cmakecmd.append("-DREQUIRE_SIMD:BOOL=ON")
+                cmakecmd.append("-DCMAKE_ASM_NASM_COMPILER:FILEPATH=" + nasm)
             cmakecmd.append(src_dir)
             build_and_install_libjpeg_cmakecmd(src_dir, cmakecmd, build_dir)
         finally:
@@ -7767,17 +7690,17 @@ def build_libs(libs: OrderedDict, use_asan: bool):
                 nasm_dir = unpack_tool_to_target_dir(
                     src_package_dir(), "nasm*win64*", "nasm-*"
                 )
+                nasm = os.path.join(nasm_dir, "nasm.exe")
             elif is_mac():
-                nasm_dir = unpack_tool_to_target_dir(
-                    src_package_dir(), "nasm*macosx*", "nasm-*"
-                )
-                os.chown(os.path.join(nasm_dir, "nasm"), os.getuid(), os.getgid())
-                os.chmod(
-                    os.path.join(nasm_dir, "nasm"),
-                    os.stat(os.path.join(nasm_dir, "nasm")).st_mode | stat.S_IXUSR,
-                )
+                # CMake's dependency search excludes Homebrew prefixes.
+                nasm = shutil.which("nasm")
+                if nasm is None:
+                    raise FileNotFoundError(
+                        "NASM is required for libjpeg-turbo's x86_64 SIMD routines. "
+                        "Install it with 'brew install nasm' and ensure nasm is on PATH."
+                    )
             else:
-                nasm_dir = ""
+                nasm = "nasm"
             package_name = find_src_package_with_glob(
                 os.path.join(src_package_dir(), "libjpeg*")
             )
@@ -7788,7 +7711,7 @@ def build_libs(libs: OrderedDict, use_asan: bool):
                 remove_old_src_folder_with_glob(os.path.join(ext_dir(), "libjpeg*"))
                 unpack_file_to_folder(package_name, ext_dir())
                 assert os.path.exists(src_dir)
-            build_libjpeg(src_dir, ext_build_dir(), nasm_dir=nasm_dir)
+            build_libjpeg(src_dir, ext_build_dir(), nasm)
 
         if lib_name == "libpng":
             package_name = find_src_package_with_glob(

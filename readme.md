@@ -22,7 +22,7 @@ Atlas build scripts require Python >=3.12 plus a few packages from PyPI (via `pi
     # if xcode command line tools are already installed, disable it:
     sudo xcode-select -switch /Applications/Xcode.app`
     # some required packages
-    brew install p7zip git golang autoconf
+    brew install p7zip git golang autoconf nasm
     ```
 * install qt6 (by aqt or installer from the qt website)
     ```bash

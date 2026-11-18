@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 env:
-  VULKAN_SDK_VERSION: 1.4.350.1
+  VULKAN_SDK_VERSION: 1.4.363.1
   QT_VERSION: "6.9.3"
   # Stock CPython for build, deployment, artifact publication, and wheel publication.
   CI_PYTHON_VERSION: "3.14"
@@ -17,7 +17,7 @@ env:
 
 jobs:
   ext-cache-probe:
-    runs-on: macos-15
+    runs-on: xcode-27
     outputs:
       hit: ${{ steps.cache-extlibs-probe.outputs.cache-hit }}
     steps:
@@ -40,7 +40,7 @@ jobs:
   build-env:
     needs: ext-cache-probe
     if: ${{ needs.ext-cache-probe.outputs.hit != 'true' }}
-    runs-on: macos-15
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v5
         with:
@@ -79,7 +79,7 @@ jobs:
         shell: bash -l {0}
         run: |
           set -euo pipefail
-          brew install p7zip git golang autoconf || true
+          brew install p7zip git golang autoconf nasm || true
 
       - name: Build external libraries
         if: ${{ steps.cache-extlibs.outputs.cache-hit != 'true' }}
@@ -93,7 +93,7 @@ jobs:
       - ext-cache-probe
       - build-env
     if: ${{ always() && needs.ext-cache-probe.result == 'success' && (needs.build-env.result == 'success' || needs.build-env.result == 'skipped') }}
-    runs-on: macos-15
+    runs-on: xcode-27
     permissions:
       contents: write
     steps:
