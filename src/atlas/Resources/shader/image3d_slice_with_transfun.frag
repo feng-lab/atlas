@@ -20,7 +20,32 @@ layout(location = 0) out vec4 FragData0;
 
 #define UNMAPPED 0U
 #define EMPTY 40000U
-#define UINTMAX 4294967295U
+
+#if NUM_VOLUMES > 0
+float sliceIntensity(int level)
+{
+  if (level + 1 < LEVEL_COUNT) {
+    vec3 position = texCoord0 * image_dimensions[level];
+    uvec3 voxelCoord = clamp(uvec3(position), uvec3(0), image_dimensions[level] - 1);
+    uvec3 pageTableCoord = voxelCoord / image_block_size;
+    uvec4 page = texelFetch(page_directory, ivec3(page_directory_bases[level] + pageTableCoord / page_table_block_size), 0);
+    if (page.w != UNMAPPED && page.w != EMPTY) {
+      page = texelFetch(page_table_cache, ivec3(page.xyz + pageTableCoord % page_table_block_size), 0);
+    }
+    if (page.w == EMPTY) {
+      return 0.0;
+    }
+    if (page.w != UNMAPPED) {
+      vec3 fraction = position - vec3(voxelCoord);
+      vec3 address = page.xyz + voxelCoord % image_block_size + fraction + 2.0;
+      return texture(image_cache, address * image_address_to_normalized_texture_coord).r;
+    }
+  }
+
+  // The resident preview covers the coarsest level and unavailable pages.
+  return texture(volume, texCoord0).r;
+}
+#endif
 
 void main()
 {
@@ -31,64 +56,17 @@ void main()
     ++curLevel;
   }
 
-  vec4 color = vec4(0.0);
-
-  if (curLevel + 1 == LEVEL_COUNT) {
-    color = texture(transfer_function, texture(volume, texCoord0).r);
-
+  vec4 color = texture(transfer_function, sliceIntensity(curLevel));
 #ifdef RESULT_OPAQUE
-    if (color.a == 0.0) {
-      color = vec4(0.0);
-    }
-    color.a = 1.0;
-#else
-    color.rgb *= color.a;
-#endif
-    FragData0 = color;
-    return;
+  if (color.a == 0.0) {
+    color = vec4(0.0);
   }
-
-  vec3 voxelAddress;
-
-  uvec3 voxelCoord = clamp(uvec3(texCoord0 * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
-  vec3 fFracVoxelCoord = texCoord0 * image_dimensions[curLevel] - vec3(voxelCoord);
-
-  uvec3 pageTableCoord = voxelCoord / image_block_size;
-  uvec4 pageDirEntry = texelFetch(page_directory, ivec3(page_directory_bases[curLevel] + pageTableCoord / page_table_block_size), 0);
-  uint pagingFlag = pageDirEntry.w;
-  if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
-    uvec4 pageTableEntry = texelFetch(page_table_cache, ivec3(pageDirEntry.xyz + pageTableCoord % page_table_block_size), 0);
-    pagingFlag = pageTableEntry.w;
-    if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
-      voxelAddress = pageTableEntry.xyz + voxelCoord % image_block_size + fFracVoxelCoord + 2.0;
-      color = texture(transfer_function, texture(image_cache, voxelAddress * image_address_to_normalized_texture_coord).r);
-
-#ifdef RESULT_OPAQUE
-      if (color.a == 0.0) {
-        color = vec4(0.0);
-      }
-      color.a = 1.0;
+  color.a = 1.0;
 #else
-      color.rgb *= color.a;
+  color.rgb *= color.a;
 #endif
-    }
-  }
-  if (pagingFlag == EMPTY) {
-    color = texture(transfer_function, 0);
-
-#ifdef RESULT_OPAQUE
-    if (color.a == 0.0) {
-      color = vec4(0.0);
-    }
-    color.a = 1.0;
-#else
-    color.rgb *= color.a;
-#endif
-  }
-
   FragData0 = color;
 #else
   discard;
 #endif
 }
-

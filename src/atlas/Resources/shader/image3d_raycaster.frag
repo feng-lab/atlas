@@ -9,6 +9,7 @@ uniform uvec3 image_block_size;
 uniform vec3 image_address_to_normalized_texture_coord;
 
 uniform float sampling_rate;
+uniform bool final_round;
 #ifdef ISO
 uniform float iso_value;
 #endif
@@ -293,7 +294,8 @@ void main()
       } // for
     }
 
-    if (hitMissedBlock && currentRayLength < 1.0) {
+    // On the last allowed round, a missing page ends the ray with the samples collected so far.
+    if (hitMissedBlock && currentRayLength < 1.0 && !final_round) {
 #ifdef MIP
       FragData0.x = ch1V;
 #else

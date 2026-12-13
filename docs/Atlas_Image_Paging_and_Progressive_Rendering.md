@@ -273,7 +273,9 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
 - Purpose: Find which bricks are traversed by rays for the current view, so they can be uploaded to the image cache.
 - Slice of 3D:
   - Shader: `image3d_slice_with_transfun_blockID.frag`
-  - For each visible channel, render the current slice mesh into one RGBA32UI attachment. Exclude the 0 and UINT_MAX sentinels from the requested IDs.
+  - For each channel, render the current slice mesh into one RGBA32UI attachment. Exclude the 0 and UINT_MAX
+    sentinels. Keep the IDs of known-empty bricks so their page tables remain mapped during the draw. An empty
+    brick samples the zero entry of the transfer function. For unmapped bricks the slice shader samples the resident preview.
   - Files: src/atlas/z3dimgslicerenderer.cpp:268, 304, 315
 - 3D Raycaster:
   - Shader: `image3d_raycaster_blockID.frag`
@@ -355,15 +357,31 @@ Raycaster Progressive Accumulation (3D)
     - Transfer function for that channel
   - Swap accumulators and advance round/channel via `finalizeProgressiveRound()`
   - Files: src/atlas/z3dimgraycasterrenderer.cpp:1352, 1416
-- Convergence:
-  - If block‑ID readback contains only zeros (no outstanding bricks), `lastRound` is true and the channel converges. The renderer advances to the next visible channel or completes if none remain.
+- Completion
+  - The fast preview and the discovery pass consume no raycast rounds. Count each full-resolution draw against
+    the current visible channel of the current eye. A blocking capture uses the exact output grid for discovery.
+  - An empty active attachment proves the request list has room to spare. A draw can finish the channel when
+    all requested pages were filled and discovery still describes the page tables. Eviction can invalidate
+    known-empty bricks that volume discovery skipped. A volume with no requested IDs still needs a draw because
+    some rays may sample the resident coarsest level.
+  - Vulkan associates the fill with the stream, eye, progressive generation, channel, round and page-cache
+    generation. The matching draw and merge consume the result. Finish volume refinement before paging slices
+    that use the same cache.
+  - When the round limit is reached, the first missing page ends the ray. Both shaders resolve the accumulated
+    samples through the usual color and depth path. This needs no extra draw, page request or readback.
+  - A failed read leaves the page unmapped for a later retry. Only a successful read or empty-block metadata
+    may classify a brick as empty. After retries, interactive rendering shows the available data and posts
+    a status-bar warning. A capture stops before writing the affected frame. On cancellation or capture failure
+    the filter invalidates the affected eye and releases its progressive state.
 
 Slice Progressive Accumulation (2D Slices from 3D)
 
-- First progressive call renders a fast slice and reports 0.5 progress.
-  - File: src/atlas/z3dimgslicerenderer.cpp:256
-- For each channel, run block‑ID, upload missing bricks, then draw slices with `image3d_slice_with_colormap.frag` or transfer‑function equivalent. Merge if multi‑channel.
-  - Files: src/atlas/z3dimgslicerenderer.cpp:268, 320, 372
+- Show the fast preview first. For each channel discover all required bricks, fill the working set, draw the
+  slices with the colormap or transfer function and merge the layers. Vulkan separates discovery and drawing
+  into two steps. The volume round limit does not apply.
+- A slice samples mapped bricks at the requested level and known-empty bricks at intensity zero. Where the
+  working set exceeds capacity, the shader samples the resident preview for unmapped pixels. Smaller tiles
+  reduce the working set. See `Z3DImgSliceRenderer` and `ZVulkanImgSlicePipelineContext`.
 
 Block‑ID Encoding and Mapping
 
@@ -403,7 +421,7 @@ Tuning and Flags
 - `--atlas_image_block_size`: starting brick dimension (64 default; supports 128/256/512); pad added internally to avoid
   seams. If the requested size would exceed the 32-bit block-ID address space, Atlas promotes to the next supported size
   that fits and logs the promotion; if none fit, loading fails with a clear 3D paging error.
-- `--atlas_volume_rendering_maximum_round`: limit progressive raycaster rounds
+- `--atlas_volume_rendering_maximum_round` sets the positive per-channel volume round limit (default 100).
 - `--atlas_number_of_blocks_to_use_PBO_threashold`: threshold to switch to PBO upload path
 - Vulkan cache tiers use the reported budget after applying `--atlas_vk_residency_budget_bytes`,
   `--atlas_vk_residency_budget_ratio` and `--atlas_vk_residency_budget_reserve_bytes`. A strict budget
@@ -479,7 +497,8 @@ Full‑Resolution Progressive Raycaster (paged bricks)
     - If EMPTY: skip ahead to the next block boundary.
   - Terminal level: sample monolithic `volume` directly with the same compositing logic.
   - Finish
-    - UNMAPPED: output partial color and `FragData1 = (currentRayLength, rayDepth, 0, 1)`; resume next round.
+    - For a missing page with rounds remaining, save partial color and `FragData1 = (currentRayLength, rayDepth, 0, 1)` to resume.
+    - On the final allowed round, treat a missing page as the end of the ray.
     - Completed: premultiplied color to `FragData0`, and `FragData1=(1.0, resolvedDepth, 0, 1)`.
 - Binding & rounds: src/atlas/z3dimgraycasterrenderer.cpp:1337, 1352, 1371, 1381, 1392, 1416
 

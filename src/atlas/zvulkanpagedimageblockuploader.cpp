@@ -262,6 +262,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   };
 
   size_t emptyBlockCount = 0;
+  size_t uploadedBlockCount = restoredFromHostShadow;
   size_t completedReads = 0;
   size_t processedReads = 0;
   std::vector<std::optional<PendingReadResult>> readyResults(sourcePendingTasks.size());
@@ -277,10 +278,9 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
       const auto& [pageTableEntryKey, pageTableEntryPtr] = sourcePendingTasks[taskIndex];
 
       if (result.failureMessage.has_value()) {
+        // Keep the slot unmapped so the next discovery can retry the read.
         image.recordPagingFailure(pageTableEntryKey, *result.failureMessage);
-      }
-
-      if (!result.imageBlock) {
+      } else if (!result.imageBlock) {
         ++emptyBlockCount;
         *pageTableEntryPtr = image.emptyPageTableEntry();
       } else {
@@ -302,6 +302,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
                                                                      pageTableEntryKey,
                                                                      extent,
                                                                      imageBlock);
+        ++uploadedBlockCount;
       }
 
       readyResults[taskIndex].reset();
@@ -350,7 +351,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   CHECK_EQ(processedReads, sourcePendingTasks.size()) << "Vulkan block reader ended before delivering all blocks";
 
   timer.recordEvent("image blocks uploading");
-  VLOG(2) << "Uploaded " << (pendingTasks.size() - emptyBlockCount) << " image blocks to Vulkan image cache.";
+  VLOG(2) << "Uploaded " << uploadedBlockCount << " image blocks to Vulkan image cache.";
   return emptyBlockCount;
 }
 

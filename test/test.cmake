@@ -184,6 +184,7 @@ add_executable(
   ${CMAKE_CURRENT_LIST_DIR}/z3dperfcollectortest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/z3dblockidcollectortest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/z3dpagingcachebudgettest.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/z3dvolumerefinementtest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/zroimaskrastertest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/zcameraparameteranimationtest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/zrunexport3danimationtest.cpp

@@ -522,21 +522,17 @@ void Z3DTexture::saveAsDepthImage(const QString& filename) const
 
 void Z3DTexture::saveAsRGBFloatImage(const QString& filename) const
 {
-  try {
-    GLenum dataFormat = GL_RGB;
-    GLenum dataType = GL_FLOAT;
-    std::vector<float, boost::alignment::aligned_allocator<float, 64>> depthBuffer(numPixels() * 3);
-    downloadTextureToBuffer(dataFormat, dataType, depthBuffer.data());
-    ZImg img;
-    img.wrapData(depthBuffer.data(), width(), height(), depth(), 3);
-    ZImg tmpImg(img.info());
-    ZImgFormat::CXYZtoXYZC(img, tmpImg);
-    tmpImg.flip(Dimension::Y);
-    tmpImg.save(filename);
-  }
-  catch (const ZException& e) {
-    LOG(ERROR) << "Exception: " << e.what();
-  }
+  // The raw MIP exporter needs write failures to propagate even when an older file exists.
+  GLenum dataFormat = GL_RGB;
+  GLenum dataType = GL_FLOAT;
+  std::vector<float, boost::alignment::aligned_allocator<float, 64>> depthBuffer(numPixels() * 3);
+  downloadTextureToBuffer(dataFormat, dataType, depthBuffer.data());
+  ZImg img;
+  img.wrapData(depthBuffer.data(), width(), height(), depth(), 3);
+  ZImg tmpImg(img.info());
+  ZImgFormat::CXYZtoXYZC(img, tmpImg);
+  tmpImg.flip(Dimension::Y);
+  tmpImg.save(filename);
 }
 
 void Z3DTexture::saveAsRGBAFloatImage(const QString& filename) const

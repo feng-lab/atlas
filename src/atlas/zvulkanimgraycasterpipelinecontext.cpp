@@ -2,12 +2,13 @@
 #include "zcommandlineflags.h"
 
 #include "z3dimg.h"
+#include "z3dvolumerefinement.h"
 #include "z3drendererbase.h"
 #include "z3drendererstates.h"
 #include "z3dtransferfunction.h"
 #include "z3drenderglobalstate.h"
 #include "z3dscratchresourcepool.h"
-#include "z3dimgraycasterrenderer.h"
+#include "zcancellation.h"
 #include "zlog.h"
 #include "zbenchtimer.h"
 #include "zvulkandevice.h"
@@ -212,10 +213,11 @@ struct RaycasterProgressivePushConstants
   uint32_t ray_entry_exit_tex_coord = 0u;
   uint32_t last_ray_depth_tex = 0u;
   uint32_t last_color_tex = 0u;
+  uint32_t final_round = 0u;
 };
 
-static_assert(sizeof(RaycasterProgressivePushConstants) == 52u,
-              "Raycaster progressive push constants must match GLSL packing (5 floats + 8 uints)");
+static_assert(sizeof(RaycasterProgressivePushConstants) == 56u,
+              "Raycaster progressive push constants must match GLSL packing (5 floats + 9 uints)");
 
 struct RaycasterCopyMergePushConstants
 {
@@ -275,6 +277,31 @@ ImgRaySetupUBOStd140 buildRaySetupUBO(const Z3DAnalyticRaySetup& setup)
 // Block-ID compaction table parameters (must match GLSL)
 constexpr uint32_t kEmptyBlockID = 0xFFFFFFFFu;
 constexpr uint32_t kBlockIdCompactionHeaderWords = 1u + 8u; // [count][counts[8]]
+
+// An unprocessed attachment would leave a zero count and falsely signal
+// completion. Validate the same inputs when priming and recording.
+struct BlockIdCompactionInputs
+{
+  std::array<ZVulkanTexture*, kBlockIdCompactionHeaderWords - 1u> textures{};
+  uint32_t count;
+
+  BlockIdCompactionInputs(const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease,
+                          uint32_t effectiveCount)
+  {
+    CHECK(lease && lease->hasVulkanImage());
+    CHECK_GT(lease->attachments, 0u);
+    CHECK_LE(lease->attachments, textures.size());
+    count = effectiveCount ? std::min(lease->attachments, effectiveCount) : lease->attachments;
+    for (uint32_t att = 0; att < count; ++att) {
+      textures[att] = lease->colorAttachment(att);
+      CHECK(textures[att] != nullptr) << "Missing block-ID attachment " << att;
+      CHECK_EQ(textures[att]->width(), textures[0]->width()) << "Block-ID attachment " << att;
+      CHECK_EQ(textures[att]->height(), textures[0]->height()) << "Block-ID attachment " << att;
+    }
+    CHECK_GT(textures[0]->width(), 0u);
+    CHECK_GT(textures[0]->height(), 0u);
+  }
+};
 
 uint32_t rayModeConstant(ImgCompositingMode mode)
 {
@@ -577,28 +604,10 @@ void ZVulkanImgRaycasterPipelineContext::preRecordPrimeBlockIdCompaction(
   uint32_t maxBlockId)
 {
   CHECK(!m_backend.isRecording()) << "Raycaster preRecordPrimeBlockIdCompaction called while recording";
-  if (!blockIdLease || !blockIdLease->hasVulkanImage()) {
-    return;
-  }
-
-  ZVulkanTexture* firstBlock = blockIdLease->colorAttachment(0);
-  if (!firstBlock) {
-    return;
-  }
-
-  const uint32_t imgW = firstBlock->width();
-  const uint32_t imgH = firstBlock->height();
-  if (imgW == 0u || imgH == 0u) {
-    return;
-  }
-
-  // Determine how many attachments to compact (max 8 supported by header).
-  const uint32_t attachmentCount = std::max<uint32_t>(1u, blockIdLease->attachments);
-  uint32_t effectiveCount = attachmentCount;
-  if (effectiveAttachmentCount != 0u) {
-    effectiveCount = std::min<uint32_t>(attachmentCount, std::max<uint32_t>(1u, effectiveAttachmentCount));
-  }
-  effectiveCount = std::min<uint32_t>(effectiveCount, 8u);
+  const BlockIdCompactionInputs inputs(blockIdLease, effectiveAttachmentCount);
+  const uint32_t imgW = inputs.textures[0]->width();
+  const uint32_t imgH = inputs.textures[0]->height();
+  const uint32_t effectiveCount = inputs.count;
 
   // Ensure pipelines/layouts exist for the active compaction method.
   ensureBlockIdCompactionPipeline();
@@ -631,10 +640,7 @@ void ZVulkanImgRaycasterPipelineContext::preRecordPrimeBlockIdCompaction(
       }
 
       for (uint32_t att = 0; att < effectiveCount; ++att) {
-        ZVulkanTexture* blockTex = blockIdLease->colorAttachment(att);
-        if (!blockTex) {
-          continue;
-        }
+        ZVulkanTexture* blockTex = inputs.textures[att];
         blockTex->setDescriptorLayout(vk::ImageLayout::eGeneral);
 
         if (!pack.perAttachment[att]) {
@@ -656,10 +662,7 @@ void ZVulkanImgRaycasterPipelineContext::preRecordPrimeBlockIdCompaction(
     CHECK(m_blockIdCompactSetLayoutSampled.has_value()) << "Raycaster block-ID sampled compaction layout missing";
 
     for (uint32_t att = 0; att < effectiveCount; ++att) {
-      ZVulkanTexture* blockTex = blockIdLease->colorAttachment(att);
-      if (!blockTex) {
-        continue;
-      }
+      ZVulkanTexture* blockTex = inputs.textures[att];
       blockTex->setDescriptorLayout(vk::ImageLayout::eShaderReadOnlyOptimal);
       (void)m_backend.bindlessRegisterSampledImageAuto(*blockTex, "ray_blockid_compact_input");
     }
@@ -681,15 +684,11 @@ void ZVulkanImgRaycasterPipelineContext::resetFrame()
   m_blockIdCompactDescriptorDenseStorageByMethodAndLease.clear();
   m_progressivePrep.reset();
   m_lastDebugDumpBlockIdKey.reset();
-  m_skipStagesThisFrame.clear();
   m_depthClearedThisFrame.clear();
   m_entryGeometryUploadedThisFrame = false;
   m_entryGeometryVertexCountThisFrame = 0u;
   m_entryGeometryIndexCountThisFrame = 0u;
-  // Note: do NOT clear m_pendingFinalization / m_deferredProgressive here.
-  // These can be set by frame-completion safe-point hooks (post-fence) and must
-  // survive across beginRender() calls until the backend consumes them via
-  // takePendingFinalization() / ensurePreparedProgressiveRound().
+  // m_finalDiscovery spans the fence between discovery and the matching draw.
 }
 
 std::optional<ZVulkanImgRaycasterPipelineContext::Finalization>
@@ -723,7 +722,7 @@ void ZVulkanImgRaycasterPipelineContext::record(Z3DRendererBase& renderer,
       recordStageFastLayers(renderer, batch, payload, viewport, scissor, cmd);
       break;
     case ImgRaycasterPayload::Stage::FastMerge:
-      recordStageFastMerge(renderer, batch, payload, viewport, scissor, cmd);
+      recordStageFastMerge(batch, payload, viewport, scissor, cmd);
       break;
     case ImgRaycasterPayload::Stage::ProgressivePreviewLayers:
       recordStageProgressivePreviewLayers(renderer, batch, payload, viewport, scissor, cmd);
@@ -732,7 +731,7 @@ void ZVulkanImgRaycasterPipelineContext::record(Z3DRendererBase& renderer,
       recordStageProgressiveBlockId(renderer, batch, payload, viewport, scissor, cmd);
       break;
     case ImgRaycasterPayload::Stage::ProgressiveCompaction:
-      recordStageProgressiveCompaction(renderer, batch, payload, viewport, scissor, cmd);
+      recordBlockIdCompaction(batch, payload, cmd);
       break;
     case ImgRaycasterPayload::Stage::ProgressiveRaycast:
       recordStageProgressiveRaycast(renderer, batch, payload, viewport, scissor, cmd);
@@ -752,71 +751,18 @@ void ZVulkanImgRaycasterPipelineContext::record(Z3DRendererBase& renderer,
   }
 }
 
-bool ZVulkanImgRaycasterPipelineContext::stageSkippedThisFrame(uint64_t streamKey, Z3DEye eye) const
-{
-  if (streamKey == 0u) {
-    return false;
-  }
-  return m_skipStagesThisFrame.contains(StreamEyeKey{streamKey, eye});
-}
-
-void ZVulkanImgRaycasterPipelineContext::markStageSkippedThisFrame(uint64_t streamKey, Z3DEye eye)
-{
-  if (streamKey == 0u) {
-    return;
-  }
-  m_skipStagesThisFrame.insert(StreamEyeKey{streamKey, eye});
-}
-
 std::optional<ZVulkanImgRaycasterPipelineContext::ProgressivePrepState>
 ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBase& renderer,
                                                                    const RenderBatch& batch,
-                                                                   const ImgRaycasterPayload& payload,
-                                                                   const vk::Viewport& viewport,
-                                                                   const vk::Rect2D& scissor,
-                                                                   vk::raii::CommandBuffer& cmd,
-                                                                   const CompositingConfig& composite)
+                                                                   const ImgRaycasterPayload& payload)
 {
-  (void)viewport;
-  (void)scissor;
-  (void)cmd;
-  (void)composite;
-
-  const uint64_t streamKey = payload.streamKey;
-  const Z3DEye eye = batch.eye;
-  if (stageSkippedThisFrame(streamKey, eye)) {
-    return std::nullopt;
-  }
-
-  // If a finalization from the previous frame is pending (and no deferred
-  // progressive-only round is required), skip recording any progressive work
-  // for this stream/eye now. The backend will consume the finalization after
-  // this stage returns.
-  std::optional<DeferredProgressive> deferredRound;
-  if (streamKey != 0u && m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-      m_deferredProgressive->eye == eye &&
-      m_deferredProgressive->progressiveGeneration == payload.progressiveGeneration) {
-    deferredRound = m_deferredProgressive;
-  }
-  if (!deferredRound && streamKey != 0u && m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-      m_pendingFinalization->eye == eye) {
-    markStageSkippedThisFrame(streamKey, eye);
-    return std::nullopt;
-  }
-
   ensureQuadVertexBuffer();
   const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet();
   const vk::DescriptorSet dsRaySetup = m_backend.sharedImgRaySetupDescriptorSet();
   CHECK(dsPageData && dsRaySetup)
     << "Raycaster progressive path missing backend-shared ray-setup/page-data descriptor sets (unexpected)";
 
-  ProgressivePrepKey key;
-  key.streamKey = streamKey;
-  key.eye = eye;
-  key.progressiveGeneration = payload.progressiveGeneration;
-  key.channelIndexRaw = payload.channelIndexRaw;
-  key.roundIndexRaw = payload.roundIndexRaw;
-
+  const auto key = ProgressivePrepKey::from(batch.eye, payload);
   if (m_progressivePrep && m_progressivePrep->key == key) {
     return m_progressivePrep;
   }
@@ -825,8 +771,7 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
   prep.key = key;
   prep.channelCount = static_cast<uint32_t>(payload.visibleChannels.size());
   if (prep.channelCount == 0u) {
-    m_progressivePrep = prep;
-    return prep;
+    return std::nullopt;
   }
 
   CHECK(!payload.fastPathOnly) << "ensurePreparedProgressiveRound called for fast-only payload";
@@ -945,14 +890,6 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
     << "Raycaster page-data dynamic offset exceeds uint32 range: " << pageSlice.offset;
   prep.pageDataDynOffset = static_cast<uint32_t>(pageSlice.offset);
 
-  prep.ready = true;
-
-  if (deferredRound) {
-    prep.skipBlockIdPass = true;
-    prep.finalizeAfterProgressive =
-      Finalization{.streamKey = streamKey, .eye = eye, .lastRound = true, .channelCount = deferredRound->channelCount};
-  }
-
   m_progressivePrep = prep;
   return prep;
 }
@@ -1052,17 +989,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarBlockId(Z3D
                                                                              const vk::Rect2D& scissor,
                                                                              vk::raii::CommandBuffer& cmd)
 {
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-
-  if (streamKey != 0u && m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-      m_pendingFinalization->eye == batch.eye) {
-    markStageSkippedThisFrame(streamKey, batch.eye);
-    return;
-  }
-
   CHECK(payload.planarGeometry) << "ProgressivePlanarBlockId requires planar geometry";
   CHECK(!payload.fastPathOnly) << "ProgressivePlanarBlockId requires full-resolution paging";
   CHECK(payload.channelIndexRaw >= 0) << "ProgressivePlanarBlockId requires channelIndexRaw >= 0";
@@ -1141,6 +1067,14 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarBlockId(Z3D
   recorder.recordGraphicsDraw(drawSpec);
 }
 
+bool ZVulkanImgRaycasterPipelineContext::hasFinalDiscovery(const ProgressivePrepKey& key,
+                                                           const Z3DImg& image,
+                                                           size_t channel) const
+{
+  const auto& discovery = m_finalDiscovery[key.eye];
+  return discovery && discovery->key == key && discovery->pageCacheGeneration == image.pageCacheGeneration(channel);
+}
+
 void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarDrawLayer(Z3DRendererBase& renderer,
                                                                                const RenderBatch& batch,
                                                                                const ImgRaycasterPayload& payload,
@@ -1148,17 +1082,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarDrawLayer(Z
                                                                                const vk::Rect2D& scissor,
                                                                                vk::raii::CommandBuffer& cmd)
 {
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-
-  if (streamKey != 0u && m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-      m_pendingFinalization->eye == batch.eye) {
-    markStageSkippedThisFrame(streamKey, batch.eye);
-    return;
-  }
-
   CHECK(payload.planarGeometry) << "ProgressivePlanarDrawLayer requires planar geometry";
   CHECK(!payload.fastPathOnly) << "ProgressivePlanarDrawLayer requires full-resolution paging";
   CHECK(payload.channelLayerLease && payload.channelLayerLease->hasVulkanImage())
@@ -1170,7 +1093,9 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarDrawLayer(Z
   CHECK_EQ(batch.pass.colorAttachments.front().handle.index, static_cast<uint32_t>(payload.channelIndexRaw))
     << "ProgressivePlanarDrawLayer target layer must match channelIndexRaw";
 
+  CHECK(payload.image != nullptr);
   const size_t channelIndex = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)];
+  const CompositingConfig composite = evaluateCompositing(payload.compositingMode);
   const PlanarPagedInputs inputs =
     preparePlanarPagedInputs(renderer, payload, channelIndex, /*needsTransferFunction=*/true);
 
@@ -1181,7 +1106,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarDrawLayer(Z
 
   const vulkan::AttachmentFormats formats = vulkan::extractAttachmentFormats(batch);
   CHECK(!formats.colorFormats.empty()) << "ProgressivePlanarDrawLayer requires color attachment formats";
-  const CompositingConfig composite = evaluateCompositing(payload.compositingMode);
   PlanarPagedPipelineKey pipelineKey{inputs.levelCount,
                                      composite.resultOpaque,
                                      formats.colorFormats,
@@ -1250,20 +1174,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageEntryExit(Z3DRendererBase& r
                                                               vk::raii::CommandBuffer& cmd)
 {
   if (payload.visibleChannels.empty()) {
-    return;
-  }
-
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-  const bool deferredRound =
-    (streamKey != 0u && m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-     m_deferredProgressive->eye == batch.eye &&
-     m_deferredProgressive->progressiveGeneration == payload.progressiveGeneration);
-  if (!deferredRound && streamKey != 0u && m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-      m_pendingFinalization->eye == batch.eye) {
-    markStageSkippedThisFrame(streamKey, batch.eye);
     return;
   }
 
@@ -1433,20 +1343,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastDirect(Z3DRendererBase& 
                                                                vk::raii::CommandBuffer& cmd)
 {
   if (payload.visibleChannels.empty()) {
-    return;
-  }
-
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-  const bool deferredRound =
-    (streamKey != 0u && m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-     m_deferredProgressive->eye == batch.eye &&
-     m_deferredProgressive->progressiveGeneration == payload.progressiveGeneration);
-  if (!deferredRound && streamKey != 0u && m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-      m_pendingFinalization->eye == batch.eye) {
-    markStageSkippedThisFrame(streamKey, batch.eye);
     return;
   }
 
@@ -1725,20 +1621,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastLayers(Z3DRendererBase& 
                                                                const vk::Rect2D& scissor,
                                                                vk::raii::CommandBuffer& cmd)
 {
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-  const bool deferredRound =
-    (streamKey != 0u && m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-     m_deferredProgressive->eye == batch.eye &&
-     m_deferredProgressive->progressiveGeneration == payload.progressiveGeneration);
-  if (!deferredRound && streamKey != 0u && m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-      m_pendingFinalization->eye == batch.eye) {
-    markStageSkippedThisFrame(streamKey, batch.eye);
-    return;
-  }
-
   CHECK(payload.fastPathOnly) << "FastLayers stage requires fastPathOnly=true";
   CHECK(payload.visibleChannels.size() > 1u) << "FastLayers stage requires multi-channel payload";
   CHECK(payload.channelLayerLease && payload.channelLayerLease->hasVulkanImage())
@@ -1764,28 +1646,12 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastLayers(Z3DRendererBase& 
   }
 }
 
-void ZVulkanImgRaycasterPipelineContext::recordStageFastMerge(Z3DRendererBase& renderer,
-                                                              const RenderBatch& batch,
+void ZVulkanImgRaycasterPipelineContext::recordStageFastMerge(const RenderBatch& batch,
                                                               const ImgRaycasterPayload& payload,
                                                               const vk::Viewport& viewport,
                                                               const vk::Rect2D& scissor,
                                                               vk::raii::CommandBuffer& cmd)
 {
-  (void)renderer;
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-  const bool deferredRound =
-    (streamKey != 0u && m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-     m_deferredProgressive->eye == batch.eye &&
-     m_deferredProgressive->progressiveGeneration == payload.progressiveGeneration);
-  if (!deferredRound && streamKey != 0u && m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-      m_pendingFinalization->eye == batch.eye) {
-    markStageSkippedThisFrame(streamKey, batch.eye);
-    return;
-  }
-
   CHECK(payload.fastPathOnly) << "FastMerge stage requires fastPathOnly=true";
   CHECK(payload.visibleChannels.size() > 1u) << "FastMerge stage requires multi-channel payload";
   CHECK(payload.channelLayerLease && payload.channelLayerLease->hasVulkanImage())
@@ -1828,34 +1694,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePreviewLayers(Z3D
                                                                              const vk::Rect2D& scissor,
                                                                              vk::raii::CommandBuffer& cmd)
 {
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-
-  // Starting a new progressive cycle (preview frame): drop any stale deferred
-  // bookkeeping from a previous cycle so we don't accidentally skip Block-ID
-  // discovery / finalize the wrong channel.
-  if (streamKey != 0u) {
-    if (m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-        m_pendingFinalization->eye == batch.eye) {
-      m_pendingFinalization.reset();
-    }
-    if (m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-        m_deferredProgressive->eye == batch.eye) {
-      m_deferredProgressive.reset();
-    }
-  }
-
-  const bool deferredRound =
-    (streamKey != 0u && m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-     m_deferredProgressive->eye == batch.eye &&
-     m_deferredProgressive->progressiveGeneration == payload.progressiveGeneration);
-  if (!deferredRound && streamKey != 0u && m_pendingFinalization && m_pendingFinalization->streamKey == streamKey &&
-      m_pendingFinalization->eye == batch.eye) {
-    markStageSkippedThisFrame(streamKey, batch.eye);
-    return;
-  }
+  m_finalDiscovery[batch.eye].reset();
 
   CHECK(!payload.fastPathOnly) << "ProgressivePreviewLayers stage requires fastPathOnly=false";
   CHECK(payload.channelIndexRaw < 0) << "ProgressivePreviewLayers stage requires channelIndexRaw < 0";
@@ -1882,25 +1721,16 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveBlockId(Z3DRender
                                                                        const vk::Rect2D& scissor,
                                                                        vk::raii::CommandBuffer& cmd)
 {
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-
   if (payload.channelIndexRaw < 0) {
     // Preview frame does not run Block-ID.
     return;
   }
 
-  const CompositingConfig composite = evaluateCompositing(payload.compositingMode);
-  auto prepOpt = ensurePreparedProgressiveRound(renderer, batch, payload, viewport, scissor, cmd, composite);
-  if (!prepOpt || !prepOpt->ready) {
+  const auto prepOpt = ensurePreparedProgressiveRound(renderer, batch, payload);
+  if (!prepOpt) {
     return;
   }
-  const ProgressivePrepState prep = *prepOpt;
-  if (prep.skipBlockIdPass) {
-    return;
-  }
+  const auto& prep = *prepOpt;
 
   CHECK(payload.blockIdLease && payload.blockIdLease->attachments != 0)
     << "Vulkan raycaster progressive Block-ID stage missing block-ID lease.";
@@ -2037,37 +1867,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveBlockId(Z3DRender
   recorder.recordGraphicsDraw(drawSpec);
 }
 
-void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveCompaction(Z3DRendererBase& renderer,
-                                                                          const RenderBatch& batch,
-                                                                          const ImgRaycasterPayload& payload,
-                                                                          const vk::Viewport& viewport,
-                                                                          const vk::Rect2D& scissor,
-                                                                          vk::raii::CommandBuffer& cmd)
-{
-  (void)viewport;
-  (void)scissor;
-
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-
-  if (payload.channelIndexRaw < 0) {
-    // Preview frame does not run compaction.
-    return;
-  }
-
-  const bool skipBlockIdPass =
-    (streamKey != 0u && m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-     m_deferredProgressive->eye == batch.eye &&
-     m_deferredProgressive->progressiveGeneration == payload.progressiveGeneration);
-  if (skipBlockIdPass) {
-    return;
-  }
-
-  recordBlockIdCompaction(renderer, batch, payload, cmd);
-}
-
 void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRendererBase& renderer,
                                                                        const RenderBatch& batch,
                                                                        const ImgRaycasterPayload& payload,
@@ -2075,22 +1874,17 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRender
                                                                        const vk::Rect2D& scissor,
                                                                        vk::raii::CommandBuffer& cmd)
 {
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-
   if (payload.channelIndexRaw < 0) {
     // Preview frame uses fast path (handled by ProgressivePreviewLayers + ProgressiveMerge).
     return;
   }
 
   const CompositingConfig composite = evaluateCompositing(payload.compositingMode);
-  auto prepOpt = ensurePreparedProgressiveRound(renderer, batch, payload, viewport, scissor, cmd, composite);
-  if (!prepOpt || !prepOpt->ready) {
+  const auto prepOpt = ensurePreparedProgressiveRound(renderer, batch, payload);
+  if (!prepOpt) {
     return;
   }
-  const ProgressivePrepState prep = *prepOpt;
+  const auto& prep = *prepOpt;
 
   ChannelResources& resources = ensureChannelResources(prep.channelIndex);
 
@@ -2108,6 +1902,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRender
   auto& progressivePipeline = ensureProgressivePipeline(progressiveKey, formats);
 
   RaycasterProgressivePushConstants pc{};
+  pc.final_round = payload.roundsRemaining == 1u;
   pc.sampling_rate = payload.samplingRate;
   pc.iso_value = payload.isoValue;
   pc.local_MIP_threshold = payload.localMIPThreshold;
@@ -2167,22 +1962,16 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveCopyToLayers(Z3DR
                                                                             const vk::Rect2D& scissor,
                                                                             vk::raii::CommandBuffer& cmd)
 {
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-
   if (payload.channelIndexRaw < 0) {
     // Preview frame does not run copy; it draws directly into the layer arrays.
     return;
   }
 
-  const CompositingConfig composite = evaluateCompositing(payload.compositingMode);
-  auto prepOpt = ensurePreparedProgressiveRound(renderer, batch, payload, viewport, scissor, cmd, composite);
-  if (!prepOpt || !prepOpt->ready) {
+  const auto prepOpt = ensurePreparedProgressiveRound(renderer, batch, payload);
+  if (!prepOpt) {
     return;
   }
-  const ProgressivePrepState prep = *prepOpt;
+  const auto& prep = *prepOpt;
 
   ensureQuadVertexBuffer();
 
@@ -2238,11 +2027,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveMerge(Z3DRenderer
                                                                      const vk::Rect2D& scissor,
                                                                      vk::raii::CommandBuffer& cmd)
 {
-  const uint64_t streamKey = payload.streamKey;
-  if (stageSkippedThisFrame(streamKey, batch.eye)) {
-    return;
-  }
-
   const CompositingConfig composite = evaluateCompositing(payload.compositingMode);
 
   CHECK(payload.channelLayerLease && payload.channelLayerLease->hasVulkanImage())
@@ -2252,63 +2036,30 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveMerge(Z3DRenderer
   CHECK(layerColor != nullptr) << "Vulkan raycaster merge stage missing layer color attachment";
   CHECK(layerDepth != nullptr) << "Vulkan raycaster merge stage missing layer depth attachment";
 
-  uint32_t channelCount = static_cast<uint32_t>(payload.visibleChannels.size());
-  const bool wantsFinalization = payload.requestFinalization;
-  bool setFinalization = false;
-  bool consumeDeferredRound = false;
-  Finalization fin{};
-
-  if (payload.channelIndexRaw < 0) {
-    // Preview merge: request renderer to flip channelIdx from -1 to 0 (GL parity).
-    if (wantsFinalization && streamKey != 0u) {
-      setFinalization = true;
-      fin.streamKey = streamKey;
-      fin.eye = batch.eye;
-      fin.lastRound = false;
-      fin.channelCount = channelCount;
-    }
-  } else if (payload.planarGeometry) {
-    if (wantsFinalization && streamKey != 0u) {
-      setFinalization = true;
-      fin.streamKey = streamKey;
-      fin.eye = batch.eye;
+  const uint32_t channelCount = static_cast<uint32_t>(payload.visibleChannels.size());
+  const bool finalize = payload.requestFinalization && payload.streamKey != 0u;
+  Finalization fin{.streamKey = payload.streamKey, .eye = batch.eye, .channelCount = channelCount};
+  if (finalize && payload.channelIndexRaw >= 0) {
+    CHECK(payload.image != nullptr);
+    if (payload.planarGeometry) {
+      // Planar draws sample the resident preview for individual unmapped texels.
       fin.lastRound = true;
-      fin.channelCount = channelCount;
-    }
-  } else {
-    if (wantsFinalization) {
-      auto prepOpt = ensurePreparedProgressiveRound(renderer, batch, payload, viewport, scissor, cmd, composite);
-      if (!prepOpt || !prepOpt->ready) {
+    } else {
+      const auto prep = ensurePreparedProgressiveRound(renderer, batch, payload);
+      if (!prep) {
         return;
       }
-      const ProgressivePrepState prep = *prepOpt;
-      channelCount = prep.channelCount;
-
-      if (streamKey != 0u) {
-        setFinalization = true;
-        fin.streamKey = streamKey;
-        fin.eye = batch.eye;
-        if (prep.finalizeAfterProgressive) {
-          fin.lastRound = prep.finalizeAfterProgressive->lastRound;
-          fin.channelCount = prep.finalizeAfterProgressive->channelCount;
-          consumeDeferredRound = true;
-        } else {
-          fin.lastRound = false;
-          fin.channelCount = channelCount;
-        }
-      }
+      const bool pagingComplete = hasFinalDiscovery(prep->key, *payload.image, prep->channelIndex);
+      fin.lastRound = volume_refinement::finishChannelAfterDraw(pagingComplete, payload.roundsRemaining == 1u);
     }
   }
 
   recordMergeFromLayers(batch, viewport, scissor, cmd, composite, *layerColor, *layerDepth, channelCount);
 
-  if (setFinalization) {
+  if (finalize) {
+    CHECK(!m_pendingFinalization);
     m_pendingFinalization = fin;
-    if (consumeDeferredRound && m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-        m_deferredProgressive->eye == batch.eye &&
-        m_deferredProgressive->progressiveGeneration == payload.progressiveGeneration) {
-      m_deferredProgressive.reset();
-    }
+    m_finalDiscovery[batch.eye].reset();
   }
 }
 
@@ -3141,40 +2892,22 @@ ZVulkanImgRaycasterPipelineContext::ensureBlockIdCompactOutput(VulkanBlockIdComp
 
 // (probe pipelines removed)
 
-void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase& renderer,
-                                                                 const RenderBatch& batch,
+void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBatch& batch,
                                                                  const ImgRaycasterPayload& payload,
                                                                  vk::raii::CommandBuffer& cmd)
 {
-  (void)renderer;
+  CHECK_GE(payload.channelIndexRaw, 0);
+  CHECK_LT(static_cast<size_t>(payload.channelIndexRaw), payload.visibleChannels.size());
+  CHECK_GE(payload.roundIndexRaw, 0);
+  m_finalDiscovery[batch.eye].reset();
   // The completion callback uses this token after submission. Merely snapshot
   // it here; cancellation must not throw while the command buffer is active.
   const auto cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
-  (void)batch;
-  if (!payload.blockIdLease || !payload.blockIdLease->hasVulkanImage()) {
-    return;
-  }
-  // Ensure pipeline and output buffer
-  // Use all block-ID attachments (parity with GL): compact each attachment sequentially into the same output
-  ZVulkanTexture* firstBlock = payload.blockIdLease->colorAttachment(0);
-  if (!firstBlock) {
-    return;
-  }
-  const uint32_t attachmentCount = std::max<uint32_t>(1u, payload.blockIdLease->attachments);
-  CHECK_LE(attachmentCount, 8u) << "Block-ID compaction supports up to 8 attachments";
-  uint32_t effectiveAttachmentCount = attachmentCount;
-  if (payload.blockIdEffectiveAttachmentCount != 0u) {
-    effectiveAttachmentCount =
-      std::min<uint32_t>(attachmentCount, std::max<uint32_t>(1u, payload.blockIdEffectiveAttachmentCount));
-  }
-  CHECK_LE(effectiveAttachmentCount, 8u) << "Unified BlockList header supports up to 8 attachments";
+  const BlockIdCompactionInputs inputs(payload.blockIdLease, payload.blockIdEffectiveAttachmentCount);
+  const uint32_t effectiveAttachmentCount = inputs.count;
   ensureBlockIdCompactionPipeline();
-  uint32_t imgW = firstBlock->width();
-  uint32_t imgH = firstBlock->height();
-  if (imgW == 0u || imgH == 0u) {
-    VLOG(1) << fmt::format("BlockID compaction skipped: empty attachment size {}x{}", imgW, imgH);
-    return;
-  }
+  const uint32_t imgW = inputs.textures[0]->width();
+  const uint32_t imgH = inputs.textures[0]->height();
   CHECK(payload.image != nullptr);
   const VulkanBlockIdCompactionMethod productionMethod = vkBlockIdCompactionMethod();
   const bool benchmarkCompaction = benchmarkVkBlockIdCompaction();
@@ -3191,7 +2924,6 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
     VulkanBlockIdCompactionMethod method = VulkanBlockIdCompactionMethod::AppendSampledParallelFlush;
     std::shared_ptr<ZVulkanBuffer> output;
     size_t outputBytes = 0;
-    size_t payloadWords = 0;
     size_t bitsetWords = 0;
     uint32_t payloadReadbackOffsetWords = kBlockIdCompactionHeaderWords;
     uint32_t payloadReadbackCapacityWords = 0;
@@ -3290,14 +3022,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
 
     auto gpuScope = m_backend.beginGpuScope(fmt::format("block_id_compact_{}", blockIdCompactionMethodName(method)));
     for (uint32_t att = 0; att < effectiveAttachmentCount; ++att) {
-      ZVulkanTexture* blockTex = payload.blockIdLease->colorAttachment(att);
-      if (!blockTex) {
-        continue;
-      }
-      if (blockTex->width() != imgW || blockTex->height() != imgH) {
-        LOG(WARNING) << "Block-ID attachment size mismatch; skipping att=" << att;
-        continue;
-      }
+      ZVulkanTexture* blockTex = inputs.textures[att];
 
       if (storageRead) {
         if (blockTex->layout() != vk::ImageLayout::eGeneral) {
@@ -3441,24 +3166,11 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
     recordedCompactions.push_back(RecordedCompaction{.method = method,
                                                      .output = compactOutput,
                                                      .outputBytes = outputBytes,
-                                                     .payloadWords = payloadWords,
                                                      .bitsetWords = bitsetWordCount,
                                                      .payloadReadbackOffsetWords = payloadReadbackOffsetWords,
                                                      .payloadReadbackCapacityWords = payloadReadbackCapacityWords});
   }
   CHECK(!recordedCompactions.empty()) << "No Vulkan block-ID compaction methods were recorded";
-
-  // Resolve channel index from raw booking for post-frame work
-  {
-    const int32_t rawIdx = payload.channelIndexRaw;
-    CHECK_GE(rawIdx, 0);
-    CHECK_LT(static_cast<size_t>(rawIdx), payload.visibleChannels.size());
-  }
-  {
-    const int32_t rawRound = payload.roundIndexRaw;
-    CHECK_GE(rawRound, 0);
-  }
-  const size_t resolvedChannelIndex = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)];
 
   // After submission completion: parse compacted buffer and update caches; determine if this round is complete.
   //
@@ -3486,40 +3198,26 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
                                                                                "block_id_compact_header_readback"));
   }
 
-  const std::string_view debugLabel = "VK raycaster compaction output parse";
-  m_backend.registerAfterCurrentFrameCompletionHook(
-    currentRenderThreadExecutorKeepAlive(debugLabel),
-    [this,
-     rendererPtr = &renderer,
-     tickets = std::move(headerTickets),
-     recordedCompactions = std::move(recordedCompactions),
-     productionMethod,
-     benchmarkCompaction,
-     cancellationToken,
-     imgW,
-     imgH,
-     maxBlockId,
-     streamKey = payload.streamKey,
-     eye = batch.eye,
-     channelCount = static_cast<uint32_t>(payload.visibleChannels.size()),
-     progressiveGeneration = payload.progressiveGeneration,
-     planarGeometry = payload.planarGeometry,
-     attCount = effectiveAttachmentCount,
-     channelIndex = resolvedChannelIndex,
-     channelIndexRaw = static_cast<uint32_t>(payload.channelIndexRaw),
-     roundIndex = static_cast<uint32_t>(payload.roundIndexRaw),
-     imagePtr = payload.image](Z3DRendererVulkanBackend&) mutable -> folly::coro::Task<void> {
-      if (cancellationToken.isCancellationRequested()) {
-        for (auto& ticket : tickets) {
-          co_await ticket.awaitAndDiscard();
-        }
-        co_return;
-      }
+  struct ZVulkanRaycasterDiscovery
+  {
+    std::optional<FinalDiscovery>& finalDiscovery;
+    ProgressivePrepKey key;
+    std::vector<Z3DRendererVulkanBackend::EndOfFrameBufferReadbackTicket> tickets;
+    std::vector<RecordedCompaction> recordedCompactions;
+    VulkanBlockIdCompactionMethod productionMethod;
+    bool benchmarkCompaction;
+    folly::CancellationToken cancellationToken;
+    uint32_t imgW;
+    uint32_t imgH;
+    uint32_t maxBlockId;
+    bool planarGeometry;
+    uint32_t attCount;
+    size_t channelIndex;
+    Z3DImg& image;
 
-      CHECK_GT(imgW, 0u);
-      CHECK_GT(imgH, 0u);
-      CHECK(imagePtr != nullptr);
-      CHECK_LE(attCount, 8u) << "Unified header supports up to 8 attachments";
+    folly::coro::Task<void> operator()(Z3DRendererVulkanBackend& backend)
+    {
+      const auto roundIndex = static_cast<uint32_t>(key.roundIndexRaw);
       CHECK_EQ(tickets.size(), recordedCompactions.size()) << "Compaction ticket/output count mismatch";
 
       struct ParsedCompaction
@@ -3537,20 +3235,15 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
 
       for (size_t i = 0; i < recordedCompactions.size(); ++i) {
         if (cancellationToken.isCancellationRequested()) {
-          for (; i < tickets.size(); ++i) {
-            co_await tickets[i].awaitAndDiscard();
-          }
-          co_return;
+          co_await tickets[i].awaitAndDiscard();
+          continue;
         }
 
         const auto& recorded = recordedCompactions[i];
         std::array<uint32_t, kBlockIdCompactionHeaderWords> headerWords{};
         co_await tickets[i].awaitCopyTo(headerWords.data(), headerWords.size() * sizeof(uint32_t));
         if (cancellationToken.isCancellationRequested()) {
-          for (size_t j = i + 1; j < tickets.size(); ++j) {
-            co_await tickets[j].awaitAndDiscard();
-          }
-          co_return;
+          continue;
         }
 
         ParsedCompaction result{};
@@ -3582,7 +3275,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
           const size_t bitsetBytes = recorded.bitsetWords * sizeof(uint32_t);
           if (result.rawCount > 0u && bitsetBytes > 0u) {
             const auto payloadReadbackStart = std::chrono::steady_clock::now();
-            auto payloadBytes = m_backend.readBufferRangeAfterCompletion(
+            auto payloadBytes = backend.readBufferRangeAfterCompletion(
               *recorded.output,
               static_cast<vk::DeviceSize>(recorded.payloadReadbackOffsetWords * sizeof(uint32_t)),
               bitsetBytes,
@@ -3621,7 +3314,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
           if (count > 0u) {
             const size_t idBytes = static_cast<size_t>(count) * sizeof(uint32_t);
             const auto payloadReadbackStart = std::chrono::steady_clock::now();
-            auto payloadBytes = m_backend.readBufferRangeAfterCompletion(
+            auto payloadBytes = backend.readBufferRangeAfterCompletion(
               *recorded.output,
               static_cast<vk::DeviceSize>(recorded.payloadReadbackOffsetWords * sizeof(uint32_t)),
               idBytes,
@@ -3661,7 +3354,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
           }
         }
 
-        const size_t cacheCapacity = imagePtr->numCachedImages(channelIndex);
+        const size_t cacheCapacity = image.numCachedImages(channelIndex);
         const bool hasEnoughMissingIDs = result.blockIds.size() > cacheCapacity;
         if ((roundIndex % 2u == 1u) && hasEnoughMissingIDs) {
           std::ranges::sort(result.blockIds, std::ranges::greater{});
@@ -3695,6 +3388,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
         parsed.push_back(std::move(result));
       }
 
+      maybeCancel(cancellationToken);
       CHECK(!parsed.empty()) << "No parsed Vulkan block-ID compaction outputs";
       auto productionIt = std::ranges::find_if(parsed, [&](const ParsedCompaction& result) {
         return result.method == productionMethod;
@@ -3711,120 +3405,61 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(Z3DRendererBase
           << " production_unique=" << productionIt->blockIds.size() << " candidate_unique=" << result.blockIds.size();
       }
 
-      std::vector<uint32_t> missingBlocks = productionIt->blockIds;
-      const std::array<uint32_t, 8> counts = productionIt->counts;
-
-      const size_t cacheCapacity = imagePtr->numCachedImages(channelIndex);
-      VLOG(1) << fmt::format("compaction output parsed: keys={} (non-empty)", missingBlocks.size());
-
-      // Upload missing blocks (if any).
-      //
-      // This runs at the backend's "frame completion safe point"
-      // (Z3DRendererVulkanBackend::applyPendingArenaReset()). That safe point is
-      // responsible for draining all deferred work and waking awaiters even if
-      // one callback fails; it will rethrow after cleanup so the render loop can
-      // handle cancellation (or crash on real invariant violations).
+      // A cache-size estimate cannot establish that upload succeeded. Page
+      // table capacity and read failures can also leave requested pages absent.
+      const auto& missingBlocks = productionIt->blockIds;
+      maybeCancel(cancellationToken);
+      Z3DImg::PageFillResult result{.filled = true};
       if (!missingBlocks.empty()) {
         ZBenchTimer timer("vulkan_raycaster_blockid_compaction");
-        imagePtr->updateAndUploadPageDirectoryCaches(missingBlocks, channelIndex, cancellationToken, timer, roundIndex);
-        VLOG(1) << fmt::format("cache uploads dispatched: blocks={}", missingBlocks.size());
+        result =
+          image.updateAndUploadPageDirectoryCaches(missingBlocks, channelIndex, cancellationToken, timer, roundIndex);
+        maybeCancel(cancellationToken);
       }
 
-      if (planarGeometry) {
-        if (m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-            m_deferredProgressive->eye == eye &&
-            m_deferredProgressive->progressiveGeneration == progressiveGeneration) {
-          m_deferredProgressive.reset();
-        }
-        co_return;
+      if (planarGeometry && !result.filled && result.failedBlockCount == 0) {
+        LOG(WARNING) << "Planar image cache full for channel " << channelIndex
+                     << ". Using preview samples for unmapped blocks.";
       }
 
-      // Track attachments that rendered zero block IDs so we can mirror GL's
-      // "last round" and "skip progressive" heuristics.
-      bool anyZeroAttachment = false;
-      bool allZeroAttachments = (attCount != 0);
-      uint32_t zeroAtt = std::numeric_limits<uint32_t>::max();
-
-      for (uint32_t att = 0; att < attCount; ++att) {
-        const bool zero = counts[att] == 0u;
-        if (zero) {
-          if (!anyZeroAttachment) {
-            zeroAtt = att;
-          }
-          anyZeroAttachment = true;
-          break;
-        } else {
-          allZeroAttachments = false;
-        }
+      // Only the matching volume draw and merge may advance the channel.
+      const auto counts = std::span(productionIt->counts).first(attCount);
+      const bool anyZeroAttachment = std::ranges::find(counts, 0u) != counts.end();
+      if (!planarGeometry && result.finishVolumeAfterDraw(anyZeroAttachment)) {
+        finalDiscovery = FinalDiscovery{key, image.pageCacheGeneration(channelIndex)};
       }
-      if (VLOG_IS_ON(2)) {
-        std::string s;
-        s.reserve(attCount * 6);
-        for (uint32_t att = 0; att < attCount; ++att) {
-          if (att) {
-            s += ",";
-          }
-          s += fmt::format("{}", counts[att]);
-        }
-        VLOG(2) << fmt::format("compaction per-attachment counts: [{}] (anyZero={} allZero={} firstZeroAtt={})",
-                               s,
-                               anyZeroAttachment ? 1 : 0,
-                               allZeroAttachments ? 1 : 0,
-                               (zeroAtt == std::numeric_limits<uint32_t>::max() ? -1 : static_cast<int>(zeroAtt)));
-      }
-
-      // Last-round decision: require an all-zero attachment AND union fits cache
-      const bool fitsCache = missingBlocks.size() <= cacheCapacity;
-      if (VLOG_IS_ON(2)) {
-        VLOG(2) << fmt::format(
-          "compaction last-round check: anyZero={} allZero={} fitsCache={} unionSize={} capacity={}",
-          anyZeroAttachment ? 1 : 0,
-          allZeroAttachments ? 1 : 0,
-          fitsCache ? 1 : 0,
-          missingBlocks.size(),
-          cacheCapacity);
-      }
-      if (allZeroAttachments) {
-        CHECK(missingBlocks.size() == 0);
-        m_deferredProgressive.reset();
-        if (streamKey != 0u && rendererPtr != nullptr) {
-          finalizeImgRaycasterRoundByKey(*rendererPtr,
-                                         streamKey,
-                                         eye,
-                                         /*lastRound=*/true,
-                                         /*channelCount=*/channelCount);
-        }
-        VLOG(1) << fmt::format(
-          "compaction: skip progressive round (all attachments zero, channelIndex={} (raw={}) unionSize={} capacity={})",
-          channelIndex,
-          channelIndexRaw,
-          missingBlocks.size(),
-          cacheCapacity);
-        co_return;
-      }
-
-      if (anyZeroAttachment && fitsCache) {
-        m_deferredProgressive = DeferredProgressive{.streamKey = streamKey,
-                                                    .eye = eye,
-                                                    .channelCount = channelCount,
-                                                    .progressiveGeneration = progressiveGeneration};
-        VLOG(1) << fmt::format(
-          "compaction: schedule progressive-only round (channelIndex={} (raw={}) firstZeroAtt={} unionSize={} capacity={})",
-          channelIndex,
-          channelIndexRaw,
-          (zeroAtt == std::numeric_limits<uint32_t>::max() ? -1 : static_cast<int>(zeroAtt)),
-          missingBlocks.size(),
-          cacheCapacity);
-      } else if (m_deferredProgressive && m_deferredProgressive->streamKey == streamKey &&
-                 m_deferredProgressive->eye == eye &&
-                 m_deferredProgressive->progressiveGeneration == progressiveGeneration) {
-        m_deferredProgressive.reset();
-      }
-
+      VLOG(2) << fmt::format(
+        "compaction discovery: channel={} round={} anyZero={} filled={} evictedPageTable={} blocks={} capacity={}",
+        channelIndex,
+        roundIndex,
+        anyZeroAttachment,
+        result.filled,
+        result.evictedPageTable,
+        missingBlocks.size(),
+        image.numCachedImages(channelIndex));
       co_return;
-    },
-    debugLabel);
-  // recordBlockIdCompaction()
+    }
+  };
+
+  ZVulkanRaycasterDiscovery discovery{.finalDiscovery = m_finalDiscovery[batch.eye],
+                                      .key = ProgressivePrepKey::from(batch.eye, payload),
+                                      .tickets = std::move(headerTickets),
+                                      .recordedCompactions = std::move(recordedCompactions),
+                                      .productionMethod = productionMethod,
+                                      .benchmarkCompaction = benchmarkCompaction,
+                                      .cancellationToken = cancellationToken,
+                                      .imgW = imgW,
+                                      .imgH = imgH,
+                                      .maxBlockId = maxBlockId,
+                                      .planarGeometry = payload.planarGeometry,
+                                      .attCount = effectiveAttachmentCount,
+                                      .channelIndex =
+                                        payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)],
+                                      .image = *payload.image};
+  const std::string_view debugLabel = "VK raycaster compaction output parse";
+  m_backend.registerAfterCurrentFrameCompletionHook(currentRenderThreadExecutorKeepAlive(debugLabel),
+                                                    std::move(discovery),
+                                                    debugLabel);
 }
 
 void ZVulkanImgRaycasterPipelineContext::ensureEntryPipelines(vk::Format colorFormat)

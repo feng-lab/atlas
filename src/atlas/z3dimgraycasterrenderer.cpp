@@ -2,6 +2,7 @@
 #include "zcommandlineflags.h"
 
 #include "z3dtexture.h"
+#include "z3dvolumerefinement.h"
 #include "z3drendertarget.h"
 #include "z3dblockidcollector.h"
 #include "z3dimg.h"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -27,7 +29,7 @@
 ABSL_FLAG(uint32_t,
           atlas_volume_rendering_maximum_round,
           100,
-          "Maximum number of rounds for volume rendering, default is 100");
+          "Maximum paging rounds per visible volume channel. Resolve accumulated samples at this limit.");
 
 ABSL_FLAG(uint32_t,
           atlas_volume_rendering_progressive_blockid_effective_attachments,
@@ -57,6 +59,8 @@ ABSL_FLAG(bool,
 
 ABSL_DECLARE_FLAG(bool, atlas_log_3d_paging_frame_stats);
 ABSL_DECLARE_FLAG(bool, atlas_log_3d_paging_round_stats);
+ABSL_DECLARE_FLAG(bool, run_export_3d_animation);
+ABSL_DECLARE_FLAG(bool, run_export_3d_scene);
 
 #if defined(__linux__)
 ABSL_FLAG(bool, atlas_debug_texture_output, false, "produce debug intermediate texture to /data/testoutput");
@@ -65,6 +69,11 @@ ABSL_FLAG(bool, atlas_debug_texture_output, false, "produce debug intermediate t
 namespace nim {
 
 namespace {
+
+uint32_t volumeRoundLimit()
+{
+  return volume_refinement::checkedRoundLimit(absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round));
+}
 
 [[nodiscard]] std::vector<size_t> visibleChannelIndices(const std::vector<bool>& visibilities)
 {
@@ -213,6 +222,21 @@ bool atlasComputeAnalyticRaySegment(vec2 fragCoord, out vec4 entryTexCoordAndZ, 
 
 } // namespace
 
+bool volume_refinement::finishChannelAfterDraw(bool pagingComplete, bool atRoundLimit)
+{
+  if (atRoundLimit && !pagingComplete &&
+      (absl::GetFlag(FLAGS_run_export_3d_scene) || absl::GetFlag(FLAGS_run_export_3d_animation))) {
+    // A CLI process can render many frames, channels and tiles, including concurrent tile workers.
+    static std::once_flag warning;
+    std::call_once(warning, [] {
+      LOG(WARNING) << "Volume rendering reached the " << volumeRoundLimit()
+                   << "-round limit before paging could confirm completion. The export may contain less detail. "
+                      "Increase --atlas_volume_rendering_maximum_round if needed.";
+    });
+  }
+  return pagingComplete || atRoundLimit;
+}
+
 Z3DImgRaycasterRenderer::Z3DImgRaycasterRenderer(Z3DRendererBase& rendererBase)
   : Z3DPrimitiveRenderer(rendererBase)
   , m_textureAndEyeCoordinateRenderer(m_rendererBase)
@@ -285,8 +309,8 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   common.fastPathOnly = m_fastRendering || !m_img->isVolumeDownsampled() || (planarGeometry && !pagedPlanarGeometry);
   common.visibleChannels = visibleChannels;
   common.transferFunctions = &m_transferFunctions;
-  const uint32_t maxRounds = absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round);
-  common.roundsRemaining = maxRounds;
+  const uint32_t maxRounds = common.fastPathOnly || planarGeometry ? 1u : volumeRoundLimit();
+  common.roundsRemaining = maxRounds - static_cast<uint32_t>(m_round[eye]);
   common.channelIndexRaw = m_channelIdx[eye];
   common.roundIndexRaw = m_round[eye];
   common.interactiveProgressivePaging = interactiveProgressivePaging;
@@ -557,13 +581,15 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     return stages;
   }
 
+  // Blocking captures need one discovery sample per output pixel. A scaled
+  // buffer can miss rays even when an attachment is empty.
+  const double discoveryScale = interactiveProgressivePaging ? -1.0 : 1.0;
   if (planarGeometry) {
     CHECK(pagedPlanarGeometry) << "Vulkan planar progressive stages require paged 3D data.";
     const VulkanProgressivePhase phase = m_vulkanProgressivePhase[eye];
     switch (phase) {
       case VulkanProgressivePhase::BlockIdDiscovery: {
-        auto blockLease =
-          pool.acquireBlockIdRenderTarget(m_outputSize, 1, -1.0, std::optional<RenderBackend>(RenderBackend::Vulkan));
+        auto blockLease = pool.acquireBlockIdRenderTarget(m_outputSize, 1, discoveryScale, RenderBackend::Vulkan);
         common.blockIdAttachmentCount = blockLease.attachments;
         common.blockIdEffectiveAttachmentCount = 1u;
         common.blockIdLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(std::move(blockLease));
@@ -608,8 +634,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   const VulkanProgressivePhase phase = m_vulkanProgressivePhase[eye];
   switch (phase) {
     case VulkanProgressivePhase::BlockIdDiscovery: {
-      auto blockLease =
-        pool.acquireBlockIdRenderTarget(m_outputSize, -1, -1.0, std::optional<RenderBackend>(RenderBackend::Vulkan));
+      auto blockLease = pool.acquireBlockIdRenderTarget(m_outputSize, -1, discoveryScale, RenderBackend::Vulkan);
       common.blockIdAttachmentCount = blockLease.attachments;
       common.blockIdEffectiveAttachmentCount =
         common.interactiveProgressivePaging
@@ -1034,10 +1059,8 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
           const uint32_t layerIndex = static_cast<uint32_t>(stagePayload.channelIndexRaw);
 
           const auto surface = surfaceFromLeaseWithLayerIndex(*stagePayload.channelLayerLease, layerIndex);
+          // Keep the preview under rays that will resume in later interactive rounds.
           const bool preservePreview = stagePayload.interactiveProgressivePaging;
-          // The copy shader discards only unfinished rays. Interactive progressive rendering keeps the seeded
-          // preview for those pixels, while blocking capture/export clears first so any unfinished pixel resolves to
-          // transparent instead of preserving preview contents in final output.
           m_rendererBase.setActiveSurfaceWithLoadStore(surface,
                                                        preservePreview ? LoadOp::Load : LoadOp::Clear,
                                                        StoreOp::Store,
@@ -1156,48 +1179,36 @@ void Z3DImgRaycasterRenderer::finalizeProgressiveRound(Z3DEye eye, bool lastRoun
     return;
   }
 
-  // Match GL semantics:
-  // - At the start of progressive rendering, initialize channel index to 0 and round to 0.
-  // - When a channel completes (lastRound == true), advance to the next channel and reset round to 0.
-  // - If the last channel has completed, mark progress as done by setting channelIdx to -1.
-  // - Otherwise (ongoing work on the current channel), increment the round counter.
-  if (m_channelIdx[eye] < 0 && channelCount > 0) {
-    // Initialize progressive state for Vulkan to mirror GL’s first-entry behavior
+  m_vulkanProgressivePhase[eye] = VulkanProgressivePhase::BlockIdDiscovery;
+  if (!renderingStarted(eye)) {
+    // The preview seeded the layer array. No full-resolution round has run yet.
+    CHECK_GT(channelCount, 0u);
     m_channelIdx[eye] = 0;
     m_round[eye] = 0;
-    m_vulkanProgressivePhase[eye] = VulkanProgressivePhase::BlockIdDiscovery;
-    return;
-  }
-
-  if (lastRound) {
-    // Advance to next channel
-    ++m_channelIdx[eye];
-    m_round[eye] = 0;
-    if (static_cast<size_t>(m_channelIdx[eye]) >= channelCount) {
-      // All channels complete; mark as finished
-      m_channelIdx[eye] = -1;
-      m_round[eye] = 0;
-      m_vulkanProgressivePhase[eye] = VulkanProgressivePhase::BlockIdDiscovery;
-
-      if (absl::GetFlag(FLAGS_atlas_log_3d_paging_frame_stats)) {
-        auto& stats = m_pagingFrameStats[eye];
-        if (stats && stats->hasActivity()) {
-          LOG(INFO) << stats->formatSummary(absl::GetFlag(FLAGS_atlas_log_3d_paging_round_stats));
-        }
-      }
-      if (m_img) {
-        m_img->setReadStatsSink(nullptr);
-      }
-      m_pagingFrameStats[eye].reset();
-      m_pagingFrameStatsGeneration[eye] = 0;
-    }
+  } else if (lastRound) {
+    advanceChannel(eye, channelCount);
   } else {
-    // Continue rounds on current channel
     ++m_round[eye];
   }
+}
 
-  // After completing a (raycast) round, start the next stage with Block-ID discovery.
-  m_vulkanProgressivePhase[eye] = VulkanProgressivePhase::BlockIdDiscovery;
+void Z3DImgRaycasterRenderer::advanceChannel(Z3DEye eye, size_t channelCount)
+{
+  CHECK(renderingStarted(eye));
+  CHECK_LT(static_cast<size_t>(m_channelIdx[eye]), channelCount);
+  m_round[eye] = 0;
+  if (static_cast<size_t>(++m_channelIdx[eye]) == channelCount) {
+    m_channelIdx[eye] = -1;
+    auto& stats = m_pagingFrameStats[eye];
+    if (stats && stats->hasActivity()) {
+      LOG(INFO) << stats->formatSummary(absl::GetFlag(FLAGS_atlas_log_3d_paging_round_stats));
+    }
+    if (m_img) {
+      m_img->setReadStatsSink(nullptr);
+    }
+    stats.reset();
+    m_pagingFrameStatsGeneration[eye] = 0;
+  }
 }
 
 void Z3DImgRaycasterRenderer::releaseRaycastAccumulators(Z3DEye eye)
@@ -1733,60 +1744,14 @@ bool Z3DImgRaycasterRenderer::hasVisibleRendering() const
 
 double Z3DImgRaycasterRenderer::progressiveProgress(Z3DEye eye) const
 {
-  // Count visible channels
-  size_t visible = 0;
-  for (size_t i = 0; i < m_channelVisibilities.size(); ++i) {
-    if (m_channelVisibilities[i]) {
-      ++visible;
-    }
-  }
-  if (visible == 0) {
+  if (!renderingStarted(eye)) {
     return 1.0;
   }
-  // Derive progress from current channel/round state, matching GL semantics
-  const uint32_t maxRounds = absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round);
-  const int totalRound = static_cast<int>(visible) * static_cast<int>(maxRounds);
-  const int chan = m_channelIdx[eye];
-  const int round = m_round[eye];
-  // If chan < 0, rendering has completed for this eye
-  if (chan < 0) {
-    return 1.0;
-  }
-  const int currentRound = chan * static_cast<int>(maxRounds) + round;
-  if (currentRound >= totalRound) {
-    return 1.0;
-  }
-  return static_cast<double>(currentRound) / static_cast<double>(totalRound) * 0.5 + 0.5;
-}
-
-void Z3DImgRaycasterRenderer::finalizePagingStatsIfDone(Z3DEye eye)
-{
-  if (!absl::GetFlag(FLAGS_atlas_log_3d_paging_frame_stats)) {
-    return;
-  }
-
-  if (m_rendererBase.activeBackend() != RenderBackend::Vulkan) {
-    return;
-  }
-
-  auto& stats = m_pagingFrameStats[eye];
-  if (!stats) {
-    return;
-  }
-
-  if (progressiveProgress(eye) < 1.0) {
-    return;
-  }
-
-  if (stats->hasActivity()) {
-    LOG(INFO) << stats->formatSummary(absl::GetFlag(FLAGS_atlas_log_3d_paging_round_stats));
-  }
-
-  if (m_img) {
-    m_img->setReadStatsSink(nullptr);
-  }
-  stats.reset();
-  m_pagingFrameStatsGeneration[eye] = 0;
+  const size_t visible = std::ranges::count(m_channelVisibilities, true);
+  return volume_refinement::progress(m_channelIdx[eye],
+                                     visible,
+                                     m_round[eye],
+                                     m_quads.empty() ? volumeRoundLimit() : 1u);
 }
 
 void Z3DImgRaycasterRenderer::render2DImage(Z3DEye eye, const std::vector<size_t>& visibleIdxs)
@@ -1869,7 +1834,7 @@ Z3DImgRaycasterRenderer::render2DSliceOf3DImage(Z3DEye eye, const std::vector<si
     maybeCancel(cancellationToken);
 
     // Acquire single-attachment Block ID RT for slice-of-3D pass
-    auto blockLease = scratchPool.acquireBlockIdRenderTarget(m_outputSize, 1);
+    auto blockLease = scratchPool.acquireBlockIdRenderTarget(m_outputSize, 1, progressive ? -1.0 : 1.0);
     if (blockLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0)->numPixels() * 4 != m_blockIDs.size()) {
       m_blockIDs.resize(blockLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0)->numPixels() * 4);
       // VLOG(1) << m_blockIDs.size();
@@ -1890,7 +1855,7 @@ Z3DImgRaycasterRenderer::render2DSliceOf3DImage(Z3DEye eye, const std::vector<si
       // render block ids
       const GLenum drawBuffers[] = {GL_COLOR_ATTACHMENT0};
 
-      m_img->bindFullResBlockIDsShader(*m_image3DSliceWithTransferfunBlockIDsShader, c);
+      m_img->setBlockIDGeometryUniforms(*m_image3DSliceWithTransferfunBlockIDsShader);
 
       for (auto& quad : m_quads) {
         blockLease.renderTarget->bind();
@@ -1921,7 +1886,11 @@ Z3DImgRaycasterRenderer::render2DSliceOf3DImage(Z3DEye eye, const std::vector<si
 
     maybeCancel(cancellationToken);
 
-    m_img->updateAndUploadPageDirectoryCaches(missingBlockIDs, c, cancellationToken, bt, /*roundIndex=*/0);
+    const auto fill = m_img->updateAndUploadPageDirectoryCaches(missingBlockIDs, c, cancellationToken, bt, 0u);
+    maybeCancel(cancellationToken);
+    if (!fill.filled && fill.failedBlockCount == 0) {
+      LOG(WARNING) << "Planar image cache full for channel " << c << ". Using preview samples for unmapped blocks.";
+    }
 
     // render channels one by one
     m_image3DSliceWithTransferfunShader->bind();
@@ -2028,7 +1997,7 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
   const auto& sceneState = m_rendererBase.sceneState();
   const auto& viewState = m_rendererBase.viewState();
   const auto& monoEyeState = viewState.eyes[MonoEye];
-  const uint32_t maxRounds = absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round);
+  const uint32_t maxRounds = volumeRoundLimit();
   const bool logPagingFrameStats = absl::GetFlag(FLAGS_atlas_log_3d_paging_frame_stats);
   const bool logPagingRoundStats = logPagingFrameStats && absl::GetFlag(FLAGS_atlas_log_3d_paging_round_stats);
 #if defined(__linux__)
@@ -2179,16 +2148,16 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
       m_img->setReadStatsSink(nullptr);
     }
 
-    bool lastRound = render3DImageForOneRound(eye,
-                                              visibleIdxs[m_channelIdx[eye]],
-                                              m_round[eye],
-                                              /*progressive=*/true,
-                                              ze_to_zw_a,
-                                              ze_to_zw_b,
-                                              ze_to_screen_pixel_voxel_size,
-                                              visibleIdxs.size(),
-                                              *m_image3DRaycasterShader,
-                                              RaycastExportMode::Display);
+    const bool lastRound = render3DImageForOneRound(eye,
+                                                    visibleIdxs[m_channelIdx[eye]],
+                                                    m_round[eye],
+                                                    /*progressive=*/true,
+                                                    ze_to_zw_a,
+                                                    ze_to_zw_b,
+                                                    ze_to_screen_pixel_voxel_size,
+                                                    visibleIdxs.size(),
+                                                    *m_image3DRaycasterShader,
+                                                    RaycastExportMode::Display);
     maybeCancel(cancellationToken);
 
     auto* lastTarget = m_lastRaycastAccum[eye].renderTarget;
@@ -2214,20 +2183,11 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
     m_progressiveLayerLease.renderTarget->release();
 
     if (lastRound) {
-      ++m_channelIdx[eye];
-      m_round[eye] = 0;
+      advanceChannel(eye, visibleIdxs.size());
     } else {
       ++m_round[eye];
     }
-    int totalRound = static_cast<int>(visibleIdxs.size()) * static_cast<int>(maxRounds);
-    int currentRound = m_channelIdx[eye] * static_cast<int>(maxRounds) + m_round[eye];
-    progress = currentRound >= totalRound ? 1 : (static_cast<double>(currentRound) / totalRound * 0.5 + 0.5);
-    if (progress == 1) {
-      m_channelIdx[eye] = -1;
-      m_round[eye] = 0;
-      // Do not release m_progressiveLayerLease here; we still need it for the
-      // final merge step below. It will be released after merging.
-    }
+    progress = progressiveProgress(eye);
   } else {
     auto clearLocalStatsSinkGuard = folly::makeGuard([this]() {
       if (m_img) {
@@ -2255,16 +2215,16 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
     for (size_t channelIdx = 0; channelIdx < visibleIdxs.size(); ++channelIdx) {
       auto c = visibleIdxs[channelIdx];
       for (uint32_t round = 0; round < maxRounds; ++round) {
-        bool lastRound = render3DImageForOneRound(eye,
-                                                  c,
-                                                  round,
-                                                  /*progressive=*/false,
-                                                  ze_to_zw_a,
-                                                  ze_to_zw_b,
-                                                  ze_to_screen_pixel_voxel_size,
-                                                  visibleIdxs.size(),
-                                                  *m_image3DRaycasterShader,
-                                                  RaycastExportMode::Display);
+        const bool lastRound = render3DImageForOneRound(eye,
+                                                        c,
+                                                        round,
+                                                        /*progressive=*/false,
+                                                        ze_to_zw_a,
+                                                        ze_to_zw_b,
+                                                        ze_to_screen_pixel_voxel_size,
+                                                        visibleIdxs.size(),
+                                                        *m_image3DRaycasterShader,
+                                                        RaycastExportMode::Display);
 #if defined(__linux__)
         if (debugTextureOutput) {
           auto* debugTarget = m_lastRaycastAccum[eye].renderTarget;
@@ -2274,7 +2234,12 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
             debugTarget->attachment(GL_COLOR_ATTACHMENT0)->saveAsRGBAFloatImage(filen);
             filen =
               QString::fromStdString(fmt::format("/data/testoutput/tex_{}_ch{}_round{}_att1.tif", dummyidx, c, round));
-            debugTarget->attachment(GL_COLOR_ATTACHMENT1)->saveAsRGBFloatImage(filen);
+            try {
+              debugTarget->attachment(GL_COLOR_ATTACHMENT1)->saveAsRGBFloatImage(filen);
+            }
+            catch (const ZException& e) {
+              LOG(WARNING) << "Failed to save debug ray depth: " << e.what();
+            }
             if (round == 0 && !hasAnalyticRaySetup() && m_entryExitLease && m_entryExitLease.renderTarget != nullptr) {
               filen = QString::fromStdString(fmt::format("/data/testoutput/tex_{}_ch{}_entry.tif", dummyidx, c));
               m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0)->saveAsRGBAFloatImage(filen);
@@ -2293,25 +2258,23 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
       CHECK(lastTarget);
       CHECK(lastTarget->size() == m_outputSize) << lastTarget->size();
 
-      if (visibleIdxs.size() == 1) {
-        m_copyTextureShader->bind();
-        m_copyTextureShader->bindTexture("color_texture", lastTarget->attachment(GL_COLOR_ATTACHMENT0));
-        m_copyTextureShader->bindTexture("depth_texture", lastTarget->attachment(GL_COLOR_ATTACHMENT1));
-        renderScreenQuad(*m_VAO, *m_copyTextureShader);
-        m_copyTextureShader->release();
-      } else {
+      const bool layered = visibleIdxs.size() > 1;
+      if (layered) {
         layerLease.renderTarget->attachSlice(channelIdx);
         layerLease.renderTarget->bind();
         layerLease.renderTarget->clear();
-
-        m_copyTextureShader->bind();
-        m_copyTextureShader->bindTexture("color_texture", lastTarget->attachment(GL_COLOR_ATTACHMENT0));
-        m_copyTextureShader->bindTexture("depth_texture", lastTarget->attachment(GL_COLOR_ATTACHMENT1));
-        renderScreenQuad(*m_VAO, *m_copyTextureShader);
-        m_copyTextureShader->release();
-
-        layerLease.renderTarget->release();
       }
+      auto layerGuard = folly::makeGuard([&]() {
+        if (layered) {
+          layerLease.renderTarget->release();
+        }
+      });
+
+      m_copyTextureShader->bind();
+      m_copyTextureShader->bindTexture("color_texture", lastTarget->attachment(GL_COLOR_ATTACHMENT0));
+      m_copyTextureShader->bindTexture("depth_texture", lastTarget->attachment(GL_COLOR_ATTACHMENT1));
+      renderScreenQuad(*m_VAO, *m_copyTextureShader);
+      m_copyTextureShader->release();
     }
   }
 
@@ -2336,30 +2299,17 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
 
   // Now that we've displayed the merged result, release the progressive lease
   // at the very end of the frame when progressive is complete.
-  if (progressive && progress >= 1 && m_progressiveLayerLease) {
+  if (progressive && !renderingStarted(eye) && m_progressiveLayerLease) {
     m_progressiveLayerLease.release();
   }
 
   CHECK_GL_ERROR
 
-  if (progress == 1.) {
+  if (!progressive || !renderingStarted(eye)) {
     LOG(INFO) << "image cache size: " << ZImgCache::instance().size();
     LOG(INFO) << "image block cache size: " << ZImgRegionCache::instance().size();
-
-    if (logPagingFrameStats) {
-      if (progressive) {
-        auto& stats = m_pagingFrameStats[eye];
-        if (stats && stats->hasActivity()) {
-          LOG(INFO) << stats->formatSummary(logPagingRoundStats);
-        }
-        if (m_img) {
-          m_img->setReadStatsSink(nullptr);
-        }
-        m_pagingFrameStats[eye].reset();
-        m_pagingFrameStatsGeneration[eye] = 0;
-      } else if (localStats && localStats->hasActivity()) {
-        LOG(INFO) << localStats->formatSummary(logPagingRoundStats);
-      }
+    if (localStats && localStats->hasActivity()) {
+      LOG(INFO) << localStats->formatSummary(logPagingRoundStats);
     }
   }
   return progress;
@@ -2437,7 +2387,7 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   // For interactive progressive rendering, reduce the number of attachments used for missing-block
   // discovery to shorten each progressive round (fewer block IDs captured per pixel => fewer blocks
   // paged per round). This improves time-to-next-frame but may require more rounds to converge.
-  auto blockLease = scratchPool.acquireBlockIdRenderTarget(lastTarget->size());
+  auto blockLease = scratchPool.acquireBlockIdRenderTarget(lastTarget->size(), -1, progressive ? -1.0 : 1.0);
   uint32_t effectiveAttachments = blockLease.attachments;
   if (progressive) {
     const uint32_t cap = absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments);
@@ -2496,10 +2446,6 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
       blockIdCollector.benchmarkCollectors(fmt::format("GL raycaster channel {} round {}", c, round),
                                            Z3DBlockIdSortOrder::Ascending);
     }
-    if (round > 0) {
-      // otherwise still need to render empty blocks
-      return lastRound;
-    }
     bt.recordEvent("collect blockids");
   } else {
     // need to upload some image blocks to GPU
@@ -2535,7 +2481,6 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
       blockIdOrder = Z3DBlockIdSortOrder::Descending;
     }
     if (blockIdCollector.stats().uniqueBlockIds > 0u) {
-      CHECK(blockIdCollector.stats().uniqueBlockIds < m_img->numCachedImages(c) * 10);
       blockIdCollector.fillSortedBlockIds(missingBlockIDs, blockIdOrder);
     }
     if (shouldBenchmarkZ3DBlockIdCollectors()) {
@@ -2547,11 +2492,16 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
     maybeCancelFirstProgressiveRound();
     maybeCancel(cancellationToken);
 
-    lastRound =
-      m_img->updateAndUploadPageDirectoryCaches(missingBlockIDs, c, cancellationToken, bt, round) && lastRound;
+    const auto fill = m_img->updateAndUploadPageDirectoryCaches(missingBlockIDs, c, cancellationToken, bt, round);
+    lastRound = fill.finishVolumeAfterDraw(lastRound);
 
     maybeCancelFirstProgressiveRound();
     maybeCancel(cancellationToken);
+    if (!progressive && fill.failedBlockCount != 0) {
+      const auto warning = m_img->takePendingPagingWarning();
+      CHECK(warning);
+      throw ZException(*warning);
+    }
   }
 
   // render channels one by one
@@ -2582,6 +2532,11 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   }
 
   raycasterShader.setUniform("sampling_rate", m_samplingRateValue);
+  if (exportMode == RaycastExportMode::Display) {
+    const bool finalRound = round + 1 >= volumeRoundLimit();
+    raycasterShader.setUniform("final_round", finalRound);
+    lastRound = volume_refinement::finishChannelAfterDraw(lastRound, finalRound);
+  }
 
   currentTarget->bind();
   glDrawBuffers(2, drawBuffers);
@@ -2605,7 +2560,6 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   STOP_AND_VLOG(bt)
 
   finalizeProgressiveRound(eye, lastRound, totalChannels);
-
   return lastRound;
 }
 
@@ -2945,7 +2899,7 @@ bool Z3DImgRaycasterRenderer::saveRawMIPImage(Z3DEye eye, const QString& path, s
     -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / n * sceneState.devicePixelRatio;
 
   ensureRaycastAccumulators(eye);
-  const uint32_t maxRounds = absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round);
+  const uint32_t maxRounds = volumeRoundLimit();
   for (uint32_t round = 0; round < maxRounds; ++round) {
     const bool lastRound = render3DImageForOneRound(eye,
                                                     visibleIdxs[0],

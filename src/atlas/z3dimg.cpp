@@ -784,6 +784,14 @@ void Z3DImg::setChannelDisplayRanges(const std::vector<glm::dvec2>& displayRange
   }
 }
 
+void Z3DImg::setBlockIDGeometryUniforms(Z3DShaderProgram& shader) const
+{
+  shader.setUniformArray("image_dimensions", m_imageDimensions.data(), m_numLevels);
+  shader.setUniformArray("voxel_world_sizes", m_voxelWorldSizes.data(), m_numLevels);
+  shader.setUniform("image_block_size", m_imageBlockSize);
+  shader.setUniformArray("pos_to_block_ids", m_posToBlockIDs.data(), m_numLevels);
+}
+
 void Z3DImg::bindFullResBlockIDsShader(Z3DShaderProgram& shader, size_t c) const
 {
   const_cast<Z3DImg*>(this)->ensureGLPagingTexturesForChannel(c);
@@ -792,10 +800,7 @@ void Z3DImg::bindFullResBlockIDsShader(Z3DShaderProgram& shader, size_t c) const
 
   shader.setUniformArray("page_directory_bases", m_pageDirectoryBases.data(), m_numLevels);
   shader.setUniform("page_table_block_size", m_pageTableBlockSize);
-  shader.setUniformArray("image_dimensions", m_imageDimensions.data(), m_numLevels);
-  shader.setUniformArray("voxel_world_sizes", m_voxelWorldSizes.data(), m_numLevels);
-  shader.setUniform("image_block_size", m_imageBlockSize);
-  shader.setUniformArray("pos_to_block_ids", m_posToBlockIDs.data(), m_numLevels);
+  setBlockIDGeometryUniforms(shader);
 
   shader.bindTexture("page_directory", m_channelPageDirectoryTextures[c].get());
   shader.bindTexture("page_table_cache", m_channelPageTableCacheTextures[c].get());
@@ -830,11 +835,11 @@ void Z3DImg::bindFullResRenderShader(Z3DShaderProgram& shader, size_t c) const
   shader.bindTexture("volume", texture);
 }
 
-bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& missingBlockIDs,
-                                                size_t c,
-                                                const folly::CancellationToken& cancellationToken,
-                                                ZBenchTimer& bt,
-                                                uint32_t roundIndex)
+Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& missingBlockIDs,
+                                                                  size_t c,
+                                                                  const folly::CancellationToken& cancellationToken,
+                                                                  ZBenchTimer& bt,
+                                                                  uint32_t roundIndex)
 {
   const uint32_t prevRound = m_activeReadStatsRound;
   m_activeReadStatsRound = roundIndex;
@@ -856,7 +861,7 @@ bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& mis
       m_readStatsSink->on3dPagingRoundSummary(statsContext, summary);
     }
     LOG(INFO) << "no missing blocks";
-    return true;
+    return {.filled = true, .evictedPageTable = false};
   }
 
   if (!m_vulkanImageBlockUploader) {
@@ -963,11 +968,6 @@ bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& mis
 #endif
 
   for (auto blockID : missingBlockIDs) {
-    if (count >= numBlocksToRead + emptyBlockCount) {
-      LOG(INFO) << "no space for new image block, skip the remaining image blocks";
-      break;
-    }
-
     size_t level = 0;
     while (level + 1 < m_numLevels && blockID >= m_posToBlockIDs[level + 1].x) {
       ++level;
@@ -1010,23 +1010,14 @@ bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& mis
         &m_channelPageTableCaches[c][pageTableEntryCoord.z * m_pageTableCacheSize.y * m_pageTableCacheSize.x +
                                      pageTableEntryCoord.y * m_pageTableCacheSize.x + pageTableEntryCoord.x];
 
+      if (pageTableEntryPtr->w != m_emptyFlag && alreadyMapped + pendingTasks.size() >= numBlocksToRead) {
+        break; // All image slots are reserved for this draw.
+      }
       if (pageTableEntryPtr->w != 0) { // image block already mapped or is empty block
         if (pageTableEntryPtr->w == m_emptyFlag) {
-          if (m_vulkanImageBlockUploader != nullptr) {
-            // Deferred Vulkan Block-ID readbacks are generated from a paging snapshot
-            // that can lag behind the CPU cache state. If another deferred readback
-            // already classified this block as empty, treat this ID as stale input
-            // instead of resetting the entire cache system.
-            ++alreadyEmpty;
-          } else {
-            LOG(ERROR) << "Error: block id shader should not collect mapped empty block, "
-                          "will reset the cache system and try again.";
-            LOG(ERROR) << *pageDirectoryEntryPtr << " " << *pageTableEntryPtr << " " << pageTableEntryKey << " "
-                       << emptyBlockCount << " " << pageDirectoryEntryKey << " " << pageDirectoryEntryCoord << " "
-                       << pageTableEntryCoord; // block id shader should not collect mapped empty block
-            resetCacheSystem(c);
-            return updateAndUploadPageDirectoryCaches(missingBlockIDs, c, cancellationToken, bt, roundIndex);
-          }
+          // Slice discovery includes known-empty bricks so their page tables
+          // remain mapped. These entries consume no image slots.
+          ++alreadyEmpty;
         } else {
           m_channelImageCacheManagers[c]->touch(pageTableEntryKey);
           ++alreadyMapped;
@@ -1063,9 +1054,9 @@ bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& mis
 
   VLOG(2) << "numAvailablePageCacheBlock: " << numAvailablePageCacheBlock;
 
+  bool evictedPageTable = false;
   for (const auto& [pageDirectoryEntryKey, pageDirectoryEntryPtr, pageTableEntryKey] : pendingBlocks) {
-    if (count >= numBlocksToRead + emptyBlockCount) {
-      LOG(INFO) << "no space for new image block, skip the remaining image blocks";
+    if (alreadyMapped + pendingTasks.size() >= numBlocksToRead) {
       break;
     }
 
@@ -1077,7 +1068,9 @@ bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& mis
       if (numAvailablePageCacheBlock > 0) {
         // we still have space, construct new page table block
         // VLOG(2) << pageDirectoryEntryKey;
-        insertPageTableBlockToCache(c, pageDirectoryEntryKey, *pageDirectoryEntryPtr);
+        if (insertPageTableBlockToCache(c, pageDirectoryEntryKey, *pageDirectoryEntryPtr)) {
+          evictedPageTable = true;
+        }
 #ifdef ATLAS_CHECK_CACHE
         CHECK(!usedPageDirectoryEntry.contains(pageDirectoryEntryPtr->xyz())) << *pageDirectoryEntryPtr;
         usedPageDirectoryEntry.insert(pageDirectoryEntryPtr->xyz());
@@ -1122,8 +1115,11 @@ bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& mis
   //  }
 
   size_t readEmptyBlockCount = 0;
+  size_t failedBlockCount = 0;
   if (!pendingTasks.empty() || emptyBlockCount > 0) { // we have changed the cache system
     auto uploadGuard = folly::makeGuard([this, c, statsContext, &bt]() {
+      // Directory counts reserve an entry for each queued read. Reconcile unmapped
+      // entries after failed or cancelled reads before publishing either texture.
       checkPageSystemError(c, false);
       bumpPageCacheGeneration(c);
       ZVulkanPageCacheUploadBytes uploadBytes;
@@ -1152,28 +1148,38 @@ bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& mis
     // read image
     if (!pendingTasks.empty()) {
       readEmptyBlockCount = readAndUploadImageBlocks(c, pendingTasks, cancellationToken, bt);
+      // A successful read either maps a cache slot or establishes a known empty
+      // block. Failed reads stay unmapped so discovery can request them again.
+      failedBlockCount = static_cast<size_t>(std::ranges::count_if(pendingTasks, [](const auto& task) {
+        return std::get<1>(task)->w == 0u;
+      }));
     }
   }
 
+  CHECK_LE(readEmptyBlockCount + failedBlockCount, pendingTasks.size());
+  const size_t uploadedBlocks = pendingTasks.size() - readEmptyBlockCount - failedBlockCount;
   LOG(INFO) << fmt::format(
-    "filled {} blocks ({} already mapped, {} already empty, {} newly empty, read {} blocks ({} empty))",
-    count,
+    "filled {} blocks ({} already mapped, {} already empty, {} newly empty, read {} blocks ({} empty, {} failed))",
+    count - failedBlockCount,
     alreadyMapped,
     alreadyEmpty,
     emptyBlockCount,
     pendingTasks.size(),
-    readEmptyBlockCount);
+    readEmptyBlockCount,
+    failedBlockCount);
 
 #ifdef ATLAS_CHECK_CACHE
-  CHECK(m_usedPageTableEntry.size() == alreadyMapped + pendingTasks.size() - readEmptyBlockCount)
-    << m_usedPageTableEntry.size();
+  CHECK_EQ(m_usedPageTableEntry.size(), alreadyMapped + uploadedBlocks);
 #endif
-  // glFinish();
 
-  // checkPageSystemError();
-
-  const bool filledAllMissingBlocks = (count == missingBlockIDs.size());
+  const bool filledAllMissingBlocks = count == missingBlockIDs.size() && failedBlockCount == 0;
   if (m_readStatsSink) {
+    if (!pendingTasks.empty()) {
+      m_readStatsSink->onGpuUploadBytes(statsContext,
+                                        ZImgGpuUploadKind::ImageBlocks,
+                                        uploadedBlocks * imageBlockByteSize(),
+                                        uploadedBlocks);
+    }
     ZImgPagingRoundSummary summary;
     summary.missingBlocks = missingBlockIDs.size();
     summary.processedMissingBlocks = count;
@@ -1186,7 +1192,7 @@ bool Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& mis
     m_readStatsSink->on3dPagingRoundSummary(statsContext, summary);
   }
 
-  return filledAllMissingBlocks;
+  return {.filled = filledAllMissingBlocks, .evictedPageTable = evictedPageTable, .failedBlockCount = failedBlockCount};
 }
 
 // #define ATLAS_uploadImageCache_USE_MPMCQueue
@@ -1204,7 +1210,6 @@ void Z3DImg::readVolumes()
 
   const folly::CancellationToken cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
   std::shared_ptr<const ZImg> img;
-  m_pendingPreviewWarning.reset();
   try {
     auto cpuExecutor = folly::getGlobalCPUExecutor();
     auto task = folly::coro::co_withCancellation(
@@ -1213,7 +1218,7 @@ void Z3DImg::readVolumes()
     ZImgPack::PreviewBuildResult previewResult =
       folly::coro::blockingWait(folly::coro::co_withExecutor(cpuExecutor, std::move(task)));
     img = std::move(previewResult.image);
-    m_pendingPreviewWarning = std::move(previewResult.warning);
+    m_previewWarning = std::move(previewResult.warning);
   }
   catch (const folly::OperationCancelled&) {
     // co_withCancellation reports cancellation via folly::OperationCancelled.
@@ -1272,7 +1277,7 @@ void Z3DImg::readVolumes()
   }
 }
 
-void Z3DImg::insertPageTableBlockToCache(size_t c,
+bool Z3DImg::insertPageTableBlockToCache(size_t c,
                                          const glm::uvec4& pageDirectoryEntryKey,
                                          glm::uvec4& pageDirectoryEntryRef)
 {
@@ -1286,7 +1291,8 @@ void Z3DImg::insertPageTableBlockToCache(size_t c,
   // when page table mapped but no image blocks is mapped yet, pageDirectoryEntry.w == 1
   pageDirectoryEntryRef = glm::uvec4(pageTableBlockCachePos, 1);
 
-  if (erasedKey.x != std::numeric_limits<uint32_t>::max()) {
+  const bool evicted = erasedKey.x != std::numeric_limits<uint32_t>::max();
+  if (evicted) {
     CHECK(!m_hasSufficientPageTableCacheSpace) << "page table block swapped out" << pageDirectoryEntryKey << erasedKey;
     for (size_t z = 0; z < m_pageTableBlockSize.z; ++z) {
       for (size_t y = 0; y < m_pageTableBlockSize.y; ++y) {
@@ -1306,6 +1312,7 @@ void Z3DImg::insertPageTableBlockToCache(size_t c,
                                   erasedKeyPageDirectoryEntryCoord.x];
     erasedKeyPageDirectoryEntry.w = 0;
   }
+  return evicted;
 }
 
 void Z3DImg::switchRendererBackend(RenderBackend backend, Z3DPagingCacheBudget budget)
@@ -1341,11 +1348,19 @@ void Z3DImg::insertImageBlockToCache(size_t c, const glm::uvec4& pageTableEntryK
   // auto hasher = boost::hash<glm::uvec4>();
   // VLOG(1) << hasher(pageTableEntryKey);
 #ifdef ATLAS_CHECK_CACHE
-  CHECK(!m_channelImageCacheManagers[c]->exists(pageTableEntryKey))
-    << pageTableEntryKey << " " << m_channelImageCacheManagers[c]->get(pageTableEntryKey) << " " << pageTableEntryRef;
+  // A page table can be evicted before its image slots. The image cache reuses
+  // the slot for the same key if it is still resident when the table returns.
+  CHECK_EQ(pageTableEntryRef.w, 0u);
+  if (m_hasSufficientPageTableCacheSpace) {
+    CHECK(!m_channelImageCacheManagers[c]->exists(pageTableEntryKey))
+      << pageTableEntryKey << " " << m_channelImageCacheManagers[c]->get(pageTableEntryKey) << " " << pageTableEntryRef;
+  }
 #endif
   glm::uvec4 erasedKey;
   glm::uvec3 imageBlockCachePos = m_channelImageCacheManagers[c]->insert(pageTableEntryKey, erasedKey);
+#ifdef ATLAS_CHECK_CACHE
+  CHECK(m_usedPageTableEntry.insert(imageBlockCachePos).second) << imageBlockCachePos;
+#endif
   // VLOG(1) << c << " " <<  pageTableEntryKey << " " << erasedKey << " " << imageBlockCachePos;
   pageTableEntryRef = glm::uvec4(imageBlockCachePos, 1);
   // VLOG(1) << blockKey << " " << erasedKey << " " << m_posToBlockIDs[level] << " " << blockID << " " <<
@@ -1434,7 +1449,6 @@ Z3DImg::readImageBlockToBufferAsync(size_t c,
     throw;
   }
   catch (const std::exception& e) {
-    *pageTableEntryPtr = m_emptyPageTableEntry;
     *failureMessage = e.what();
   }
 }
@@ -1489,7 +1503,6 @@ Z3DImg::readImageBlockToQueueAsync(size_t c,
   maybeCancel(cancellationToken);
 
   const auto& pageTableEntryKey = std::get<0>(pendingTasks[taskIdx]);
-  auto pageTableEntryPtr = std::get<1>(pendingTasks[taskIdx]);
   glm::uvec4 blockImagePos = pageTableEntryKey * glm::uvec4(m_imageBlockSize, 1);
   const auto statsContext = ZImgReadStatsContext{static_cast<uint32_t>(c), m_activeReadStatsRound};
   try {
@@ -1516,7 +1529,6 @@ Z3DImg::readImageBlockToQueueAsync(size_t c,
     throw;
   }
   catch (const std::exception& e) {
-    *pageTableEntryPtr = m_emptyPageTableEntry;
     queue.enqueue(std::make_tuple(taskIdx, std::shared_ptr<ZImg>{}, std::optional<std::string>(e.what())));
   }
 }
@@ -1569,27 +1581,14 @@ size_t Z3DImg::readAndUploadImageBlocks(size_t c,
                                         const folly::CancellationToken& cancellationToken,
                                         ZBenchTimer& bt)
 {
-  const auto statsContext = ZImgReadStatsContext{static_cast<uint32_t>(c), m_activeReadStatsRound};
-
-  auto imageBlockSize = m_imageBlockSize + m_imageBlockSizePad;
-  ZImgInfo resInfo(imageBlockSize.x, imageBlockSize.y, imageBlockSize.z, 1);
-  const size_t blockSizeInByte = resInfo.byteNumber();
-
   if (m_vulkanImageBlockUploader != nullptr) {
     VLOG(3) << "using Vulkan image block uploader";
-    const size_t emptyBlockCount =
-      m_vulkanImageBlockUploader->readAndUploadImageBlocks(*this, c, pendingTasks, cancellationToken, bt);
-    CHECK_LE(emptyBlockCount, pendingTasks.size());
-    if (m_readStatsSink) {
-      const uint64_t uploadedBlocks = static_cast<uint64_t>(pendingTasks.size() - emptyBlockCount);
-      m_readStatsSink->onGpuUploadBytes(statsContext,
-                                        ZImgGpuUploadKind::ImageBlocks,
-                                        uploadedBlocks * static_cast<uint64_t>(blockSizeInByte),
-                                        uploadedBlocks);
-    }
-    return emptyBlockCount;
+    return m_vulkanImageBlockUploader->readAndUploadImageBlocks(*this, c, pendingTasks, cancellationToken, bt);
   }
 
+  const auto imageBlockSize = imageBlockExtent();
+  const ZImgInfo resInfo(imageBlockSize.x, imageBlockSize.y, imageBlockSize.z, 1);
+  const size_t blockSizeInByte = resInfo.byteNumber();
   ensureGLPagingTexturesForChannel(c);
   CHECK(m_channelImageCacheTextures[c] != nullptr);
 
@@ -1760,8 +1759,7 @@ size_t Z3DImg::readAndUploadImageBlocks(size_t c,
         const auto& [pageTableEntryKey, pageTableEntryPtr] = pendingTasks[std::get<0>(elem)];
         if (std::get<2>(elem).has_value()) {
           recordPagingFailure(pageTableEntryKey, *std::get<2>(elem));
-        }
-        if (!std::get<1>(elem)) {
+        } else if (!std::get<1>(elem)) {
           ++emptyBlockCount;
           *pageTableEntryPtr = m_emptyPageTableEntry;
         } else {
@@ -1795,6 +1793,7 @@ size_t Z3DImg::readAndUploadImageBlocks(size_t c,
     bt.recordEvent("image blocks uploading");
   } else {
     // use PBO
+    std::vector<std::optional<std::string>> failureMessages;
     { // scope for glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
       auto bufferGuard = folly::makeGuard([]() {
         glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
@@ -1803,10 +1802,10 @@ size_t Z3DImg::readAndUploadImageBlocks(size_t c,
       maybeCancel(cancellationToken);
 
       CHECK(m_blockUploadingBatchSize > 0);
+      failureMessages.resize(pendingTasks.size());
 
 #if 1
       try {
-        std::vector<std::optional<std::string>> failureMessages(pendingTasks.size());
         folly::coro::blockingWait(folly::coro::co_withCancellation(
           cancellationToken,
           readImageBlocksToBufferAsync(c, pendingTasks, resInfo, pboLocalBuffer.data(), failureMessages)));
@@ -1897,29 +1896,19 @@ size_t Z3DImg::readAndUploadImageBlocks(size_t c,
       maybeCancel(cancellationToken);
 
       const auto& [pageTableEntryKey, pageTableEntryPtr] = pendingTasks[i];
+      if (failureMessages[i].has_value()) {
+        continue; // No valid pixel data was written to this PBO region.
+      }
       if (pageTableEntryPtr->w == m_emptyFlag) {
         ++emptyBlockCount;
         continue;
       }
       insertImageBlockToCache(c, pageTableEntryKey, *pageTableEntryPtr);
-#ifdef ATLAS_CHECK_CACHE
-      CHECK(!m_usedPageTableEntry.contains(pageTableEntryPtr->xyz())) << pageTableEntryPtr->xyz();
-      m_usedPageTableEntry.insert(pageTableEntryPtr->xyz());
-#endif
       m_channelImageCacheTextures[c]->updateSubImage(pageTableEntryPtr->xyz(),
                                                      imageBlockSize,
                                                      (const void*)(i * blockSizeInByte));
     }
     bt.recordEvent("PBO uploading");
-  }
-
-  CHECK_LE(emptyBlockCount, pendingTasks.size());
-  if (m_readStatsSink) {
-    const uint64_t uploadedBlocks = static_cast<uint64_t>(pendingTasks.size() - emptyBlockCount);
-    m_readStatsSink->onGpuUploadBytes(statsContext,
-                                      ZImgGpuUploadKind::ImageBlocks,
-                                      uploadedBlocks * static_cast<uint64_t>(blockSizeInByte),
-                                      uploadedBlocks);
   }
 
   return emptyBlockCount;
@@ -1948,47 +1937,25 @@ void Z3DImg::invalidateVulkanPagedImageCache(size_t c)
 
 void Z3DImg::clearPendingPagingWarnings()
 {
-  m_pendingPagingWarnings.clear();
+  m_failedPageReads = 0;
 }
 
 std::optional<std::string> Z3DImg::takePendingPagingWarning()
 {
-  if (m_pendingPagingWarnings.empty()) {
+  if (m_failedPageReads == 0) {
     return std::nullopt;
   }
-
-  std::string warning = fmt::format(
-    "3D image paging exhausted retries for {} block{}. Atlas treated those blocks as empty so rendering could "
-    "finish.\n\nFailures:\n{}",
-    m_pendingPagingWarnings.size(),
-    (m_pendingPagingWarnings.size() == 1) ? "" : "s",
-    fmt::join(m_pendingPagingWarnings, "\n\n"));
-
-  m_pendingPagingWarnings.clear();
-  return warning;
-}
-
-std::optional<std::string> Z3DImg::takePendingPreviewWarning()
-{
-  if (!m_pendingPreviewWarning.has_value()) {
-    return std::nullopt;
-  }
-
-  std::optional<std::string> warning = std::move(m_pendingPreviewWarning);
-  m_pendingPreviewWarning.reset();
-  return warning;
+  const size_t count = m_failedPageReads;
+  m_failedPageReads = 0;
+  return fmt::format("Could not read {} image block{} after retries. See the log for details.",
+                     count,
+                     count == 1 ? "" : "s");
 }
 
 void Z3DImg::recordPagingFailure(const glm::uvec4& pageTableEntryKey, std::string errorMessage)
 {
-  LOG(ERROR) << "3D paging exhausted retries; treating failed block as empty for this render: " << pageTableEntryKey
-             << " " << errorMessage;
-  m_pendingPagingWarnings.push_back(fmt::format("block ({}, {}, {}, {}) failed after retries:\n{}",
-                                                pageTableEntryKey.x,
-                                                pageTableEntryKey.y,
-                                                pageTableEntryKey.z,
-                                                pageTableEntryKey.w,
-                                                errorMessage));
+  LOG(WARNING) << "3D paging exhausted retries for unmapped block " << pageTableEntryKey << " " << errorMessage;
+  ++m_failedPageReads;
 }
 
 void Z3DImg::checkPageSystemError(size_t c, bool strict)
@@ -2076,7 +2043,7 @@ void Z3DImg::checkPageSystemError(size_t c, bool strict)
       CHECK(numValidEntry + 1 <= m_channelPageDirectories[c][i].w)
         << numValidEntry << " " << m_channelPageDirectories[c][i].w << " " << i << " " << numEmptyEntry;
       if (numValidEntry + 1 != m_channelPageDirectories[c][i].w) {
-        LOG(INFO) << "Fixing cancellation caused inconsistency";
+        VLOG(1) << "Releasing page directory reservations for failed or cancelled reads";
         m_channelPageDirectories[c][i].w = numValidEntry + 1;
       }
     }

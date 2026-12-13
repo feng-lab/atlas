@@ -278,15 +278,32 @@ public:
                               QueueType& queue,
                               ZBenchTimer& bt) const;
 
+  void setBlockIDGeometryUniforms(Z3DShaderProgram& shader) const;
+
   void bindFullResBlockIDsShader(Z3DShaderProgram& shader, size_t c) const;
 
   void bindFullResRenderShader(Z3DShaderProgram& shader, size_t c) const;
 
-  bool updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& missingBlockIDs,
-                                          size_t c,
-                                          const folly::CancellationToken& cancellationToken,
-                                          ZBenchTimer& bt,
-                                          uint32_t roundIndex = 0);
+  struct PageFillResult
+  {
+    bool filled = false;
+    // Volume discovery omits known-empty blocks. An eviction can invalidate that assumption.
+    bool evictedPageTable = false;
+    size_t failedBlockCount = 0;
+
+    [[nodiscard]] bool finishVolumeAfterDraw(bool allRequestsDiscovered) const
+    {
+      // A read has already exhausted its retries. Interactive rendering can
+      // present the available pixels. Captures propagate the pending I/O error.
+      return failedBlockCount != 0 || (allRequestsDiscovered && filled && !evictedPageTable);
+    }
+  };
+
+  [[nodiscard]] PageFillResult updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& missingBlockIDs,
+                                                                  size_t c,
+                                                                  const folly::CancellationToken& cancellationToken,
+                                                                  ZBenchTimer& bt,
+                                                                  uint32_t roundIndex = 0);
 
   // Optional per-frame/paging telemetry sink (typically installed by the 3D renderer).
   // When null, paging read operations are uninstrumented.
@@ -303,7 +320,10 @@ public:
   void clearPendingPagingWarnings();
   void recordPagingFailure(const glm::uvec4& pageTableEntryKey, std::string errorMessage);
   [[nodiscard]] std::optional<std::string> takePendingPagingWarning();
-  [[nodiscard]] std::optional<std::string> takePendingPreviewWarning();
+  [[nodiscard]] const std::optional<std::string>& previewWarning() const
+  {
+    return m_previewWarning;
+  }
 
 protected:
   void readVolumes();
@@ -324,7 +344,7 @@ protected:
                                   m_channelDisplayRanges[c].x);
   }
 
-  void
+  [[nodiscard]] bool
   insertPageTableBlockToCache(size_t c, const glm::uvec4& pageDirectoryEntryKey, glm::uvec4& pageDirectoryEntryRef);
 
   void insertImageBlockToCache(size_t c, const glm::uvec4& pageTableEntryKey, glm::uvec4& pageTableEntryRef);
@@ -459,8 +479,8 @@ private:
   // Optional paging read stats sink and per-call round tag.
   ZImgReadStatsSink* m_readStatsSink = nullptr;
   uint32_t m_activeReadStatsRound = 0;
-  std::vector<std::string> m_pendingPagingWarnings;
-  std::optional<std::string> m_pendingPreviewWarning;
+  size_t m_failedPageReads = 0;
+  std::optional<std::string> m_previewWarning;
 };
 
 } // namespace nim

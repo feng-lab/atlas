@@ -7,6 +7,7 @@
 #include "z3dscratchresourcepool.h"
 #include "z3drendercommands.h"
 #include "zvulkanlinearscript.h"
+#include "zfolly.h"
 #include <array>
 #include <memory>
 #include <string>
@@ -111,22 +112,28 @@ public:
 
   double renderProgressively(Z3DEye eye);
 
-  bool renderingStarted(Z3DEye eye)
+  [[nodiscard]] bool renderingStarted(Z3DEye eye) const
   {
     // GL uses m_progress for its two-step progressive slice (0.5 -> 1.0).
-    // Vulkan uses (channelIdx, round) bookkeeping (mirrors raycaster).
+    // Vulkan discovers pages and draws each channel separately after the preview.
     if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
       return m_channelIdx[eye] >= 0;
     }
     return m_progress[eye] > 0.0;
   }
 
-  // Report progressive progress for Vulkan/GL-agnostic callers.
-  // Returns [0.5,1.0] during progressive refinement, or 1.0 when complete/not started.
+  // UI estimate. Active channels always remain below 1 until their paged draw.
   double progressiveProgress(Z3DEye eye) const;
 
   // Reset progressive accumulation state for an eye (GL + Vulkan).
   void resetProgress(Z3DEye eye);
+
+  // The Vulkan discovery fence is a synchronous boundary before the next draw.
+  void finishVulkanDiscovery(Z3DEye eye,
+                             uint32_t generation,
+                             size_t channelIndex,
+                             const std::vector<uint32_t>& blockIds,
+                             const folly::CancellationToken& cancellationToken);
 
   // Notify renderer that a Vulkan progressive round has completed so internal
   // bookkeeping can advance (channel/round progression).
@@ -156,6 +163,7 @@ protected:
   void render(Z3DEye eye) override;
 
 private:
+  void advanceChannel(Z3DEye eye);
   double renderSlice(Z3DEye eye, bool progressive = false);
 
   void renderSliceFast(Z3DEye eye);
@@ -189,7 +197,7 @@ private:
 
   double m_progress[3] = {0, 0, 0};
 
-  // Vulkan progressive bookkeeping (mirrors raycaster): per-eye channel and round indices.
+  // Vulkan rounds per channel are discovery (0) and paged draw (1).
   // channelIdx < 0 indicates "not started / done". Vulkan uses channelIndexRaw < 0
   // in the payload for the fast-preview frame and flips channelIdx to 0 via
   // finalizeProgressiveRound().

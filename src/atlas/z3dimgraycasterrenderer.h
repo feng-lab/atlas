@@ -155,11 +155,6 @@ public:
   // Returns [0.5,1.0] during progressive accumulation, or 1.0 when complete/not started.
   double progressiveProgress(Z3DEye eye) const;
 
-  // When paging frame stats are enabled, log+clear any active stats once this eye is complete.
-  // This is primarily used by the Vulkan filter path, where completion can be inferred from
-  // progressiveProgress() even if the renderer hasn't observed a "lastRound" sentinel.
-  void finalizePagingStatsIfDone(Z3DEye eye);
-
   // Benchmark-only export: save the scalar MIP field before transfer-function mapping.
   // This is only supported for single-channel MIP-family OpenGL rendering.
   [[nodiscard]] bool saveRawMIPImage(Z3DEye eye, const QString& path, std::string& error);
@@ -172,7 +167,7 @@ public:
 
   void enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bool picking) override;
 
-  bool renderingStarted(Z3DEye eye)
+  [[nodiscard]] bool renderingStarted(Z3DEye eye) const
   {
     return m_channelIdx[eye] > -1;
   }
@@ -278,6 +273,7 @@ public:
 
   // Notify renderer that a progressive round has completed so internal
   // accumulators can be swapped and bookkeeping updated.
+  void advanceChannel(Z3DEye eye, size_t channelCount);
   void finalizeProgressiveRound(Z3DEye eye, bool lastRound, size_t channelCount);
 
   // Release any scratch-pool backed targets retained across frames.

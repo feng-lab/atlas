@@ -18,7 +18,6 @@
 #include <memory>
 #include <span>
 
-ABSL_DECLARE_FLAG(uint32_t, atlas_volume_rendering_maximum_round);
 ABSL_DECLARE_FLAG(nim::VulkanBlockIdCompactionMethod, atlas_vk_blockid_compaction_method);
 
 namespace nim {
@@ -90,6 +89,28 @@ uint64_t computeSliceMeshesSignature(std::span<const ZMesh> slices)
   }
 
   return hash;
+}
+
+void fillSlicePages(Z3DImg& image,
+                    size_t channel,
+                    const std::vector<uint32_t>& blockIds,
+                    const folly::CancellationToken& cancellationToken,
+                    ZBenchTimer& timer)
+{
+  const auto fill = image.updateAndUploadPageDirectoryCaches(blockIds, channel, cancellationToken, timer, 0u);
+  maybeCancel(cancellationToken);
+  // The filter reports read failures separately. The shader samples the
+  // resident preview only where an individual page is unavailable.
+  if (!fill.filled && fill.failedBlockCount == 0) {
+    const auto pages = image.pageTableCacheSize() / image.pageTableBlockSize();
+    LOG(WARNING) << fmt::format(
+      "Slice paging capacity exceeded for channel {} ({} requested blocks, {} image slots, {} page table slots). "
+      "Using preview samples for unmapped blocks.",
+      channel,
+      blockIds.size(),
+      image.numCachedImages(channel),
+      size_t(pages.x) * pages.y * pages.z);
+  }
 }
 
 } // namespace
@@ -559,26 +580,20 @@ Z3DImgSliceRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
 
 double Z3DImgSliceRenderer::progressiveProgress(Z3DEye eye) const
 {
-  if (!m_img) {
+  if (!renderingStarted(eye)) {
     return 1.0;
   }
-  const size_t channelCount = m_img->numChannels();
-  if (channelCount == 0) {
-    return 1.0;
+  if (m_rendererBase.activeBackend() != RenderBackend::Vulkan) {
+    return m_progress[eye];
   }
 
-  const int chan = m_channelIdx[eye];
-  const int round = m_round[eye];
-  if (chan < 0) {
-    return 1.0;
-  }
-  const uint32_t maxRounds = absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round);
-  const int totalRound = static_cast<int>(channelCount) * static_cast<int>(maxRounds);
-  const int currentRound = chan * static_cast<int>(maxRounds) + round;
-  if (totalRound <= 0 || currentRound >= totalRound) {
-    return 1.0;
-  }
-  return static_cast<double>(currentRound) / static_cast<double>(totalRound) * 0.5 + 0.5;
+  CHECK(m_img != nullptr);
+  const size_t channelCount = m_img->numChannels();
+  CHECK_LT(static_cast<size_t>(m_channelIdx[eye]), channelCount);
+  CHECK(m_round[eye] == 0 || m_round[eye] == 1);
+  // The preview accounts for half the work. Discovery and draw share each channel's remainder.
+  const double channelsDone = m_channelIdx[eye] + 0.5 * m_round[eye];
+  return 0.5 + 0.5 * channelsDone / static_cast<double>(channelCount);
 }
 
 void Z3DImgSliceRenderer::resetProgress(Z3DEye eye)
@@ -591,43 +606,56 @@ void Z3DImgSliceRenderer::resetProgress(Z3DEye eye)
   }
 }
 
+void Z3DImgSliceRenderer::finishVulkanDiscovery(Z3DEye eye,
+                                                uint32_t generation,
+                                                size_t channelIndex,
+                                                const std::vector<uint32_t>& blockIds,
+                                                const folly::CancellationToken& cancellationToken)
+{
+  maybeCancel(cancellationToken);
+  CHECK(m_rendererBase.activeBackend() == RenderBackend::Vulkan);
+  CHECK(m_img != nullptr);
+  CHECK_EQ(m_progressiveGeneration[eye], generation);
+  CHECK_EQ(static_cast<size_t>(m_channelIdx[eye]), channelIndex);
+  CHECK_LT(channelIndex, m_img->numChannels());
+  CHECK_EQ(m_round[eye], 0);
+  if (!blockIds.empty()) {
+    ZBenchTimer timer(fmt::format("vulkan_slice_channel_{}", channelIndex));
+    fillSlicePages(*m_img, channelIndex, blockIds, cancellationToken, timer);
+  }
+  m_round[eye] = 1;
+}
+
+void Z3DImgSliceRenderer::advanceChannel(Z3DEye eye)
+{
+  CHECK(m_img);
+  CHECK_LT(static_cast<size_t>(m_channelIdx[eye]), m_img->numChannels());
+  m_round[eye] = 0;
+  if (static_cast<size_t>(++m_channelIdx[eye]) == m_img->numChannels()) {
+    resetProgress(eye);
+  }
+}
+
 void Z3DImgSliceRenderer::finalizeProgressiveRound(Z3DEye eye, bool lastRound, size_t channelCount)
 {
-  if (m_rendererBase.activeBackend() != RenderBackend::Vulkan) {
-    return;
-  }
-
-  if (m_channelIdx[eye] < 0 && channelCount > 0) {
-    // Preview finalized: start progressive paging at channel 0, round 0.
+  CHECK(m_rendererBase.activeBackend() == RenderBackend::Vulkan);
+  CHECK(m_img);
+  CHECK_EQ(channelCount, m_img->numChannels());
+  if (m_channelIdx[eye] < 0) {
+    CHECK(!lastRound);
     m_channelIdx[eye] = 0;
     m_round[eye] = 0;
-    return;
-  }
-
-  if (lastRound) {
-    ++m_channelIdx[eye];
-    m_round[eye] = 0;
-    if (m_channelIdx[eye] < 0 || static_cast<size_t>(m_channelIdx[eye]) >= channelCount) {
-      // All channels complete.
-      m_channelIdx[eye] = -1;
-      m_round[eye] = 0;
-      if (m_progressiveLayerLease[eye]) {
-        m_progressiveLayerLease[eye].release();
-      }
-    }
   } else {
-    ++m_round[eye];
+    CHECK(lastRound);
+    CHECK_EQ(m_round[eye], 1);
+    advanceChannel(eye);
   }
 }
 
 void Z3DImgSliceRenderer::releaseScratchResources()
 {
   for (Z3DEye eye : {MonoEye, LeftEye, RightEye}) {
-    if (m_progressiveLayerLease[eye]) {
-      m_progressiveLayerLease[eye].release();
-    }
-    m_channelIdx[eye] = -1;
-    m_round[eye] = 0;
+    resetProgress(eye);
   }
 }
 
@@ -833,7 +861,7 @@ double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
     maybeCancel(cancellationToken);
 
     // Acquire a scratch Block ID RT with a single color attachment
-    auto blockLease = scratchPool.acquireBlockIdRenderTarget(m_outputSize, 1);
+    auto blockLease = scratchPool.acquireBlockIdRenderTarget(m_outputSize, 1, progressive ? -1.0 : 1.0);
 
     if (blockLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0)->numPixels() * 4 != m_blockIDs.size()) {
       m_blockIDs.resize(blockLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0)->numPixels() * 4);
@@ -854,7 +882,7 @@ double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
       // render block ids
       const GLenum drawBuffers[] = {GL_COLOR_ATTACHMENT0};
 
-      m_img->bindFullResBlockIDsShader(*m_image3DSliceWithColorMapBlockIDsShader, i);
+      m_img->setBlockIDGeometryUniforms(*m_image3DSliceWithColorMapBlockIDsShader);
 
       for (auto& slice : m_slices) {
         blockLease.renderTarget->bind();
@@ -884,60 +912,36 @@ double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
 
     maybeCancel(cancellationToken);
 
-    const bool filledAllBlocks =
-      m_img->updateAndUploadPageDirectoryCaches(missingBlockIDs, i, cancellationToken, bt, /*roundIndex=*/0);
-    if (!filledAllBlocks) {
-      LOG(WARNING) << "GL slice paging did not process all collected block IDs; rendering this slice with a partial "
-                      "page-cache update. channel="
-                   << i << " requested_block_ids=" << missingBlockIDs.size()
-                   << " image_cache_capacity=" << m_img->numCachedImages(i);
-    }
+    fillSlicePages(*m_img, i, missingBlockIDs, cancellationToken, bt);
+    auto& shader = *m_image3DSliceWithColorMapShader;
+    shader.bind();
+    auto shaderGuard = folly::makeGuard([&shader]() {
+      shader.release();
+    });
+    shader.setUniform("ze_to_screen_pixel_voxel_size", ze_to_screen_pixel_voxel_size);
+    shader.setProjectionViewMatrixUniform(eyeState.projectionViewMatrix);
+    shader.setViewMatrixUniform(eyeState.viewMatrix);
 
-    // render channels one by one
-    m_image3DSliceWithColorMapShader->bind();
-
-    m_image3DSliceWithColorMapShader->setUniform("ze_to_screen_pixel_voxel_size", ze_to_screen_pixel_voxel_size);
-    m_image3DSliceWithColorMapShader->setProjectionViewMatrixUniform(eyeState.projectionViewMatrix);
-    m_image3DSliceWithColorMapShader->setViewMatrixUniform(eyeState.viewMatrix);
-
-    // macOS: if sets here, then the following rendering uses old page directory caches. no idea why
-    // m_img->bindFullResRenderShader(*m_image3DSliceWithColorMapShader);
-
-    if (m_img->numChannels() == 1) {
-      m_img->bindFullResRenderShader(*m_image3DSliceWithColorMapShader, 0);
-      if (auto* tex = colormapTextureGL((*m_colormaps)[0]->get())) {
-        m_image3DSliceWithColorMapShader->bindTexture("colormap", tex);
-      }
-      for (auto& slice : m_slices) {
-        renderTriangleList(*m_VAO, *m_image3DSliceWithColorMapShader, slice);
-      }
-    } else {
+    const bool layered = m_img->numChannels() > 1;
+    if (layered) {
       layerLease.renderTarget->attachSlice(i);
-
-      //        if (i == 1) {
-      //        m_layerTarget->saveAsColorImage("~/Downloads/abcd_b.tif");
-      //        }
-
       layerLease.renderTarget->bind();
       layerLease.renderTarget->clear();
-
-      m_img->bindFullResRenderShader(*m_image3DSliceWithColorMapShader, i);
-      if (auto* tex = colormapTextureGL((*m_colormaps)[i]->get())) {
-        m_image3DSliceWithColorMapShader->bindTexture("colormap", tex);
-      }
-      for (auto& slice : m_slices) {
-        renderTriangleList(*m_VAO, *m_image3DSliceWithColorMapShader, slice);
-      }
-
-      layerLease.renderTarget->release();
-
-      // if (i == 1) {
-      // m_layerTarget->saveAsColorImage("~/Downloads/abcd.tif");
-      // }
     }
+    auto layerGuard = folly::makeGuard([&]() {
+      if (layered) {
+        layerLease.renderTarget->release();
+      }
+    });
 
-    m_image3DSliceWithColorMapShader->release();
-    // glFinish();
+    // On macOS the page bindings must be applied after selecting the target layer.
+    m_img->bindFullResRenderShader(shader, i);
+    if (auto* tex = colormapTextureGL((*m_colormaps)[i]->get())) {
+      shader.bindTexture("colormap", tex);
+    }
+    for (auto& slice : m_slices) {
+      renderTriangleList(*m_VAO, shader, slice);
+    }
     bt.recordEvent("render image3d slice");
   }
 

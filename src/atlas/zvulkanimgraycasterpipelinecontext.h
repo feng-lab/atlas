@@ -4,6 +4,7 @@
 #include "zvulkan.h"
 #include "zvulkanrenderconversions.h"
 
+#include <array>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,14 +52,6 @@ public:
     Z3DEye eye = MonoEye;
     bool lastRound = false;
     uint32_t channelCount = 0;
-  };
-
-  struct DeferredProgressive
-  {
-    uint64_t streamKey = 0;
-    Z3DEye eye = MonoEye;
-    uint32_t channelCount = 0;
-    uint32_t progressiveGeneration = 0u;
   };
 
   // Expose pending-finalization pull for the backend driver (no friendship).
@@ -349,33 +342,6 @@ private:
   std::vector<ChannelResources> m_channelResources;
 
   std::optional<Finalization> m_pendingFinalization;
-  std::optional<DeferredProgressive> m_deferredProgressive;
-
-  struct StreamEyeKey
-  {
-    uint64_t streamKey = 0;
-    Z3DEye eye = MonoEye;
-    bool operator==(const StreamEyeKey& o) const
-    {
-      return streamKey == o.streamKey && eye == o.eye;
-    }
-  };
-
-  struct StreamEyeKeyHash
-  {
-    size_t operator()(const StreamEyeKey& key) const
-    {
-      const size_t h0 = std::hash<uint64_t>{}(key.streamKey);
-      const size_t h1 = std::hash<int>{}(static_cast<int>(key.eye));
-      return h0 ^ (h1 + 0x9e3779b97f4a7c15ULL + (h0 << 6) + (h0 >> 2));
-    }
-  };
-
-  // When a progressive finalization is pending for a stream/eye, the first
-  // stage batch will cause the backend to consume the finalization and update
-  // the originating renderer. Subsequent stage batches in the same frame must
-  // no-op (otherwise we'd accidentally record work after the channel advances).
-  std::unordered_set<StreamEyeKey, StreamEyeKeyHash> m_skipStagesThisFrame;
 
   struct ProgressivePrepKey
   {
@@ -385,22 +351,20 @@ private:
     int32_t channelIndexRaw = -1;
     int32_t roundIndexRaw = 0;
 
-    bool operator==(const ProgressivePrepKey& o) const
+    static ProgressivePrepKey from(Z3DEye eye, const ImgRaycasterPayload& payload)
     {
-      return streamKey == o.streamKey && eye == o.eye && progressiveGeneration == o.progressiveGeneration &&
-             channelIndexRaw == o.channelIndexRaw && roundIndexRaw == o.roundIndexRaw;
+      return {payload.streamKey, eye, payload.progressiveGeneration, payload.channelIndexRaw, payload.roundIndexRaw};
     }
+
+    bool operator==(const ProgressivePrepKey&) const = default;
   };
 
   struct ProgressivePrepState
   {
     ProgressivePrepKey key{};
-    bool ready = false;
     uint32_t channelCount = 0u;
     uint32_t activeChannelIndex = 0u; // index into visibleChannels
     size_t channelIndex = 0; // actual image channel index
-    bool skipBlockIdPass = false;
-    std::optional<Finalization> finalizeAfterProgressive;
     float zeToZW_a = 0.0f;
     float zeToZW_b = 0.0f;
     float zeToScreenPixelVoxelSize = 0.0f;
@@ -419,14 +383,19 @@ private:
     ZVulkanTexture* transferTexture = nullptr;
   };
 
+  // The next draw's residency warmup can evict pages uploaded during discovery.
+  struct FinalDiscovery
+  {
+    ProgressivePrepKey key;
+    uint64_t pageCacheGeneration;
+  };
+  [[nodiscard]] bool hasFinalDiscovery(const ProgressivePrepKey& key, const Z3DImg& image, size_t channel) const;
+  std::array<std::optional<FinalDiscovery>, 3> m_finalDiscovery{};
   std::optional<ProgressivePrepState> m_progressivePrep;
   std::optional<ProgressivePrepKey> m_lastDebugDumpBlockIdKey;
 
   // Track which depth images have been cleared this frame (for first-use clear on merge).
   std::unordered_set<VkImage> m_depthClearedThisFrame;
-
-  // No extra per-stream channel bookkeeping; pending finalization is set after
-  // frame completion when compaction finds no missing blocks for the active channel.
 
   void ensureEntryVertexCapacity(size_t vertexCount, size_t indexCount);
   void ensureQuadVertexBuffer();
@@ -446,10 +415,8 @@ private:
 
   void ensureBlockIdCompactionPipeline();
   BlockIdCompactionOutput& ensureBlockIdCompactOutput(VulkanBlockIdCompactionMethod method, size_t bytes);
-  void recordBlockIdCompaction(Z3DRendererBase& renderer,
-                               const RenderBatch& batch,
-                               const ImgRaycasterPayload& payload,
-                               vk::raii::CommandBuffer& cmd);
+  void
+  recordBlockIdCompaction(const RenderBatch& batch, const ImgRaycasterPayload& payload, vk::raii::CommandBuffer& cmd);
 
   ChannelResources& ensureChannelResources(size_t channelIndex);
 
@@ -481,8 +448,7 @@ private:
                              const vk::Viewport& viewport,
                              const vk::Rect2D& scissor,
                              vk::raii::CommandBuffer& cmd);
-  void recordStageFastMerge(Z3DRendererBase& renderer,
-                            const RenderBatch& batch,
+  void recordStageFastMerge(const RenderBatch& batch,
                             const ImgRaycasterPayload& payload,
                             const vk::Viewport& viewport,
                             const vk::Rect2D& scissor,
@@ -499,12 +465,6 @@ private:
                                      const vk::Viewport& viewport,
                                      const vk::Rect2D& scissor,
                                      vk::raii::CommandBuffer& cmd);
-  void recordStageProgressiveCompaction(Z3DRendererBase& renderer,
-                                        const RenderBatch& batch,
-                                        const ImgRaycasterPayload& payload,
-                                        const vk::Viewport& viewport,
-                                        const vk::Rect2D& scissor,
-                                        vk::raii::CommandBuffer& cmd);
   void recordStageProgressiveRaycast(Z3DRendererBase& renderer,
                                      const RenderBatch& batch,
                                      const ImgRaycasterPayload& payload,
@@ -524,16 +484,9 @@ private:
                                    const vk::Rect2D& scissor,
                                    vk::raii::CommandBuffer& cmd);
 
-  [[nodiscard]] bool stageSkippedThisFrame(uint64_t streamKey, Z3DEye eye) const;
-  void markStageSkippedThisFrame(uint64_t streamKey, Z3DEye eye);
-
   [[nodiscard]] std::optional<ProgressivePrepState> ensurePreparedProgressiveRound(Z3DRendererBase& renderer,
                                                                                    const RenderBatch& batch,
-                                                                                   const ImgRaycasterPayload& payload,
-                                                                                   const vk::Viewport& viewport,
-                                                                                   const vk::Rect2D& scissor,
-                                                                                   vk::raii::CommandBuffer& cmd,
-                                                                                   const CompositingConfig& composite);
+                                                                                   const ImgRaycasterPayload& payload);
 
   struct PlanarPagedInputs
   {

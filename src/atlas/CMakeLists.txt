@@ -786,6 +786,7 @@ set(SOURCES
     z3dtextureandeyecoordinaterenderer.h z3dtextureandeyecoordinaterenderer.cpp
     z3dblockidcollector.h z3dblockidcollector.cpp
     z3dimgraycasterrenderer.h z3dimgraycasterrenderer.cpp
+    z3dvolumerefinement.h
     z3dimg.h z3dimg.cpp
     z3dpagingcachebudget.h z3dpagingcachebudget.cpp
     z3dimgpagingstats.h z3dimgpagingstats.cpp

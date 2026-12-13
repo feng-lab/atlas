@@ -1409,7 +1409,7 @@ Common examples in the generated settings file / dialog
 - `--atlas_image_cache_memory_proportion` and `--atlas_image_region_cache_memory_proportion` — tune memory usage.
 - `--atlas_debug_opengl` / `--atlas_debug_vulkan` — enable GL/Vulkan debugging aids.
 - `--atlas_default_render_backend` — choose the default 3D renderer backend at startup (`opengl` or `vulkan`).
-- `--atlas_volume_rendering_maximum_round` — raise/lower ray-march rounds.
+- `--atlas_volume_rendering_maximum_round` sets the paging limit per visible volume channel and eye (default 100).
 - `--atlas_log_always_flush_files` — keep file logs immediately flushed for debugging, or disable for lower log overhead.
 - `--v` — set global log verbosity.
 

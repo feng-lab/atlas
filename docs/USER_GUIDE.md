@@ -1444,6 +1444,15 @@ For automation or cluster rendering:
 5. Atlas exits non-zero if the export reports an error. For a multi-process animation export, any worker error fails the
    export after every launched rendering worker has stopped; video compression does not start after a worker failure.
 
+With **Full Resolution Rendering** enabled, Atlas refines each visible volume channel for up to
+`--atlas_volume_rendering_maximum_round` rounds (default 100). At the limit Atlas displays or saves the
+samples collected so far. Lower the limit for a quicker result or raise it if you need more detail.
+The time per round depends on the data and the connection.
+
+If the limit stops refinement before Atlas can confirm completion, a command-line export logs a warning
+and still succeeds. Finishing naturally on the last round produces no warning. Each export process logs
+this warning at most once, so a multi-process animation can report it once per worker.
+
 ### 8.5 Headless 3D Scene Export
 
 For reproducible still-image capture from saved workspaces:
@@ -1683,7 +1692,7 @@ Examples
 # Vulkan export memory cap for Atlas-owned device-local residency
 --atlas_vk_residency_budget_bytes=4294967296
 
-# Raise ray-march rounds for volume rendering
+# Allow more paging rounds per visible volume channel
 --atlas_volume_rendering_maximum_round=200
 
 # Increase log verbosity
@@ -1812,6 +1821,7 @@ Use **Help → Shortcuts** in either the 2D or 3D window to open this section di
 | `--output_image_folder_name` | Directory for per-frame exports. |
 | `--skip_video_compression` | Render frames only and skip final video encoding. Requires an explicit `--output_image_folder_name`; the video target is not created or replaced. |
 | `--output_image_name_prefix`, `--output_image_name_field_width` | Control image sequence naming. |
+| `--atlas_volume_rendering_maximum_round` | Positive paging limit per visible volume channel and eye, default 100. Atlas saves the accumulated result when it reaches the limit. |
 | `--output_tile_size`, `--output_tile_border` | Enable tiled rendering for high-resolution outputs. Animation export defaults to `1024`/`64`; use `512`/`64` for huge out-of-core or low-VRAM exports where smaller tiles improve page-cache reuse. Scene export uses its built-in still-image defaults unless either flag is provided explicitly. |
 | `--limit_memory_usage_in_gb_to` | Set Atlas' host-memory sizing budget in GiB. The default value of zero uses detected-memory sizing in each process. Multi-process animation divides an explicitly supplied total among active render workers. |
 | `--atlas_vk_residency_budget_bytes` | Strict byte cap for Atlas-owned Vulkan device-local residency. When set, Atlas keeps each existing Vulkan pass hot set within the cap by making needed resources resident and evicting cold backing at safe points; paged image caches are sized from the effective Vulkan budget rather than uncapped physical VRAM. If one required pass working set exceeds the cap, export fails with a memory diagnostic instead of allocating past the cap. |

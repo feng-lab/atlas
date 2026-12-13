@@ -15,7 +15,7 @@
 #include "zvulkanlinearscript.h"
 #include "zvulkanresidencymanager.h"
 #include "zvulkantexture.h"
-#include <folly/OperationCancelled.h>
+#include "zexception.h"
 #include <folly/ScopeGuard.h>
 #include <glm/ext/matrix_projection.hpp>
 #include <QMenu>
@@ -687,6 +687,9 @@ void Z3DImgFilter::emitPendingPagingWarning() const
   }
 
   if (auto warning = m_3dImg->takePendingPagingWarning()) {
+    if (!m_progressiveRendering) {
+      throw ZException(*warning);
+    }
     Q_EMIT deferredRenderingWarning(QString::fromStdString(*warning));
   }
 }
@@ -778,6 +781,14 @@ glm::vec3 Z3DImgFilter::get3DPosition(int x, int y, int width, int height, bool&
 
 void Z3DImgFilter::setProgressiveRenderingMode(bool v)
 {
+  if (m_progressiveRendering && !v && m_3dImg &&
+      ((m_3dImg->isVolumeDownsampled() && m_fullResolutionRendering.get()) || m_3dImg->previewWarning())) {
+    // An interactive frame can intentionally retain a preview. Revalidate it
+    // for capture, without canceling the capture that requested the change.
+    Z3DBoundedFilter::invalidate(State::AllResultInvalid);
+    markTargetsInvalid();
+    m_resetProgressPending = true;
+  }
   m_progressiveRendering = v;
   m_rendererBase.setCurrentRenderPassIsProgressive(v);
 }
@@ -932,6 +943,7 @@ void Z3DImgFilter::updateSize(const glm::uvec2& targetSize)
 
   if (m_outputSize != targetSize) {
     m_outputSize = targetSize;
+    m_resetProgressPending = true;
     releaseAllRenderTargets();
     setViewport(m_outputSize);
   }
@@ -1170,7 +1182,15 @@ void Z3DImgFilter::contextMenuEvent(QContextMenuEvent* event, int w, int h)
 double Z3DImgFilter::process(Z3DEye eye)
 {
   syncRendererState();
-  // VLOG(2) << "state synced " << m_rendererBase.frameState().viewport;
+  // A canceled submission or failed capture invalidates the whole eye.
+  // A retry must seed fresh layers even if an earlier pass succeeded.
+  SCOPE_FAIL
+  {
+    m_transparentValid[eye] = false;
+    m_opaqueValid[eye] = false;
+    m_imgRaycasterRenderer.resetProgress(eye);
+    m_imgSliceRenderer.resetProgress(eye);
+  };
 
   if (m_3dImg) {
     m_3dImg->clearPendingPagingWarnings();
@@ -1187,15 +1207,18 @@ double Z3DImgFilter::process(Z3DEye eye)
     m_resetProgressPending = false;
   }
 
-  if (m_channelRangeChanged) {
+  // Retry an incomplete preview for a new capture. Interactive redraws reuse
+  // the available data so a persistent outage cannot drive a redraw loop.
+  const bool captureImage = !m_progressiveRendering && m_3dImg && (hasImage() || hasSlices());
+  if (m_channelRangeChanged || (captureImage && m_3dImg->previewWarning())) {
     if (m_3dImg) {
       std::vector<glm::dvec2> channelDisplayRanges;
       for (const auto& para : m_doubleChannelRangeParas) {
         channelDisplayRanges.push_back(para->get());
       }
       m_3dImg->setChannelDisplayRanges(channelDisplayRanges);
-      if (auto warning = m_3dImg->takePendingPreviewWarning()) {
-        Q_EMIT deferredRenderingWarning(QString::fromStdString(*warning));
+      if (m_progressiveRendering && m_3dImg->previewWarning()) {
+        Q_EMIT deferredRenderingWarning(tr("Some preview data could not be read. See the log for details."));
       }
       for (size_t i = 0; i < m_transferFuncParas.size() && i < m_3dImg->numChannels(); ++i) {
         auto channelImage = m_3dImg->channelImageShared(i);
@@ -1205,6 +1228,9 @@ double Z3DImgFilter::process(Z3DEye eye)
     }
 
     m_channelRangeChanged = false;
+  }
+  if (captureImage && m_3dImg->previewWarning()) {
+    throw ZException(*m_3dImg->previewWarning());
   }
 
   const bool isVulkan = (m_rendererBase.activeBackend() == RenderBackend::Vulkan);
@@ -1240,14 +1266,15 @@ double Z3DImgFilter::process(Z3DEye eye)
     const char* eyeTag = (eye == MonoEye) ? "mono" : (eye == LeftEye) ? "left" : "right";
     const std::string frameLabel = std::string("img_filter_") + eyeTag;
 
-    bool imagePassComplete = !doImage;
-    bool transparentPassComplete = !(doImage || doBBoxOnly);
-    bool slicePassComplete = !doSlices;
+    // On an interactive continuation, keep the output of a finished sibling.
+    // Starting it over would repeatedly replace the final draw with a preview.
+    const bool continuing = m_progressiveRendering &&
+                            (m_imgRaycasterRenderer.renderingStarted(eye) || m_imgSliceRenderer.renderingStarted(eye));
+    bool imagePassComplete = !doImage || (continuing && !m_imgRaycasterRenderer.renderingStarted(eye));
+    bool slicePassComplete = !doSlices || (continuing && !m_imgSliceRenderer.renderingStarted(eye));
+    bool transparentPassComplete = !doBBoxOnly && imagePassComplete;
 
     const auto runOneVulkanPass = [&](bool runTransparentPass, bool runSlicePass) {
-      double imageProgress = imagePassComplete ? 1.0 : 0.0;
-      double slicesProgress = slicePassComplete ? 1.0 : 0.0;
-
       // Prepare persistent per-eye output leases once; the script nodes will
       // record into these surfaces.
       Z3DScratchResourcePool::RenderTargetLease* transparentLease = nullptr;
@@ -1276,7 +1303,7 @@ double Z3DImgFilter::process(Z3DEye eye)
         opaqueLease = &lease;
       }
 
-      try {
+      {
         ZVulkanLinearScript script(m_rendererBase, *vulkanBackend, frameLabel);
 
         ZVulkanLinearScript::SegmentHandle segRaycaster{};
@@ -1371,100 +1398,59 @@ double Z3DImgFilter::process(Z3DEye eye)
 
         script.flush("imgfilter_done");
       }
-      catch (const ZCancellationException&) {
-        if (doImage) {
-          m_imgRaycasterRenderer.resetProgress(eye);
-        }
-        if (doSlices) {
-          m_imgSliceRenderer.resetProgress(eye);
-        }
-        throw;
-      }
-      catch (const folly::OperationCancelled&) {
-        if (doImage) {
-          m_imgRaycasterRenderer.resetProgress(eye);
-        }
-        if (doSlices) {
-          m_imgSliceRenderer.resetProgress(eye);
-        }
-        throw;
-      }
-
-      double currentProgress = 0.0;
-      double totalProgress = 0.0;
-      if (doImage) {
-        if (runTransparentPass) {
-          imageProgress = useProgressiveImage ? m_imgRaycasterRenderer.progressiveProgress(eye) : 1.0;
-        }
-        currentProgress += imageProgress;
-        totalProgress += 1.0;
-
-        if (useProgressiveImage && imageProgress >= 1.0) {
-          m_imgRaycasterRenderer.finalizePagingStatsIfDone(eye);
-        }
-        if (!useProgressiveImage || imageProgress >= 1.0) {
-          m_imgRaycasterRenderer.releaseEntryExit();
-          imagePassComplete = true;
-        }
-        m_transparentValid[eye] = true;
-      } else if (doBBoxOnly) {
-        m_transparentValid[eye] = true;
-      }
+      maybeCancel(Z3DRenderGlobalState::instance().currentCancellationToken());
+      emitPendingPagingWarning();
       if (runTransparentPass) {
-        transparentPassComplete = true;
+        imagePassComplete = !doImage || !useProgressiveImage || !m_imgRaycasterRenderer.renderingStarted(eye);
+        if (doImage && imagePassComplete) {
+          m_imgRaycasterRenderer.releaseEntryExit();
+        }
+        transparentPassComplete = imagePassComplete;
+        m_transparentValid[eye] = true;
       }
-
-      if (doSlices) {
-        if (runSlicePass) {
-          slicesProgress = useProgressiveSlices ? m_imgSliceRenderer.progressiveProgress(eye) : 1.0;
-        }
-        currentProgress += slicesProgress;
-        totalProgress += 1.0;
-        if (!useProgressiveSlices || slicesProgress >= 1.0) {
-          slicePassComplete = true;
-        }
+      if (runSlicePass) {
+        slicePassComplete = !useProgressiveSlices || !m_imgSliceRenderer.renderingStarted(eye);
         m_opaqueValid[eye] = true;
       }
-
-      emitPendingPagingWarning();
-
-      const double overallProgress = totalProgress > 0.0 ? currentProgress / totalProgress : 1.0;
-      if (!m_progressiveRendering && !blockCaptureToCompletion) {
-        CHECK(currentProgress == totalProgress) << currentProgress << " " << totalProgress;
-      }
-      return overallProgress;
     };
 
-    double overallProgress = 0.0;
     do {
-      const bool runTransparentPass = !transparentPassComplete || !imagePassComplete;
-      const bool runSlicePass = !slicePassComplete;
-      overallProgress = runOneVulkanPass(runTransparentPass, runSlicePass);
-    } while (blockCaptureToCompletion && overallProgress < 1.0);
+      // Both consumers share the page cache. Seed both previews together, then
+      // finish the volume before letting slice discovery replace its pages.
+      const bool runSlicePass = !slicePassComplete && (imagePassComplete || !m_imgSliceRenderer.renderingStarted(eye));
+      runOneVulkanPass(!transparentPassComplete, runSlicePass);
+    } while (blockCaptureToCompletion && (!imagePassComplete || !slicePassComplete));
 
-    return overallProgress;
+    if (imagePassComplete && slicePassComplete) {
+      return 1.0;
+    }
+    CHECK(m_progressiveRendering);
+    const double imageProgress = doImage ? m_imgRaycasterRenderer.progressiveProgress(eye) : 0.0;
+    const double sliceProgress = doSlices ? m_imgSliceRenderer.progressiveProgress(eye) : 0.0;
+    return (imageProgress + sliceProgress) / (int(doImage) + int(doSlices));
   }
 
   // ---------------------------------------------------------------------------
-  // OpenGL: existing immediate path.
+  // OpenGL discovers pages and draws in a single pass.
   // ---------------------------------------------------------------------------
   double currentProgress = 0.0;
   double totalProgress = 0.0;
 
+  const bool continuing = m_progressiveRendering &&
+                          (m_imgRaycasterRenderer.renderingStarted(eye) || m_imgSliceRenderer.renderingStarted(eye));
   if (hasImage()) {
-    double progress = renderImage(eye);
-    currentProgress += progress;
+    currentProgress += continuing && !m_imgRaycasterRenderer.renderingStarted(eye) ? 1.0 : renderImage(eye);
     totalProgress += 1.0;
   } else if (onlyBoundBox()) {
     renderOnlyBoundBox(eye);
   }
 
   if (hasSlices()) {
-    double progress = renderSlices(eye);
-    currentProgress += progress;
+    currentProgress += continuing && !m_imgSliceRenderer.renderingStarted(eye) ? 1.0 : renderSlices(eye);
     totalProgress += 1.0;
   }
 
+  maybeCancel(Z3DRenderGlobalState::instance().currentCancellationToken());
   emitPendingPagingWarning();
 
   CHECK_GL_ERROR
@@ -1622,13 +1608,26 @@ bool Z3DImgFilter::saveRawMIPImage(const QString& path, std::string& error)
     error = "raw MIP export requires a visible volume render";
     return false;
   }
+  if (const auto& warning = m_3dImg->previewWarning()) {
+    error = *warning;
+    return false;
+  }
 
-  Z3DRenderTarget& currentTarget = transparentTarget(MonoEye);
-  m_imgRaycasterRenderer.resetProgress(MonoEye);
-  prepareRaycasterInputs(MonoEye, currentTarget.size());
-  const bool ok = m_imgRaycasterRenderer.saveRawMIPImage(MonoEye, path, error);
-  m_imgRaycasterRenderer.resetProgress(MonoEye);
-  return ok;
+  // This RPC bypasses process(). Return read errors to the caller before leaving the render thread.
+  try {
+    Z3DRenderTarget& currentTarget = transparentTarget(MonoEye);
+    m_imgRaycasterRenderer.resetProgress(MonoEye);
+    SCOPE_EXIT
+    {
+      m_imgRaycasterRenderer.resetProgress(MonoEye);
+    };
+    prepareRaycasterInputs(MonoEye, currentTarget.size());
+    return m_imgRaycasterRenderer.saveRawMIPImage(MonoEye, path, error);
+  }
+  catch (const std::exception& e) {
+    error = e.what();
+    return false;
+  }
 }
 
 bool Z3DImgFilter::screenSpaceSufficiencyAudit(ScreenSpaceSufficiencyAudit& audit, std::string& error)
@@ -1650,17 +1649,30 @@ bool Z3DImgFilter::screenSpaceSufficiencyAudit(ScreenSpaceSufficiencyAudit& audi
     error = "screen-space audit requires a visible volume render";
     return false;
   }
+  if (const auto& warning = m_3dImg->previewWarning()) {
+    error = *warning;
+    return false;
+  }
 
-  Z3DRenderTarget& currentTarget = transparentTarget(MonoEye);
-  m_imgRaycasterRenderer.resetProgress(MonoEye);
-  prepareRaycasterInputs(MonoEye, currentTarget.size());
-  const glm::vec3 scale = glm::abs(m_rendererParameters.coordTransform.scale());
-  const float selectedVoxelWorldSize = std::min(std::min(scale.x, scale.y), scale.z);
-  CHECK(std::isfinite(selectedVoxelWorldSize) && selectedVoxelWorldSize > 0.0f) << selectedVoxelWorldSize;
-  m_imgRaycasterRenderer.setBenchmarkSelectedVoxelWorldSizeHint(selectedVoxelWorldSize);
-  const bool ok = m_imgRaycasterRenderer.screenSpaceSufficiencyAudit(MonoEye, audit, error);
-  m_imgRaycasterRenderer.resetProgress(MonoEye);
-  return ok;
+  // This RPC bypasses process(). Return read errors to the caller before leaving the render thread.
+  try {
+    Z3DRenderTarget& currentTarget = transparentTarget(MonoEye);
+    m_imgRaycasterRenderer.resetProgress(MonoEye);
+    SCOPE_EXIT
+    {
+      m_imgRaycasterRenderer.resetProgress(MonoEye);
+    };
+    prepareRaycasterInputs(MonoEye, currentTarget.size());
+    const glm::vec3 scale = glm::abs(m_rendererParameters.coordTransform.scale());
+    const float selectedVoxelWorldSize = std::min(std::min(scale.x, scale.y), scale.z);
+    CHECK(std::isfinite(selectedVoxelWorldSize) && selectedVoxelWorldSize > 0.0f) << selectedVoxelWorldSize;
+    m_imgRaycasterRenderer.setBenchmarkSelectedVoxelWorldSizeHint(selectedVoxelWorldSize);
+    return m_imgRaycasterRenderer.screenSpaceSufficiencyAudit(MonoEye, audit, error);
+  }
+  catch (const std::exception& e) {
+    error = e.what();
+    return false;
+  }
 }
 
 void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSize)
@@ -1898,7 +1910,7 @@ double Z3DImgFilter::renderImage(Z3DEye eye)
 
   // Entry/exit is only needed within a single frame for GL rendering when not
   // progressively accumulating. When progressive, keep it until completion.
-  if (!m_progressiveRendering || progress >= 1.0) {
+  if (!m_progressiveRendering || !m_imgRaycasterRenderer.renderingStarted(eye)) {
     m_imgRaycasterRenderer.releaseEntryExit();
   }
 

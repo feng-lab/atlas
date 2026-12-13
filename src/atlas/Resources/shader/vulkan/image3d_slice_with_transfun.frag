@@ -41,6 +41,35 @@ layout(location = 0) out vec4 FragData0;
 const uint UNMAPPED = 0u;
 const uint EMPTY    = 40000u;
 
+float sliceIntensity(int level)
+{
+  if (level + 1 < LEVEL_COUNT) {
+    vec3 position = texCoord0 * pg.levels[level].image_dimensions.xyz;
+    uvec3 voxelCoord = clamp(uvec3(position), uvec3(0u), pg.levels[level].image_dimensions.xyz - 1u);
+    uvec3 pageTableCoord = voxelCoord / pg.image_block_size.xyz;
+    uvec4 page = texelFetch(atlas_bindlessUSampler3DNearest(sbubo.page_directory),
+                            ivec3(pg.levels[level].page_directory_base.xyz + pageTableCoord / pg.page_table_block_size.xyz),
+                            0);
+    if (page.w != UNMAPPED && page.w != EMPTY) {
+      page = texelFetch(atlas_bindlessUSampler3DNearest(sbubo.page_table_cache),
+                        ivec3(page.xyz + (pageTableCoord % pg.page_table_block_size.xyz)),
+                        0);
+    }
+    if (page.w == EMPTY) {
+      return 0.0;
+    }
+    if (page.w != UNMAPPED) {
+      vec3 fraction = position - vec3(voxelCoord);
+      vec3 address = page.xyz + (voxelCoord % pg.image_block_size.xyz) + fraction + 2.0;
+      return texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.image_cache),
+                     address * pg.image_address_to_normalized_texture_coord.xyz).r;
+    }
+  }
+
+  // The resident preview covers the coarsest level and unavailable pages.
+  return texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.volume), texCoord0).r;
+}
+
 void main()
 {
   float desiredVoxelSize = eyeCoord.z * pg.ze_to_screen_pixel_voxel_size;
@@ -49,65 +78,12 @@ void main()
     ++curLevel;
   }
 
-  vec4 color = vec4(0.0);
-
-  if (curLevel + 1 == LEVEL_COUNT) {
-    color = texture(atlas_bindlessSampler2DLinear(sbubo.transfer_function),
-                    vec2(texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.volume), texCoord0).r, 0.5));
-    if (RESULT_OPAQUE) {
-      if (color.a == 0.0) color = vec4(0.0);
-      color.a = 1.0;
-    } else {
-      if (color.a == 0.0) color = vec4(0.0);
-      color.rgb *= color.a;
-    }
-    FragData0 = color;
-    return;
+  vec4 color = texture(atlas_bindlessSampler2DLinear(sbubo.transfer_function), vec2(sliceIntensity(curLevel), 0.5));
+  if (color.a == 0.0) color = vec4(0.0);
+  if (RESULT_OPAQUE) {
+    color.a = 1.0;
+  } else {
+    color.rgb *= color.a;
   }
-
-  vec3 voxelAddress;
-  uvec3 voxelCoord = clamp(uvec3(texCoord0 * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
-  vec3 fFracVoxelCoord = texCoord0 * pg.levels[curLevel].image_dimensions.xyz - vec3(voxelCoord);
-
-  uvec3 pageTableCoord = voxelCoord / pg.image_block_size.xyz;
-  uvec4 pageDirEntry =
-    texelFetch(atlas_bindlessUSampler3DNearest(sbubo.page_directory),
-               ivec3(pg.levels[curLevel].page_directory_base.xyz + pageTableCoord / pg.page_table_block_size.xyz),
-               0);
-  uint pagingFlag = pageDirEntry.w;
-  if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
-    uvec4 pageTableEntry =
-      texelFetch(atlas_bindlessUSampler3DNearest(sbubo.page_table_cache),
-                 ivec3(pageDirEntry.xyz + (pageTableCoord % pg.page_table_block_size.xyz)),
-                 0);
-    pagingFlag = pageTableEntry.w;
-    if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
-      voxelAddress = pageTableEntry.xyz + (voxelCoord % pg.image_block_size.xyz) + fFracVoxelCoord + 2.0;
-      color = texture(
-        atlas_bindlessSampler2DLinear(sbubo.transfer_function),
-        vec2(texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.image_cache),
-                     voxelAddress * pg.image_address_to_normalized_texture_coord.xyz)
-               .r,
-             0.5));
-      if (RESULT_OPAQUE) {
-        if (color.a == 0.0) color = vec4(0.0);
-        color.a = 1.0;
-      } else {
-        if (color.a == 0.0) color = vec4(0.0);
-        color.rgb *= color.a;
-      }
-    }
-  }
-  if (pagingFlag == EMPTY) {
-    color = texture(atlas_bindlessSampler2DLinear(sbubo.transfer_function), vec2(0.0, 0.5));
-    if (RESULT_OPAQUE) {
-      if (color.a == 0.0) color = vec4(0.0);
-      color.a = 1.0;
-    } else {
-      if (color.a == 0.0) color = vec4(0.0);
-      color.rgb *= color.a;
-    }
-  }
-
   FragData0 = color;
 }

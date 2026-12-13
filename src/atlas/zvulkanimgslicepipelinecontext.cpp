@@ -19,7 +19,7 @@
 #include "zvulkanpipelinecontext_raii.h"
 #include "zvulkanimageblockuploader.h"
 #include "z3drenderglobalstate.h"
-#include "zbenchtimer.h"
+#include "zcancellation.h"
 #include "zmesh.h"
 #include "zrenderthreadexecutor_tls.h"
 
@@ -254,6 +254,78 @@ struct Image2DArrayCompositorPushConstants
 
 static_assert(sizeof(Image2DArrayCompositorPushConstants) == 8u,
               "Image2DArrayCompositor push constants must match GLSL packing (2 uints)");
+
+struct ZVulkanSliceDiscovery
+{
+  struct Output
+  {
+    ZVulkanBuffer& buffer;
+    Z3DRendererVulkanBackend::EndOfFrameBufferReadbackTicket header;
+  };
+
+  Z3DRendererBase& renderer;
+  uint64_t streamKey;
+  Z3DEye eye;
+  uint32_t generation;
+  size_t channelIndex;
+  folly::CancellationToken cancellationToken;
+  bool appendGpuUnique;
+  uint32_t capacity;
+  uint32_t payloadOffsetWords;
+  std::vector<Output> outputs{};
+
+  folly::coro::Task<void> operator()(Z3DRendererVulkanBackend& backend)
+  {
+    std::unordered_set<uint32_t> unique;
+    unique.reserve(1024);
+    for (auto& output : outputs) {
+      // Even a cancelled submission must retire every outstanding staging ticket.
+      if (cancellationToken.isCancellationRequested()) {
+        co_await output.header.awaitAndDiscard();
+        continue;
+      }
+      std::array<uint32_t, kBlockIdCompactionHeaderWords> header{};
+      co_await output.header.awaitCopyTo(header.data(), sizeof(header));
+      if (cancellationToken.isCancellationRequested()) {
+        continue;
+      }
+
+      if (appendGpuUnique) {
+        CHECK_EQ(header[1] & kDenseBitsetInvalidBlockIdFlag, 0u)
+          << "Slice append GPU-unique compaction saw block ID outside maxPagedBlockID";
+      }
+      const uint32_t count = header[0];
+      CHECK_LE(count, capacity) << "Slice block-ID compaction count exceeds capacity";
+      if (count == 0u) {
+        continue;
+      }
+      // Raw append IDs follow the header. GPU-unique IDs follow the bitset.
+      const size_t idBytes = static_cast<size_t>(count) * sizeof(uint32_t);
+      const auto payloadBytes = backend.readBufferRangeAfterCompletion(output.buffer,
+                                                                       payloadOffsetWords * sizeof(uint32_t),
+                                                                       idBytes,
+                                                                       "slice_block_id_compact_payload_readback");
+      CHECK_EQ(payloadBytes.size(), idBytes) << "Slice block-ID compaction payload readback size mismatch";
+      std::vector<uint32_t> ids(count);
+      std::memcpy(ids.data(), payloadBytes.data(), idBytes);
+      for (uint32_t id : ids) {
+        if (id != kInvalidBlockID && id != kUnmappedBlockID) {
+          unique.insert(id);
+        }
+      }
+    }
+
+    maybeCancel(cancellationToken);
+    std::vector<uint32_t> blockIds(unique.begin(), unique.end());
+    std::ranges::sort(blockIds);
+    auto* ptr = reinterpret_cast<Z3DPrimitiveRenderer*>(static_cast<uintptr_t>(streamKey));
+    CHECK(renderer.isRendererRegistered(ptr));
+    auto* sliceRenderer = dynamic_cast<Z3DImgSliceRenderer*>(ptr);
+    CHECK(sliceRenderer != nullptr);
+    sliceRenderer->finishVulkanDiscovery(eye, generation, channelIndex, blockIds, cancellationToken);
+    co_return;
+  }
+};
 
 } // namespace
 
@@ -845,160 +917,37 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     }
 
     if (sliceIndex + 1u == sliceCount) {
-      const uint32_t roundIndexU32 = static_cast<uint32_t>(payload.roundIndexRaw);
       const std::string_view debugLabel = "VK slice blockid compaction parse";
-      const std::string_view readbackLabel = "slice_block_id_compact_readback";
+      ZVulkanSliceDiscovery discovery{.renderer = renderer,
+                                      .streamKey = payload.streamKey,
+                                      .eye = batch.eye,
+                                      .generation = payload.progressiveGeneration,
+                                      .channelIndex = channelIndex,
+                                      .cancellationToken = cancellationToken,
+                                      .appendGpuUnique = appendGpuUnique,
+                                      .capacity = appendGpuUnique ? maxBlockId : capacityIDs,
+                                      .payloadOffsetWords = static_cast<uint32_t>(
+                                        kBlockIdCompactionHeaderWords + (appendGpuUnique ? bitsetWords : 0u))};
 
-      // Request only the fixed-size header first. The payload range is copied
-      // later only when the header reports IDs, avoiding full-capacity
-      // readbacks on tiles with no missing blocks.
-      std::vector<Z3DRendererVulkanBackend::EndOfFrameBufferReadbackTicket> readbackTickets;
-      readbackTickets.reserve(frameOutputs.sliceOutputs.size());
-      std::vector<ZVulkanBuffer*> outputBuffers;
-      outputBuffers.reserve(frameOutputs.sliceOutputs.size());
-      for (auto& bufOwner : frameOutputs.sliceOutputs) {
-        if (!bufOwner) {
-          continue;
-        }
+      // Frame slots retain spare buffers. Only current slices have fresh headers.
+      discovery.outputs.reserve(sliceCount);
+      for (size_t i = 0; i < sliceCount; ++i) {
+        const auto& bufOwner = frameOutputs.sliceOutputs[i];
+        CHECK(bufOwner != nullptr);
         CHECK((bufOwner->usage() & vk::BufferUsageFlagBits::eTransferSrc) != vk::BufferUsageFlags{})
           << "Slice Block-ID compaction output must support end-of-frame buffer readback (eTransferSrc usage missing)";
         CHECK_LE(headerBytes, bufOwner->size()) << "Slice Block-ID compaction header exceeds output buffer size";
-        outputBuffers.push_back(bufOwner.get());
-        readbackTickets.emplace_back(
-          m_backend.requestEndOfFrameBufferReadbackTicket(*bufOwner, /*srcOffset=*/0, headerBytes, readbackLabel));
+        discovery.outputs.push_back(
+          {*bufOwner,
+           m_backend
+             .requestEndOfFrameBufferReadbackTicket(*bufOwner, 0u, headerBytes, "slice_block_id_compact_readback")});
       }
 
-      // Block-ID discovery cache upload is a CPU control-flow boundary: force the
-      // backend to wait until the completion safe point so this hook runs before
-      // client code records the next progressive stage.
+      // Finish this channel's cache update before the renderer can record its paged draw.
       m_backend.requireCompletionSafePointWaitForActiveSubmission(debugLabel);
-      m_backend.registerAfterCurrentFrameCompletionHook(
-        currentRenderThreadExecutorKeepAlive(debugLabel),
-        [rendererPtr = &renderer,
-         bytesPerSlice,
-         capacityIDs,
-         maxBlockId,
-         bitsetWords,
-         appendGpuUnique,
-         imgW,
-         imgH,
-         tickets = std::move(readbackTickets),
-         outputBuffers = std::move(outputBuffers),
-         streamKey = payload.streamKey,
-         eye = batch.eye,
-         channelCountU32 = static_cast<uint32_t>(channelCount),
-         channelIndexSize = channelIndex,
-         roundIndexU32,
-         cancellationToken,
-         imagePtr = payload.image](Z3DRendererVulkanBackend& backend) mutable -> folly::coro::Task<void> {
-          if (!imagePtr) {
-            // Still release any staging slots we acquired.
-            for (auto& ticket : tickets) {
-              co_await ticket.awaitAndDiscard();
-            }
-            co_return;
-          }
-
-          std::unordered_set<uint32_t> unique;
-          unique.reserve(1024);
-
-          CHECK_GT(bytesPerSlice, 0u);
-          CHECK((bytesPerSlice % sizeof(uint32_t)) == 0u) << "Slice block-ID readback bytes not u32-aligned";
-          CHECK_EQ(tickets.size(), outputBuffers.size()) << "Slice block-ID readback ticket/source count mismatch";
-
-          for (size_t i = 0; i < tickets.size(); ++i) {
-            if (cancellationToken.isCancellationRequested()) {
-              // Drop pending CPU work on cancellation, but still release staging
-              // slots to avoid starving future readbacks.
-              for (; i < tickets.size(); ++i) {
-                co_await tickets[i].awaitAndDiscard();
-              }
-              co_return;
-            }
-
-            auto& ticket = tickets[i];
-            std::array<uint32_t, kBlockIdCompactionHeaderWords> headerWords{};
-            co_await ticket.awaitCopyTo(headerWords.data(), headerWords.size() * sizeof(uint32_t));
-            if (cancellationToken.isCancellationRequested()) {
-              for (size_t j = i + 1; j < tickets.size(); ++j) {
-                co_await tickets[j].awaitAndDiscard();
-              }
-              co_return;
-            }
-
-            // Unified format:
-            // - append methods: [raw_count][counts[8]][ids...]
-            // - append GPU-unique: [unique_count][raw_counts[8]][bitset...][unique_ids...]
-            uint32_t count = headerWords[0];
-            uint32_t payloadCapacityWords = capacityIDs;
-            uint32_t payloadOffsetWords = kBlockIdCompactionHeaderWords;
-            if (appendGpuUnique) {
-              CHECK_EQ(headerWords[1] & kDenseBitsetInvalidBlockIdFlag, 0u)
-                << "Slice append GPU-unique compaction saw block ID outside maxPagedBlockID";
-              payloadCapacityWords = maxBlockId;
-              CHECK_LE(bitsetWords, static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
-              payloadOffsetWords = static_cast<uint32_t>(kBlockIdCompactionHeaderWords + bitsetWords);
-            }
-            CHECK_LE(count, payloadCapacityWords)
-              << fmt::format("Slice block-ID compaction count exceeds capacity (would truncate): {}x{} cap={} count={}",
-                             imgW,
-                             imgH,
-                             payloadCapacityWords,
-                             count);
-            std::vector<uint32_t> idWords;
-            if (count > 0u) {
-              ZVulkanBuffer* outputBuffer = outputBuffers[i];
-              CHECK(outputBuffer != nullptr) << "Slice block-ID compaction payload source is null";
-              const size_t idBytes = static_cast<size_t>(count) * sizeof(uint32_t);
-              auto payloadBytes = backend.readBufferRangeAfterCompletion(
-                *outputBuffer,
-                static_cast<vk::DeviceSize>(payloadOffsetWords * sizeof(uint32_t)),
-                idBytes,
-                "slice_block_id_compact_payload_readback");
-              CHECK_EQ(payloadBytes.size(), idBytes) << "Slice block-ID compaction payload readback size mismatch";
-              idWords.resize(count);
-              std::memcpy(idWords.data(), payloadBytes.data(), idBytes);
-            }
-            for (uint32_t id = 0; id < count; ++id) {
-              const uint32_t v = idWords[id];
-              if (v != kInvalidBlockID && v != kUnmappedBlockID) {
-                unique.insert(v);
-              }
-            }
-          }
-
-          std::vector<uint32_t> missingBlocks;
-          missingBlocks.reserve(unique.size());
-          missingBlocks.insert(missingBlocks.end(), unique.begin(), unique.end());
-          std::ranges::sort(missingBlocks);
-
-          if (!missingBlocks.empty()) {
-            ZBenchTimer timer(fmt::format("vulkan_slice_channel_{}", channelIndexSize));
-            const bool filledAllBlocks = imagePtr->updateAndUploadPageDirectoryCaches(missingBlocks,
-                                                                                      channelIndexSize,
-                                                                                      cancellationToken,
-                                                                                      timer,
-                                                                                      roundIndexU32);
-            if (!filledAllBlocks) {
-              LOG(WARNING)
-                << "Vulkan slice paging did not process all compacted block IDs; rendering this slice with a partial "
-                   "page-cache update. channel="
-                << channelIndexSize << " round=" << roundIndexU32 << " requested_block_ids=" << missingBlocks.size()
-                << " image_cache_capacity=" << imagePtr->numCachedImages(channelIndexSize);
-            }
-          }
-
-          // Advance to the next progressive stage (round++).
-          if (streamKey != 0u && rendererPtr != nullptr) {
-            finalizeImgSliceRoundByKey(*rendererPtr,
-                                       streamKey,
-                                       eye,
-                                       /*lastRound=*/false,
-                                       /*channelCount=*/channelCountU32);
-          }
-          co_return;
-        },
-        debugLabel);
+      m_backend.registerAfterCurrentFrameCompletionHook(currentRenderThreadExecutorKeepAlive(debugLabel),
+                                                        std::move(discovery),
+                                                        debugLabel);
     }
     return;
   }

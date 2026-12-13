@@ -43,6 +43,7 @@ layout(push_constant) uniform RayParams {
   uint ray_entry_exit_tex_coord;
   uint last_ray_depth_tex;
   uint last_color_tex;
+  uint final_round;
 } rp;
 
 #include "analytic_ray_setup.glslinc"

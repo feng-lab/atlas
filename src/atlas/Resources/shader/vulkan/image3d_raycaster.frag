@@ -107,7 +107,8 @@ void main()
     }
   }
 
-  if (hitMissedBlock && currentRayLength < 1.0) {
+  // On the last allowed round, a missing page ends the ray with the samples collected so far.
+  if (hitMissedBlock && currentRayLength < 1.0 && rp.final_round == 0u) {
     if (RAY_MODE == 1) FragData0 = vec4(mipValue, 0, 0, 0);
     else FragData0 = result;
     // Write full vec4 to mirror GL and avoid undefined components
