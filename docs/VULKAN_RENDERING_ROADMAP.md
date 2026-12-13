@@ -57,12 +57,19 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   Dual Depth Peeling. For both weighted methods, a two-worker export with 1,024-pixel tiles and a 32-pixel
   border matched the corresponding single-device tiled references at the join and differed by at most three
   RGB levels elsewhere.
-- [ ] **Next — check MIP sample selection across devices.** At the four remaining pixels above, both adapters agree
-  on each layer’s RGB values, but the volume and slice depths have opposite order before blending. Fetching
-  the exact depth texel reproduced the same ordering. Compare the winning ray samples and their intensities
-  before quantization, including tied peaks on either side of the slice. Also compare tiled and untiled capture
-  on a single GPU. With both weighted methods, changing the tiling alone moved 12 pixels on AMD and 11 on
-  Intel by more than ten levels.
+- [x] **Check MIP sample selection across devices.** All four remaining pixels had nearly equal peaks on
+  opposite sides of the slice within one paging round. At pixel (351, 340) the front peak was 47.201 on
+  both GPUs. The rear peak was 47.160 on AMD and 47.217 on Intel. Each selected the brighter sample.
+  Keep the strict comparison so an exact tie retains the frontmost peak and a brighter sample always wins.
+  Tiling alone changed 12 pixels on AMD and 11 on Intel by more than ten levels, all inside the first tile.
+  A diagnostic using the same full-frame rays for both layouts eliminated those large tiling differences on
+  this scene. Revisit full-frame pixel coordinates when validating analytic rays. Hardware texture filtering
+  and the rasterized entry and exit coordinates can still differ across devices.
+- [x] **Preserve the MIP peak across paging rounds.** Saving a filtered peak of 100.25 in one normalized
+  16-bit channel rounded it down. On resume, a second equal peak behind a dim slice incorrectly replaced
+  the first. Vulkan and OpenGL now store the peak's four bytes in the existing accumulator until the ray
+  finishes. With 64-texel blocks (two rounds) and 128-texel blocks (one round), the images matched pixel
+  for pixel on both Vulkan devices and on AMD OpenGL. A brighter rear peak still won in both layouts.
 - [x] **Verify converted page identity.** After changing a 16-bit gradient's display range from 0–65,535
   to 0–32,768, all 76,800 pixels in both the slice and volume retained the old intensities on AMD and Intel.
   The host copy in `ZVulkanResidencyManager` bypassed the range-aware source cache. Reuse now requires a
@@ -95,9 +102,9 @@ ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest \
   --gtest_filter='ZVulkanImageDepthTest.*' --atlas_vk_device_index="$GPU"
 ```
 
-To check converted pages, the following test reads back R8 bricks from a one-slot GPU cache. It changes
-the display range, visits a new brick, revisits the first one and reclaims the entire cache backing.
-It also changes the sampling scale at level 1. The uploaded bytes must match a fresh conversion in each case.
+The paging tests compare R8 bricks with a fresh conversion after display-range and sampling changes,
+slot eviction and cache reclamation. They also place equal peaks on either side of a dim X slice. The
+front peak must remain visible when the ray reaches the rear peak in a later paging round.
 
 ```sh
 ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest \
@@ -144,7 +151,7 @@ the five methods on the same attachments. Disable this check for timing runs bec
 
 ## 2. Measure and batch page uploads
 
-- [ ] **Measure the whole paging interval.** In `ZVulkanFrameExecutor` and `Z3DPerfCollector`, separate immediate
+- [ ] **Next — measure the whole paging interval.** In `ZVulkanFrameExecutor` and `Z3DPerfCollector`, separate immediate
   submissions, waits, bytes and batch sizes from frame submissions. Record demand, empty pages, host hits, source
   reads, retries and committed pages by revision. At 1,280 × 960 the reference scene requested 432 blocks, including
   53 empty ones. The remaining 379 uploads plus two metadata transfers caused 381 immediate waits. The median wait

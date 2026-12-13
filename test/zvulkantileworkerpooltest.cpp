@@ -476,6 +476,63 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
   EXPECT_EQ(anisotropic, readBrick(reference, 0, 1));
 }
 
+TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the image paging smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_maximum_round", "100"));
+
+  // A 60-voxel interior gives this ray 39 blocks, more than the 32 IDs a single
+  // discovery pass can request. An opaque slice separates the two equal peaks.
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("peaks.tif"));
+  ZImg volume(ZImgInfo(2305, 48, 48));
+  volume.fill(1);
+  for (size_t z = 0; z < volume.depth(); ++z) {
+    for (size_t y = 0; y < volume.height(); ++y) {
+      const uint8_t peak = y % 2 == 0 ? 101 : 100;
+      std::fill_n(volume.data<uint8_t>(100, y, z), 6, peak);
+      std::fill_n(volume.data<uint8_t>(1150, y, z), 5, 25);
+      std::fill_n(volume.data<uint8_t>(2185, y, z), 6, peak);
+    }
+  }
+  volume.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const size_t id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.setOutputSize(glm::uvec2(421));
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  json::object state;
+  engine.write(id, state);
+  state["Full Resolution Rendering Bool"] = true;
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Sampling Rate Float"] = 1.0;
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0.0, 255.0};
+  state["Show X Slice Bool"] = true;
+  state["X Slice Position Int"] = 1152;
+  engine.read(id, state);
+  // The center ray samples 100.25 at both peaks. Saving the first peak in a
+  // single UNORM16 channel rounds it down, so the rear peak wins on resume.
+  engine.camera().setCamera({-1600.f, 23.75f, 24.f}, {1152.f, 23.75f, 24.f}, {0.f, 0.f, 1.f});
+  engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 5000.f);
+  const QString output = directory.filePath(QStringLiteral("peaks.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 421, 421));
+  const QImage pixels(output);
+  ASSERT_EQ(pixels.size(), QSize(421, 421));
+  EXPECT_NEAR(pixels.pixelColor(210, 210).red(), 100, 1);
+}
+
 TEST(ZVulkanImageDepthTest, OpaqueSliceOccludesOnlyTheVolumeBehindIt)
 {
   if (!vulkanSmokeEnabled()) {

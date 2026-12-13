@@ -1541,6 +1541,9 @@ Notes
     `m_lastRaycastAccum` and `m_currentRaycastAccum`. Progress is a display estimate. The renderer advances a
     channel when paging finishes or it reaches the configured limit (default 100 draws). On that last draw,
     both shaders resolve accumulated samples at the first unavailable page without a final readback.
+  - A paused MIP or Local MIP ray stores the exact floating-point peak across the four channels of the
+    RGBA16 accumulator. Rounding it to a single normalized channel can let an equally bright sample farther
+    along the ray replace the first peak on resume. Completed rays store premultiplied color as usual.
   - Both backends call `volume_refinement::finishChannelAfterDraw` with the paging result and round-limit
     condition separately. A CLI export warns once per process only if the limit ends refinement before
     discovery can confirm completion. A full discovery buffer can leave completion uncertain even when

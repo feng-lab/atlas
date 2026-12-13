@@ -126,7 +126,7 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
 #endif
 {
   vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-  uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+  uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
   bool blockFinished = finished || voxelCoord / image_block_size != pageTableCoord || currentRayLength > 1.0;
 
   for (int loop0=0; !blockFinished && loop0<255; loop0++) {
@@ -164,7 +164,7 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     currentRayLength += stepSize;
 
     samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-    voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+    voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
     blockFinished = finished || voxelCoord / image_block_size != pageTableCoord || currentRayLength > 1.0;
   }
 }
@@ -172,6 +172,22 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
 #define UNMAPPED 0U
 #define EMPTY 40000U
 #define UINTMAX 4294967295U
+
+#ifdef MIP
+// Keep the exact peak across paging rounds so equal samples retain the first
+// depth. GLSL 3.30 needs explicit byte conversion for the RGBA16 accumulator.
+vec4 encodeMipPeak(float peak)
+{
+  uvec4 bytes = (uvec4(floatBitsToUint(peak)) >> uvec4(0, 8, 16, 24)) & 255u;
+  return vec4(bytes) / 255.0;
+}
+
+float decodeMipPeak(vec4 value)
+{
+  uvec4 bytes = uvec4(round(value * 255.0));
+  return uintBitsToFloat(bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u));
+}
+#endif
 
 void main()
 {
@@ -203,9 +219,8 @@ void main()
   if (!hasRaySegment) {
     discard;   // background
   } else {
-    // vec4 result = vec4(0.0);
 #ifdef MIP
-    float ch1V = result.r;
+    float ch1V = currentRayLength > 0.0 ? decodeMipPeak(result) : 0.0;
 #endif
 
     //http://www.opengl.org/archives/resources/faq/technical/depthbuffer.htm
@@ -248,7 +263,7 @@ void main()
         }
 
         vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-        uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+        uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
 
         uvec3 pageTableCoord = voxelCoord / image_block_size;
         uvec3 curPageDirAddress = page_directory_bases[curLevel] + pageTableCoord / page_table_block_size;
@@ -277,7 +292,7 @@ void main()
             do {
               currentRayLength += stepSize;
               samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-              voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+              voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
             } while (voxelCoord / image_block_size == pageTableCoord && currentRayLength <= 1.0);
           }
         } else if (pagingFlag == UNMAPPED) { // unmapped page directory
@@ -286,7 +301,7 @@ void main()
           do { // skip empty space page directory entry
             currentRayLength += stepSize;
             samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
           } while (page_directory_bases[curLevel] + voxelCoord / image_block_size / page_table_block_size == pageDirAddress && currentRayLength <= 1.0);
         }
 
@@ -297,7 +312,7 @@ void main()
     // On the last allowed round, a missing page ends the ray with the samples collected so far.
     if (hitMissedBlock && currentRayLength < 1.0 && !final_round) {
 #ifdef MIP
-      FragData0.x = ch1V;
+      FragData0 = encodeMipPeak(ch1V);
 #else
       FragData0 = result;
 #endif

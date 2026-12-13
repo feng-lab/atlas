@@ -45,7 +45,12 @@ void main()
 
   bool finished = false;
   bool hitMissedBlock = false;
-  float mipValue = result.r; // for MIP
+  // A paused ray stores the four bytes of its peak in RGBA16. Rounding to
+  // one channel could let a later equal sample replace the frontmost peak.
+  float mipValue = 0.0;
+  if (RAY_MODE == 1 && currentRayLength > 0.0) {
+    mipValue = uintBitsToFloat(packUnorm4x8(result));
+  }
 
   for (int loop0=0; !finished && loop0<255; ++loop0) {
     for (int loop1=0; !finished && loop1<255; ++loop1) {
@@ -109,7 +114,7 @@ void main()
 
   // On the last allowed round, a missing page ends the ray with the samples collected so far.
   if (hitMissedBlock && currentRayLength < 1.0 && rp.final_round == 0u) {
-    if (RAY_MODE == 1) FragData0 = vec4(mipValue, 0, 0, 0);
+    if (RAY_MODE == 1) FragData0 = unpackUnorm4x8(floatBitsToUint(mipValue));
     else FragData0 = result;
     // Write full vec4 to mirror GL and avoid undefined components
     FragData1 = vec4(currentRayLength, rayDepth, 0.0, 1.0);

@@ -500,7 +500,9 @@ Full‑Resolution Progressive Raycaster (paged bricks)
     - If EMPTY: skip ahead to the next block boundary.
   - Terminal level: sample monolithic `volume` directly with the same compositing logic.
   - Finish
-    - For a missing page with rounds remaining, save partial color and `FragData1 = (currentRayLength, rayDepth, 0, 1)` to resume.
+    - For a missing page with rounds remaining, save `FragData1 = (currentRayLength, rayDepth, 0, 1)` to resume.
+      For MIP and Local MIP, `FragData0` stores the four bytes of the peak intensity's float representation,
+      one per normalized channel. Other modes save partial color. The next pass reads this state with `texelFetch`.
     - On the final allowed round, treat a missing page as the end of the ray.
     - Completed: premultiplied color to `FragData0`, and `FragData1=(1.0, resolvedDepth, 0, 1)`.
 - Binding & rounds: src/atlas/z3dimgraycasterrenderer.cpp:1337, 1352, 1371, 1381, 1392, 1416
