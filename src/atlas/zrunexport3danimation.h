@@ -29,6 +29,8 @@ public:
   [[nodiscard]] static std::vector<FrameRange>
   splitFrameRange(int startFrame, int endFrame, size_t maxWorkerCount, const std::vector<uint32_t>& workerWeights = {});
 
+  [[nodiscard]] static QStringList workerPagingArguments();
+
   int run(const QStringList& childQpaPlatformArguments);
 
 protected:

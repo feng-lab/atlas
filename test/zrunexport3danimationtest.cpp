@@ -1,4 +1,5 @@
 #include "z3danimation.h"
+#include "zcommandlineflags.h"
 #include "zrunexport3danimation.h"
 
 #include <gtest/gtest.h>
@@ -20,6 +21,25 @@ void writeFile(const QString& path, const QByteArray& contents)
   QFile file(path);
   ASSERT_TRUE(file.open(QIODevice::WriteOnly));
   ASSERT_EQ(file.write(contents), contents.size());
+}
+
+TEST(ZRunExport3DAnimationTest, ForwardsPagingSettingsToWorkers)
+{
+  absl::FlagSaver saver;
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_maximum_round", "1"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "128"));
+  ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "2"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", "8589934593"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_ratio", "0.81234567890123"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_reserve_bytes", "4294967297"));
+
+  const auto arguments = ZRunExport3DAnimation::workerPagingArguments();
+  EXPECT_TRUE(arguments.contains("--atlas_volume_rendering_maximum_round=1"));
+  EXPECT_TRUE(arguments.contains("--atlas_image_block_size=128"));
+  EXPECT_TRUE(arguments.contains("--atlas_blockid_rt_max_attachments=2"));
+  EXPECT_TRUE(arguments.contains("--atlas_vk_residency_budget_bytes=8589934593"));
+  EXPECT_TRUE(arguments.contains("--atlas_vk_residency_budget_ratio=0.81234567890123"));
+  EXPECT_TRUE(arguments.contains("--atlas_vk_residency_budget_reserve_bytes=4294967297"));
 }
 
 TEST(ZRunExport3DAnimationTest, CapsWorkersAtRemainingFrameCount)

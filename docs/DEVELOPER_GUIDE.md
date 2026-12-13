@@ -110,6 +110,9 @@ Entry Points
       without reshaping the command line.
     - When `--output_tile_size` / `--output_tile_border` are supplied explicitly, both runners honor those shared
       tiled-export settings; otherwise scene export keeps its built-in still-image tile defaults.
+    - Animation rendering workers inherit the supervisor's volume round limit, image block size, block-ID
+      attachment count and Vulkan residency settings. `ZRunExport3DAnimation::workerPagingArguments` uses the
+      flag serializer to preserve floating-point ratios and 64-bit byte counts.
   - The `--trace` and `--auto_trace` subcommands use the `src/img/zneutube*` tracing stack.
   - The migrated trace CLI supports explicit tracing-selection arguments that bypass UI state:
     - `--channel <0-based>`

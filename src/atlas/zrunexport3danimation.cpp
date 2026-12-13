@@ -177,6 +177,22 @@ bool prepareVideoOutput(const QString& outputFilename, bool overwriteExisting, Q
 
 } // namespace
 
+QStringList ZRunExport3DAnimation::workerPagingArguments()
+{
+  // Use the flag serializer so workers receive the same floating-point values and 64-bit budgets.
+  QStringList arguments;
+  for (const auto* name : {"atlas_volume_rendering_maximum_round",
+                           "atlas_image_block_size",
+                           "atlas_blockid_rt_max_attachments",
+                           "atlas_vk_residency_budget_bytes",
+                           "atlas_vk_residency_budget_ratio",
+                           "atlas_vk_residency_budget_reserve_bytes"}) {
+    const auto flag = getCommandLineFlagInfoOrDie(name);
+    arguments << QString::fromStdString(fmt::format("--{}={}", flag.name, flag.currentValue));
+  }
+  return arguments;
+}
+
 std::vector<ZRunExport3DAnimation::FrameRange>
 ZRunExport3DAnimation::splitFrameRange(int startFrame,
                                        int endFrame,
@@ -508,6 +524,7 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
           std::max(absl::GetFlag(FLAGS_output_image_name_field_width), requiredImageFieldWidth);
         const bool overwrite = absl::GetFlag(FLAGS_overwrite);
         const QStringList qpaPlatformArguments = childQpaPlatformArguments;
+        const QStringList pagingArguments = workerPagingArguments();
         for (size_t workerIndex = 0; workerIndex < frameRanges.size(); ++workerIndex) {
           const auto [workerStartFrame, workerEndFrame] = frameRanges[workerIndex];
           const uint32_t deviceIndex = gpuList[workerIndex];
@@ -535,7 +552,7 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
                       << QString::number(absl::GetFlag(FLAGS_output_tile_size)) << "--output_tile_border"
                       << QString::number(absl::GetFlag(FLAGS_output_tile_border)) << "--maximum_output_width"
                       << QString::number(absl::GetFlag(FLAGS_maximum_output_width)) << "--maximum_output_height"
-                      << QString::number(absl::GetFlag(FLAGS_maximum_output_height));
+                      << QString::number(absl::GetFlag(FLAGS_maximum_output_height)) << pagingArguments;
             if (requestedBackend == RenderBackend::Vulkan) {
               arguments << "--atlas_vk_device_index" << QString::number(deviceIndex);
             } else {
