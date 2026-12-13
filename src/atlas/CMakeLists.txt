@@ -787,6 +787,7 @@ set(SOURCES
     z3dblockidcollector.h z3dblockidcollector.cpp
     z3dimgraycasterrenderer.h z3dimgraycasterrenderer.cpp
     z3dimg.h z3dimg.cpp
+    z3dpagingcachebudget.h z3dpagingcachebudget.cpp
     z3dimgpagingstats.h z3dimgpagingstats.cpp
     z3dimgfilter.h z3dimgfilter.cpp
     z3dimgslicerenderer.h z3dimgslicerenderer.cpp

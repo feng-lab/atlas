@@ -11,7 +11,9 @@
 #include "zcancellation.h"
 #include "zneuroglancerprecomputed.h"
 #include "z3drenderervulkanbackend.h"
+#include "zvulkandevice.h"
 #include "zvulkanlinearscript.h"
+#include "zvulkanresidencymanager.h"
 #include "zvulkantexture.h"
 #include <folly/OperationCancelled.h>
 #include <folly/ScopeGuard.h>
@@ -29,11 +31,31 @@ ABSL_DECLARE_FLAG(bool, atlas_enable_benchmark_raw_mip_export);
 ABSL_DECLARE_FLAG(bool, atlas_enable_benchmark_screen_space_sufficiency_audit);
 ABSL_DECLARE_FLAG(bool, atlas_volume_rendering_analytic_ray_setup);
 
+ABSL_DECLARE_FLAG(uint64_t, atlas_vk_residency_budget_bytes);
+
 namespace nim {
 
 // const size_t Z3DImgFilter::m_maxNumOfFullResolutionVolumeSlice = 6;
 
 namespace {
+
+Z3DPagingCacheBudget pagingCacheBudget(Z3DRendererBase& renderer)
+{
+  // The canonical GPU controls image fit and preview resolution. Each worker owns its cache allocations.
+  const uint64_t memoryMiB = Z3DGpuInfo::instance().gpuMemoryCapacityMB();
+  if (renderer.activeBackend() == RenderBackend::Vulkan) {
+    const auto& device = renderer.scratchPool().ensureVulkanDevice();
+    const auto& broker = device.residencyManager();
+    const uint64_t budget = broker.effectiveBrokerBudgetBytes();
+    // A strict reserve can consume the entire budget. Use the lowest tier until an allocation is requested.
+    const bool exhausted = budget == 0 && broker.strictBudgetActive();
+    return Z3DPagingCacheBudget::fromDevice(exhausted ? 0 : memoryMiB, budget, device.maxMemoryAllocationSize());
+  }
+
+  // Preserve the shared explicit cache tier override for OpenGL.
+  const uint64_t cap = absl::GetFlag(FLAGS_atlas_vk_residency_budget_bytes);
+  return Z3DPagingCacheBudget::fromDevice(memoryMiB, cap, std::numeric_limits<uint64_t>::max());
+}
 
 constexpr double kPresetDomainMin = 0.0;
 constexpr double kPresetDomainMax = 1.0;
@@ -293,6 +315,14 @@ Z3DImgFilter::~Z3DImgFilter()
   m_rendererBase.flushVulkanWorkForTeardown("Z3DImgFilter::~Z3DImgFilter");
 }
 
+void Z3DImgFilter::switchRendererBackend(RenderBackend backend)
+{
+  Z3DBoundedFilter::switchRendererBackend(backend);
+  if (m_3dImg) {
+    m_3dImg->switchRendererBackend(m_rendererBase.activeBackend(), pagingCacheBudget(m_rendererBase));
+  }
+}
+
 void Z3DImgFilter::setData(const ZImgPack& imgPack)
 {
   cancelMouseGesture();
@@ -387,7 +417,10 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
                    packFor3D->rangeMax()));
     }
 
-    m_3dImg = std::make_unique<Z3DImg>(*packFor3D, m_rendererParameters.coordTransform.scale(), drs);
+    m_3dImg = std::make_unique<Z3DImg>(*packFor3D,
+                                       m_rendererParameters.coordTransform.scale(),
+                                       drs,
+                                       pagingCacheBudget(m_rendererBase));
     updateBlockIDTarget();
 
     // Layer target channel depth managed inside renderers now

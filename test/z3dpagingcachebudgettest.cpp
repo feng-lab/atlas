@@ -1,0 +1,91 @@
+#include "z3dpagingcachebudget.h"
+#include "zexception.h"
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+namespace nim {
+namespace {
+
+constexpr uint64_t kMiB = 1024u * 1024u;
+constexpr uint64_t kUnlimited = std::numeric_limits<uint64_t>::max();
+constexpr size_t kExcessBlocks = 32u * 32u * 32u + 1u; // More than a 2048³ texture of 64³ bricks can hold.
+
+TEST(Z3DPagingCacheBudgetTest, BrokerBudgetLimitsBothGridsOnSharedMemory)
+{
+  const auto budget = Z3DPagingCacheBudget::fromDevice(32768u, 1536u * kMiB, 2048u * kMiB);
+  EXPECT_EQ(budget.imageBytes, 256u * kMiB);
+  EXPECT_EQ(budget.pageTableBytes, 64u * kMiB);
+  EXPECT_EQ(budget.imageGrid(glm::uvec3(64u), kExcessBlocks), glm::uvec3(32u, 32u, 1u));
+  EXPECT_EQ(budget.pageTableGrid(glm::uvec3(32u), kExcessBlocks), glm::uvec3(16u, 8u, 1u));
+}
+
+TEST(Z3DPagingCacheBudgetTest, UnavailableBrokerBudgetPreservesPhysicalMemoryTierAndOrientation)
+{
+  const auto budget = Z3DPagingCacheBudget::fromDevice(8176u, 0u, kUnlimited);
+  EXPECT_EQ(budget.imageBytes, 2048u * kMiB);
+  EXPECT_EQ(budget.pageTableBytes, 512u * kMiB);
+  EXPECT_EQ(budget.imageGrid(glm::uvec3(64u), kExcessBlocks), glm::uvec3(32u, 32u, 8u));
+  EXPECT_EQ(budget.pageTableGrid(glm::uvec3(32u), kExcessBlocks), glm::uvec3(16u, 16u, 4u));
+}
+
+TEST(Z3DPagingCacheBudgetTest, SelectsMemoryTierAtWholeMiBBoundaries)
+{
+  const auto checkTier = [](uint64_t memoryMiB, uint64_t imageMiB, uint64_t pageTableMiB) {
+    SCOPED_TRACE(memoryMiB);
+    const auto budget = Z3DPagingCacheBudget::fromDevice(memoryMiB, 0u, kUnlimited);
+    EXPECT_EQ(budget.imageBytes, imageMiB * kMiB);
+    EXPECT_EQ(budget.pageTableBytes, pageTableMiB * kMiB);
+  };
+  checkTier(999u, 128u, 32u);
+  checkTier(1000u, 256u, 64u);
+  checkTier(2000u, 512u, 128u);
+  checkTier(4000u, 1024u, 256u);
+  checkTier(8000u, 2048u, 512u);
+  checkTier(12000u, 4096u, 512u);
+  checkTier(16000u, 6144u, 512u);
+  checkTier(20000u, 8192u, 1024u);
+
+  const auto below = Z3DPagingCacheBudget::fromDevice(8176u, 8000u * kMiB - 1u, kUnlimited);
+  EXPECT_EQ(below.imageBytes, 1024u * kMiB);
+  EXPECT_EQ(below.pageTableBytes, 256u * kMiB);
+
+  // A preview can be displayed without allocating the full-resolution cache.
+  const auto preview = Z3DPagingCacheBudget::fromDevice(8176u, 100u * kMiB, kUnlimited);
+  EXPECT_EQ(preview.imageGrid(glm::uvec3(512u), kExcessBlocks), glm::uvec3(1u));
+
+  // A larger broker estimate must respect an existing device or command-line cap.
+  const auto capped = Z3DPagingCacheBudget::fromDevice(7999u, 8176u * kMiB, kUnlimited);
+  EXPECT_EQ(capped.imageBytes, below.imageBytes);
+  EXPECT_EQ(capped.pageTableBytes, below.pageTableBytes);
+}
+
+TEST(Z3DPagingCacheBudgetTest, AllocationLimitClampsEachCacheIndependently)
+{
+  const auto budget = Z3DPagingCacheBudget::fromDevice(32768u, 0u, 2048u * kMiB);
+  EXPECT_EQ(budget.imageBytes, 2048u * kMiB);
+  EXPECT_EQ(budget.pageTableBytes, 1024u * kMiB);
+
+  constexpr uint64_t kBelowOnePage = 32u * 32u * 32u * 16u - 1u;
+  const auto small = Z3DPagingCacheBudget::fromDevice(32768u, 0u, kBelowOnePage);
+  EXPECT_EQ(small.imageBytes, kBelowOnePage);
+  EXPECT_EQ(small.pageTableBytes, kBelowOnePage);
+  EXPECT_EQ(small.imageGrid(glm::uvec3(64u), 2u), glm::uvec3(1u));
+  EXPECT_THROW((void)small.imageGrid(glm::uvec3(128u), 1u), ZException);
+  EXPECT_THROW((void)small.pageTableGrid(glm::uvec3(32u), 1u), ZException);
+}
+
+TEST(Z3DPagingCacheBudgetTest, ChoosesSmallestCoveringGridWithinTextureEdges)
+{
+  const auto budget = Z3DPagingCacheBudget::fromDevice(32768u, 0u, kUnlimited);
+  // Seventeen is prime and exceeds both per-axis limits, so eighteen slots are necessary.
+  EXPECT_EQ(budget.imageGrid(glm::uvec3(512u), 17u), glm::uvec3(3u, 3u, 2u));
+  EXPECT_EQ(budget.pageTableGrid(glm::uvec3(32u), 17u), glm::uvec3(9u, 2u, 1u));
+  EXPECT_EQ(budget.imageGrid(glm::uvec3(64u, 128u, 256u), kExcessBlocks), glm::uvec3(32u, 16u, 8u));
+}
+
+} // namespace
+} // namespace nim

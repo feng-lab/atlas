@@ -117,20 +117,8 @@ Q_SIGNALS:
 protected:
   void cancelMouseGesture() noexcept override;
 
-  void switchRendererBackend(RenderBackend backend) override
-  {
-    Z3DBoundedFilter::switchRendererBackend(backend);
-    if (!m_3dImg) {
-      return;
-    }
-    if (backend == RenderBackend::Vulkan) {
-      m_3dImg->releaseGLResources();
-    } else if (m_3dImg->isVolumeDownsampled()) {
-      // Prepare GL paging resources proactively to avoid first-use hazards.
-      // Only downsampled (paged) volumes allocate paging state.
-      m_3dImg->rebuildGLPagingResources();
-    }
-  }
+  void switchRendererBackend(RenderBackend backend) override;
+
   void updateSize(const glm::uvec2& targetSize) override;
 
   void changeCoordTransform();

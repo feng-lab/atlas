@@ -1498,6 +1498,24 @@ void ZVulkanTexture::allocateMemory()
   imageInfo.usage = m_usage;
   imageInfo.sharingMode = vk::SharingMode::eExclusive;
 
+  if (m_createInfo.residencyClassHint == ResidencyClassHint::PagedImageCacheR8 ||
+      m_createInfo.residencyClassHint == ResidencyClassHint::PagedImageMetadataTexture) {
+    // Grid planning counts texels. Check the driver's padded size before VMA can request an illegal
+    // allocation, including for the fixed-size page directory. This temporary image has no backing memory.
+    const vk::raii::Image probe(m_device.context().device(), imageInfo);
+    const auto requiredBytes = probe.getMemoryRequirements().size;
+    const auto limit = m_device.maxMemoryAllocationSize();
+    if (requiredBytes > limit) {
+      throw ZException(fmt::format("Vulkan paging texture {}x{}x{} requires {} bytes, exceeding "
+                                   "maxMemoryAllocationSize of {} bytes",
+                                   m_extent.width,
+                                   m_extent.height,
+                                   m_extent.depth,
+                                   requiredBytes,
+                                   limit));
+    }
+  }
+
   VmaAllocationCreateInfo allocCI{};
   // Prefer usage-based auto selection
   allocCI.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;

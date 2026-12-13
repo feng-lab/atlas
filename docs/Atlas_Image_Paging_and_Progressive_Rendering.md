@@ -173,23 +173,29 @@ Image Management
 
 - Source and scaling
   - `Z3DImg` wraps a `ZImgPack` source and first determines whether the full dataset fits GPU-resident rendering via `Z3DGpuInfo::getDataScaleForTexture(...)`. Inputs are treated as downsampled/paged only when they exceed the current GPU texture-size or memory constraints.
-    - Constructor and scaling: src/atlas/z3dimg.cpp:70
+    - See `Z3DImg::Z3DImg` and `Z3DImg::setScale` in `src/atlas/z3dimg.cpp`.
   - For paged 3D volumes, the fast preview volume uses a separate preview-cap policy instead of reusing the GPU-fit scale so `Z3DImg::readVolumes()` stays cheap to build. This preview cap is controlled by `--atlas_3d_preview_max_dimension` (default `512`) and does not affect `Z3DImg::isVolumeDownsampled()`.
   - Effective preview volume dimensions and spacing are recorded as `m_volumeDimension` and `m_volumeSpacing`. Downsampled status governs fast vs. progressive path.
 - Channels and textures
   - Channels are capped by hardware limits (array layers). Per‑channel GL textures are created lazily in `channelTexture(...)` and use R8/R16/R32F to match source type.
-    - Channel texture creation: src/atlas/z3dimg.cpp:195
-  - GL resources can be released when switching backends and rebuilt on demand to keep memory usage stable.
-    - Release GL paging: src/atlas/z3dimg.cpp:861
-    - Rebuild GL paging: src/atlas/z3dimg.cpp:1396
+    - See `Z3DImg::channelTexture` in `src/atlas/z3dimg.cpp`.
+  - `Z3DImg::switchRendererBackend` drops the old uploader and context-bound textures. Even when both
+    backends use the same grid, the new textures start empty and require fresh page mappings.
 - Paging caches
-  - For downsampled volumes, the system initializes paging structures using concrete sizes:
-    - Page‑table block: `m_pageTableBlockSize=(32,32,32)`; Brick pad: `m_imageBlockSizePad=(4,4,4)`; Interior brick size `B=(flag−4)`.
-      - Declarations: src/atlas/z3dimg.h:317, src/atlas/z3dimg.h:320
-    - Budgets scale with VRAM to size cache block counts for page‑table cache and image cache (bounded by 512 and 2048 side caps respectively).
-      - Sizing and caps: src/atlas/z3dimg.cpp:371, 405
+  - The page-table block is 32 × 32 × 32. Padded image bricks include a two-texel halo on each side,
+    leaving an interior edge of `atlas_image_block_size - 4` for the selected block size.
+  - `Z3DImgFilter` supplies a `Z3DPagingCacheBudget` at image creation and on backend switches. Each Vulkan
+    worker chooses its tier from the smaller of the canonical memory capacity and its effective residency
+    budget. Each texture is also bounded by that worker’s `maxMemoryAllocationSize`. OpenGL retains its
+    physical memory tiers and the explicit byte override.
+  - `Z3DImg::rebuildPagingCaches` fits whole blocks within each byte limit and the existing texture edges
+    of 512 for the RGBA32UI page table and 2,048 for the R8 image cache. It uses the smallest grid that
+    covers the hierarchy when possible. Otherwise, the largest fitting grid holds a working set and
+    subsequent rounds can load the remaining blocks. The logical page directory and block-ID range
+    always cover the complete hierarchy.
+  - Each rebuild resets channel slot managers, clears page data and advances the metadata generation.
+    Grid dimensions stay fixed across draws and scale changes that preserve the level structure.
   - Level metadata (`m_levelScales`, `m_imageDimensions`, `m_pageTableDimensions`, `m_pageDirectoryDimensions`, `m_pageDirectoryBases`, `m_posToBlockIDs`) is computed in `setScale(...)`.
-    - Level computation: src/atlas/z3dimg.cpp:240
 
 Dynamic Block Construction & Eviction (On‑Demand Paging)
 
@@ -226,21 +232,20 @@ High‑Level Flow
 1) Image Ingest and Management
 
 - `Z3DImgFilter::setData(...)` constructs a `Z3DImg` with channel display ranges; wires parameters; sets “Full Resolution Rendering” enabled only when the volume is downsampled.
-  - File: src/atlas/z3dimgfilter.cpp:200
-- `Z3DImg` computes downsample scales to meet GPU limits, per‑level scale factors, block and cache sizes, and memory budgets based on VRAM.
-  - Downsample and cache sizing: src/atlas/z3dimg.cpp:30
-  - Level scales and block ID mapping arrays (`m_levelScales`, `m_posToBlockIDs`, `m_imageDimensions`, `m_voxelWorldSizes`) computed in setScale(): src/atlas/z3dimg.cpp:256
+- `Z3DImg` uses physical fit limits to decide whether to page. The cache budget affects resident block
+  counts independently of preview resolution and LOD selection.
+  - Level scales and block ID mapping arrays (`m_levelScales`, `m_posToBlockIDs`, `m_imageDimensions`, `m_voxelWorldSizes`) are computed in `Z3DImg::setScale`.
 - Per‑channel textures (GL) are created lazily on first use.
   - File: src/atlas/z3dimg.cpp:140
 - Paging cache (GL) consists of:
   - Page Directory (3D RGBA32UI): maps page‑table blocks and counts mapped bricks: `m_channelPageDirectories` + texture
   - Page Table Cache (3D RGBA32UI): per‑block entry mapping into the image cache, or empty flag: `m_channelPageTableCaches` + texture
-  - Image Cache (3D R8/R16/R32F): tiled brick atlas storing actual voxel bricks: `m_channelImageCacheTextures`
-  - Managers: `Z3DBlockCache<glm::uvec4>` for page‑table blocks and image bricks handle LRU insert/evict and return atlas coordinates
-  - Key sizing API: src/atlas/z3dimg.h:152 (pageDirectorySize), 156 (pageTableCacheSize), 162 (imageCacheSize), 166 (imageBlockSize)
-- Releasing or rebuilding GL paging resources (on backend switches) is explicit to keep both backends stable.
-  - Release GL: src/atlas/z3dimg.cpp:861
-  - Rebuild GL: src/atlas/z3dimg.cpp:1396
+  - The R8 image cache stores padded bricks in `m_channelImageCacheTextures`.
+  - `Z3DBlockCache<glm::uvec4>` manages the page-table and image slots with LRU eviction.
+  - `pageDirectorySize()`, `pageTableCacheSize()`, `imageCacheSize()` and `imageBlockSize()` in
+    `src/atlas/z3dimg.h` expose the dimensions used for texture creation and shader addressing.
+- `Z3DImg::switchRendererBackend` releases GL textures on entry to Vulkan. On return to GL,
+  `ensureGLPagingTexturesForChannel` creates fresh textures from the reset CPU metadata.
 
 2) Entry/Exit Pass (Raycaster only)
 
@@ -400,7 +405,10 @@ Tuning and Flags
   that fits and logs the promotion; if none fit, loading fails with a clear 3D paging error.
 - `--atlas_volume_rendering_maximum_round`: limit progressive raycaster rounds
 - `--atlas_number_of_blocks_to_use_PBO_threashold`: threshold to switch to PBO upload path
-- Device VRAM determines image/page cache memory budgets (see constructor in `Z3DImg`).
+- Vulkan cache tiers use the reported budget after applying `--atlas_vk_residency_budget_bytes`,
+  `--atlas_vk_residency_budget_ratio` and `--atlas_vk_residency_budget_reserve_bytes`. A strict budget
+  still applies to the total working set when textures are allocated. Use `--v=1` to compare the fit
+  and preview scales with the logged `imageCacheSize` and `pageTableCacheSize`.
 
 End‑to‑End: Z3DImgFilter Process()
 
@@ -549,8 +557,8 @@ This section derives the theoretical upper bound on volume dimensions that the p
       the 32-bit block-ID domain, it retries larger supported sizes in order (`128`, `256`, `512`) before failing.
   - Max 3D texture side used for page‑directory: `Z3DGpuInfo::max3DTextureSize() = min(2048, GL_MAX_3D_TEXTURE_SIZE)`
     (src/atlas/z3dgpuinfo.h:82, src/atlas/z3dgpuinfo.cpp:274)
-  - Page‑table cache side limit used in sizing: 512 (src/atlas/z3dimg.cpp:371)
-  - Image‑cache side limit used in sizing: 2048 (src/atlas/z3dimg.cpp:405)
+  - `Z3DPagingCacheBudget::pageTableGrid` limits the page table to 512 texels per axis.
+  - `Z3DPagingCacheBudget::imageGrid` limits the image cache to 2,048 texels per axis.
   - Block‑ID space: 32‑bit unsigned across all levels (shaders/CPU use `uint32_t`) (src/atlas/Resources/shader/image3d_raycaster_blockID.frag:1, src/atlas/z3dimg.cpp:575)
 
 Two independent constraints bound the maximum image size D (voxels per axis, assuming cubic/isotropic for clarity):
@@ -584,7 +592,7 @@ Results by block size (padding is always 4, so `B = block − 4`)
 - `block=512 → B=508`: `D_ID_max ≈ 789,805`,  `D_PD_max = 22,189,440` → effective max ≈ 790k per axis.
 
 Notes
-- These are theoretical addressability limits for the selected brick size. Actual memory residency is governed by the cache budgets that adapt to GPU VRAM (src/atlas/z3dimg.cpp:77–119), but paging allows rendering sub‑regions progressively regardless of dataset size up to these bounds.
+- These are theoretical addressability limits for the selected brick size. The per-device grids selected by `Z3DPagingCacheBudget` bound residency while paging refines sub-regions up to these limits.
 - The page‑directory packing across axes ensures `~1.5×` overhead on the longest dimension for isotropic data; highly anisotropic data may shift which axis saturates first, but the 32‑bit Block‑ID bound remains the dominant constraint.
 - Larger bricks reduce address pressure without dropping data. The trade-off is coarser paging granularity and larger per-brick uploads.
 

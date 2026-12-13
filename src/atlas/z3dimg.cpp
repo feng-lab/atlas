@@ -73,7 +73,6 @@ ABSL_FLAG(
 
 ABSL_DECLARE_FLAG(double, atlas_image_cache_memory_proportion);
 ABSL_DECLARE_FLAG(double, atlas_image_region_cache_memory_proportion);
-ABSL_DECLARE_FLAG(uint64_t, atlas_vk_residency_budget_bytes);
 
 namespace nim {
 
@@ -186,22 +185,15 @@ double cappedAxisScale(size_t dim, uint32_t maxDim)
   return dim <= maxDim ? 1.0 : static_cast<double>(maxDim) / static_cast<double>(dim);
 }
 
-size_t pagedImageCacheSizingMemoryMB()
-{
-  uint64_t memoryMB = Z3DGpuInfo::instance().gpuMemoryCapacityMB();
-  const uint64_t residencyBudgetBytes = absl::GetFlag(FLAGS_atlas_vk_residency_budget_bytes);
-  if (residencyBudgetBytes > 0u) {
-    constexpr uint64_t bytesPerMiB = 1024ull * 1024ull;
-    memoryMB = std::min<uint64_t>(memoryMB, residencyBudgetBytes / bytesPerMiB);
-  }
-  return static_cast<size_t>(memoryMB);
-}
-
 } // namespace
 
-Z3DImg::Z3DImg(const ZImgPack& imgPack, const glm::vec3& scale, const std::vector<glm::dvec2>& displayRanges)
+Z3DImg::Z3DImg(const ZImgPack& imgPack,
+               const glm::vec3& scale,
+               const std::vector<glm::dvec2>& displayRanges,
+               Z3DPagingCacheBudget pagingCacheBudget)
   : m_imgPack(imgPack)
   , m_channelDisplayRanges(displayRanges)
+  , m_pagingCacheBudget(pagingCacheBudget)
 {
   for (const auto& dr : m_channelDisplayRanges) {
     VLOG(1) << dr;
@@ -261,42 +253,7 @@ Z3DImg::Z3DImg(const ZImgPack& imgPack, const glm::vec3& scale, const std::vecto
     const uint32_t imageBlockSize = normalizeImageBlockNominalSize(absl::GetFlag(FLAGS_atlas_image_block_size));
     m_imageBlockSize = glm::uvec3(imageBlockSize) - m_imageBlockSizePad;
 
-    const size_t cacheSizingMemoryMB = pagedImageCacheSizingMemoryMB();
-    if (cacheSizingMemoryMB >= 32000) {
-#ifdef Q_OS_MACOS
-      m_maxMemoryForImageCache = 8_uz * 1024 * 1024 * 1024; // 8G
-#else
-      m_maxMemoryForImageCache = 8_uz * 1024 * 1024 * 1024; // 8G
-#endif
-      m_maxMemoryForPageTableCache = 1024_uz * 1024 * 1024; // 1G
-    } else if (cacheSizingMemoryMB >= 20000) {
-      m_maxMemoryForImageCache = 8_uz * 1024 * 1024 * 1024; // 8G
-      m_maxMemoryForPageTableCache = 1024_uz * 1024 * 1024; // 1G
-    } else if (cacheSizingMemoryMB >= 16000) {
-      m_maxMemoryForImageCache = 6_uz * 1024 * 1024 * 1024; // 6G
-      m_maxMemoryForPageTableCache = 512_uz * 1024 * 1024; // 0.5G
-    } else if (cacheSizingMemoryMB >= 12000) {
-      m_maxMemoryForImageCache = 4_uz * 1024 * 1024 * 1024; // 4G
-      m_maxMemoryForPageTableCache = 512_uz * 1024 * 1024; // 0.5G
-    } else if (cacheSizingMemoryMB >= 8000) {
-      m_maxMemoryForImageCache = 2_uz * 1024 * 1024 * 1024; // 2G
-      m_maxMemoryForPageTableCache = 512_uz * 1024 * 1024; // 0.5G
-    } else if (cacheSizingMemoryMB >= 4000) {
-      m_maxMemoryForImageCache = 1024_uz * 1024 * 1024; // 1G
-      m_maxMemoryForPageTableCache = 256_uz * 1024 * 1024; // 0.25G
-    } else if (cacheSizingMemoryMB >= 2000) {
-      m_maxMemoryForImageCache = 512_uz * 1024 * 1024; // 0.5G
-      m_maxMemoryForPageTableCache = 128_uz * 1024 * 1024; // 0.125G
-    } else if (cacheSizingMemoryMB >= 1000) {
-      m_maxMemoryForImageCache = 256_uz * 1024 * 1024; // 0.25G
-      m_maxMemoryForPageTableCache = 64_uz * 1024 * 1024; // 64MB
-    } else {
-      m_maxMemoryForImageCache = 128_uz * 1024 * 1024; // 0.125G
-      m_maxMemoryForPageTableCache = 32_uz * 1024 * 1024; // 32MB
-    }
-
     setScale(scale);
-    // setScale(glm::vec3(1,1,5));
 
     auto calculatedBlockUploadingBatchSize =
       std::round(ZCpuInfo::instance().nPhysicalRAM *
@@ -777,8 +734,6 @@ void Z3DImg::setScale(const glm::vec3& scale)
     return;
   }
 
-  const size_t numImageBlocks = selectedLayout.numImageBlocks;
-  const size_t numPageTableBlocks = selectedLayout.numPageTableBlocks;
   m_imageBlockSize = selectedLayout.imageBlockSize;
   m_numLevels = selectedLayout.numLevels;
   m_volumeVoxelWorldDimension = candidateVolumeVoxelWorldDimension;
@@ -796,126 +751,12 @@ void Z3DImg::setScale(const glm::vec3& scale)
   m_voxelWorldDimensions = std::move(selectedLayout.voxelWorldDimensions);
   m_voxelWorldSizes = std::move(selectedLayout.voxelWorldSizes);
 
-  m_maxPagedBlockID = static_cast<uint32_t>(numImageBlocks);
-  LOG(INFO) << "pageDirectorySize: " << m_pageDirectorySize << " numPageTableBlocks: " << numPageTableBlocks
-            << " numImageBlocks: " << numImageBlocks << " maxPagedBlockID: " << m_maxPagedBlockID;
+  m_maxPagedBlockID = static_cast<uint32_t>(selectedLayout.numImageBlocks);
+  m_numPageTableBlocks = selectedLayout.numPageTableBlocks;
+  LOG(INFO) << "pageDirectorySize: " << m_pageDirectorySize << " numPageTableBlocks: " << m_numPageTableBlocks
+            << " numImageBlocks: " << selectedLayout.numImageBlocks << " maxPagedBlockID: " << m_maxPagedBlockID;
 
-  m_pageTableCacheNumBlocks = glm::uvec3(0);
-  for (size_t z = 1; z <= 512_u32 / m_pageTableBlockSize.z; ++z) {
-    for (size_t y = z; y <= 512_u32 / m_pageTableBlockSize.y; ++y) {
-      for (size_t x = y; x <= 512_u32 / m_pageTableBlockSize.x; ++x) {
-        if (x * y * z * m_pageTableBlockSize.x * m_pageTableBlockSize.y * m_pageTableBlockSize.z * 4 * 4 >
-            m_maxMemoryForPageTableCache) {
-          continue;
-        }
-        auto currentNumBlocks =
-          size_t(m_pageTableCacheNumBlocks.x) * m_pageTableCacheNumBlocks.y * m_pageTableCacheNumBlocks.z;
-        auto candidateNumBlocks = x * y * z;
-        if (currentNumBlocks < numPageTableBlocks) {
-          if (candidateNumBlocks > currentNumBlocks) {
-            m_pageTableCacheNumBlocks = glm::uvec3(x, y, z);
-          }
-        } else if (currentNumBlocks > numPageTableBlocks) {
-          if (candidateNumBlocks >= numPageTableBlocks && candidateNumBlocks < currentNumBlocks) {
-            m_pageTableCacheNumBlocks = glm::uvec3(x, y, z);
-          }
-        }
-      }
-    }
-  }
-  m_hasSufficientPageTableCacheSpace =
-    m_pageTableCacheNumBlocks.x * m_pageTableCacheNumBlocks.y * m_pageTableCacheNumBlocks.z >= numPageTableBlocks;
-
-  const auto imageBlockTotalSize = m_imageBlockSize + m_imageBlockSizePad;
-  m_imageCacheNumBlocks = glm::uvec3(0);
-  for (size_t z = 1; z <= 2048_u32 / imageBlockTotalSize.z; ++z) {
-    for (size_t y = z; y <= 2048_u32 / imageBlockTotalSize.y; ++y) {
-      for (size_t x = y; x <= 2048_u32 / imageBlockTotalSize.x; ++x) {
-        if (x * y * z * imageBlockTotalSize.x * imageBlockTotalSize.y * imageBlockTotalSize.z >
-            m_maxMemoryForImageCache) {
-          continue;
-        }
-        auto currentNumBlocks = size_t(m_imageCacheNumBlocks.x) * m_imageCacheNumBlocks.y * m_imageCacheNumBlocks.z;
-        auto candidateNumBlocks = x * y * z;
-        if (currentNumBlocks < numImageBlocks) {
-          if (candidateNumBlocks > currentNumBlocks) {
-            m_imageCacheNumBlocks = glm::uvec3(x, y, z);
-          }
-        } else if (currentNumBlocks > numImageBlocks) {
-          if (candidateNumBlocks >= numImageBlocks && candidateNumBlocks < currentNumBlocks) {
-            m_imageCacheNumBlocks = glm::uvec3(x, y, z);
-          }
-        }
-      }
-    }
-  }
-  m_pageTableCacheSize = m_pageTableCacheNumBlocks * m_pageTableBlockSize;
-  const glm::uvec3 imageCacheDimensions = m_imageCacheNumBlocks * imageBlockTotalSize;
-  LOG(INFO) << "maxMemoryForImageCache: " << m_maxMemoryForImageCache
-            << " maxMemoryForPageTableCache: " << m_maxMemoryForPageTableCache;
-  LOG(INFO) << "imageCacheSize: " << imageCacheDimensions << " imageCacheNumBlocks: " << m_imageCacheNumBlocks
-            << " pageTableCacheSize: " << m_pageTableCacheSize
-            << " pageTableCacheNumBlocks: " << m_pageTableCacheNumBlocks;
-
-  // CPU paging state is backend-neutral and always required for paging decisions.
-  // GPU-resident paging caches (OpenGL textures / Vulkan textures) are backend-specific.
-  if (m_channelPageDirectories.size() != m_nChannels) {
-    m_channelPageDirectories.resize(m_nChannels);
-  }
-  if (m_channelPageTableCacheManagers.size() != m_nChannels) {
-    m_channelPageTableCacheManagers.resize(m_nChannels);
-  }
-  if (m_channelPageTableCaches.size() != m_nChannels) {
-    m_channelPageTableCaches.resize(m_nChannels);
-  }
-  if (m_channelImageCacheManagers.size() != m_nChannels) {
-    m_channelImageCacheManagers.resize(m_nChannels);
-  }
-  ensurePageCacheGenerations();
-
-  // Keep GL-side vectors sized, but do not create/destroy GL resources here.
-  // setScale() can be called while Vulkan is the active backend.
-  if (m_channelPageDirectoryTextures.size() < m_nChannels) {
-    m_channelPageDirectoryTextures.resize(m_nChannels);
-  }
-  if (m_channelPageTableCacheTextures.size() < m_nChannels) {
-    m_channelPageTableCacheTextures.resize(m_nChannels);
-  }
-  if (m_channelImageCacheTextures.size() < m_nChannels) {
-    m_channelImageCacheTextures.resize(m_nChannels);
-  }
-  if (m_glPagingTexturesDirty.size() < m_nChannels) {
-    m_glPagingTexturesDirty.resize(m_nChannels, true);
-  }
-
-  for (size_t c = 0; c < m_nChannels; ++c) {
-    // page directory (CPU)
-    m_channelPageDirectories[c].resize(size_t(m_pageDirectorySize.x) * m_pageDirectorySize.y * m_pageDirectorySize.z);
-    std::ranges::fill(m_channelPageDirectories[c], glm::uvec4(0));
-
-    // page table (CPU)
-    m_channelPageTableCacheManagers[c] =
-      std::make_unique<Z3DBlockCache<glm::uvec4>>(m_pageTableBlockSize, m_pageTableCacheNumBlocks, m_invalidKey);
-    m_channelPageTableCaches[c].resize(size_t(m_pageTableCacheSize.x) * m_pageTableCacheSize.y *
-                                       m_pageTableCacheSize.z);
-    std::ranges::fill(m_channelPageTableCaches[c], glm::uvec4(0));
-
-    // image cache (CPU bookkeeping)
-    m_channelImageCacheManagers[c] =
-      std::make_unique<Z3DBlockCache<glm::uvec4>>(imageBlockTotalSize, m_imageCacheNumBlocks, m_invalidKey);
-
-    // Any existing GL paging textures are now out-of-date with the CPU paging state.
-    // Mark them dirty so OpenGL-only call sites can recreate/rehydrate them lazily
-    // under a valid GL context.
-    m_glPagingTexturesDirty[c] = true;
-    bumpPageCacheGeneration(c);
-  }
-
-  // If Vulkan paging uploader is active, its per-image resources depend on the
-  // computed cache dimensions; update them proactively.
-  if (m_vulkanImageBlockUploader) {
-    m_vulkanImageBlockUploader->ensureImageResources(*this);
-  }
+  rebuildPagingCaches();
 
   for (size_t l = 0; l < m_numLevels; ++l) {
     LOG(INFO) << l << " pageDirectoryDimension: " << m_pageDirectoryDimensions[l]
@@ -1467,81 +1308,31 @@ void Z3DImg::insertPageTableBlockToCache(size_t c,
   }
 }
 
-void Z3DImg::releaseGLResources()
+void Z3DImg::switchRendererBackend(RenderBackend backend, Z3DPagingCacheBudget budget)
 {
-  // Release GL-only helper objects as well (e.g. PBO used for paging uploads).
-  // These are tied to the active GL context and must not survive backend switches
-  // that destroy/recreate the context.
+  // The previous backend may already have destroyed the uploader. Drop all context-bound state.
+  m_vulkanImageBlockUploader = nullptr;
   m_PBO.reset();
-
-  // When switching away from OpenGL, the resident full-resolution paging cache
-  // contents (image blocks) live only in GL textures. The CPU page directory /
-  // page table arrays encode *where* blocks are mapped, but not the underlying
-  // voxel data. If we keep those mappings after releasing GL textures, a
-  // different backend (Vulkan) may incorrectly assume blocks are resident and
-  // skip re-paging, which leads to sampling undefined image-cache contents.
-  //
-  // Fix: clear paging state so the next backend repopulates caches on demand.
-  if (m_isVolumeDownsampled) {
-    const size_t expectedPageDirectoryEntries =
-      size_t(m_pageDirectorySize.x) * m_pageDirectorySize.y * m_pageDirectorySize.z;
-    const size_t expectedPageTableEntries =
-      size_t(m_pageTableCacheSize.x) * m_pageTableCacheSize.y * m_pageTableCacheSize.z;
-    const glm::uvec3 imageBlockTotal = m_imageBlockSize + m_imageBlockSizePad;
-
-    VLOG(1) << "Clearing paging CPU state for backend switch: channels=" << m_nChannels
-            << ", pageDirectoryEntries=" << expectedPageDirectoryEntries << " (" << m_pageDirectorySize << ")"
-            << ", pageTableEntries=" << expectedPageTableEntries << " (" << m_pageTableCacheSize << ")"
-            << ", imageCacheSize=" << (m_imageCacheNumBlocks * imageBlockTotal) << " (blocks " << m_imageCacheNumBlocks
-            << ", blockExtent " << imageBlockTotal << ")";
-
-    // Keep vectors sized correctly and zero-filled for all channels.
-    if (m_channelPageDirectories.size() != m_nChannels) {
-      m_channelPageDirectories.resize(m_nChannels);
+  if (backend == RenderBackend::Vulkan) {
+    for (auto& channel : m_channelResources) {
+      channel.texture.reset();
+      channel.textureGeneration = 0;
     }
-    if (m_channelPageTableCaches.size() != m_nChannels) {
-      m_channelPageTableCaches.resize(m_nChannels);
-    }
-    if (m_channelPageTableCacheManagers.size() != m_nChannels) {
-      m_channelPageTableCacheManagers.resize(m_nChannels);
-    }
-    if (m_channelImageCacheManagers.size() != m_nChannels) {
-      m_channelImageCacheManagers.resize(m_nChannels);
-    }
+    m_channelPageDirectoryTextures.clear();
+    m_channelPageTableCacheTextures.clear();
+    m_channelImageCacheTextures.clear();
+  }
+  if (!m_isVolumeDownsampled) {
+    return; // Dense images have no paging state.
+  }
 
+  // CPU mappings refer to voxel data held by the old GPU textures. Invalidate them unconditionally.
+  m_pagingCacheBudget = budget;
+  rebuildPagingCaches();
+  if (backend == RenderBackend::OpenGL) {
     for (size_t c = 0; c < m_nChannels; ++c) {
-      m_channelPageDirectories[c].resize(expectedPageDirectoryEntries);
-      std::ranges::fill(m_channelPageDirectories[c], glm::uvec4(0));
-
-      m_channelPageTableCaches[c].resize(expectedPageTableEntries);
-      std::ranges::fill(m_channelPageTableCaches[c], glm::uvec4(0));
-
-      m_channelPageTableCacheManagers[c] =
-        std::make_unique<Z3DBlockCache<glm::uvec4>>(m_pageTableBlockSize, m_pageTableCacheNumBlocks, m_invalidKey);
-      m_channelImageCacheManagers[c] =
-        std::make_unique<Z3DBlockCache<glm::uvec4>>(imageBlockTotal, m_imageCacheNumBlocks, m_invalidKey);
-      bumpPageCacheGeneration(c);
+      ensureGLPagingTexturesForChannel(c);
     }
-
-#ifdef ATLAS_CHECK_CACHE
-    m_usedPageTableEntry.clear();
-#endif
-  }
-
-  // Release per-channel GL textures
-  for (auto& ch : m_channelResources) {
-    ch.texture.reset();
-    ch.textureGeneration = 0;
-  }
-  // Release paging-related GL textures (if any)
-  for (auto& tex : m_channelPageDirectoryTextures) {
-    tex.reset();
-  }
-  for (auto& tex : m_channelPageTableCacheTextures) {
-    tex.reset();
-  }
-  for (auto& tex : m_channelImageCacheTextures) {
-    tex.reset();
   }
 }
 
@@ -2293,6 +2084,39 @@ void Z3DImg::checkPageSystemError(size_t c, bool strict)
   VLOG(2) << "checkPageSystemError finished: channel=" << c;
 }
 
+void Z3DImg::rebuildPagingCaches()
+{
+  CHECK(m_isVolumeDownsampled);
+  m_imageCacheNumBlocks = m_pagingCacheBudget.imageGrid(imageBlockExtent(), m_maxPagedBlockID);
+  m_pageTableCacheNumBlocks = m_pagingCacheBudget.pageTableGrid(m_pageTableBlockSize, m_numPageTableBlocks);
+  m_pageTableCacheSize = m_pageTableCacheNumBlocks * m_pageTableBlockSize;
+  m_hasSufficientPageTableCacheSpace =
+    size_t(m_pageTableCacheNumBlocks.x) * m_pageTableCacheNumBlocks.y * m_pageTableCacheNumBlocks.z >=
+    m_numPageTableBlocks;
+  LOG(INFO) << "maxMemoryForImageCache: " << m_pagingCacheBudget.imageBytes
+            << " maxMemoryForPageTableCache: " << m_pagingCacheBudget.pageTableBytes;
+  LOG(INFO) << "imageCacheSize: " << imageCacheSize() << " imageCacheNumBlocks: " << m_imageCacheNumBlocks
+            << " pageTableCacheSize: " << m_pageTableCacheSize
+            << " pageTableCacheNumBlocks: " << m_pageTableCacheNumBlocks;
+
+  m_channelPageDirectories.resize(m_nChannels);
+  m_channelPageTableCaches.resize(m_nChannels);
+  m_channelPageTableCacheManagers.resize(m_nChannels);
+  m_channelImageCacheManagers.resize(m_nChannels);
+  m_glPagingTexturesDirty.resize(m_nChannels);
+#ifdef ATLAS_CHECK_CACHE
+  m_usedPageTableEntry.clear();
+#endif
+  for (size_t c = 0; c < m_nChannels; ++c) {
+    resetCacheSystem(c);
+  }
+
+  // A structural scale change can resize the grids while Vulkan is attached.
+  if (m_vulkanImageBlockUploader) {
+    m_vulkanImageBlockUploader->ensureImageResources(*this);
+  }
+}
+
 void Z3DImg::resetCacheSystem(size_t c)
 {
   m_channelPageTableCacheManagers[c] =
@@ -2300,22 +2124,12 @@ void Z3DImg::resetCacheSystem(size_t c)
   m_channelImageCacheManagers[c] = std::make_unique<Z3DBlockCache<glm::uvec4>>(m_imageBlockSize + m_imageBlockSizePad,
                                                                                m_imageCacheNumBlocks,
                                                                                m_invalidKey);
-  std::ranges::fill(m_channelPageDirectories[c], glm::uvec4(0));
-  std::ranges::fill(m_channelPageTableCaches[c], glm::uvec4(0));
+  m_channelPageDirectories[c].assign(size_t(m_pageDirectorySize.x) * m_pageDirectorySize.y * m_pageDirectorySize.z,
+                                     glm::uvec4(0));
+  m_channelPageTableCaches[c].assign(size_t(m_pageTableCacheSize.x) * m_pageTableCacheSize.y * m_pageTableCacheSize.z,
+                                     glm::uvec4(0));
   bumpPageCacheGeneration(c);
-  // IMPORTANT:
-  // This function is called from backend-agnostic code paths (e.g. changing
-  // channel display ranges) and therefore must not unconditionally touch OpenGL.
-  // When Atlas starts in Vulkan mode, there may be no active GL context, and
-  // attempting to create/update GL textures here will crash (Apple GL driver can
-  // raise a range exception from deep within GL entrypoints).
-  //
-  // Instead, mark the GL paging textures dirty and let OpenGL-only call sites
-  // (bind shaders / updateAndUploadPageDirectoryCaches) recreate+upload lazily
-  // under a valid GL context.
-  if (m_glPagingTexturesDirty.size() < m_nChannels) {
-    m_glPagingTexturesDirty.resize(m_nChannels, 1u);
-  }
+  // Range changes and paging invalidation can run without a GL context. Rehydrate only on GL use.
   m_glPagingTexturesDirty[c] = 1u;
 }
 
@@ -2391,111 +2205,6 @@ void Z3DImg::ensureGLPagingTexturesForChannel(size_t c)
   }
 
   m_glPagingTexturesDirty[c] = 0u;
-}
-
-void Z3DImg::rebuildGLPagingResources()
-{
-  // Backend switches may destroy and recreate the OpenGL context; drop any GL object
-  // wrappers that cache names from a previous context (e.g. PBO).
-  m_PBO.reset();
-
-  // This method only applies to paged (downsampled) volumes. Non-downsampled images do not
-  // allocate/initialize paging state (block sizes, cache dimensions), so rebuilding paging
-  // resources would read uninitialized members and can crash.
-  setVulkanImageBlockUploader(nullptr);
-  if (!m_isVolumeDownsampled) {
-    return;
-  }
-
-  // Recreate GL paging textures for all channels and reset CPU arrays to zero-filled state.
-  // Page sizes and block counts are assumed already computed (constructor/setScale path).
-  CHECK(m_pageDirectorySize.x > 0u && m_pageDirectorySize.y > 0u && m_pageDirectorySize.z > 0u)
-    << "pageDirectorySize=" << m_pageDirectorySize;
-  CHECK(m_pageTableCacheNumBlocks.x > 0u && m_pageTableCacheNumBlocks.y > 0u && m_pageTableCacheNumBlocks.z > 0u)
-    << "pageTableCacheNumBlocks=" << m_pageTableCacheNumBlocks;
-  CHECK(m_imageCacheNumBlocks.x > 0u && m_imageCacheNumBlocks.y > 0u && m_imageCacheNumBlocks.z > 0u)
-    << "imageCacheNumBlocks=" << m_imageCacheNumBlocks;
-
-  const auto imageBlockTotal = m_imageBlockSize + m_imageBlockSizePad;
-  const glm::uvec3 imageCacheSize = m_imageCacheNumBlocks * imageBlockTotal;
-
-  // Ensure vectors are sized correctly
-  if (m_channelPageDirectories.size() != m_nChannels) {
-    m_channelPageDirectories.resize(m_nChannels);
-  }
-  if (m_channelPageTableCaches.size() != m_nChannels) {
-    m_channelPageTableCaches.resize(m_nChannels);
-  }
-  if (m_channelPageDirectoryTextures.size() != m_nChannels) {
-    m_channelPageDirectoryTextures.resize(m_nChannels);
-  }
-  if (m_channelPageTableCacheTextures.size() != m_nChannels) {
-    m_channelPageTableCacheTextures.resize(m_nChannels);
-  }
-  if (m_channelImageCacheTextures.size() != m_nChannels) {
-    m_channelImageCacheTextures.resize(m_nChannels);
-  }
-  if (m_channelPageTableCacheManagers.size() != m_nChannels) {
-    m_channelPageTableCacheManagers.resize(m_nChannels);
-  }
-  if (m_channelImageCacheManagers.size() != m_nChannels) {
-    m_channelImageCacheManagers.resize(m_nChannels);
-  }
-  if (m_glPagingTexturesDirty.size() != m_nChannels) {
-    m_glPagingTexturesDirty.assign(m_nChannels, 0u);
-  } else {
-    std::ranges::fill(m_glPagingTexturesDirty, 0u);
-  }
-  ensurePageCacheGenerations();
-
-  for (size_t c = 0; c < m_nChannels; ++c) {
-    // Reset CPU arrays
-    m_channelPageDirectories[c].resize(size_t(m_pageDirectorySize.x) * m_pageDirectorySize.y * m_pageDirectorySize.z);
-    std::ranges::fill(m_channelPageDirectories[c], glm::uvec4(0));
-
-    m_channelPageTableCaches[c].resize(size_t(m_pageTableCacheSize.x) * m_pageTableCacheSize.y *
-                                       m_pageTableCacheSize.z);
-    std::ranges::fill(m_channelPageTableCaches[c], glm::uvec4(0));
-
-    // Reset cache managers
-    m_channelPageTableCacheManagers[c] =
-      std::make_unique<Z3DBlockCache<glm::uvec4>>(m_pageTableBlockSize, m_pageTableCacheNumBlocks, m_invalidKey);
-    m_channelImageCacheManagers[c] =
-      std::make_unique<Z3DBlockCache<glm::uvec4>>(imageBlockTotal, m_imageCacheNumBlocks, m_invalidKey);
-
-    // Recreate GL textures
-    m_channelPageDirectoryTextures[c] = std::make_unique<Z3DTexture>(GL_TEXTURE_3D,
-                                                                     GLint(GL_RGBA32UI),
-                                                                     m_pageDirectorySize,
-                                                                     GL_RGBA_INTEGER,
-                                                                     GL_UNSIGNED_INT,
-                                                                     m_channelPageDirectories[c].data(),
-                                                                     GLint(GL_NEAREST),
-                                                                     GLint(GL_NEAREST));
-
-    m_channelPageTableCacheTextures[c] = std::make_unique<Z3DTexture>(GL_TEXTURE_3D,
-                                                                      GLint(GL_RGBA32UI),
-                                                                      m_pageTableCacheSize,
-                                                                      GL_RGBA_INTEGER,
-                                                                      GL_UNSIGNED_INT,
-                                                                      m_channelPageTableCaches[c].data(),
-                                                                      GLint(GL_NEAREST),
-                                                                      GLint(GL_NEAREST));
-
-    m_channelImageCacheTextures[c] = std::make_unique<Z3DTexture>(GLint(GL_R8),
-                                                                  imageCacheSize,
-                                                                  GL_RED,
-                                                                  GL_UNSIGNED_BYTE,
-                                                                  nullptr,
-                                                                  GLint(GL_LINEAR),
-                                                                  GLint(GL_LINEAR),
-                                                                  GLint(GL_CLAMP_TO_BORDER));
-    m_channelImageCacheTextures[c]->setBorderColor(glm::vec4(0.0f));
-    m_channelImageCacheTextures[c]->clearImage();
-    m_glPagingTexturesDirty[c] = 0u;
-    bumpPageCacheGeneration(c);
-  }
-  VLOG(2) << "rebuildGLPagingResources finished";
 }
 
 void Z3DImg::ensurePageCacheGenerations()

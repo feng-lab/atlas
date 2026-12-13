@@ -3,6 +3,8 @@
 #include "z3dgl.h"
 #include "zimgpack.h"
 #include "z3dblockcache.h"
+#include "z3dpagingcachebudget.h"
+#include "z3dtypes.h"
 #include "z3dtexture.h"
 #include "z3dvertexbufferobject.h"
 #include "zbbox.h"
@@ -41,7 +43,8 @@ public:
   // Z3DImg builds per-channel textures and caches for rendering
   Z3DImg(const ZImgPack& imgPack,
          const glm::vec3& scale,
-         const std::vector<glm::dvec2>& displayRanges);
+         const std::vector<glm::dvec2>& displayRanges,
+         Z3DPagingCacheBudget pagingCacheBudget);
   ~Z3DImg();
 
   [[nodiscard]] const ZImgPack& imgPack() const
@@ -88,13 +91,8 @@ public:
 
   [[nodiscard]] Z3DTexture* channelTexture(size_t c) const;
 
-  // Release GL textures owned by this image (channel and paging textures) to free memory
-  // when switching to Vulkan backend. Textures will be recreated lazily when needed.
-  void releaseGLResources();
-
-  // Explicitly (re)create GL paging textures (page directory, page table cache, image cache)
-  // and reset CPU paging arrays to a consistent empty state. Call when switching back to GL.
-  void rebuildGLPagingResources();
+  // Backend switches invalidate all slot mappings, even if the new device selects the same grid.
+  void switchRendererBackend(RenderBackend backend, Z3DPagingCacheBudget budget);
 
   [[nodiscard]] glm::uvec3 channelDimensions(size_t c) const;
 
@@ -358,6 +356,8 @@ protected:
 
   void checkPageSystemError(size_t c, bool strict = true);
 
+  void rebuildPagingCaches();
+
   void resetCacheSystem(size_t c);
 
   void ensureGLPagingTexturesForChannel(size_t c);
@@ -447,8 +447,8 @@ private:
                                                       std::numeric_limits<uint32_t>::max(),
                                                       m_emptyFlag);
 
-  size_t m_maxMemoryForPageTableCache;
-  size_t m_maxMemoryForImageCache;
+  Z3DPagingCacheBudget m_pagingCacheBudget;
+  size_t m_numPageTableBlocks = 0;
   bool m_hasSufficientPageTableCacheSpace = false;
 
   ZVulkanImageBlockUploader* m_vulkanImageBlockUploader = nullptr;
