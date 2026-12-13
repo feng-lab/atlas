@@ -85,4 +85,6 @@ void main()
   vec4 color = texture(atlas_bindlessSampler2DLinear(sbubo.colormap), vec2(sliceIntensity(curLevel), 0.5));
   color.rgb *= color.a;
   FragData0 = color;
+  // With implicit writes, the next pass can sample zero depth on Intel UHD 630 via MoltenVK.
+  gl_FragDepth = gl_FragCoord.z;
 }

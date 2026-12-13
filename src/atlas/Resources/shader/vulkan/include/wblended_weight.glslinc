@@ -1,0 +1,31 @@
+#include "lighting.glslinc"
+
+const float kWeightNumerator = 0.03;
+const float kWeightClampMin = 1e-2;
+const float kWeightClampMax = 3e3;
+const float kWeightEpsilon = 1e-5;
+const float kDepthScale = 0.005;
+
+float weightedBlendedWeight(float depth)
+{
+  // Window depth is b - a / distance. At the far plane b can round to 1.
+  float denominator = uLighting.ze_to_zw_b - depth;
+  if (denominator <= 0.0) {
+    return kWeightClampMin;
+  }
+  float distance = uLighting.ze_to_zw_a / denominator;
+  float scaled = distance * kDepthScale * uLighting.weighted_blended_depth_scale;
+  float squared = scaled * scaled;
+  return clamp(kWeightNumerator / (kWeightEpsilon + squared * squared), kWeightClampMin, kWeightClampMax);
+}
+
+// This is a representative depth only. Multiple fragments and weight clamping lose depth information.
+float weightedBlendedDepth(float weight)
+{
+  float term = kWeightNumerator / clamp(weight, kWeightClampMin, kWeightClampMax) - kWeightEpsilon;
+  if (term <= 0.0) {
+    return 0.0;
+  }
+  float distance = sqrt(sqrt(term)) / (kDepthScale * uLighting.weighted_blended_depth_scale);
+  return clamp(uLighting.ze_to_zw_b - uLighting.ze_to_zw_a / distance, 0.0, 1.0);
+}

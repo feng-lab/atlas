@@ -236,8 +236,9 @@ private:
                                  bool clearResolveTarget,
                                  ZVulkanLinearScript& script);
 
-  // Build a list of non-opaque image layers (color/depth) from connected image filters
-  std::vector<Z3DCompositorImageLayer> collectNonOpaqueImageLayers(Z3DEye eye);
+  // Vulkan OIT supplies a separate destination for Stay On Top images.
+  std::vector<Z3DCompositorImageLayer>
+  collectNonOpaqueImageLayers(Z3DEye eye, /*nullable*/ std::vector<Z3DCompositorImageLayer>* onTopLayers = nullptr);
 
   // Merge a list of image layers into a single pair using the same blending as renderImages
   bool mergeImageLayers(const std::vector<Z3DCompositorImageLayer>& layers,

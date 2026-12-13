@@ -19,4 +19,6 @@ void main()
                    vec2(texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.volume_1), texCoord0).r, 0.5));
   c.rgb *= c.a;
   FragData0 = c;
+  // With implicit writes, the next pass can sample zero depth on Intel UHD 630 via MoltenVK.
+  gl_FragDepth = gl_FragCoord.z;
 }

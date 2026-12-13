@@ -44,18 +44,26 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   fits exactly 1,212 descriptors on both reference GPUs. Requesting 570 previously triggered
   `VUID-vkCreateDescriptorSetLayout-support-09582`. Both devices now use 569 entries for that request, reserve
   2,424 descriptors across two slots and reproduce their reference PNGs without the validation error.
-- [ ] **Next — isolate cross-device differences in mixed volume and slice output.** Volume-only and Z-slice-only
-  renders agree across adapters within one RGB level. In the combined MIP Opaque scene with Weighted Average,
-  77,768 of 1,228,800 pixels differed by more than ten levels in at least one channel. At every such pixel AMD
-  matched volume-only and Intel matched slice-only within one level. OpenGL agreed with AMD within one level at
-  77,749 of those pixels. Blend Delayed and PPLL reproduced the same split. The difference also occurs with the
-  original shaders and a constrained cache. Compare volume and slice depth before composition, then verify the
-  sampled depth at the same pixels and check tile edges on each worker.
-- [ ] **Check image depth in Weighted Blended mode.** On both adapters this mixed scene produced a byte-identical
-  copy of the corresponding slice-only PNG. `wblended_init_image.frag` uses the sampled image depth for weighting
-  but leaves the depth test to the fullscreen primitive. Compare against `wavg_init_image.frag` with a volume
-  feature placed on each side of an opaque slice.
-- [ ] **Verify converted page identity.** Warm a paged 16-bit gradient at display range A. Switch to B, revisit warm
+- [x] **Preserve slice depth across Vulkan passes.** With MoltenVK on the Intel UHD Graphics 630, the slice
+  shader received the correct raster depth, but the copy pass sampled zero over most of the slice. Explicitly
+  writing the raster depth in the dense and paged color shaders preserves visibility on both reference GPUs.
+  For a 1,280 × 960 MIP Opaque volume and Z slice with Weighted Average, the count of pixels differing by more
+  than ten RGB levels between AMD and Intel fell from 77,768 to four. The AMD reference was unchanged.
+- [x] **Test image depth during Weighted Blended accumulation.** Both adapters previously produced just the
+  slice in the mixed scene. The image shader now tests the sampled depth against opaque geometry. The merge
+  composites surviving fragments over the opaque layer without reordering them by approximate depth.
+  Vulkan OIT routes a volume and its slices to the same group, including when Stay On Top is enabled.
+  The front and rear slab checks passed on both GPUs with Weighted Average, Weighted Blended, PPLL and
+  Dual Depth Peeling. For both weighted methods, a two-worker export with 1,024-pixel tiles and a 32-pixel
+  border matched the corresponding single-device tiled references at the join and differed by at most three
+  RGB levels elsewhere.
+- [ ] **Check MIP sample selection across devices.** At the four remaining pixels above, both adapters agree
+  on each layer’s RGB values, but the volume and slice depths have opposite order before blending. Fetching
+  the exact depth texel reproduced the same ordering. Compare the winning ray samples and their intensities
+  before quantization, including tied peaks on either side of the slice. Also compare tiled and untiled capture
+  on a single GPU. With both weighted methods, changing the tiling alone moved 12 pixels on AMD and 11 on
+  Intel by more than ten levels.
+- [ ] **Next — verify converted page identity.** Warm a paged 16-bit gradient at display range A. Switch to B, revisit warm
   and unseen bricks, evict them and compare slice and volume output with a fresh B render. The host shadow lookup in
   `ZVulkanPagedImageBlockUploader` precedes the range-aware source cache. If stale pages are reproduced, key converted
   bytes by content and conversion revision independently of camera and mapping generations.
@@ -73,6 +81,15 @@ two groups on both a Radeon Pro 5600M and an Intel UHD Graphics 630. The correct
 ```sh
 ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest \
   --gtest_filter='ZVulkanBlockIdCompactionTest.*'
+```
+
+To check mixed image depth, set `GPU` to the Vulkan adapter index and repeat the following test on each device.
+The test places bright slabs in front of and behind a dim opaque slice. Weighted Average and Weighted Blended
+must show the front slab and hide the rear slab with Stay On Top both off and on.
+
+```sh
+ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest \
+  --gtest_filter='ZVulkanImageDepthTest.*' --atlas_vk_device_index="$GPU"
 ```
 
 To test cache sizing, use a paged volume with a known nonempty result. Set `SCENE` to the scene path and

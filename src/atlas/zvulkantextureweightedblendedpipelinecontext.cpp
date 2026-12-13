@@ -154,9 +154,8 @@ ZVulkanTextureWeightedBlendedPipelineContext::ensurePipeline(const PipelineKey& 
   const bool hasDepth = formats.depthFormat.has_value();
   instance.pipeline->setDepthTestEnable(hasDepth);
   if (hasDepth) {
-    // Keep resolve depth semantics aligned with the OpenGL path: only commit the
-    // resolved depth when it is not farther than the stored value. This preserves
-    // the compositor's follow-up depth-tested blend step.
+    // Store the representative depth against the cleared or preserved resolve target.
+    // Opaque geometry has already been tested per fragment during accumulation.
     instance.pipeline->setDepthCompareOp(vk::CompareOp::eLessOrEqual);
     instance.pipeline->setDepthWriteEnable(true);
   } else {

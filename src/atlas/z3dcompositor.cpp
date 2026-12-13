@@ -1801,7 +1801,13 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                       transparencyMode == TransparencyMode::PerPixelFragmentList ||
                       transparencyMode == TransparencyMode::WeightedAverage ||
                       transparencyMode == TransparencyMode::WeightedBlended;
-  const auto nonOpaqueLayers = collectNonOpaqueImageLayers(eye);
+  // Weighted Blended tests each fragment against opaque depth during accumulation.
+  // Its clamped, aggregate weight cannot reliably order the result against opaque depth again.
+  const bool weightedBlended = transparencyMode == TransparencyMode::WeightedBlended;
+  auto& oitBlendRenderer = weightedBlended ? m_firstOnTopBlendRenderer : m_alphaBlendRenderer;
+  std::vector<Z3DCompositorImageLayer> onTopImageLayers;
+  const auto nonOpaqueLayers = collectNonOpaqueImageLayers(eye, useOIT ? &onTopImageLayers : nullptr);
+  const bool onTopHasTrans = !onTopTransparentFilters.empty() || !onTopImageLayers.empty();
   const bool haveAnyNonOpaqueLayer =
     std::any_of(nonOpaqueLayers.begin(), nonOpaqueLayers.end(), [](const Z3DCompositorImageLayer& layer) {
       const auto& c = layer.colorAttachment.handle;
@@ -1815,12 +1821,12 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   // lease first. Later compositing passes must sample the scene color/depth while
   // writing to a different attachment set; Vulkan forbids read-while-write feedback.
   Z3DScratchResourcePool::RenderTargetLease sceneOverlayLease;
-  Z3DScratchResourcePool::RenderTargetLease sceneCompositeLease; // supersampled composite target when needed
+  Z3DScratchResourcePool::RenderTargetLease sceneCompositeLease;
   Z3DScratchResourcePool::RenderTargetLease
     resolvedLease; // output-sized resolve target when SS + pixel-sized overlays need it
   const bool haveHandles = !showHandleFilters.empty();
-  const bool haveOnTop = !onTopOpaqueFilters.empty() || !onTopTransparentFilters.empty();
-  if (haveHandles || haveOnTop || needTempSceneForNonOITImages) {
+  const bool haveOnTop = !onTopOpaqueFilters.empty() || onTopHasTrans;
+  if (!supersample2x2 && (haveHandles || haveOnTop || needTempSceneForNonOITImages)) {
     const glm::uvec2 sz = sceneOutLease->descriptor.size;
     sceneOverlayLease =
       pool.acquireTempRenderTarget2D(sz, ScratchFormat::RGBA16, ScratchFormat::Depth32F, RenderBackend::Vulkan);
@@ -1848,7 +1854,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   // compositor should only express segment order and explicit CPU readback
   // boundaries.
   bool imagesIntegratedViaOIT = false;
-  bool imagesCompositedToFinal = false; // track ping-pong writes to final out (non-SS)
 
   auto recordFilterBatchesToSurface = [&](Z3DBoundedFilter* filter,
                                           const Z3DScratchResourcePool::RenderTargetLease& target,
@@ -1945,7 +1950,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
           // PPLL buffers and host-visible parameters are selected by render
           // token. Finish this invocation before a stay-on-top invocation or
           // the right eye can reuse the same mutable resource set.
-          if (!onTopTransparentFilters.empty() || eye == LeftEye) {
+          if (onTopHasTrans || eye == LeftEye) {
             script.flushAndWaitForCompletion("transparency_ppll_resource_reuse");
           }
           break;
@@ -1974,7 +1979,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                        ScratchFormat::RGBA16,
                                        ScratchFormat::Depth32F,
                                        RenderBackend::Vulkan));
-      script.keepAlive(leaseOpaque);
       // Render opaque geometry into an opaque-only intermediate without drawing background
       recordSceneSegmentsVulkan(opaqueFilters,
                                 {},
@@ -1990,7 +1994,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                        ScratchFormat::RGBA16,
                                        ScratchFormat::Depth32F,
                                        RenderBackend::Vulkan));
-      script.keepAlive(leaseTrans);
       AttachmentHandle depthHandle;
       if (auto* depthTex = leaseOpaque->depthAttachmentTexture()) {
         depthHandle.backend = RenderBackend::Vulkan;
@@ -1999,11 +2002,11 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       }
       // Write OIT results into a temporary lease; clear it first
       dispatchOIT(*leaseTrans, depthHandle, /*clearResolve=*/true);
+      // A PPLL readback or a residency flush can retire earlier keep-alives.
+      // Retain the two inputs through the submission that actually samples them.
+      script.keepAlive(leaseOpaque);
+      script.keepAlive(leaseTrans);
 
-      // Compose transparent OIT result over opaque using premultiplied alpha.
-      // Transparent contributions behind opaque were already culled during the
-      // OIT init/peel passes via the provided depth attachment, so the final
-      // resolve does not require an additional depth test here.
       AttachmentHandle opaqueColor{};
       opaqueColor.backend = RenderBackend::Vulkan;
       opaqueColor.index = 0;
@@ -2021,10 +2024,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       transDepth.index = 0;
       transDepth.id = reinterpret_cast<uint64_t>(leaseTrans->depthAttachmentTexture());
 
-      // First-on-top blending expects source 0 to be the overlay and source 1
-      // the base. Put transparent (overlay) in slot 0 and opaque (base) in 1.
-      m_alphaBlendRenderer.setSourceAttachments0(transColor, transDepth);
-      m_alphaBlendRenderer.setSourceAttachments1(opaqueColor, opaqueDepth);
+      oitBlendRenderer.setSourceAttachments0(transColor, transDepth);
+      oitBlendRenderer.setSourceAttachments1(opaqueColor, opaqueDepth);
 
       // Preserve the previously rendered background when composing OIT result
       // (GL draws background first and then overlays; mimic by loading color).
@@ -2038,8 +2039,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
         // Enable fixed-function blending when a background was drawn so the
         // compositor shader output (premultiplied) blends over the background
         // instead of overwriting it with black where no geometry lies.
-        m_alphaBlendRenderer.setEnableFixedBlend(m_showBackground.get());
-        m_rendererBase.renderVulkan(eye, m_alphaBlendRenderer);
+        oitBlendRenderer.setEnableFixedBlend(m_showBackground.get());
+        m_rendererBase.renderVulkan(eye, oitBlendRenderer);
       });
     }
 
@@ -2151,12 +2152,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       blurYDepthHandle.index = 0;
       blurYDepthHandle.id = reinterpret_cast<uint64_t>(blurYLease->depthAttachmentTexture());
 
-      // Do not clear when overlaying glow; choose destination matching recent composition
-      {
-        const bool compositedToFinalLocal = (!supersample2x2 && (haveHandles || haveOnTop || imagesCompositedToFinal));
-        auto& dest = compositedToFinalLocal ? *outLease : *sceneOutLease;
-        vlogVulkanLease("glow_composite", dest);
-      }
+      vlogVulkanLease("glow_composite", *sceneOutLease);
 
       const auto segBlurX = script.raster("glow_blur_x", {segGlowGeom}, [&]() {
         m_rendererBase.setActiveSurfaceWithLoadStore(*blurXLease,
@@ -2229,12 +2225,10 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       });
 
       script.raster("glow_composite", {segBlurY}, [&]() {
-        const bool compositedToFinalLocal = (!supersample2x2 && (haveHandles || haveOnTop || imagesCompositedToFinal));
-        auto& dest = compositedToFinalLocal ? *outLease : *sceneOutLease;
-        m_rendererBase.setActiveSurfaceWithLoadStore(dest,
+        m_rendererBase.setActiveSurfaceWithLoadStore(*sceneOutLease,
                                                      LoadOp::Load,
                                                      StoreOp::Store,
-                                                     LoadOp::DontCare,
+                                                     LoadOp::Load,
                                                      StoreOp::Store);
 
         TextureGlowPayload glowPayload{};
@@ -2276,10 +2270,55 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     applyGlowOverlay(opaqueFilters);
   }
 
-  // Collect per-filter Vulkan image layers (color+depth) and blend onto output
-  // Skip if images already participated in OIT above
+  using LayerHandles = std::pair<AttachmentHandle, AttachmentHandle>;
+  auto handlesFromLease = [](const Z3DScratchResourcePool::RenderTargetLease& lease) -> LayerHandles {
+    AttachmentHandle color{};
+    color.backend = RenderBackend::Vulkan;
+    color.id = reinterpret_cast<uint64_t>(lease.colorAttachment(0));
+    AttachmentHandle depth{};
+    depth.backend = RenderBackend::Vulkan;
+    depth.id = reinterpret_cast<uint64_t>(lease.depthAttachmentTexture());
+    CHECK(color.valid() && depth.valid());
+    return {color, depth};
+  };
+
+  // The blend samples both scene attachments. Alternate scratch targets until
+  // the last full-screen draw can write directly to the output.
+  auto blendOverScene = [&](std::string_view label, const LayerHandles& layer, bool onTop) {
+    CHECK(sceneOutLease != outLease);
+    const auto scene = handlesFromLease(*sceneOutLease);
+    auto* destination = outLease;
+    if (supersample2x2 || haveHandles || (!onTop && haveOnTop)) {
+      if (sceneOutLease == &sceneCompositeLease) {
+        destination = supersample2x2 ? &sceneLease : &sceneOverlayLease;
+      } else {
+        sceneCompositeLease = pool.acquireTempRenderTarget2D(sceneOutLease->descriptor.size,
+                                                             ScratchFormat::RGBA16,
+                                                             ScratchFormat::Depth32F,
+                                                             RenderBackend::Vulkan);
+        destination = &sceneCompositeLease;
+      }
+    }
+    CHECK(*destination && destination != sceneOutLease);
+    script.raster(label, {}, [&]() {
+      m_rendererBase.setActiveSurfaceWithLoadStore(*destination,
+                                                   LoadOp::Clear,
+                                                   StoreOp::Store,
+                                                   LoadOp::Clear,
+                                                   StoreOp::Store);
+      auto& renderer = onTop ? m_firstOnTopBlendRenderer : m_alphaBlendRenderer;
+      const auto& first = onTop ? layer : scene;
+      const auto& second = onTop ? scene : layer;
+      renderer.setEnableFixedBlend(!onTop && m_showBackground.get());
+      renderer.setSourceAttachments0(first.first, first.second);
+      renderer.setSourceAttachments1(second.first, second.second);
+      m_rendererBase.renderVulkan(eye, renderer);
+    });
+    sceneOutLease = destination;
+  };
+
+  // OIT has already integrated its image layers.
   if (!imagesIntegratedViaOIT) {
-    using LayerHandles = std::pair<AttachmentHandle, AttachmentHandle>;
     std::vector<LayerHandles> layers;
     layers.reserve(nonOpaqueLayers.size());
 
@@ -2296,70 +2335,10 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     }
 
     if (!layers.empty()) {
-      const glm::uvec2 tgtSize = outLease->descriptor.size;
-
-      // Helper to build handles from a lease
-      auto handlesFromLease = [](const Z3DScratchResourcePool::RenderTargetLease& lease) -> LayerHandles {
-        AttachmentHandle c{};
-        c.backend = RenderBackend::Vulkan;
-        c.index = 0;
-        c.id = reinterpret_cast<uint64_t>(lease.colorAttachment(0));
-        AttachmentHandle d{};
-        d.backend = RenderBackend::Vulkan;
-        d.index = 0;
-        d.id = reinterpret_cast<uint64_t>(lease.depthAttachmentTexture());
-        return {c, d};
-      };
-
       if (layers.size() == 1) {
-        // Blend geometry (current scene) with the single image layer
-        AttachmentHandle outC{};
-        outC.backend = RenderBackend::Vulkan;
-        outC.index = 0;
-        outC.id = reinterpret_cast<uint64_t>(sceneOutLease->colorAttachment(0));
-        AttachmentHandle outD{};
-        outD.backend = RenderBackend::Vulkan;
-        outD.index = 0;
-        outD.id = reinterpret_cast<uint64_t>(sceneOutLease->depthAttachmentTexture());
-
-        // Choose destination: final surface (non-SS) or supersampled composite (SS)
-        if (supersample2x2) {
-          if (!sceneCompositeLease) {
-            const glm::uvec2 ssSize = sceneOutLease->descriptor.size;
-            sceneCompositeLease = pool.acquireTempRenderTarget2D(ssSize,
-                                                                 ScratchFormat::RGBA16,
-                                                                 ScratchFormat::Depth32F,
-                                                                 RenderBackend::Vulkan);
-          }
-        } else {
-          imagesCompositedToFinal = true;
-        }
-
-        script.raster("image_blend_single", {}, [&]() {
-          if (supersample2x2) {
-            m_rendererBase.setActiveSurfaceWithLoadStore(sceneCompositeLease,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store);
-          } else {
-            m_rendererBase.setActiveSurfaceWithLoadStore(*outLease,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store);
-          }
-
-          m_alphaBlendRenderer.setEnableFixedBlend(m_showBackground.get());
-          m_alphaBlendRenderer.setSourceAttachments0(outC, outD);
-          m_alphaBlendRenderer.setSourceAttachments1(layers[0].first, layers[0].second);
-          m_rendererBase.renderVulkan(eye, m_alphaBlendRenderer);
-        });
-        if (supersample2x2) {
-          // Promote composite as the current scene for any follow-up overlays/passes
-          sceneOutLease = &sceneCompositeLease;
-        }
+        blendOverScene("image_blend_single", layers.front(), /*onTop=*/false);
       } else {
+        const glm::uvec2 tgtSize = sceneOutLease->descriptor.size;
         // Merge N image layers pairwise into an intermediate lease, then blend onto out
         auto mergeLeaseA = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(
           pool.acquireTempRenderTarget2D(tgtSize,
@@ -2404,52 +2383,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
           resHandles = handlesFromLease(*mergeLeaseA);
         }
 
-        // Blend geometry (out) with final merged image (res in mergeLeaseA)
-        AttachmentHandle outC{};
-        outC.backend = RenderBackend::Vulkan;
-        outC.index = 0;
-        outC.id = reinterpret_cast<uint64_t>(sceneOutLease->colorAttachment(0));
-        AttachmentHandle outD{};
-        outD.backend = RenderBackend::Vulkan;
-        outD.index = 0;
-        outD.id = reinterpret_cast<uint64_t>(sceneOutLease->depthAttachmentTexture());
-
-        // Destination selection: non-SS→final out, SS→supersampled composite
-        if (supersample2x2) {
-          if (!sceneCompositeLease) {
-            const glm::uvec2 ssSize = sceneOutLease->descriptor.size;
-            sceneCompositeLease = pool.acquireTempRenderTarget2D(ssSize,
-                                                                 ScratchFormat::RGBA16,
-                                                                 ScratchFormat::Depth32F,
-                                                                 RenderBackend::Vulkan);
-          }
-        } else {
-          imagesCompositedToFinal = true;
-        }
-
-        script.raster("image_merge_finalize", {}, [&]() {
-          if (supersample2x2) {
-            m_rendererBase.setActiveSurfaceWithLoadStore(sceneCompositeLease,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store);
-          } else {
-            m_rendererBase.setActiveSurfaceWithLoadStore(*outLease,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store);
-          }
-
-          m_alphaBlendRenderer.setEnableFixedBlend(m_showBackground.get());
-          m_alphaBlendRenderer.setSourceAttachments0(outC, outD);
-          m_alphaBlendRenderer.setSourceAttachments1(resHandles.first, resHandles.second);
-          m_rendererBase.renderVulkan(eye, m_alphaBlendRenderer);
-        });
-        if (supersample2x2) {
-          sceneOutLease = &sceneCompositeLease;
-        }
+        blendOverScene("image_merge_finalize", resHandles, /*onTop=*/false);
       }
     }
   }
@@ -2457,21 +2391,16 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   // Render stay-on-top filters by composing them into a separate lease,
   // then alpha-blending the result on top of the final scene. This ensures
   // on-top content is not depth-tested against previously rendered geometry.
-  if (!onTopOpaqueFilters.empty() || !onTopTransparentFilters.empty()) {
+  if (haveOnTop) {
+    LayerHandles overlayHandles;
     const glm::uvec2 targetSize = sceneOutLease->descriptor.size;
-    const bool useOITOnTop = m_rendererBase.sceneState().transparency == TransparencyMode::DualDepthPeeling ||
-                             m_rendererBase.sceneState().transparency == TransparencyMode::PerPixelFragmentList ||
-                             m_rendererBase.sceneState().transparency == TransparencyMode::WeightedAverage ||
-                             m_rendererBase.sceneState().transparency == TransparencyMode::WeightedBlended;
-
-    if (!useOITOnTop) {
+    if (!useOIT) {
       // Non-OIT: render all on-top (opaque+transparent) into a temp lease, then overlay.
       auto onTopLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(
         pool.acquireTempRenderTarget2D(targetSize,
                                        ScratchFormat::RGBA16,
                                        ScratchFormat::Depth32F,
                                        RenderBackend::Vulkan));
-      script.keepAlive(onTopLease);
       script.raster("geometry_on_top_blend", {}, [&]() {
         m_rendererBase.setActiveSurfaceWithLoadStore(*onTopLease,
                                                      LoadOp::Clear,
@@ -2496,45 +2425,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
         }
       });
 
-      // Overlay onto scene output using "first on top" blending
-      AttachmentHandle overlayC{};
-      overlayC.backend = RenderBackend::Vulkan;
-      overlayC.index = 0;
-      overlayC.id = reinterpret_cast<uint64_t>(onTopLease->colorAttachment(0));
-      AttachmentHandle overlayD{};
-      overlayD.backend = RenderBackend::Vulkan;
-      overlayD.index = 0;
-      overlayD.id = reinterpret_cast<uint64_t>(onTopLease->depthAttachmentTexture());
-
-      AttachmentHandle outC{};
-      outC.backend = RenderBackend::Vulkan;
-      outC.index = 0;
-      outC.id = reinterpret_cast<uint64_t>(sceneOutLease->colorAttachment(0));
-      AttachmentHandle outD{};
-      outD.backend = RenderBackend::Vulkan;
-      outD.index = 0;
-      outD.id = reinterpret_cast<uint64_t>(sceneOutLease->depthAttachmentTexture());
-
-      // Overlay on-top content over the scene. In GL, blending is enabled
-      // only when the background is drawn to the destination first. Mirror
-      // that: enable fixed-function blending iff background is shown.
-      script.raster("on_top_overlay_blend", {}, [&]() {
-        m_rendererBase.setActiveSurfaceWithLoadStore(*sceneOutLease,
-                                                     LoadOp::Load,
-                                                     StoreOp::Store,
-                                                     LoadOp::Clear,
-                                                     StoreOp::Store);
-
-        m_firstOnTopBlendRenderer.setEnableFixedBlend(m_showBackground.get());
-        m_firstOnTopBlendRenderer.setSourceAttachments0(overlayC, overlayD);
-        m_firstOnTopBlendRenderer.setSourceAttachments1(outC, outD);
-        m_rendererBase.renderVulkan(eye, m_firstOnTopBlendRenderer);
-        m_firstOnTopBlendRenderer.setEnableFixedBlend(false);
-      });
-
-      // Apply glow for on-top filters
-      applyGlowOverlay(onTopTransparentFilters);
-      applyGlowOverlay(onTopOpaqueFilters);
+      script.keepAlive(onTopLease);
+      overlayHandles = handlesFromLease(*onTopLease);
     } else {
       // OIT path: split opaque/transparent, run OIT for transparent with opaque depth, then overlay
       std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> onTopOpaqueLease;
@@ -2544,7 +2436,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                          ScratchFormat::RGBA16,
                                          ScratchFormat::Depth32F,
                                          RenderBackend::Vulkan));
-        script.keepAlive(onTopOpaqueLease);
         script.raster("geometry_on_top_opaque", {}, [&]() {
           m_rendererBase.setActiveSurfaceWithLoadStore(*onTopOpaqueLease,
                                                        LoadOp::Clear,
@@ -2562,22 +2453,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
         });
       }
 
-      auto handlesFromLease = [](const Z3DScratchResourcePool::RenderTargetLease& lease) {
-        AttachmentHandle c{};
-        c.backend = RenderBackend::Vulkan;
-        c.index = 0;
-        c.id = reinterpret_cast<uint64_t>(lease.colorAttachment(0));
-        AttachmentHandle d{};
-        d.backend = RenderBackend::Vulkan;
-        d.index = 0;
-        d.id = reinterpret_cast<uint64_t>(lease.depthAttachmentTexture());
-        return std::make_pair(c, d);
-      };
-
       // OIT for on-top transparent filters into a temporary lease
       std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> onTopTransLease;
-      const auto transparencyModeOnTop = m_rendererBase.sceneState().transparency;
-      const bool onTopHasTrans = !onTopTransparentFilters.empty();
       const bool onTopHasOpaque = !onTopOpaqueFilters.empty();
       if (onTopHasTrans) {
         onTopTransLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(
@@ -2585,7 +2462,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                          ScratchFormat::RGBA16,
                                          ScratchFormat::Depth32F,
                                          RenderBackend::Vulkan));
-        script.keepAlive(onTopTransLease);
         AttachmentHandle depthHandle{};
         if (onTopHasOpaque) {
           CHECK(onTopOpaqueLease) << "onTopHasOpaque without an opaque lease";
@@ -2593,29 +2469,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
           depthHandle.index = 0;
           depthHandle.id = reinterpret_cast<uint64_t>(onTopOpaqueLease->depthAttachmentTexture());
         }
-        // Restrict image layers to stay-on-top volumes
-        std::vector<Z3DCompositorImageLayer> onTopImageLayers;
-        for (auto* vf : m_volumeFilters) {
-          if (!vf || !vf->isStayOnTop() || !vf->isReady(eye) || !vf->hasTransparent(eye)) {
-            continue;
-          }
-          Z3DCompositorImageLayer layer;
-          const auto& lease = vf->transparentLease(eye);
-          if (!lease || lease.backend != RenderBackend::Vulkan) {
-            continue;
-          }
-          auto surface = m_rendererBase.describeSurface(lease);
-          if (surface.colorAttachments.empty()) {
-            continue;
-          }
-          layer.colorAttachment = surface.colorAttachments[0];
-          if (surface.depthAttachment) {
-            layer.depthAttachment = *surface.depthAttachment;
-          }
-          onTopImageLayers.push_back(layer);
-        }
-
-        switch (transparencyModeOnTop) {
+        switch (transparencyMode) {
           case TransparencyMode::DualDepthPeeling:
             renderTransparentDDPVulkan(onTopTransparentFilters,
                                        *onTopTransLease,
@@ -2660,8 +2514,15 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
         }
       }
 
+      // Retain the inputs after OIT has finished any intermediate submissions.
+      if (onTopHasOpaque) {
+        script.keepAlive(onTopOpaqueLease);
+      }
+      if (onTopHasTrans) {
+        script.keepAlive(onTopTransLease);
+      }
+
       // Determine the overlay handles (opaque-only, trans-only, or merged both)
-      std::pair<AttachmentHandle, AttachmentHandle> overlayHandles{};
       if (onTopHasOpaque && onTopHasTrans) {
         CHECK(onTopOpaqueLease) << "onTopHasOpaque without an opaque lease";
         CHECK(onTopTransLease) << "onTopHasTrans without a transparent lease";
@@ -2670,7 +2531,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                          ScratchFormat::RGBA16,
                                          ScratchFormat::Depth32F,
                                          RenderBackend::Vulkan));
-        script.keepAlive(mergeLease);
         const auto opaqueHandles = handlesFromLease(*onTopOpaqueLease);
         const auto transHandles = handlesFromLease(*onTopTransLease);
 
@@ -2681,13 +2541,16 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                                        StoreOp::Store,
                                                        LoadOp::Clear,
                                                        StoreOp::Store);
-          m_alphaBlendRenderer.setEnableFixedBlend(false);
-          // Depth-tested alpha blend to pick per-pixel front-most between opaque and transparent
-          m_alphaBlendRenderer.setSourceAttachments0(opaqueHandles.first, opaqueHandles.second);
-          m_alphaBlendRenderer.setSourceAttachments1(transHandles.first, transHandles.second);
-          m_rendererBase.renderVulkan(eye, m_alphaBlendRenderer);
+          // Keep opaque first for depth ties in the depth-tested modes.
+          const auto& first = weightedBlended ? transHandles : opaqueHandles;
+          const auto& second = weightedBlended ? opaqueHandles : transHandles;
+          oitBlendRenderer.setEnableFixedBlend(false);
+          oitBlendRenderer.setSourceAttachments0(first.first, first.second);
+          oitBlendRenderer.setSourceAttachments1(second.first, second.second);
+          m_rendererBase.renderVulkan(eye, oitBlendRenderer);
         });
 
+        script.keepAlive(mergeLease);
         overlayHandles = handlesFromLease(*mergeLease);
       } else if (onTopHasTrans) {
         CHECK(onTopTransLease) << "onTopHasTrans without a transparent lease";
@@ -2696,103 +2559,27 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
         CHECK(onTopOpaqueLease) << "onTopHasOpaque without an opaque lease";
         overlayHandles = handlesFromLease(*onTopOpaqueLease);
       }
-
-      // Blend overlayHandles over the scene temp into the final output (no SS) or a supersampled composite (SS)
-      if (overlayHandles.first.valid()) {
-        // Scene inputs come from sceneOutLease (temp); write into outLease (final) when not supersampling,
-        // otherwise write into a supersampled composite lease and keep sceneOutLease pointing to it.
-        AttachmentHandle sceneC{};
-        sceneC.backend = RenderBackend::Vulkan;
-        sceneC.index = 0;
-        sceneC.id = reinterpret_cast<uint64_t>(sceneOutLease->colorAttachment(0));
-        AttachmentHandle sceneD{};
-        sceneD.backend = RenderBackend::Vulkan;
-        sceneD.index = 0;
-        sceneD.id = reinterpret_cast<uint64_t>(sceneOutLease->depthAttachmentTexture());
-
-        if (supersample2x2) {
-          // Allocate composite surface once at supersampled size and render there
-          if (!sceneCompositeLease) {
-            const glm::uvec2 ssSize = sceneOutLease->descriptor.size;
-            sceneCompositeLease = pool.acquireTempRenderTarget2D(ssSize,
-                                                                 ScratchFormat::RGBA16,
-                                                                 ScratchFormat::Depth32F,
-                                                                 RenderBackend::Vulkan);
-          }
-        } else {
-          // Non-supersampled path writes directly to the final output lease.
-        }
-
-        // First-on-top blend over scene temp into final (no SS) or composite (SS).
-        // Destination may or may not already include background; we do not need
-        // an extra blend here because the shader composes overlay+scene.
-        script.raster("on_top_overlay", {}, [&]() {
-          if (supersample2x2) {
-            m_rendererBase.setActiveSurfaceWithLoadStore(sceneCompositeLease,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store);
-          } else {
-            // Clear color/depth on the final surface; we compute the final pixels in the compositor
-            m_rendererBase.setActiveSurfaceWithLoadStore(*outLease,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store);
-          }
-
-          m_firstOnTopBlendRenderer.setEnableFixedBlend(false);
-          // First-on-top blending: overlay (0) over scene (1)
-          m_firstOnTopBlendRenderer.setSourceAttachments0(overlayHandles.first, overlayHandles.second);
-          m_firstOnTopBlendRenderer.setSourceAttachments1(sceneC, sceneD);
-          m_rendererBase.renderVulkan(eye, m_firstOnTopBlendRenderer);
-        });
-
-        if (supersample2x2) {
-          // Promote composite result as the new scene base for subsequent overlays/passes
-          sceneOutLease = &sceneCompositeLease;
-        }
-      }
-
-      // Apply glow for on-top filters
-      applyGlowOverlay(onTopTransparentFilters);
-      applyGlowOverlay(onTopOpaqueFilters);
     }
+
+    blendOverScene("on_top_overlay", overlayHandles, /*onTop=*/true);
+    applyGlowOverlay(onTopTransparentFilters);
+    applyGlowOverlay(onTopOpaqueFilters);
   }
 
   // Supersample resolve must happen before pixel-sized overlays (handles,
   // selection boxes) so their "pixel" sizing is based on the output viewport
   // (GL parity).
-  Z3DScratchResourcePool::RenderTargetLease* resolvedSceneLeaseForHandles = nullptr;
   if (supersample2x2) {
     // Restore viewport to the output size for the resolve + overlay passes.
     m_rendererBase.frameState().updateViewportData(prevViewport);
-    Z3DScratchResourcePool::RenderTargetLease* resolveDst = nullptr;
-    if (needResolvedLeaseForHandles) {
-      resolveDst = &resolvedLease;
-      resolvedSceneLeaseForHandles = &resolvedLease;
-    } else {
-      resolveDst = outLease;
-    }
-    CHECK(resolveDst != nullptr) << "Vulkan supersample resolve missing destination lease";
-
+    auto* resolveDst = needResolvedLeaseForHandles ? &resolvedLease : outLease;
     script.raster("supersample_resolve", {}, [&]() {
       m_rendererBase.setActiveSurfaceWithLoadStore(*resolveDst,
                                                    LoadOp::Clear,
                                                    StoreOp::Store,
                                                    LoadOp::Clear,
                                                    StoreOp::Store);
-      // If we already composited into a supersampled composite lease, prefer that; otherwise use sceneOutLease.
-      Z3DScratchResourcePool::RenderTargetLease* copySrc = sceneOutLease;
-      AttachmentHandle srcColor{};
-      srcColor.backend = RenderBackend::Vulkan;
-      srcColor.index = 0;
-      srcColor.id = reinterpret_cast<uint64_t>(copySrc->colorAttachment(0));
-      AttachmentHandle srcDepth{};
-      srcDepth.backend = RenderBackend::Vulkan;
-      srcDepth.index = 0;
-      srcDepth.id = reinterpret_cast<uint64_t>(copySrc->depthAttachmentTexture());
+      const auto [srcColor, srcDepth] = handlesFromLease(*sceneOutLease);
       // Internal resolve: no Y-flip
       const bool resolveDepth = needResolvedLeaseForHandles || !selectedFilters.empty();
       m_textureCopyRenderer.setCopyDepth(resolveDepth);
@@ -2803,6 +2590,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       m_textureCopyRenderer.setSourceAttachments(srcColor, srcDepth);
       m_rendererBase.renderVulkan(eye, m_textureCopyRenderer);
     });
+    sceneOutLease = resolveDst;
   }
 
   if (haveHandles) {
@@ -2846,55 +2634,27 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     CHECK(handleColor.id != 0 && handleDepth.id != 0) << "Handles overlay lease missing attachments";
 
     // Sample the rendered scene and composite handles over it into the final output.
-    Z3DScratchResourcePool::RenderTargetLease* sceneForHandles = sceneOutLease;
-    if (supersample2x2) {
-      CHECK(resolvedSceneLeaseForHandles != nullptr)
-        << "Supersampled handle overlay requires a resolved output-sized scene lease";
-      sceneForHandles = resolvedSceneLeaseForHandles;
-    }
-
-    AttachmentHandle sceneColor{};
-    sceneColor.backend = RenderBackend::Vulkan;
-    sceneColor.index = 0;
-    sceneColor.id = reinterpret_cast<uint64_t>(sceneForHandles->colorAttachment(0));
-    AttachmentHandle sceneDepth{};
-    sceneDepth.backend = RenderBackend::Vulkan;
-    sceneDepth.index = 0;
-    sceneDepth.id = reinterpret_cast<uint64_t>(sceneForHandles->depthAttachmentTexture());
-    CHECK(sceneColor.id != 0 && sceneDepth.id != 0) << "Scene lease missing attachments for handles overlay";
-
-    // Handle overlay composes handle over scene in-shader; do not enable
-    // fixed-function blending to avoid a second blend.
+    CHECK(sceneOutLease != outLease);
+    const auto [sceneColor, sceneDepth] = handlesFromLease(*sceneOutLease);
     script.raster("handles_composite", {}, [&]() {
-      // Non-SS can preserve any prior final content by loading outLease first
-      // (even though the full-screen compositor shader overwrites the result).
-      const bool havePriorFinalContent = (!supersample2x2 && (haveOnTop || imagesCompositedToFinal));
       m_rendererBase.setActiveSurfaceWithLoadStore(*outLease,
-                                                   havePriorFinalContent ? LoadOp::Load : LoadOp::Clear,
+                                                   LoadOp::Clear,
                                                    StoreOp::Store,
                                                    LoadOp::Clear,
                                                    StoreOp::Store);
-
       m_firstOnTopBlendRenderer.setEnableFixedBlend(false);
       m_firstOnTopBlendRenderer.setSourceAttachments0(handleColor, handleDepth);
       m_firstOnTopBlendRenderer.setSourceAttachments1(sceneColor, sceneDepth);
       m_rendererBase.renderVulkan(eye, m_firstOnTopBlendRenderer);
     });
+    sceneOutLease = outLease;
   }
 
+  CHECK(sceneOutLease == outLease);
   if (!selectedFilters.empty()) {
     // GL parity: selection boxes are output-sized overlays and should not be
     // rendered in the supersampled scene.
-    Z3DScratchResourcePool::RenderTargetLease* selectionLease = nullptr;
-    if (supersample2x2) {
-      selectionLease = outLease;
-    } else {
-      // After overlay/handle composition, draw selection boxes onto the final output
-      // when either overlay path was engaged; otherwise keep using the current scene lease.
-      const bool compositedToFinal = (!supersample2x2 && (haveHandles || haveOnTop || imagesCompositedToFinal));
-      selectionLease = compositedToFinal ? outLease : sceneOutLease;
-    }
-    CHECK(selectionLease != nullptr);
+    auto* selectionLease = outLease;
     const glm::uvec2 targetSize = selectionLease->descriptor.size;
     script.raster("selection_boxes", {}, [&]() {
       m_rendererBase.setActiveSurfaceWithLoadStore(*selectionLease,
@@ -2914,13 +2674,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   }
 
   if (m_showAxis.get()) {
-    // Axis should draw on the same surface as selection boxes.
-    if (supersample2x2) {
-      renderAxisVulkan(eye, *outLease, script);
-    } else {
-      const bool compositedToFinal = (!supersample2x2 && (haveHandles || haveOnTop || imagesCompositedToFinal));
-      renderAxisVulkan(eye, *(compositedToFinal ? outLease : sceneOutLease), script);
-    }
+    renderAxisVulkan(eye, *outLease, script);
   }
 
   // Vulkan picking (render to RGBA8+Depth24 Vulkan scratch image)
@@ -3358,31 +3112,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                                        StoreOp::Store,
                                                        LoadOp::Clear,
                                                        StoreOp::Store);
-          // GPU copy to RGBA8 first. If we composed overlays directly into the final surface
-          // (non-SS path), read from outLease; otherwise read from the current scene lease.
-          //
-          // Supersampling note: in SS 2x2 we resolve into `outLease` before drawing
-          // pixel-sized overlays (handles/selection). Those overlays live on
-          // `outLease`, so the final copy must read from `outLease` (not from the
-          // supersampled sceneOutLease).
-          Z3DScratchResourcePool::RenderTargetLease* copySrc = nullptr;
-          if (supersample2x2) {
-            copySrc = outLease;
-          } else {
-            const bool compositedToFinal = (!supersample2x2 && (haveHandles || haveOnTop || imagesCompositedToFinal));
-            copySrc = compositedToFinal ? outLease : sceneOutLease;
-          }
-          CHECK(copySrc != nullptr) << "final_rgba8_copy: missing copy source";
-
-          AttachmentHandle srcColor{};
-          srcColor.backend = RenderBackend::Vulkan;
-          srcColor.index = 0;
-          srcColor.id = reinterpret_cast<uint64_t>(copySrc->colorAttachment(0));
-          AttachmentHandle srcDepth{};
-          srcDepth.backend = RenderBackend::Vulkan;
-          srcDepth.index = 0;
-          srcDepth.id = reinterpret_cast<uint64_t>(copySrc->depthAttachmentTexture());
-          CHECK(srcColor.id != 0) << "final_rgba8_copy: missing source color attachment";
+          const auto [srcColor, srcDepth] = handlesFromLease(*outLease);
           VLOG(1) << fmt::format("VK final_rgba8_copy srcColor=0x{:x} srcDepth=0x{:x}",
                                  static_cast<uint64_t>(srcColor.id),
                                  static_cast<uint64_t>(srcDepth.id));
@@ -6150,7 +5880,8 @@ void Z3DCompositor::setupAxisCamera()
 }
 
 // Collect non-opaque image layers (color/depth) from connected image filters
-std::vector<Z3DCompositorImageLayer> Z3DCompositor::collectNonOpaqueImageLayers(Z3DEye eye)
+std::vector<Z3DCompositorImageLayer>
+Z3DCompositor::collectNonOpaqueImageLayers(Z3DEye eye, std::vector<Z3DCompositorImageLayer>* onTopLayers)
 {
   std::vector<Z3DCompositorImageLayer> layers;
   const bool useVulkan = m_rendererBase.activeBackend() == RenderBackend::Vulkan;
@@ -6187,7 +5918,9 @@ std::vector<Z3DCompositorImageLayer> Z3DCompositor::collectNonOpaqueImageLayers(
                              layer.colorAttachment.handle.id,
                              layer.depthAttachment.handle.id);
     }
-    layers.push_back(layer);
+    // OIT must test a volume against opaque slices from its own group exactly once.
+    auto& destination = onTopLayers && vf->isStayOnTop() ? *onTopLayers : layers;
+    destination.push_back(layer);
   }
   return layers;
 }

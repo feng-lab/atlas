@@ -7,6 +7,7 @@
 #include "zcancellation.h"
 #include "zcommandlineflags.h"
 #include "zdoc.h"
+#include "zimgdoc.h"
 #include "zjson.h"
 #include "zlog.h"
 #include "zrenderthreadexecutor_tls.h"
@@ -29,6 +30,7 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QImage>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 
@@ -360,6 +362,71 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
   verify(Method::AppendStorageParallelFlushGpuUnique, kMaxId - 1u);
   verify(Method::AppendStorageParallelFlush, kMaxId);
   verify(Method::AppendSampledParallelFlush, kMaxId);
+}
+
+TEST(ZVulkanImageDepthTest, OpaqueSliceOccludesOnlyTheVolumeBehindIt)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the image depth smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString source = directory.filePath(QStringLiteral("slabs.tif"));
+  ZImg volume(ZImgInfo(256, 192, 64));
+  volume.fill(0);
+  // The camera looks along +Z. The left bright slab is in front of the
+  // opaque slice at Z=32 and the right bright slab is behind it.
+  for (size_t dz = 0; dz < 5; ++dz) {
+    std::fill_n(volume.data<uint8_t>(0, 0, 30 + dz), 256 * 192, 80);
+    for (size_t y = 24; y < 168; ++y) {
+      std::fill_n(volume.data<uint8_t>(28, y, 11 + dz), 86, 220);
+      std::fill_n(volume.data<uint8_t>(142, y, 49 + dz), 86, 220);
+    }
+  }
+  volume.save(source);
+  ZDoc doc;
+  QString error;
+  const size_t id = doc.imgDoc().loadFile(source, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.setOutputSize(glm::uvec2(320, 240));
+  json::object state;
+  engine.write(id, state);
+  ASSERT_TRUE(state.contains("ViewObjType"));
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0.0, 255.0};
+  state["Show Z Slice Bool"] = true;
+  state["Z Slice Position Int"] = 32;
+  engine.camera().setCamera({128.f, 96.f, -255.f}, {128.f, 96.f, 32.f}, {0.f, -1.f, 0.f});
+
+  for (bool stayOnTop : {false, true}) {
+    SCOPED_TRACE(stayOnTop);
+    state["Stay On Top Bool"] = stayOnTop;
+    engine.read(id, state);
+    for (const auto& mode : {QStringLiteral("Weighted Average"), QStringLiteral("Weighted Blended")}) {
+      SCOPED_TRACE(mode.toStdString());
+      engine.globalParas().transparencyMethod.select(mode);
+      const QString output =
+        directory.filePath(mode + (stayOnTop ? QStringLiteral("-top.png") : QStringLiteral(".png")));
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+      const QImage pixels(output);
+      ASSERT_EQ(pixels.size(), QSize(320, 240));
+      EXPECT_NEAR(pixels.pixelColor(100, 120).red(), 220, 1);
+      EXPECT_NEAR(pixels.pixelColor(220, 120).red(), 80, 1);
+    }
+  }
+
+  // The non-OIT overlay used to abort when sampling its own render target.
+  // Only require a successful capture here, independent of blend quality.
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Blend Delayed"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(directory.filePath(QStringLiteral("delayed-top.png")), 320, 240));
 }
 
 void runPpllTileWorkerSmoke(WorkerExecution execution)

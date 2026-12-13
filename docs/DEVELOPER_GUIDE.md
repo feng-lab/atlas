@@ -1567,6 +1567,9 @@ Notes
     table plus the shared image-indices UBO. Selection contains no vendor check, and neither path introduces a CPU-rendering
     or OpenGL bridge fallback; both use the normal Vulkan texture upload and residency machinery. Paged slices bind their
     page directory, page table, image cache, volume, and colormap through the bindless/indices/page-data layouts.
+  - All three Vulkan slice color shaders explicitly write the rasterized depth (`gl_FragCoord.z`). On Intel UHD 630
+    with MoltenVK the next pass could sample zero after an implicit depth write, hiding volumes in front of a slice.
+    Keep the depth unbiased so a slice and its volume share the same coordinate system.
   - Vulkan slice backend uses GPU block-ID compaction (see `block_id_compact_*` shaders) and a raycaster-style progressive schedule:
     - First present records a fast preview (progress=0.5).
     - Missing-block discovery is recorded into the active frame command buffer; CPU parsing + `Z3DImg::updateAndUploadPageDirectoryCaches()` runs via a post-frame fence callback.
@@ -1616,6 +1619,8 @@ Transparency Methods
 
 - Geometry transparency:
   - Blend No Depth Mask / Blend Delayed (dual FBO passes)
+    - In Vulkan Blend Delayed, a Stay On Top slice can still obscure a volume in front of it. Use OIT when
+      the relative depth of these layers matters.
   - Dual Depth Peeling (multiple layers with depth/alpha peeling)
     - Vulkan has two implementations for DDP-quality transparency: classic multi-pass DDP and exact OIT via a per-pixel fragment list (PPLL).
       The selection is controlled by the `Transparency` parameter (`Dual Depth Peeling` vs `Per-Pixel Fragment List (PPLL Exact)`).
@@ -1641,7 +1646,19 @@ Transparency Methods
       Count/store share the output depth only when no separate opaque-depth attachment is supplied. Weighted Blended has
       the same conditional load/clear requirement; Weighted Average and DDP use an `Always` depth comparison for resolve.
   - Weighted Average and Weighted Blended (OIT approximations)
-- Images are blended via `Z3DTextureBlendRenderer` and the compositor’s merge shaders; image layers from multiple filters are collected/merged consistently.
+    - Weighted Blended tests image layers against opaque surfaces using the sampled image depth during accumulation.
+      The fullscreen quad only supplies coverage. Geometry and images use the same weight function in
+      `wblended_weight.glslinc`. It uses positive view distance and maps it back to window depth during resolve.
+    - The resolved depth is approximate because the accumulated weights can saturate or combine multiple fragments.
+      In both scene and Stay On Top merges, composite the surviving Weighted Blended color over the opaque layer
+      with premultiplied alpha. Comparing that depth estimate with the opaque layer again can hide visible fragments.
+- Vulkan image and Stay On Top composites sample the current scene and write to a different target. Alternate
+  scratch targets while another overlay, supersample resolve or transform handle pass needs to sample the scene.
+  The last full-screen pass writes to the output target before selection boxes, axes and readback.
+- Vulkan OIT collects transparent images once. Each image is tested against the opaque depth of its own group
+  (scene or Stay On Top), including when that group contains no transparent geometry. When both groups use PPLL,
+  finish the scene submission before reusing the fragment buffers for Stay On Top. Retain each pair of merge inputs
+  through the submission that samples them, including after intermediate readbacks.
 
 Stereo and Screenshots
 
