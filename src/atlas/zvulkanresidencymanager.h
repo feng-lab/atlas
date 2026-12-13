@@ -216,6 +216,9 @@ public:
   // hot texture is being restored. It is CPU-side only; callers must still pin
   // textures for the actual GPU submission.
   [[nodiscard]] TextureProtectionScope protectTextures(std::span<ZVulkanTexture* const> textures);
+  // Protect existing brick content while its metadata is being uploaded. A
+  // metadata-only refresh must not allocate a missing R8 cache.
+  [[nodiscard]] TextureProtectionScope protectResidentPagedImageCache(const Z3DImg& owner, size_t channel);
   [[nodiscard]] bool ensureResidentIfManaged(ZVulkanTexture* texture, std::string_view reason);
 
   // Last-resort memory-pressure hook for non-texture allocation failures. Callers

@@ -3,6 +3,7 @@
 
 #include "z3drenderervulkanbackend.h"
 #include "z3dimg.h"
+#include "z3dperfcollector.h"
 #include "zbenchtimer.h"
 #include "zcancellation.h"
 #include "zexception.h"
@@ -19,12 +20,19 @@
 #include <folly/executors/GlobalExecutor.h>
 #include <folly/executors/ThreadPoolExecutor.h>
 
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <optional>
 
 ABSL_DECLARE_FLAG(uint32_t, atlas_log_folly_global_executor_status_interval_in_seconds);
 ABSL_DECLARE_FLAG(uint32_t, atlas_3d_paging_queue_poll_interval_ms);
+
+ABSL_FLAG(uint64_t,
+          atlas_vk_paging_upload_batch_bytes,
+          16ull * 1024 * 1024,
+          "Target staging bytes per Vulkan page upload. Always upload at least one whole padded brick.");
 
 namespace nim {
 
@@ -177,9 +185,10 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   ensureImageResources(image);
 
   CHECK(channel <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) << "Channel index too large";
+  const auto channelIndex = static_cast<uint32_t>(channel);
+  auto& residency = m_device.residencyManager();
   const auto cacheSize = image.imageCacheSize();
-  ZVulkanTexture* imageCacheTexture =
-    m_device.residencyManager().pagedImageCacheTexture(image, static_cast<uint32_t>(channel), cacheSize);
+  ZVulkanTexture* imageCacheTexture = residency.pagedImageCacheTexture(image, channelIndex, cacheSize);
 
   CHECK(imageCacheTexture) << "Vulkan image cache texture missing for channel " << channel;
 
@@ -191,41 +200,95 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   const size_t bytesPerBlock = image.imageBlockByteSize();
   const ZImgInfo resInfo(extent.x, extent.y, extent.z, 1);
 
-  size_t restoredFromHostShadow = 0;
+  // Only the render thread assigns LRU slots. Keep the backing data alive
+  // until the fence signals, including the tail of a partially filled batch.
+  struct ReadyBlock
+  {
+    glm::uvec4 key;
+    glm::uvec4* entry;
+    std::shared_ptr<const ZImg> source;
+    std::vector<uint8_t> shadow;
+  };
+  CHECK_GT(bytesPerBlock, 0u);
+  const uint64_t stagingBytes =
+    std::min<uint64_t>(absl::GetFlag(FLAGS_atlas_vk_paging_upload_batch_bytes), m_device.maxMemoryAllocationSize());
+  const size_t capacity = std::min<size_t>(pendingTasks.size(), std::max<uint64_t>(1u, stagingBytes / bytesPerBlock));
+  std::vector<ReadyBlock> batch;
+  std::vector<ZVulkanTexture::R8BlockUpload> copies;
+  boost::unordered_flat_set<glm::uvec3> slots;
+  batch.reserve(capacity);
+  copies.reserve(capacity);
+  slots.reserve(capacity);
+  size_t uploadedBlockCount = 0;
+  const auto flushBatch = [&]() {
+    if (batch.empty()) {
+      return;
+    }
+    // Once mapping starts, finish this batch before honouring cancellation.
+    // Page metadata is still private to the CPU until all batches finish.
+    maybeCancel(cancellationToken);
+    const auto submit = [&]() {
+      imageCacheTexture->uploadR8Blocks({extent.x, extent.y, extent.z}, copies);
+      copies.clear();
+      slots.clear();
+    };
+    for (const auto& block : batch) {
+      CHECK(block.entry);
+      image.mapImageBlockToCache(channel, block.key, *block.entry);
+      const glm::uvec3 pos(*block.entry);
+      CHECK(pos % extent == glm::uvec3(0));
+      // A copy command must never contain overlapping destination regions.
+      if (!slots.insert(pos).second) {
+        submit();
+        slots.insert(pos);
+      }
+      const auto data = block.source
+                          ? std::span<const uint8_t>(block.source->channelData<uint8_t>(0), block.source->byteNumber())
+                          : std::span<const uint8_t>(block.shadow);
+      copies.push_back({
+        {static_cast<int32_t>(pos.x), static_cast<int32_t>(pos.y), static_cast<int32_t>(pos.z)},
+        data
+      });
+    }
+    submit();
+
+    size_t hostHits = 0;
+    for (auto& block : batch) {
+      if (block.source) {
+        residency.recordPagedImageCacheBlockUpload(image, channelIndex, block.key, extent, std::move(block.source));
+      } else {
+        residency.recordPagedImageCacheBlockRestoredFromShadow(image, channelIndex, block.key, extent);
+        ++hostHits;
+      }
+    }
+    if (hostHits && Z3DPerfCollector::enabled()) {
+      Z3DPerfCollector::instance().noteHostRestores(hostHits);
+    }
+    uploadedBlockCount += batch.size();
+    batch.clear();
+  };
+  const auto enqueue = [&](ReadyBlock block) {
+    batch.push_back(std::move(block));
+    if (batch.size() == capacity) {
+      flushBatch();
+    }
+  };
+
+  // Preserve shadow-first order, then fill any spare slots with source reads.
   std::vector<std::tuple<glm::uvec4, glm::uvec4*>> sourcePendingTasks;
   sourcePendingTasks.reserve(pendingTasks.size());
-  std::vector<uint8_t> hostBlockData;
   for (const auto& task : pendingTasks) {
-    const auto& [pageTableEntryKey, pageTableEntryPtr] = task;
-    if (!m_device.residencyManager().copyPagedImageCacheBlockShadow(image,
-                                                                    static_cast<uint32_t>(channel),
-                                                                    pageTableEntryKey,
-                                                                    extent,
-                                                                    hostBlockData)) {
+    maybeCancel(cancellationToken);
+    const auto& [key, entry] = task;
+    std::vector<uint8_t> shadow;
+    if (residency.copyPagedImageCacheBlockShadow(image, channelIndex, key, extent, shadow)) {
+      enqueue({key, entry, {}, std::move(shadow)});
+    } else {
       sourcePendingTasks.push_back(task);
-      continue;
     }
-
-    image.mapImageBlockToCache(channel, pageTableEntryKey, *pageTableEntryPtr);
-    const glm::uvec3 cacheOffset(pageTableEntryPtr->x, pageTableEntryPtr->y, pageTableEntryPtr->z);
-    ZVulkanTexture::UploadRegion uploadRegion{};
-    uploadRegion.offset = vk::Offset3D{static_cast<int32_t>(cacheOffset.x),
-                                       static_cast<int32_t>(cacheOffset.y),
-                                       static_cast<int32_t>(cacheOffset.z)};
-    uploadRegion.extent = vk::Extent3D{extent.x, extent.y, extent.z};
-    uploadRegion.finalLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    imageCacheTexture->uploadSubImage(hostBlockData.data(), hostBlockData.size(), uploadRegion);
-    m_device.residencyManager().recordPagedImageCacheBlockRestoredFromShadow(image,
-                                                                             static_cast<uint32_t>(channel),
-                                                                             pageTableEntryKey,
-                                                                             extent);
-    ++restoredFromHostShadow;
-  }
-  if (restoredFromHostShadow > 0u) {
-    VLOG(1) << "Restored " << restoredFromHostShadow << " Vulkan paged image blocks from host shadow for channel "
-            << channel;
   }
   if (sourcePendingTasks.empty()) {
+    flushBatch();
     timer.recordEvent("image blocks uploading");
     return 0;
   }
@@ -262,7 +325,6 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   };
 
   size_t emptyBlockCount = 0;
-  size_t uploadedBlockCount = restoredFromHostShadow;
   size_t completedReads = 0;
   size_t processedReads = 0;
   std::vector<std::optional<PendingReadResult>> readyResults(sourcePendingTasks.size());
@@ -284,25 +346,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
         ++emptyBlockCount;
         *pageTableEntryPtr = image.emptyPageTableEntry();
       } else {
-        const auto& imageBlock = result.imageBlock;
-        image.mapImageBlockToCache(channel, pageTableEntryKey, *pageTableEntryPtr);
-
-        const glm::uvec3 cacheOffset(pageTableEntryPtr->x, pageTableEntryPtr->y, pageTableEntryPtr->z);
-        ZVulkanTexture::UploadRegion uploadRegion{};
-        uploadRegion.offset = vk::Offset3D{static_cast<int32_t>(cacheOffset.x),
-                                           static_cast<int32_t>(cacheOffset.y),
-                                           static_cast<int32_t>(cacheOffset.z)};
-        uploadRegion.extent = vk::Extent3D{extent.x, extent.y, extent.z};
-        uploadRegion.finalLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
-
-        const void* blockData = imageBlock->channelData(0);
-        imageCacheTexture->uploadSubImage(blockData, bytesPerBlock, uploadRegion);
-        m_device.residencyManager().recordPagedImageCacheBlockUpload(image,
-                                                                     static_cast<uint32_t>(channel),
-                                                                     pageTableEntryKey,
-                                                                     extent,
-                                                                     imageBlock);
-        ++uploadedBlockCount;
+        enqueue({pageTableEntryKey, pageTableEntryPtr, std::move(result.imageBlock), {}});
       }
 
       readyResults[taskIndex].reset();
@@ -350,6 +394,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   processReadyPrefix();
   CHECK_EQ(processedReads, sourcePendingTasks.size()) << "Vulkan block reader ended before delivering all blocks";
 
+  flushBatch();
   timer.recordEvent("image blocks uploading");
   VLOG(2) << "Uploaded " << uploadedBlockCount << " image blocks to Vulkan image cache.";
   return emptyBlockCount;
@@ -359,6 +404,9 @@ ZVulkanPageCacheUploadBytes
 ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image, size_t channel, ZBenchTimer& timer)
 {
   VLOG(2) << "Uploading page caches for channel " << channel;
+  // Metadata allocation can reclaim memory. Evicting this channel's R8
+  // backing would invalidate the very generation we are publishing.
+  auto protection = m_device.residencyManager().protectResidentPagedImageCache(image, channel);
   ZVulkanPageCacheUploadBytes uploadBytes;
   ZVulkanTexture* pageDirectory = nullptr;
   ZVulkanTexture* pageTableCache = nullptr;
@@ -509,6 +557,7 @@ void ZVulkanPagedImageBlockUploader::ensurePageDirectoryResident(Z3DImg& image, 
     return;
   }
 
+  auto protection = m_device.residencyManager().protectResidentPagedImageCache(image, channel);
   {
     std::scoped_lock lock(m_mutex);
     auto& resources = ensureImageResourcesLocked(image);
@@ -551,6 +600,7 @@ void ZVulkanPagedImageBlockUploader::ensurePageTableResident(Z3DImg& image, size
     return;
   }
 
+  auto protection = m_device.residencyManager().protectResidentPagedImageCache(image, channel);
   {
     std::scoped_lock lock(m_mutex);
     auto& resources = ensureImageResourcesLocked(image);

@@ -895,6 +895,11 @@ Render-frame Identity and Performance Instrumentation
   log counts synchronous submissions, waits, wall time, texture copies, regions, bytes and host restores separately
   from frame submissions. The versioned JSON/CSV fields retain their existing meanings. `--v=1` also logs each
   immediate submission, including work outside a frame.
+- With performance collection enabled, each completed Vulkan fill logs `VK paging` with the frame, channel,
+  round and page-cache generation. `reads` counts requests to the image source, including source-cache hits.
+  `host_hits` counts converted R8 bricks restored directly from the residency manager. `failed` counts pages still
+  unmapped after read retries. `committed` counts newly copied bricks. Transfer totals include both metadata textures.
+  `elapsed_ms` covers the entire fill. It includes `wait_ms` and can overlap asynchronous reads.
 - Modes (Abseil flags):
   - `--atlas_perf_mode=off|light|full` (default `light`). `off` keeps only the functional render-frame identity and skips
     collector timing, GPU timestamp queries, filter/script CPU timing, pipeline-bind accounting, and collector ingestion.
@@ -1540,6 +1545,17 @@ Notes
     truncated.
   - Paged-image page-directory and page-table metadata uploads are demand driven: texture accessors restore metadata when backend textures are missing or invalidated, and `Z3DImg::updateAndUploadPageDirectoryCaches()` uploads after actual page-table changes. OpenGL and Vulkan upload the full page-directory and page-table cache after paging changes, but skip the upload entirely when a paging pass discovers that no metadata changed. Render prep must not reupload the full metadata textures every pass because page-table caches can be hundreds of MiB.
   - `Z3DImg` owns the canonical CPU page-directory/page-table state and exposes a per-channel page-cache generation. Vulkan image renderers share the backend-owned `ZVulkanPagedImageBlockUploader`, so raycaster and slice paths sample the same page-directory/page-table/image-cache texture owner for a backend. The uploader records the generation uploaded into its metadata textures and refreshes when the shared CPU generation changes, preserving the no-op upload fast path without allowing stale metadata after cache resets or future uploader recreation.
+
+  - Vulkan fills matching host shadows first. CPU workers read remaining bricks in parallel while the render thread
+    consumes the ready prefix in request order. This preserves LRU assignment across different worker schedules.
+    `--atlas_vk_paging_upload_batch_bytes` targets 16 MiB per transfer by default, rounded down to whole padded
+    bricks with a minimum of one. Each batch pins the R8 image, maps the reusable staging buffer once and copies
+    disjoint regions with one transition pair and fence wait. Slot reuse starts a separate copy.
+  - Cancellation between batches retains completed slots, releases unfilled directory reservations and advances
+    the CPU generation. The next binding refreshes both metadata textures. During metadata uploads, the residency
+    manager protects any existing R8 backing from reclamation so it cannot invalidate its own generation.
+    A transfer exception invalidates potentially incomplete mappings. Ordinary source read failures leave just the
+    failed pages unmapped.
 
 - Progressive accumulation
   - `Z3DImgRaycasterRenderer` tracks the current channel and completed draws per eye. Each draw swaps

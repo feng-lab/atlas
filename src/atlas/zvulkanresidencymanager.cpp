@@ -914,6 +914,23 @@ ZVulkanResidencyManager::protectTextures(std::span<ZVulkanTexture* const> textur
   return TextureProtectionScope(this, std::move(protectedTextures));
 }
 
+ZVulkanResidencyManager::TextureProtectionScope
+ZVulkanResidencyManager::protectResidentPagedImageCache(const Z3DImg& owner, size_t channel)
+{
+  CHECK_LT(channel, owner.numChannels());
+  CHECK_LE(channel, std::numeric_limits<uint32_t>::max());
+  std::scoped_lock lock(m_mutex);
+  const auto it = m_textures.find({&owner, TextureKind::PagedImageCacheR8, static_cast<uint32_t>(channel)});
+  if (it == m_textures.end() || !it->second.texture || !it->second.texture->resident()) {
+    // A new or evicted image can have valid empty metadata before its first brick.
+    return TextureProtectionScope{};
+  }
+  auto* texture = it->second.texture.get();
+  std::vector<ZVulkanTexture*> textures{texture};
+  ++m_protectedTextures[texture];
+  return TextureProtectionScope(this, std::move(textures));
+}
+
 bool ZVulkanResidencyManager::ensureResidentIfManaged(ZVulkanTexture* texture, std::string_view reason)
 {
   if (texture == nullptr) {

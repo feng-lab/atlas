@@ -151,19 +151,42 @@ the five methods on the same attachments. Disable this check for timing runs bec
 
 ## 2. Measure and batch page uploads
 
-- [ ] **Next — measure the whole paging interval.** In `ZVulkanFrameExecutor` and `Z3DPerfCollector`, separate immediate
-  submissions, waits, bytes and batch sizes from frame submissions. Record demand, empty pages, host hits, source
-  reads, retries and committed pages by revision. At 1,280 × 960 the reference scene requested 432 blocks, including
-  53 empty ones. The remaining 379 uploads plus two metadata transfers caused 381 immediate waits. The median wait
-  total was 255 ms within a 642 ms paging interval over three diagnostic runs. These timings overlap.
-- [ ] **Batch ready bricks.** In `ZVulkanPagedImageBlockUploader` and `ZVulkanTexture`, stage a contiguous prefix
-  of ready requests in deterministic order. Use aligned offsets, disjoint destinations, multiple copy regions and
-  one transition pair per affected image. Split on staging capacity or slot reuse. Wait once per batch initially.
-  Keep staging data and pins alive through the fence. Publish full page metadata only after the matching content
-  succeeds. Preserve deterministic commits (`a166d65a`) and full generation refresh (`83db2b28`).
-- [ ] **Overlap source reads.** Prepare immutable data off-thread. Commit slots and record GPU work on the owning
-  render thread. Discard stale publications while retaining reusable content. Test cancellation midway through
-  multiple batches, eviction, read failures and a rapid pan back to a previously visible region.
+- [x] **Measure the whole paging interval.** With `--atlas_perf_mode=light` or `full`, compare `VK paging`
+  lines by frame, channel, round and page-cache generation. They report demand, processed pages, mapped and
+  empty pages, converted host hits, source requests, failures after retries, committed bricks and transfer totals.
+  A source request may hit the region cache or share network chunks with other bricks. Inspect HTTP diagnostics
+  for individual transport attempts. Fence wait time is included in elapsed time.
+- [x] **Batch ready bricks.** `ZVulkanPagedImageBlockUploader` preserves the shadow-first order and assigns
+  cache slots to the ready prefix in request order. `ZVulkanTexture` copies disjoint regions with one staging
+  map, transition pair and wait per group. A repeated slot or the staging target starts a new group. The full
+  directory and page table follow the content. Unchanged metadata costs no transfers.
+- [x] **Overlap reads and transfers within a fill.** The existing parallel readers continue on the CPU executor
+  while the rendering lane transfers completed groups. The lane joins the reader before leaving the fill.
+  `ZVulkanImagePagingTest.BatchesPreserveBrickOrderAcrossEmptyPagesAndEviction` checks GPU bytes, empty pages,
+  eviction and a pan back. It cancels with one completed batch and one pending brick, checks the next metadata
+  refresh and retries with a mixed host/source batch. A local HTTP 500 on a fine chunk preserved existing volume
+  and slice exports. Both succeeded after recovery. In a wider view, 28 bricks committed and the eight failed
+  bricks remained unmapped. The capture still stopped before replacing the output.
+
+### Upload comparison
+
+Use the same paged slice at 1,280 × 960, `--atlas_image_block_size=64`, `--atlas_perf_mode=light`,
+`--v=0` and `--atlas_debug_vulkan=false`. Run validation separately for correctness.
+Alternate `--atlas_vk_paging_upload_batch_bytes=262144` (one brick) and the default 16 MiB. Three runs per setting
+on each adapter produced these medians for the first fill. All outputs matched the corresponding pre-batching PNG
+byte for byte. These timings cover paging only.
+
+| MoltenVK adapter | One brick, wait | Batched, wait | One brick, elapsed | Batched, elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Radeon Pro 5600M | 242.2 ms | 211.9 ms | 551.1 ms | 534.5 ms |
+| Intel UHD Graphics 630 | 86.3 ms | 27.2 ms | 372.3 ms | 311.5 ms |
+
+Of 432 requests, 53 were empty. The 379 remaining bricks fit into six transfers. Including both metadata
+textures, this reduced waits from 381 to 8. Both paths copied the same 381 regions and byte count per adapter.
+The next pass used the existing mappings with zero uploads. At 2,560 × 1,920 with a 1,680 MiB budget, each
+adapter committed 2,039 bricks across five fills, including 464 host restores, with 43 waits. The PNGs still
+matched the pre-batching references. Track full metadata cost separately when evaluating memory and feedback
+changes.
 
 ## 3. Bound memory and feedback bandwidth
 

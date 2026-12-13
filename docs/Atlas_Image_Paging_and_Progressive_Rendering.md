@@ -208,13 +208,17 @@ Dynamic Block Construction & Eviction (On‑Demand Paging)
      - Insert page‑table block: src/atlas/z3dimg.cpp:825
   4) Decide emptiness. Using `isImageBlockEmpty(...)`, test the brick region in the source at `(blockImagePos = pageTableEntryKey * m_imageBlockSize)`, expanded by half‑pad on each side. If empty, write `m_emptyPageTableEntry` to the page‑table entry and continue.
      - Emptiness check: src/atlas/z3dimg.h:286
-  5) Stage non‑empty bricks as pending tasks. Async readers fetch brick data (with padding) via `ZImgPack::readRegionToImgAsync(...)` and upload to the atlas texture (`updateSubImage`). A PBO path is used when batches exceed a threshold.
-     - Vulkan first looks for a host copy of the converted R8 brick for this image, channel and `(x,y,z,level)`.
-       The display range, source sampling scale and padded extent must all match. A range edit can change the
-       bytes at the same coordinates, while evicting a GPU slot leaves the conversion valid.
-     - Async read/upload path: src/atlas/z3dimg.cpp:1049
-  6) Insert image blocks into the atlas LRU via `insertImageBlockToCache(...)`, which returns `(x,y,z)` coordinates. The corresponding page‑table entry is set to `(atlasPos, 1)`.
-     - Insert image block: src/atlas/z3dimg.cpp:879
+  5) Queue the remaining bricks. OpenGL uses subimage uploads or a PBO for larger transfers.
+     Vulkan first restores converted R8 bricks from matching host copies. The image, channel, `(x,y,z,level)`,
+     display range, source sampling scale and padded extent must match. A range edit can change the bytes at
+     the same coordinates, while eviction of a GPU slot leaves the conversion valid.
+  6) Workers fetch missing padded bricks through `ZImgPack::readRegionToImgAsync`. The Vulkan render thread
+     consumes results in request order, skipping empty or failed reads. A partial batch of restored bricks can
+     share a transfer with newly read bricks. Only the render thread assigns LRU slots and updates page entries.
+  7) `ZVulkanPagedImageBlockUploader` groups disjoint slots by staging capacity. `ZVulkanTexture::uploadR8Blocks`
+     copies each group with one synchronous submission. Read workers can continue during the transfer.
+     Once the content is ready, upload the full directory and page table for that generation. Cancellation
+     discards any pending partial batch. Completed slots remain reusable and the next binding refreshes metadata.
 - Eviction bookkeeping
   - When a page‑table block is evicted by its LRU, the old page‑directory entry `.w` is reset to 0 and the CPU page‑table array region is zero‑filled.
     - Page‑table eviction handling: src/atlas/z3dimg.cpp:825

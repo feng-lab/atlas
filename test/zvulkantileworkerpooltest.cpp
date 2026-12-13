@@ -1,6 +1,7 @@
 #include "z3dcompositor.h"
 #include "z3dgpuinfo.h"
 #include "z3dimg.h"
+#include "z3dperfcollector.h"
 #include "z3drendererbase.h"
 #include "z3drenderervulkanbackend.h"
 #include "z3drenderglobalstate.h"
@@ -12,6 +13,7 @@
 #include "zdoc.h"
 #include "zimgdoc.h"
 #include "zimgpack.h"
+#include "zimgreadstats.h"
 #include "zjson.h"
 #include "zlog.h"
 #include "zrenderthreadexecutor_tls.h"
@@ -474,6 +476,185 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
   EXPECT_NE(anisotropic, isotropic);
   reference.setScale(anisotropicScale);
   EXPECT_EQ(anisotropic, readBrick(reference, 0, 1));
+}
+
+TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEviction)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the image paging smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  constexpr uint32_t edge = 64;
+  constexpr size_t brickBytes = edge * edge * edge;
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", std::to_string(edge)));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(2 * brickBytes)));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  ZVulkanPagedImageBlockUploader uploader(*device);
+
+  // Each brick has a unique marker away from the two-texel halo. Leave a
+  // hole inside the first batch and request the other bricks out of order.
+  constexpr std::array<uint32_t, 6> order{4, 2, 5, 0, 1, 3};
+  constexpr uint32_t empty = 2;
+  constexpr size_t uploads = order.size() - 1;
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("markers.tif"));
+  constexpr uint32_t halo = 2;
+  const glm::uvec3 marker(10, 3, 2);
+  ZImg source(ZImgInfo(Z3DGpuInfo::instance().max3DTextureSize() + 1u, 32, 8));
+  source.fill(0);
+  for (uint32_t x = 0; x <= 12; ++x) {
+    if (x != empty) {
+      *source.data<uint8_t>(x * (edge - 2 * halo) + marker.x, marker.y, marker.z) = static_cast<uint8_t>(17 + x);
+    }
+  }
+  source.save(path, FileFormat::Tiff);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+  constexpr Z3DPagingCacheBudget budget{order.size() * brickBytes, 32u * 32 * 32 * sizeof(glm::uvec4)};
+  const std::vector<glm::dvec2> ranges{
+    {0., 255.}
+  };
+  Z3DImg image(pack, glm::vec3(1.f), ranges, budget);
+  ASSERT_TRUE(image.isVolumeDownsampled());
+  ASSERT_EQ(image.imageCacheSize(), glm::uvec3(order.size() * edge, edge, edge));
+  image.attachVulkanImageBlockUploader(&uploader);
+  image.setChannelDisplayRanges(ranges);
+  std::vector<uint32_t> ids;
+  for (uint32_t x : order) {
+    ids.push_back(image.posToBlockIDsLevels().front().x + x);
+  }
+
+  const auto markerOffset = [&](uint32_t originX) {
+    const auto pos = marker + halo;
+    return (pos.z * edge + pos.y) * image.imageCacheSize().x + originX + pos.x;
+  };
+  auto& perf = Z3DPerfCollector::instance();
+  const auto verify = [&](size_t expectedHostHits) {
+    // Exclude the initial clear and the later readback from the transfer counters.
+    auto* texture = uploader.imageCacheTexture(image, 0);
+    const auto generation = image.pageCacheGeneration(0);
+    ZBenchTimer timer;
+    const auto before = perf.immediateStats();
+    const auto fill = image.updateAndUploadPageDirectoryCaches(ids, 0, {}, timer);
+    const auto transfers = perf.immediateStats().since(before);
+    ASSERT_TRUE(fill.filled);
+    ASSERT_EQ(fill.failedBlockCount, 0u);
+    EXPECT_GT(image.pageCacheGeneration(0), generation);
+    const auto table = image.pageTableCacheView(0);
+    const auto directoryView = image.pageDirectoryView(0);
+    // Five R8 bricks in groups of 2, 2 and 1, plus both full metadata textures.
+    EXPECT_EQ(transfers.hostRestores, expectedHostHits);
+    EXPECT_EQ(transfers.submissions, 3u + 2u);
+    EXPECT_EQ(transfers.uploads, 3u + 2u);
+    EXPECT_EQ(transfers.uploadRegions, uploads + 2u);
+    EXPECT_EQ(transfers.uploadBytes, uploads * brickBytes + table.size_bytes() + directoryView.size_bytes());
+    EXPECT_EQ(directoryView.front().w, order.size() + 1u);
+    EXPECT_EQ(table[empty], image.emptyPageTableEntry());
+
+    std::vector<uint8_t> expected(order.size() * brickBytes);
+    uint32_t slot = 0;
+    for (uint32_t x : order) {
+      if (x == empty) {
+        continue;
+      }
+      EXPECT_EQ(table[x], glm::uvec4(slot * edge, 0, 0, 1));
+      expected[markerOffset(slot * edge)] = static_cast<uint8_t>(17 + x);
+      ++slot;
+    }
+    std::vector<uint8_t> pixels(expected.size());
+    texture->downloadData(pixels.data(), pixels.size());
+    EXPECT_EQ(pixels, expected);
+  };
+  ASSERT_NO_FATAL_FAILURE(verify(0));
+
+  using Manager = ZVulkanResidencyManager;
+  const Manager::ReclaimRequest reclaim{
+    .requestClass = Manager::ResourceClass::PagedImageCacheR8,
+    .force = true,
+    .reason = "paging_batch_test",
+    .scope = Manager::ReclaimScope::RequestedClassOnly,
+  };
+  auto& residency = device->residencyManager();
+  {
+    auto protection = residency.protectResidentPagedImageCache(image, 0);
+    EXPECT_EQ(residency.reclaimMemory(reclaim).resourcesReleased, 0u);
+  }
+  ASSERT_EQ(residency.reclaimMemory(reclaim).resourcesReleased, 1u);
+  ASSERT_NO_FATAL_FAILURE(verify(uploads));
+
+  // Pan to a disjoint view, replacing every GPU slot. The previous view
+  // still exists in host shadows. Brick 12 has never been requested.
+  const auto base = image.posToBlockIDsLevels().front().x;
+  ZBenchTimer timer;
+  const std::vector<uint32_t> away{base + 6, base + 7, base + 8, base + 9, base + 10, base + 11};
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(away, 0, {}, timer).filled);
+  const std::vector<uint32_t> back{base + 4, base + 5, base, base + 12};
+  const auto table = image.pageTableCacheView(0);
+  for (auto id : back) {
+    ASSERT_EQ(table[id - base].w, 0u);
+  }
+
+  // Two shadows fit in the first batch. Cancel while the third waits for
+  // the only source read, before that read can enqueue its result.
+  struct CancelOnRead final : ZImgReadStatsSink
+  {
+    folly::CancellationSource source;
+    void onImgRegionBlockResolved(const ZImgReadStatsContext&, ZImgRegionBlockSource, size_t, bool) override
+    {
+      source.requestCancellation();
+    }
+  };
+  const auto generation = image.pageCacheGeneration(0);
+  const auto beforeCancel = perf.immediateStats();
+  {
+    CancelOnRead cancel;
+    image.setReadStatsSink(&cancel);
+    auto clearSink = folly::makeGuard([&]() {
+      image.setReadStatsSink(nullptr);
+    });
+    const auto token = cancel.source.getToken();
+    ASSERT_THROW((void)image.updateAndUploadPageDirectoryCaches(back, 0, token, timer), ZCancellationException);
+    ASSERT_TRUE(token.isCancellationRequested());
+  }
+  const auto interrupted = perf.immediateStats().since(beforeCancel);
+  EXPECT_EQ(interrupted.submissions, 1u);
+  EXPECT_EQ(interrupted.uploadRegions, 2u);
+  EXPECT_EQ(table[4].w, 1u);
+  EXPECT_EQ(table[5].w, 1u);
+  EXPECT_EQ(table[0].w, 0u);
+  EXPECT_EQ(table[12].w, 0u);
+
+  // A draw before the next fill must refresh the interrupted generation exactly once.
+  EXPECT_GT(image.pageCacheGeneration(0), generation);
+  for (unsigned expectedUploads : {2u, 0u}) {
+    const auto beforeBind = perf.immediateStats();
+    ASSERT_NE(uploader.pageDirectoryTexture(image, 0), nullptr);
+    ASSERT_NE(uploader.pageTableTexture(image, 0), nullptr);
+    EXPECT_EQ(perf.immediateStats().since(beforeBind).uploads, expectedUploads);
+  }
+
+  // Retry the same view. Only the remaining shadow and one new source
+  // brick need copying, together in one batch. Check actual GPU contents.
+  const auto beforeRetry = perf.immediateStats();
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(back, 0, {}, timer).filled);
+  const auto retry = perf.immediateStats().since(beforeRetry);
+  EXPECT_EQ(retry.hostRestores, 1u);
+  EXPECT_EQ(retry.submissions, 1u + 2u);
+  EXPECT_EQ(retry.uploadRegions, 2u + 2u);
+  std::vector<uint8_t> pixels(order.size() * brickBytes);
+  uploader.imageCacheTexture(image, 0)->downloadData(pixels.data(), pixels.size());
+  for (auto id : back) {
+    const auto x = id - base;
+    ASSERT_EQ(table[x].w, 1u);
+    const size_t offset = markerOffset(table[x].x);
+    ASSERT_LT(offset, pixels.size());
+    EXPECT_EQ(pixels[offset], 17u + x);
+  }
 }
 
 TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)

@@ -3,6 +3,7 @@
 
 #include "z3dshaderprogram.h"
 #include "z3dgpuinfo.h"
+#include "z3dperfcollector.h"
 #include "z3drenderglobalstate.h"
 #include "z3dtexture.h"
 #include "zvulkanimageblockuploader.h"
@@ -846,6 +847,10 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
   auto roundGuard = folly::makeGuard([this, prevRound]() { m_activeReadStatsRound = prevRound; });
 
   const auto statsContext = ZImgReadStatsContext{static_cast<uint32_t>(c), roundIndex};
+  const bool measurePaging = m_vulkanImageBlockUploader && Z3DPerfCollector::enabled();
+  const auto pagingStart = measurePaging ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const auto immediateStart =
+    measurePaging ? Z3DPerfCollector::instance().immediateStats() : Z3DPerfCollector::ImmediateStats{};
 
   if (missingBlockIDs.empty()) {
     if (m_readStatsSink) {
@@ -1117,11 +1122,16 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
   size_t readEmptyBlockCount = 0;
   size_t failedBlockCount = 0;
   if (!pendingTasks.empty() || emptyBlockCount > 0) { // we have changed the cache system
-    auto uploadGuard = folly::makeGuard([this, c, statsContext, &bt]() {
+    const auto finishPageUpdate = [this, c, statsContext, &bt](bool cancelled) {
       // Directory counts reserve an entry for each queued read. Reconcile unmapped
       // entries after failed or cancelled reads before publishing either texture.
       checkPageSystemError(c, false);
       bumpPageCacheGeneration(c);
+      if (cancelled && m_vulkanImageBlockUploader) {
+        // Completed batches are reusable. The next binding refreshes both
+        // metadata textures from this generation before any shader sees them.
+        return;
+      }
       ZVulkanPageCacheUploadBytes uploadBytes;
       if (m_vulkanImageBlockUploader) {
         uploadBytes = m_vulkanImageBlockUploader->uploadPageCaches(*this, c, bt);
@@ -1143,21 +1153,66 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
                                           uploadBytes.pageTableCacheBytes,
                                           /*blocks=*/0);
       }
-    });
+    };
 
-    // read image
-    if (!pendingTasks.empty()) {
-      readEmptyBlockCount = readAndUploadImageBlocks(c, pendingTasks, cancellationToken, bt);
-      // A successful read either maps a cache slot or establishes a known empty
-      // block. Failed reads stay unmapped so discovery can request them again.
-      failedBlockCount = static_cast<size_t>(std::ranges::count_if(pendingTasks, [](const auto& task) {
-        return std::get<1>(task)->w == 0u;
-      }));
+    try {
+      if (!pendingTasks.empty()) {
+        readEmptyBlockCount = readAndUploadImageBlocks(c, pendingTasks, cancellationToken, bt);
+        // Failed reads stay unmapped so discovery can request them again.
+        failedBlockCount = static_cast<size_t>(std::ranges::count_if(pendingTasks, [](const auto& task) {
+          return std::get<1>(task)->w == 0u;
+        }));
+      }
+      if (m_vulkanImageBlockUploader) {
+        maybeCancel(cancellationToken);
+      }
     }
+    catch (const ZCancellationException&) {
+      finishPageUpdate(true);
+      throw;
+    }
+    catch (const folly::OperationCancelled&) {
+      finishPageUpdate(true);
+      throw ZCancellationException();
+    }
+    catch (...) {
+      // A failed transfer may have assigned slots without filling them.
+      // Invalidate those mappings instead of publishing from a scope guard.
+      resetCacheSystem(c);
+      throw;
+    }
+    finishPageUpdate(false);
   }
 
   CHECK_LE(readEmptyBlockCount + failedBlockCount, pendingTasks.size());
   const size_t uploadedBlocks = pendingTasks.size() - readEmptyBlockCount - failedBlockCount;
+  if (measurePaging) {
+    const auto transfers = Z3DPerfCollector::instance().immediateStats().since(immediateStart);
+    const double elapsedMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pagingStart).count();
+    CHECK_LE(transfers.hostRestores, uploadedBlocks);
+    LOG(INFO) << fmt::format(
+      "VK paging: frame={} channel={} round={} generation={} demand={} processed={} mapped={} empty={} host_hits={} "
+      "reads={} failed={} committed={} uploads={} regions={} bytes={} waits={} wait_ms={:.3f} elapsed_ms={:.3f}",
+      Z3DRenderGlobalState::instance().currentRenderFrameToken(),
+      c,
+      roundIndex,
+      pageCacheGeneration(c),
+      missingBlockIDs.size(),
+      count,
+      alreadyMapped,
+      alreadyEmpty + emptyBlockCount + readEmptyBlockCount,
+      transfers.hostRestores,
+      pendingTasks.size() - transfers.hostRestores,
+      failedBlockCount,
+      uploadedBlocks,
+      transfers.uploads,
+      transfers.uploadRegions,
+      transfers.uploadBytes,
+      transfers.submissions,
+      transfers.waitMs,
+      elapsedMs);
+  }
   LOG(INFO) << fmt::format(
     "filled {} blocks ({} already mapped, {} already empty, {} newly empty, read {} blocks ({} empty, {} failed))",
     count - failedBlockCount,
