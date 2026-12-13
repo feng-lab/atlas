@@ -4,7 +4,6 @@
 #include "zvulkanframeexecutor.h"
 #include "zvulkantexture.h"
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -85,9 +84,8 @@ public:
   // recreated.
   void ensureSubmissionUsable() const;
   void recordSubmissionFailure(uint64_t renderFrameToken, uint32_t submissionId) noexcept;
-  // Device-owned bindless descriptor state. The layout, immutable samplers,
-  // placeholders, pool, and one table per frame-executor slot form one lifetime
-  // domain and are shared by every Vulkan renderer backend on this device.
+  // The context owns the immutable layout and samplers. This wrapper owns
+  // the placeholders, pool and per-slot tables shared by all its backends.
   void prepareBindlessDescriptorState();
   [[nodiscard]] vk::DescriptorSetLayout bindlessSampledImageDescriptorSetLayout();
   [[nodiscard]] ZVulkanBindlessDescriptorSet& bindlessSampledImagesForFrame(ZVulkanFrameExecutor::ActiveFrame& frame);
@@ -170,10 +168,7 @@ public:
     return m_deviceLocalPool;
   }
 
-  [[nodiscard]] vk::DeviceSize maxMemoryAllocationSize() const
-  {
-    return m_maxMemoryAllocationSize;
-  }
+  [[nodiscard]] vk::DeviceSize maxMemoryAllocationSize() const;
 
   // Utility to query a memory type index with required flags
   uint32_t findMemoryTypeIndex(VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags = 0) const;
@@ -191,7 +186,6 @@ public:
 private:
   struct BindlessSlotState;
 
-  void ensureBindlessDescriptorSetLayout();
   void ensureBindlessPlaceholderTextures();
   void destroyVmaResources() noexcept;
   [[nodiscard]] ZVulkanBindlessDescriptorSet& bindlessSampledImagesForFrameSlot(uint32_t frameSlot);
@@ -214,16 +208,11 @@ private:
   VmaPool m_deviceLocalPool = nullptr;
   std::unique_ptr<ZVulkanBuffer> m_immediateUploadStagingBuffer;
   size_t m_immediateUploadStagingBufferSize = 0;
-  vk::DeviceSize m_maxMemoryAllocationSize = std::numeric_limits<vk::DeviceSize>::max();
 
   uint64_t m_updateAfterBindDescriptorsReserved = 0u;
   const void* m_descriptorSetRecordingOwner = nullptr;
   uint64_t m_nextTextureDescriptorIdentity = 1u;
   std::optional<SubmissionFailure> m_submissionFailure;
-  std::optional<vk::raii::Sampler> m_bindlessLinearClampSampler;
-  std::optional<vk::raii::Sampler> m_bindlessNearestClampSampler;
-  std::optional<vk::raii::Sampler> m_bindlessLinearBorderZero3DSampler;
-  std::optional<vk::raii::DescriptorSetLayout> m_bindlessDescriptorSetLayout;
   std::unique_ptr<ZVulkanTexture> m_bindlessPlaceholder2D;
   std::unique_ptr<ZVulkanTexture> m_bindlessPlaceholder2DArray;
   std::unique_ptr<ZVulkanTexture> m_bindlessPlaceholder3D;

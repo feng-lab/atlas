@@ -16,10 +16,9 @@
 
 namespace nim {
 
-// Immutable result of evaluating one physical device against Atlas' Vulkan
-// contract. Selection and logical-device creation consume the same result so a
-// device accepted during enumeration cannot fail later on a separately checked
-// required feature or limit.
+// Physical-device selection establishes the feature and resource budgets. The
+// selected logical device finalizes its exact set 0 layout during context
+// construction. Support records are immutable once the context is published.
 struct ZVulkanDeviceSupport
 {
   enum class RejectionCode
@@ -81,6 +80,27 @@ struct ZVulkanDeviceSupport
     uint32_t perStageSampledImages = 0;
     uint32_t perSetSampledImages = 0;
     uint32_t perStageResources = 0;
+
+    struct BindlessImageBudgets
+    {
+      uint32_t fragment;
+      uint32_t compute;
+      uint32_t total;
+    };
+
+    [[nodiscard]] BindlessImageBudgets bindlessImageBudgets(bool pushMergeDepth,
+                                                            std::optional<uint32_t> setImageBudget) const
+    {
+      // The layer merge can add one fragment sampled image in set 1. It
+      // counts toward the pipeline limits, but occupies no set 0 or pool space.
+      const auto available = [pushMergeDepth](uint32_t limit) {
+        return pushMergeDepth && limit > 0u ? limit - 1u : limit;
+      };
+      const auto pipelineBudget = available(perSetSampledImages);
+      return {.fragment = available(perStageSampledImages),
+              .compute = perStageSampledImages,
+              .total = std::min(pipelineBudget, setImageBudget.value_or(pipelineBudget))};
+    }
   };
 
   // Preference fields are kept separate from Vulkan handles so ordering can
@@ -201,6 +221,21 @@ struct ZVulkanDeviceSupport
     static constexpr uint32_t kStorageImageDescriptors = 2048u;
     static constexpr uint32_t kMaxSets = 4096u;
 
+    // maxPerSetDescriptors guarantees space for a single set, including its
+    // immutable samplers. A larger layout is legal with explicit driver support.
+    template<typename QuerySupport>
+    [[nodiscard]] static uint64_t bindlessLayoutSampledImageBudget(const BindlessSampledImageCapacities& candidate,
+                                                                   uint32_t maxPerSetDescriptors,
+                                                                   QuerySupport supportsOversizedLayout)
+    {
+      const uint64_t images = candidate.totalSampledImages();
+      if (images + kBindlessSamplerDescriptors <= maxPerSetDescriptors || supportsOversizedLayout()) {
+        return images;
+      }
+      CHECK_GE(maxPerSetDescriptors, kBindlessSamplerDescriptors);
+      return maxPerSetDescriptors - kBindlessSamplerDescriptors;
+    }
+
     // Return the maximum combined sampled-image capacity of one frame slot's
     // five bindless arrays after reserving the immutable sampler descriptors.
     [[nodiscard]] static std::optional<uint32_t>
@@ -248,6 +283,8 @@ struct ZVulkanDeviceSupport
   bool bindlessCapacitiesClamped = false;
   std::string bindlessClampReason;
   bool descriptorIndexingSampledImageUpdateAfterBind = false;
+  uint32_t maxPerSetDescriptors = 0u;
+  vk::DeviceSize maxMemoryAllocationSize = 0u;
   uint32_t maxUpdateAfterBindDescriptorsInAllPools = 0u;
   uint64_t requiredUpdateAfterBindDescriptors = 0u;
   std::string updateAfterBindFallbackReason;

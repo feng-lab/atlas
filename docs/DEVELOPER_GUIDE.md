@@ -491,8 +491,9 @@ Lookup Tables (LUTs)
   - Per-frame-slot persistent descriptor arena: backend-common sets that require stable handles across submissions are
     allocated from the backend's per-slot pool via `allocatePersistentDescriptorSet(layout)`. This is also an ordinary,
     non-update-after-bind pool; bindless sampled-image tables do not live here.
-  - Device-owned bindless state: `ZVulkanDevice` owns the set 0 layout, its immutable samplers, the index-0 placeholder
-    textures, and one dedicated bindless descriptor pool sized exactly for all configured frame-executor slots
+  - `ZVulkanContext` owns the set 0 layout and its immutable samplers for the logical device's lifetime. Sequential
+    `ZVulkanDevice` wrappers reuse that layout. Each wrapper owns the index-0 placeholder textures and one dedicated
+    bindless descriptor pool sized exactly for all configured frame-executor slots
     (update-after-bind when that optional limit class is selected). The device allocates one bindless table from that pool
     per executor slot. Every Vulkan renderer backend using the device shares the table for a given slot instead of
     reserving another full bindless capacity. Bindless pool construction and update-after-bind reservation are private to
@@ -1264,8 +1265,17 @@ Policy:
 - These flags specify the *requested* per-submission bindless descriptor table capacities for set=0 sampled images. Shared
   device tables retain cold entries as a cache, but can recycle an entry not touched by the current registration epoch.
 - Atlas computes an *effective* capacity policy once per Vulkan logical device creation:
-  - Queries classic descriptor limits (`VkPhysicalDeviceLimits`) and descriptor indexing limits
-    (`VkPhysicalDeviceDescriptorIndexingProperties`).
+  - Physical-device evaluation applies the per-stage and pipeline limits from `VkPhysicalDeviceLimits` or
+    `VkPhysicalDeviceDescriptorIndexingProperties` and accounts for the shared pool budget.
+    When layer merges push depth in set 1, Atlas reserves one sampled image against the fragment and pipeline
+    limits. The compute stage, set 0 and its pool retain their full budgets.
+  - The five sampled-image arrays and three immutable samplers share a single set. Layouts with at most
+    `VkPhysicalDeviceMaintenance3Properties::maxPerSetDescriptors` descriptors are guaranteed to fit. For a larger
+    candidate, the logical device checks the exact bindings, flags and samplers with
+    [vkGetDescriptorSetLayoutSupport](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetDescriptorSetLayoutSupport.html).
+    A positive result preserves all five capacities. On rejection, Atlas reserves the three sampler slots and fits
+    the arrays into the remaining guaranteed space using the same table priorities. The layout, per-slot tables,
+    pool reservation and startup log all use the selected device's final capacities.
   - If `descriptorBindingSampledImageUpdateAfterBind` is enabled, Atlas creates only the dedicated bindless set/layout/pool
     with update-after-bind enabled. The device-level reservation is exact:
     `frameSlotCount * (sum(effective sampled-image table capacities) + 3 immutable sampler descriptors)`.
@@ -1565,7 +1575,11 @@ Notes
 
 - Compositor Integration
   - Filters render into their own RTs per eye and then copy/blend into the compositing chain using `Z3DTextureCopyRenderer`.
-  - Vulkan raycaster and slice layer-array merges require real color and depth 2D-array attachments and share the algorithm in `image2d_array_compositor_common.glslinc`. Color remains in the set-0 bindless sampled-image table. When `VK_KHR_push_descriptor` is enabled and `maxPushDescriptors >= 1`, the merge pushes the samplerless depth array at set 1, binding 0; otherwise depth also uses the set-0 bindless table. Both variants keep explicit sampled-image uses for residency, depth-read layout/aspect selection, and synchronization.
+  - Vulkan raycaster and slice layer-array merges require real color and depth 2D-array attachments and share the
+    algorithm in `image2d_array_compositor_common.glslinc`. Color stays in the set 0 bindless table. The merge pushes
+    the samplerless depth array at set 1, binding 0 when `VK_KHR_push_descriptor` is enabled and `maxPushDescriptors >= 1`.
+    Otherwise depth also uses set 0. Both variants declare sampled-image uses for residency, depth layout, aspect
+    and synchronization.
   - Bound boxes are drawn as local overlay with depth test and alpha blend after the main pass.
 
 User-Facing Behavior (summary)
@@ -1753,8 +1767,8 @@ Vulkan device selection
   1.3, graphics queue, portability extension and triangle-fan support where applicable,
   clip/blend/non-solid-fill/fragment-store features and limits, compute workgroup dimensions, dynamic
   rendering/synchronization2, descriptor indexing/capacity (including the six-buffer shared OIT layout, eight-output
-  Block-ID rendering, and PPLL combined fragment outputs), and required image format/usage/filtering combinations. Selection
-  and logical-device creation consume that same immutable result.
+  Block-ID rendering, and PPLL combined fragment outputs), and required image format/usage/filtering combinations.
+  The selected context finalizes set 0 after logical-device creation and publishes the resulting immutable support record.
 - Update-after-bind selection charges only the device-owned bindless pool against
   `maxUpdateAfterBindDescriptorsInAllPools`: one copy of the five effective sampled-image table capacities plus three
   immutable sampler descriptors for each configured frame-executor slot. Backend transient and persistent pools do not

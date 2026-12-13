@@ -119,7 +119,7 @@ public:
   // per-stage sampler limits.
   [[nodiscard]] bool supportsDescriptorIndexingSampledImageUpdateAfterBind() const
   {
-    return m_supportsDescriptorIndexingSampledImageUpdateAfterBind;
+    return selectedDeviceSupport().descriptorIndexingSampledImageUpdateAfterBind;
   }
 
   [[nodiscard]] bool supportsCalibratedTimestamps() const
@@ -155,17 +155,23 @@ public:
   //   treated as immutable for the device lifetime (pipeline layouts depend on them).
   [[nodiscard]] const BindlessSampledImageCapacities& requestedBindlessSampledImageCapacities() const
   {
-    return m_requestedBindlessSampledImageCapacities;
+    return selectedDeviceSupport().requestedBindlessCapacities;
   }
 
   [[nodiscard]] const BindlessSampledImageCapacities& effectiveBindlessSampledImageCapacities() const
   {
-    return m_effectiveBindlessSampledImageCapacities;
+    return selectedDeviceSupport().effectiveBindlessCapacities;
   }
 
   [[nodiscard]] bool bindlessSampledImageCapacitiesClamped() const
   {
-    return m_bindlessSampledImageCapacitiesClamped;
+    return selectedDeviceSupport().bindlessCapacitiesClamped;
+  }
+
+  [[nodiscard]] vk::DescriptorSetLayout bindlessSampledImageDescriptorSetLayout() const
+  {
+    CHECK(m_bindlessDescriptorSetLayout.has_value());
+    return **m_bindlessDescriptorSetLayout;
   }
 
   // Queue family indices for the selected physical device
@@ -204,7 +210,8 @@ private:
   void pickPhysicalDevice();
   void createLogicalDevice();
   void createCommandPool();
-  void computeBindlessSampledImageCapacities();
+  void createBindlessDescriptorSetLayout();
+  void logBindlessSampledImageCapacities() const;
   ZVulkanDeviceSupport evaluateDeviceSupport(vk::raii::PhysicalDevice& physicalDevice) const;
 
   // Find queue families that support required operations
@@ -224,15 +231,17 @@ private:
   std::optional<vk::raii::Queue> m_graphicsQueue;
   std::optional<vk::raii::Queue> m_presentQueue;
   std::optional<vk::raii::CommandPool> m_commandPool;
+  // Keep the exact layout and samplers queried at device creation across
+  // sequential wrappers. Reverse destruction releases the layout first.
+  std::optional<vk::raii::Sampler> m_bindlessLinearClampSampler;
+  std::optional<vk::raii::Sampler> m_bindlessNearestClampSampler;
+  std::optional<vk::raii::Sampler> m_bindlessLinearBorderZero3DSampler;
+  std::optional<vk::raii::DescriptorSetLayout> m_bindlessDescriptorSetLayout;
 
   QueueFamilyIndices m_queueFamilyIndices;
   bool m_supportsInlineAndSecondaryDynamicRendering = false;
-  bool m_supportsDescriptorIndexingSampledImageUpdateAfterBind = false;
   bool m_supportsCalibratedTimestamps = false;
 
-  BindlessSampledImageCapacities m_requestedBindlessSampledImageCapacities{};
-  BindlessSampledImageCapacities m_effectiveBindlessSampledImageCapacities{};
-  bool m_bindlessSampledImageCapacitiesClamped = false;
   const ZVulkanDevice* m_liveDeviceWrapper = nullptr;
 };
 

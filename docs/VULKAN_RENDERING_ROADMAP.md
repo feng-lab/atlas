@@ -38,22 +38,27 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   exports preserved the existing video on read failure.
   Keep stereo, interactive cancellation during a page read, resize and retry, and forced page-table eviction
   in the release checks.
-- [ ] **Next — isolate cross-device differences in mixed volume and slice output.** Each adapter reproduces
-  its own constrained reference. Volume-only and Z-slice-only renders agree across adapters within one RGB level.
-  In the combined scene, 77,768 of 1,228,800 pixels differed by more than ten levels in at least one channel.
-  The difference also occurs with the original shaders and a constrained cache. Compare per-layer depth and
-  color before compositing, then check the combined output and tile edges on each worker.
+- [x] **Check the complete bindless layout on each adapter.** The default set requests 2,048 sampled images
+  and three immutable samplers. Atlas uses the guaranteed set size or asks the logical device to approve the
+  exact larger layout. With all other capacities at their defaults, `--atlas_vk_bindless_texture2d_capacity=569`
+  fits exactly 1,212 descriptors on both reference GPUs. Requesting 570 previously triggered
+  `VUID-vkCreateDescriptorSetLayout-support-09582`. Both devices now use 569 entries for that request, reserve
+  2,424 descriptors across two slots and reproduce their reference PNGs without the validation error.
+- [ ] **Next — isolate cross-device differences in mixed volume and slice output.** Volume-only and Z-slice-only
+  renders agree across adapters within one RGB level. In the combined MIP Opaque scene with Weighted Average,
+  77,768 of 1,228,800 pixels differed by more than ten levels in at least one channel. At every such pixel AMD
+  matched volume-only and Intel matched slice-only within one level. OpenGL agreed with AMD within one level at
+  77,749 of those pixels. Blend Delayed and PPLL reproduced the same split. The difference also occurs with the
+  original shaders and a constrained cache. Compare volume and slice depth before composition, then verify the
+  sampled depth at the same pixels and check tile edges on each worker.
+- [ ] **Check image depth in Weighted Blended mode.** On both adapters this mixed scene produced a byte-identical
+  copy of the corresponding slice-only PNG. `wblended_init_image.frag` uses the sampled image depth for weighting
+  but leaves the depth test to the fullscreen primitive. Compare against `wavg_init_image.frag` with a volume
+  feature placed on each side of an opaque slice.
 - [ ] **Verify converted page identity.** Warm a paged 16-bit gradient at display range A. Switch to B, revisit warm
   and unseen bricks, evict them and compare slice and volume output with a fresh B render. The host shadow lookup in
   `ZVulkanPagedImageBlockUploader` precedes the range-aware source cache. If stale pages are reproduced, key converted
   bytes by content and conversion revision independently of camera and mapping generations.
-- [ ] **Check the complete bindless layout on each adapter.** The five image tables request 2,048 descriptors.
-  Three immutable samplers bring the total to 2,051. Both reference MoltenVK devices reject this layout.
-  With validation enabled and all other capacities at their defaults, setting
-  `--atlas_vk_bindless_texture2d_capacity=569` fits exactly 1,212 descriptors. At 570 both devices report
-  `VUID-vkCreateDescriptorSetLayout-support-09582`. Check the actual layout with
-  [vkGetDescriptorSetLayoutSupport](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetDescriptorSetLayoutSupport.html)
-  and preserve larger tables where supported. Keep the pool and advertised capacities consistent.
 - [ ] **Retest the integer-attachment diagnostic after updating MoltenVK.** Atlas disables blending on both
   block-ID pipelines. The [SDK 1.4.363.1 driver](https://github.com/KhronosGroup/MoltenVK/blob/db66022459ffb663aa2b50f6b018bc2e124f5edf/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1835-L1836)
   warns for non-blendable formats even with blending disabled. [Upstream](https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1807-L1808)

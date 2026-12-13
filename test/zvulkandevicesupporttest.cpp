@@ -235,6 +235,62 @@ TEST(ZVulkanDeviceSupportTest, PushDescriptorsRequireExtensionAndNonzeroCapacity
   EXPECT_FALSE(support.supportsPushDescriptors());
 }
 
+TEST(ZVulkanDeviceSupportTest, MergeDepthPushReservesOnlyFragmentAndPipelineImageCapacity)
+{
+  const ZVulkanDeviceSupport::DescriptorLimits limits{.perStageSampledImages = 15u, .perSetSampledImages = 19u};
+  const auto bindless = limits.bindlessImageBudgets(false, std::nullopt);
+  EXPECT_EQ(bindless.fragment, 15u);
+  EXPECT_EQ(bindless.compute, 15u);
+  EXPECT_EQ(bindless.total, 19u);
+  const auto hybrid = limits.bindlessImageBudgets(true, std::nullopt);
+  EXPECT_EQ(hybrid.fragment, 14u);
+  EXPECT_EQ(hybrid.compute, 15u);
+  EXPECT_EQ(hybrid.total, 18u);
+  EXPECT_EQ(limits.bindlessImageBudgets(true, 12u).total, 12u);
+  const ZVulkanDeviceSupport::DescriptorLimits empty{};
+  EXPECT_EQ(empty.bindlessImageBudgets(true, std::nullopt).total, 0u);
+}
+
+TEST(ZVulkanDeviceSupportTest, BindlessLayoutGuaranteeIncludesTheExactBoundary)
+{
+  using Policy = ZVulkanDeviceSupport::DescriptorPoolPolicy;
+  const ZVulkanDeviceSupport::BindlessSampledImageCapacities capacities{.texture2D = 569u,
+                                                                        .texture2DArray = 256u,
+                                                                        .texture3D = 256u,
+                                                                        .uTexture2D = 64u,
+                                                                        .uTexture3D = 64u};
+  const auto unexpectedQuery = [] {
+    ADD_FAILURE() << "Layouts within maxPerSetDescriptors are guaranteed to fit";
+    return false;
+  };
+  EXPECT_EQ(Policy::bindlessLayoutSampledImageBudget(capacities, 1212u, unexpectedQuery), 1209u);
+  EXPECT_EQ(Policy::bindlessLayoutSampledImageBudget(capacities, 1213u, unexpectedQuery), 1209u);
+}
+
+TEST(ZVulkanDeviceSupportTest, OversizedBindlessLayoutRequiresDriverApproval)
+{
+  using Policy = ZVulkanDeviceSupport::DescriptorPoolPolicy;
+  const ZVulkanDeviceSupport::BindlessSampledImageCapacities capacities{.texture2D = 570u,
+                                                                        .texture2DArray = 256u,
+                                                                        .texture3D = 256u,
+                                                                        .uTexture2D = 64u,
+                                                                        .uTexture3D = 64u};
+  // The images alone fit the guarantee. The three immutable samplers put
+  // this set one descriptor over, independently of the frame-slot count.
+  EXPECT_EQ(Policy::bindlessLayoutSampledImageBudget(capacities,
+                                                     1212u,
+                                                     [] {
+                                                       return true;
+                                                     }),
+            1210u);
+  EXPECT_EQ(Policy::bindlessLayoutSampledImageBudget(capacities,
+                                                     1212u,
+                                                     [] {
+                                                       return false;
+                                                     }),
+            1209u);
+}
+
 TEST(ZVulkanDeviceSupportTest, UpdateAfterBindBudgetCountsSharedBindlessStateOncePerFrameSlot)
 {
   using Policy = ZVulkanDeviceSupport::DescriptorPoolPolicy;
@@ -458,6 +514,15 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
   EXPECT_GT(context.deviceCount(), 0u);
   EXPECT_LT(context.selectedDeviceIndex(), context.deviceCount());
   EXPECT_TRUE(context.selectedDeviceSupport().compatible());
+  const auto layout = context.bindlessSampledImageDescriptorSetLayout();
+  ASSERT_NE(layout, vk::DescriptorSetLayout{});
+  const auto& capacities = context.effectiveBindlessSampledImageCapacities();
+  const auto descriptorsPerSlot =
+    capacities.totalSampledImages() + ZVulkanDeviceSupport::DescriptorPoolPolicy::kBindlessSamplerDescriptors;
+  const auto expectedReservation = context.supportsDescriptorIndexingSampledImageUpdateAfterBind()
+                                     ? descriptorsPerSlot * context.frameSlotCount()
+                                     : 0u;
+  EXPECT_EQ(context.selectedDeviceSupport().requiredUpdateAfterBindDescriptors, expectedReservation);
   const auto exactSelection = context.selectedDeviceSelection();
   EXPECT_EQ(exactSelection.preferenceIndex, context.selectedDeviceIndex());
   EXPECT_EQ(context.deviceSelection(exactSelection.preferenceIndex), exactSelection);
@@ -476,7 +541,7 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
   EXPECT_NE(device->allocator(), nullptr);
 
   device->prepareBindlessDescriptorState();
-  EXPECT_NE(device->bindlessSampledImageDescriptorSetLayout(), vk::DescriptorSetLayout{});
+  EXPECT_EQ(device->bindlessSampledImageDescriptorSetLayout(), layout);
 
   ZVulkanBindlessDescriptorSet* firstSlotTable = nullptr;
   for (uint32_t expectedSlot = 0u; expectedSlot < device->frameSlotCount(); ++expectedSlot) {
@@ -487,6 +552,12 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
     device->beginBindlessFrameSlot(frame);
     auto* table = &device->bindlessSampledImagesForFrame(frame);
     EXPECT_EQ(table, &device->bindlessSampledImagesForFrame(frame));
+    using Kind = ZVulkanBindlessDescriptorSet::Kind;
+    EXPECT_EQ(table->capacity(Kind::Texture2D), capacities.texture2D);
+    EXPECT_EQ(table->capacity(Kind::Texture2DArray), capacities.texture2DArray);
+    EXPECT_EQ(table->capacity(Kind::Texture3D), capacities.texture3D);
+    EXPECT_EQ(table->capacity(Kind::UTexture2D), capacities.uTexture2D);
+    EXPECT_EQ(table->capacity(Kind::UTexture3D), capacities.uTexture3D);
     if (expectedSlot == 0u) {
       firstSlotTable = table;
     } else {
@@ -648,9 +719,6 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
   // contract requires a completed submission fence.
   EXPECT_EQ(unsubmittedCompletionCallbackCount, 0u);
 
-  const uint64_t expectedReservation = context.supportsDescriptorIndexingSampledImageUpdateAfterBind()
-                                         ? context.selectedDeviceSupport().requiredUpdateAfterBindDescriptors
-                                         : 0u;
   EXPECT_EQ(device->updateAfterBindDescriptorsReserved(), expectedReservation);
   const uint64_t reservationBeforeOrdinaryPools = device->updateAfterBindDescriptorsReserved();
   auto transientPool = device->createTransientDescriptorPool();
@@ -669,6 +737,9 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
   ASSERT_NE(replacementDevice, nullptr);
   EXPECT_EQ(replacementDevice->frameSlotCount(), context.frameSlotCount());
   EXPECT_NE(replacementDevice->allocator(), nullptr);
+  replacementDevice->prepareBindlessDescriptorState();
+  EXPECT_EQ(replacementDevice->bindlessSampledImageDescriptorSetLayout(), layout);
+  EXPECT_EQ(replacementDevice->updateAfterBindDescriptorsReserved(), expectedReservation);
 }
 
 } // namespace

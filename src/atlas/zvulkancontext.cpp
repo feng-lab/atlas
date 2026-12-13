@@ -433,6 +433,8 @@ ZVulkanContext::ZVulkanContext(std::optional<DeviceSelection> exactSelection)
     setupDebugMessenger();
     pickPhysicalDevice();
     createLogicalDevice();
+    createBindlessDescriptorSetLayout();
+    logBindlessSampledImageCapacities();
     createCommandPool();
     LOG(INFO) << "ZVulkanContext initialized successfully";
   }
@@ -655,6 +657,7 @@ void ZVulkanContext::setupDebugMessenger()
 
 namespace {
 using BindlessCapacities = ZVulkanDeviceSupport::BindlessSampledImageCapacities;
+using DescriptorPoolPolicy = ZVulkanDeviceSupport::DescriptorPoolPolicy;
 using DescriptorLimits = ZVulkanDeviceSupport::DescriptorLimits;
 using ShaderResourcePolicy = ZVulkanDeviceSupport::ShaderResourcePolicy;
 
@@ -703,38 +706,39 @@ struct BindlessCapacityEvaluation
 };
 
 BindlessCapacityEvaluation evaluateBindlessCapacities(const BindlessCapacities& requested,
-                                                      const DescriptorLimits& limits)
+                                                      const DescriptorLimits& limits,
+                                                      bool pushMergeDepth,
+                                                      std::optional<uint32_t> setImageBudget = std::nullopt)
 {
   BindlessCapacityEvaluation result{.effective = requested};
+  const auto images = limits.bindlessImageBudgets(pushMergeDepth, setImageBudget);
 
-  constexpr uint32_t kSamplerCountTotal = 3u;
-  constexpr uint32_t kSamplerCountFragment = 3u;
+  constexpr uint32_t kSamplerCount = DescriptorPoolPolicy::kBindlessSamplerDescriptors;
   constexpr uint32_t kMinimumFragmentSampledImages = 4u;
   constexpr uint32_t kMinimumComputeSampledImages = 1u;
   constexpr uint32_t kMinimumTotalSampledImages = kMinimumFragmentSampledImages + kMinimumComputeSampledImages;
   const auto fragmentAggregateBudget = ShaderResourcePolicy::fragmentBindlessBudget(limits.perStageResources);
   const auto computeAggregateBudget = ShaderResourcePolicy::computeBindlessBudget(limits.perStageResources);
 
-  if (limits.perStageSamplers < kSamplerCountFragment || limits.perSetSamplers < kSamplerCountTotal ||
-      limits.perStageSampledImages < kMinimumFragmentSampledImages ||
-      limits.perStageSampledImages < kMinimumComputeSampledImages ||
-      limits.perSetSampledImages < kMinimumTotalSampledImages || !fragmentAggregateBudget.has_value() ||
+  if (limits.perStageSamplers < kSamplerCount || limits.perSetSamplers < kSamplerCount ||
+      images.fragment < kMinimumFragmentSampledImages || images.compute < kMinimumComputeSampledImages ||
+      images.total < kMinimumTotalSampledImages || !fragmentAggregateBudget.has_value() ||
       *fragmentAggregateBudget < kMinimumFragmentSampledImages || !computeAggregateBudget.has_value() ||
       *computeAggregateBudget < kMinimumComputeSampledImages) {
     result.error = fmt::format(
       "bindless descriptor limits are insufficient (need samplers: per-stage>={} per-set>={}; sampled images: "
       "per-stage>={} per-set>={}; aggregate resources: fragment>={} compute>={} | reported samplers={}/{} "
-      "sampled-images={}/{} aggregate={})",
-      kSamplerCountFragment,
-      kSamplerCountTotal,
+      "available sampled-images={}/{} aggregate={})",
+      kSamplerCount,
+      kSamplerCount,
       kMinimumFragmentSampledImages,
       kMinimumTotalSampledImages,
       ShaderResourcePolicy::kGraphicsFragmentFixedResources + kMinimumFragmentSampledImages,
       ShaderResourcePolicy::kComputeFixedResources + kMinimumComputeSampledImages,
       limits.perStageSamplers,
       limits.perSetSamplers,
-      limits.perStageSampledImages,
-      limits.perSetSampledImages,
+      images.fragment,
+      images.total,
       limits.perStageResources);
     return result;
   }
@@ -766,22 +770,36 @@ BindlessCapacityEvaluation evaluateBindlessCapacities(const BindlessCapacities& 
   };
 
   clampByPriority({&result.effective.uTexture2D},
-                  std::min(limits.perStageSampledImages, *computeAggregateBudget),
+                  std::min(images.compute, *computeAggregateBudget),
                   "compute-stage bindless sampled-image capacity");
   clampByPriority({&result.effective.texture2D,
                    &result.effective.texture2DArray,
                    &result.effective.texture3D,
                    &result.effective.uTexture3D},
-                  std::min(limits.perStageSampledImages, *fragmentAggregateBudget),
+                  std::min(images.fragment, *fragmentAggregateBudget),
                   "fragment-stage bindless sampled-image capacity");
   clampByPriority({&result.effective.texture2D,
                    &result.effective.texture2DArray,
                    &result.effective.texture3D,
                    &result.effective.uTexture3D,
                    &result.effective.uTexture2D},
-                  limits.perSetSampledImages,
+                  images.total,
                   "descriptor-set bindless sampled-image capacity");
   return result;
+}
+
+void applyBindlessCapacities(ZVulkanDeviceSupport& support, BindlessCapacityEvaluation evaluation, uint32_t frameSlots)
+{
+  CHECK(evaluation.error.empty()) << evaluation.error;
+  support.effectiveBindlessCapacities = evaluation.effective;
+  support.bindlessCapacitiesClamped = evaluation.clamped;
+  support.bindlessClampReason = std::move(evaluation.clampReason);
+  if (support.descriptorIndexingSampledImageUpdateAfterBind) {
+    const auto required = DescriptorPoolPolicy::requiredUpdateAfterBindDescriptors(evaluation.effective, frameSlots);
+    CHECK(required.has_value()) << "Validated update-after-bind pool budget overflowed";
+    CHECK_LE(*required, support.maxUpdateAfterBindDescriptorsInAllPools);
+    support.requiredUpdateAfterBindDescriptors = *required;
+  }
 }
 
 struct ImageFormatRequirement
@@ -984,7 +1002,13 @@ ZVulkanContext::QueueFamilyIndices ZVulkanContext::findQueueFamilies(vk::raii::P
 ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDevice& physicalDevice) const
 {
   ZVulkanDeviceSupport result;
-  const auto properties = physicalDevice.getProperties();
+  const auto properties2 = physicalDevice.getProperties2<vk::PhysicalDeviceProperties2,
+                                                         vk::PhysicalDeviceDescriptorIndexingProperties,
+                                                         vk::PhysicalDeviceMaintenance3Properties>();
+  const auto& properties = properties2.get<vk::PhysicalDeviceProperties2>().properties;
+  const auto& maintenance3 = properties2.get<vk::PhysicalDeviceMaintenance3Properties>();
+  result.maxPerSetDescriptors = maintenance3.maxPerSetDescriptors;
+  result.maxMemoryAllocationSize = maintenance3.maxMemoryAllocationSize;
   const auto extensions = physicalDevice.enumerateDeviceExtensionProperties();
   const auto queueFamilies = findQueueFamilies(physicalDevice);
   result.graphicsFamily = queueFamilies.graphicsFamily;
@@ -1122,9 +1146,15 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
                        static_cast<bool>(features12.descriptorBindingPartiallyBound)));
   }
 
+  result.pushDescriptorExtension = isExtensionAvailable(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, extensions);
+  if (result.pushDescriptorExtension) {
+    const auto pushDescriptorProperties =
+      physicalDevice.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDevicePushDescriptorPropertiesKHR>();
+    result.maxPushDescriptors =
+      pushDescriptorProperties.get<vk::PhysicalDevicePushDescriptorPropertiesKHR>().maxPushDescriptors;
+  }
+
   result.requestedBindlessCapacities = requestedBindlessCapacities();
-  const auto properties2 =
-    physicalDevice.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDescriptorIndexingProperties>();
   const auto& indexingProperties = properties2.get<vk::PhysicalDeviceDescriptorIndexingProperties>();
   result.maxUpdateAfterBindDescriptorsInAllPools = indexingProperties.maxUpdateAfterBindDescriptorsInAllPools;
 
@@ -1134,23 +1164,17 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
   BindlessCapacityEvaluation bindlessEvaluation;
   if (features12.descriptorBindingSampledImageUpdateAfterBind) {
     const uint32_t frameSlots = m_frameSlotCount;
-    auto updateAfterBindLimits = descriptorLimitsFor(properties, indexingProperties, true);
-    const auto globalBindlessBudget = ZVulkanDeviceSupport::DescriptorPoolPolicy::maxBindlessSampledImagesPerFrameSlot(
+    const auto updateAfterBindLimits = descriptorLimitsFor(properties, indexingProperties, true);
+    const auto globalBindlessBudget = DescriptorPoolPolicy::maxBindlessSampledImagesPerFrameSlot(
       indexingProperties.maxUpdateAfterBindDescriptorsInAllPools,
       frameSlots);
     if (globalBindlessBudget.has_value()) {
-      updateAfterBindLimits.perSetSampledImages =
-        std::min(updateAfterBindLimits.perSetSampledImages, *globalBindlessBudget);
-      bindlessEvaluation = evaluateBindlessCapacities(result.requestedBindlessCapacities, updateAfterBindLimits);
+      bindlessEvaluation = evaluateBindlessCapacities(result.requestedBindlessCapacities,
+                                                      updateAfterBindLimits,
+                                                      result.supportsPushDescriptors(),
+                                                      globalBindlessBudget);
       if (bindlessEvaluation.error.empty()) {
-        const auto requiredDescriptors =
-          ZVulkanDeviceSupport::DescriptorPoolPolicy::requiredUpdateAfterBindDescriptors(bindlessEvaluation.effective,
-                                                                                         frameSlots);
-        CHECK(requiredDescriptors.has_value()) << "Validated update-after-bind pool budget overflowed";
-        CHECK_LE(*requiredDescriptors,
-                 static_cast<uint64_t>(indexingProperties.maxUpdateAfterBindDescriptorsInAllPools));
         result.descriptorIndexingSampledImageUpdateAfterBind = true;
-        result.requiredUpdateAfterBindDescriptors = *requiredDescriptors;
         result.descriptorLimits = updateAfterBindLimits;
       } else {
         result.updateAfterBindFallbackReason = std::move(bindlessEvaluation.error);
@@ -1160,13 +1184,15 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
         fmt::format("global update-after-bind descriptor budget {} cannot reserve {} immutable samplers for each of "
                     "{} frame slots",
                     indexingProperties.maxUpdateAfterBindDescriptorsInAllPools,
-                    ZVulkanDeviceSupport::DescriptorPoolPolicy::kBindlessSamplerDescriptors,
+                    DescriptorPoolPolicy::kBindlessSamplerDescriptors,
                     frameSlots);
     }
   }
   if (!result.descriptorIndexingSampledImageUpdateAfterBind) {
     result.descriptorLimits = descriptorLimitsFor(properties, indexingProperties, false);
-    bindlessEvaluation = evaluateBindlessCapacities(result.requestedBindlessCapacities, result.descriptorLimits);
+    bindlessEvaluation = evaluateBindlessCapacities(result.requestedBindlessCapacities,
+                                                    result.descriptorLimits,
+                                                    result.supportsPushDescriptors());
   }
   if (!bindlessEvaluation.error.empty()) {
     if (!result.updateAfterBindFallbackReason.empty()) {
@@ -1175,9 +1201,7 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
     }
     reject(ZVulkanDeviceSupport::RejectionCode::DescriptorCapacity, std::move(bindlessEvaluation.error));
   } else {
-    result.effectiveBindlessCapacities = bindlessEvaluation.effective;
-    result.bindlessCapacitiesClamped = bindlessEvaluation.clamped;
-    result.bindlessClampReason = std::move(bindlessEvaluation.clampReason);
+    applyBindlessCapacities(result, std::move(bindlessEvaluation), m_frameSlotCount);
   }
 
   for (const auto& requirement : kImageFormatRequirements) {
@@ -1211,13 +1235,6 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
 
   result.memoryBudget = isExtensionAvailable(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, extensions);
   result.calibratedTimestamps = isExtensionAvailable(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, extensions);
-  result.pushDescriptorExtension = isExtensionAvailable(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, extensions);
-  if (result.pushDescriptorExtension) {
-    const auto pushDescriptorProperties =
-      physicalDevice.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDevicePushDescriptorPropertiesKHR>();
-    result.maxPushDescriptors =
-      pushDescriptorProperties.get<vk::PhysicalDevicePushDescriptorPropertiesKHR>().maxPushDescriptors;
-  }
   result.maintenance7 = isExtensionAvailable(VK_KHR_MAINTENANCE_7_EXTENSION_NAME, extensions);
   result.nestedCommandBuffer = isExtensionAvailable(VK_EXT_NESTED_COMMAND_BUFFER_EXTENSION_NAME, extensions);
   return result;
@@ -1403,8 +1420,7 @@ void ZVulkanContext::createLogicalDevice()
   // does not update bindless tables while they can be read by the GPU; this is
   // enabled to satisfy descriptor limit accounting on platforms with low
   // legacy sampler limits (e.g., MoltenVK).
-  m_supportsDescriptorIndexingSampledImageUpdateAfterBind = support.descriptorIndexingSampledImageUpdateAfterBind;
-  if (m_supportsDescriptorIndexingSampledImageUpdateAfterBind) {
+  if (support.descriptorIndexingSampledImageUpdateAfterBind) {
     CHECK(physicalDeviceVulkan12Features.descriptorBindingSampledImageUpdateAfterBind);
     enabledPhysicalDeviceVulkan12Features.descriptorBindingSampledImageUpdateAfterBind = true;
   }
@@ -1414,8 +1430,6 @@ void ZVulkanContext::createLogicalDevice()
   // supported is future-proof for layout evolution.
   enabledPhysicalDeviceVulkan12Features.descriptorBindingVariableDescriptorCount =
     physicalDeviceVulkan12Features.descriptorBindingVariableDescriptorCount;
-
-  computeBindlessSampledImageCapacities();
 
   // Add platform-specific required extensions
 #ifdef __APPLE__
@@ -1483,16 +1497,143 @@ void ZVulkanContext::createLogicalDevice()
   LOG(INFO) << "Device queues retrieved successfully";
 }
 
-void ZVulkanContext::computeBindlessSampledImageCapacities()
+void ZVulkanContext::createBindlessDescriptorSetLayout()
+{
+  auto& support = m_deviceSupports[m_selectedDeviceIndex];
+  CHECK(support.compatible());
+  auto& vkDevice = device();
+  vk::SamplerCreateInfo linearClampInfo{.magFilter = vk::Filter::eLinear,
+                                        .minFilter = vk::Filter::eLinear,
+                                        .mipmapMode = vk::SamplerMipmapMode::eNearest,
+                                        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+                                        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+                                        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+                                        .borderColor = vk::BorderColor::eFloatOpaqueWhite};
+  m_bindlessLinearClampSampler.emplace(vkDevice, linearClampInfo);
+
+  vk::SamplerCreateInfo nearestClampInfo{.magFilter = vk::Filter::eNearest,
+                                         .minFilter = vk::Filter::eNearest,
+                                         .mipmapMode = vk::SamplerMipmapMode::eNearest,
+                                         .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+                                         .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+                                         .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+                                         .borderColor = vk::BorderColor::eFloatOpaqueWhite};
+  m_bindlessNearestClampSampler.emplace(vkDevice, nearestClampInfo);
+
+  vk::SamplerCreateInfo linearBorderZeroInfo{.magFilter = vk::Filter::eLinear,
+                                             .minFilter = vk::Filter::eLinear,
+                                             .mipmapMode = vk::SamplerMipmapMode::eNearest,
+                                             .addressModeU = vk::SamplerAddressMode::eClampToBorder,
+                                             .addressModeV = vk::SamplerAddressMode::eClampToBorder,
+                                             .addressModeW = vk::SamplerAddressMode::eClampToBorder,
+                                             .borderColor = vk::BorderColor::eFloatTransparentBlack};
+  m_bindlessLinearBorderZero3DSampler.emplace(vkDevice, linearBorderZeroInfo);
+
+  const vk::ShaderStageFlags fragmentStage = vk::ShaderStageFlagBits::eFragment;
+  const vk::ShaderStageFlags computeStage = vk::ShaderStageFlagBits::eCompute;
+  const std::array<vk::Sampler, 1> linearSamplers{**m_bindlessLinearClampSampler};
+  const std::array<vk::Sampler, 1> nearestSamplers{**m_bindlessNearestClampSampler};
+  const std::array<vk::Sampler, 1> linearBorderZeroSamplers{**m_bindlessLinearBorderZero3DSampler};
+  const auto makeBindings = [&](const BindlessCapacities& caps) {
+    return std::array{
+      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessTexture2D,
+                                     .descriptorType = vk::DescriptorType::eSampledImage,
+                                     .descriptorCount = caps.texture2D,
+                                     .stageFlags = fragmentStage},
+      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessTexture2DArray,
+                                     .descriptorType = vk::DescriptorType::eSampledImage,
+                                     .descriptorCount = caps.texture2DArray,
+                                     .stageFlags = fragmentStage},
+      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessTexture3D,
+                                     .descriptorType = vk::DescriptorType::eSampledImage,
+                                     .descriptorCount = caps.texture3D,
+                                     .stageFlags = fragmentStage},
+      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessUTexture2D,
+                                     .descriptorType = vk::DescriptorType::eSampledImage,
+                                     .descriptorCount = caps.uTexture2D,
+                                     .stageFlags = computeStage},
+      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessUTexture3D,
+                                     .descriptorType = vk::DescriptorType::eSampledImage,
+                                     .descriptorCount = caps.uTexture3D,
+                                     .stageFlags = fragmentStage},
+      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessSamplerLinearClamp,
+                                     .descriptorType = vk::DescriptorType::eSampler,
+                                     .descriptorCount = 1u,
+                                     .stageFlags = fragmentStage,
+                                     .pImmutableSamplers = linearSamplers.data()},
+      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessSamplerNearestClamp,
+                                     .descriptorType = vk::DescriptorType::eSampler,
+                                     .descriptorCount = 1u,
+                                     .stageFlags = fragmentStage | computeStage,
+                                     .pImmutableSamplers = nearestSamplers.data()},
+      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessSamplerLinearBorderZero3D,
+                                     .descriptorType = vk::DescriptorType::eSampler,
+                                     .descriptorCount = 1u,
+                                     .stageFlags = fragmentStage,
+                                     .pImmutableSamplers = linearBorderZeroSamplers.data()},
+    };
+  };
+
+  auto bindings = makeBindings(support.effectiveBindlessCapacities);
+  const bool useUpdateAfterBind = support.descriptorIndexingSampledImageUpdateAfterBind;
+  std::array<vk::DescriptorBindingFlags, bindings.size()> bindingFlags{};
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    if (bindings[i].descriptorType != vk::DescriptorType::eSampledImage) {
+      continue;
+    }
+    bindingFlags[i] = vk::DescriptorBindingFlagBits::ePartiallyBound;
+    if (useUpdateAfterBind) {
+      bindingFlags[i] |= vk::DescriptorBindingFlagBits::eUpdateAfterBind;
+    }
+  }
+  vk::DescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{
+    .bindingCount = static_cast<uint32_t>(bindingFlags.size()),
+    .pBindingFlags = bindingFlags.data(),
+  };
+  vk::DescriptorSetLayoutCreateFlags layoutFlags{};
+  if (useUpdateAfterBind) {
+    layoutFlags |= vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
+  }
+  vk::DescriptorSetLayoutCreateInfo layoutInfo{
+    .pNext = &flagsInfo,
+    .flags = layoutFlags,
+    .bindingCount = static_cast<uint32_t>(bindings.size()),
+    .pBindings = bindings.data(),
+  };
+
+  // Only the logical device can approve a layout beyond the guaranteed
+  // descriptor count. Query the very same bindings, flags and sampler handles
+  // used for creation. A rejected layout reuses the existing table priorities.
+  const auto imageBudget = DescriptorPoolPolicy::bindlessLayoutSampledImageBudget(
+    support.effectiveBindlessCapacities,
+    support.maxPerSetDescriptors,
+    [&] {
+      return vkDevice.getDescriptorSetLayoutSupport(layoutInfo).supported;
+    });
+  if (imageBudget < support.effectiveBindlessCapacities.totalSampledImages()) {
+    // The rejected candidate already fits the pool. This smaller budget
+    // can only reduce the reservation further.
+    auto reduced = evaluateBindlessCapacities(support.requestedBindlessCapacities,
+                                              support.descriptorLimits,
+                                              support.supportsPushDescriptors(),
+                                              static_cast<uint32_t>(imageBudget));
+    CHECK(reduced.error.empty()) << "Cannot fit set 0 within maxPerSetDescriptors=" << support.maxPerSetDescriptors
+                                 << ": " << reduced.error;
+    reduced.clampReason += fmt::format(" (maxPerSetDescriptors={}, including {} immutable samplers)",
+                                       support.maxPerSetDescriptors,
+                                       DescriptorPoolPolicy::kBindlessSamplerDescriptors);
+    applyBindlessCapacities(support, std::move(reduced), m_frameSlotCount);
+    // Assignment keeps layoutInfo.pBindings pointed at the same array.
+    bindings = makeBindings(support.effectiveBindlessCapacities);
+  }
+  m_bindlessDescriptorSetLayout.emplace(vkDevice, layoutInfo);
+}
+
+void ZVulkanContext::logBindlessSampledImageCapacities() const
 {
   const auto& support = selectedDeviceSupport();
-  CHECK(support.compatible());
-  m_requestedBindlessSampledImageCapacities = support.requestedBindlessCapacities;
-  m_effectiveBindlessSampledImageCapacities = support.effectiveBindlessCapacities;
-  m_bindlessSampledImageCapacitiesClamped = support.bindlessCapacitiesClamped;
-
-  const auto& requested = m_requestedBindlessSampledImageCapacities;
-  const auto& effective = m_effectiveBindlessSampledImageCapacities;
+  const auto& requested = support.requestedBindlessCapacities;
+  const auto& effective = support.effectiveBindlessCapacities;
   const auto& limits = support.descriptorLimits;
 
   const auto reqTotal = requested.totalSampledImages();
@@ -1506,9 +1647,9 @@ void ZVulkanContext::computeBindlessSampledImageCapacities()
     "VK bindless sampled-image capacity policy: update_after_bind={} requested={{2d={} 2darray={} 3d={} u2d={} u3d={} "
     "total={} frag={} comp={}}} effective={{2d={} 2darray={} 3d={} u2d={} u3d={} total={} frag={} comp={}}} "
     "limits={{perStageSamplers={} perSetSamplers={} perStageSampledImages={} perSetSampledImages={} "
-    "perStageResources={}}} "
+    "perStageResources={} maxPerSetDescriptors={}}} "
     "uab_pool_descriptors={}/{}",
-    m_supportsDescriptorIndexingSampledImageUpdateAfterBind,
+    support.descriptorIndexingSampledImageUpdateAfterBind,
     requested.texture2D,
     requested.texture2DArray,
     requested.texture3D,
@@ -1530,18 +1671,20 @@ void ZVulkanContext::computeBindlessSampledImageCapacities()
     limits.perStageSampledImages,
     limits.perSetSampledImages,
     limits.perStageResources,
+    support.maxPerSetDescriptors,
     support.requiredUpdateAfterBindDescriptors,
     support.maxUpdateAfterBindDescriptorsInAllPools);
 
-  if (!m_supportsDescriptorIndexingSampledImageUpdateAfterBind && !support.updateAfterBindFallbackReason.empty()) {
+  if (!support.descriptorIndexingSampledImageUpdateAfterBind && !support.updateAfterBindFallbackReason.empty()) {
     VLOG(1) << "VK update-after-bind descriptor path not selected: " << support.updateAfterBindFallbackReason;
   }
 
-  if (m_bindlessSampledImageCapacitiesClamped) {
-    LOG(WARNING) << fmt::format("VK bindless sampled-image capacities were clamped to device limits ({}). "
-                                "If you expected larger tables, adjust the requested flags and/or use a different "
-                                "Vulkan device.",
-                                support.bindlessClampReason.empty() ? "unknown reason" : support.bindlessClampReason);
+  if (support.bindlessCapacitiesClamped) {
+    CHECK(!support.bindlessClampReason.empty());
+    LOG(WARNING) << fmt::format("VK bindless sampled-image capacity reduced from {} to {} to fit {}",
+                                reqTotal,
+                                effTotal,
+                                support.bindlessClampReason);
   }
 }
 

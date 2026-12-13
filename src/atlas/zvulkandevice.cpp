@@ -5,7 +5,6 @@
 #include "zvulkanshader.h"
 #include "zvulkanpipeline.h"
 #include "zvulkanbindlessdescriptorset.h"
-#include "zvulkanbindings.h"
 #include "zvulkandescriptorpool.h"
 #include "zvulkandescriptorset.h"
 #include "zvulkancontext.h"
@@ -398,13 +397,6 @@ ZVulkanDevice::ZVulkanDevice(ZVulkanContext& context)
   const auto& phys = m_context.physicalDevice();
   const auto props = phys.getProperties();
   const auto& limits = props.limits;
-  try {
-    auto props2 = phys.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMaintenance3Properties>();
-    m_maxMemoryAllocationSize = props2.get<vk::PhysicalDeviceMaintenance3Properties>().maxMemoryAllocationSize;
-  }
-  catch (...) {
-    m_maxMemoryAllocationSize = std::numeric_limits<vk::DeviceSize>::max();
-  }
   const auto features = phys.getFeatures();
   const auto fmt = vk::Format::eR32G32B32A32Uint;
   const auto fprops = phys.getFormatProperties(fmt);
@@ -431,7 +423,7 @@ ZVulkanDevice::ZVulkanDevice(ZVulkanContext& context)
     maxRange,
     m_framesInFlight);
   LOG(INFO) << fmt::format("VK device allocation limits: maxMemoryAllocationSize={}B",
-                           static_cast<uint64_t>(m_maxMemoryAllocationSize));
+                           static_cast<uint64_t>(maxMemoryAllocationSize()));
   // This extension query is logging-only, and some Windows loader/ICD combinations fail-fast
   // instead of throwing when the entry point is called without device support.
   if (m_context.supportsCalibratedTimestamps()) {
@@ -461,6 +453,11 @@ ZVulkanDevice::ZVulkanDevice(ZVulkanContext& context)
   allocatorCleanupGuard.dismiss();
 }
 
+vk::DeviceSize ZVulkanDevice::maxMemoryAllocationSize() const
+{
+  return m_context.selectedDeviceSupport().maxMemoryAllocationSize;
+}
+
 ZVulkanDevice::~ZVulkanDevice()
 {
   checkOwnerThread("destroy Vulkan device wrapper");
@@ -484,10 +481,6 @@ ZVulkanDevice::~ZVulkanDevice()
   m_bindlessPlaceholder3D.reset();
   m_bindlessPlaceholder2DArray.reset();
   m_bindlessPlaceholder2D.reset();
-  m_bindlessDescriptorSetLayout.reset();
-  m_bindlessLinearBorderZero3DSampler.reset();
-  m_bindlessNearestClampSampler.reset();
-  m_bindlessLinearClampSampler.reset();
 
   // Managed textures owned by the residency manager destroy VkImages via VMA,
   // so they must be released before the allocator/pools are torn down.
@@ -751,111 +744,6 @@ uint64_t ZVulkanDevice::allocateTextureDescriptorIdentity()
   return identity;
 }
 
-void ZVulkanDevice::ensureBindlessDescriptorSetLayout()
-{
-  checkOwnerThread("ensure bindless descriptor-set layout");
-  if (m_bindlessDescriptorSetLayout.has_value()) {
-    return;
-  }
-  CHECK(descriptorSetWritesAllowed()) << "Creating bindless descriptor layout while a backend is recording";
-
-  auto& vkDevice = m_context.device();
-  vk::SamplerCreateInfo linearClampInfo{.magFilter = vk::Filter::eLinear,
-                                        .minFilter = vk::Filter::eLinear,
-                                        .mipmapMode = vk::SamplerMipmapMode::eNearest,
-                                        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-                                        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-                                        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
-                                        .borderColor = vk::BorderColor::eFloatOpaqueWhite};
-  m_bindlessLinearClampSampler.emplace(vkDevice, linearClampInfo);
-
-  vk::SamplerCreateInfo nearestClampInfo{.magFilter = vk::Filter::eNearest,
-                                         .minFilter = vk::Filter::eNearest,
-                                         .mipmapMode = vk::SamplerMipmapMode::eNearest,
-                                         .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-                                         .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-                                         .addressModeW = vk::SamplerAddressMode::eClampToEdge,
-                                         .borderColor = vk::BorderColor::eFloatOpaqueWhite};
-  m_bindlessNearestClampSampler.emplace(vkDevice, nearestClampInfo);
-
-  vk::SamplerCreateInfo linearBorderZeroInfo{.magFilter = vk::Filter::eLinear,
-                                             .minFilter = vk::Filter::eLinear,
-                                             .mipmapMode = vk::SamplerMipmapMode::eNearest,
-                                             .addressModeU = vk::SamplerAddressMode::eClampToBorder,
-                                             .addressModeV = vk::SamplerAddressMode::eClampToBorder,
-                                             .addressModeW = vk::SamplerAddressMode::eClampToBorder,
-                                             .borderColor = vk::BorderColor::eFloatTransparentBlack};
-  m_bindlessLinearBorderZero3DSampler.emplace(vkDevice, linearBorderZeroInfo);
-
-  const auto& caps = m_context.effectiveBindlessSampledImageCapacities();
-  const vk::ShaderStageFlags fragmentStage = vk::ShaderStageFlagBits::eFragment;
-  const vk::ShaderStageFlags computeStage = vk::ShaderStageFlagBits::eCompute;
-  const std::array<vk::Sampler, 1> linearSamplers{**m_bindlessLinearClampSampler};
-  const std::array<vk::Sampler, 1> nearestSamplers{**m_bindlessNearestClampSampler};
-  const std::array<vk::Sampler, 1> linearBorderZeroSamplers{**m_bindlessLinearBorderZero3DSampler};
-  const std::array<vk::DescriptorSetLayoutBinding, 8> bindings{
-    vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessTexture2D,
-                                   .descriptorType = vk::DescriptorType::eSampledImage,
-                                   .descriptorCount = caps.texture2D,
-                                   .stageFlags = fragmentStage},
-    vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessTexture2DArray,
-                                   .descriptorType = vk::DescriptorType::eSampledImage,
-                                   .descriptorCount = caps.texture2DArray,
-                                   .stageFlags = fragmentStage},
-    vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessTexture3D,
-                                   .descriptorType = vk::DescriptorType::eSampledImage,
-                                   .descriptorCount = caps.texture3D,
-                                   .stageFlags = fragmentStage},
-    vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessUTexture2D,
-                                   .descriptorType = vk::DescriptorType::eSampledImage,
-                                   .descriptorCount = caps.uTexture2D,
-                                   .stageFlags = computeStage},
-    vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessUTexture3D,
-                                   .descriptorType = vk::DescriptorType::eSampledImage,
-                                   .descriptorCount = caps.uTexture3D,
-                                   .stageFlags = fragmentStage},
-    vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessSamplerLinearClamp,
-                                   .descriptorType = vk::DescriptorType::eSampler,
-                                   .descriptorCount = 1u,
-                                   .stageFlags = fragmentStage,
-                                   .pImmutableSamplers = linearSamplers.data()},
-    vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessSamplerNearestClamp,
-                                   .descriptorType = vk::DescriptorType::eSampler,
-                                   .descriptorCount = 1u,
-                                   .stageFlags = fragmentStage | computeStage,
-                                   .pImmutableSamplers = nearestSamplers.data()},
-    vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingBindlessSamplerLinearBorderZero3D,
-                                   .descriptorType = vk::DescriptorType::eSampler,
-                                   .descriptorCount = 1u,
-                                   .stageFlags = fragmentStage,
-                                   .pImmutableSamplers = linearBorderZeroSamplers.data()},
-  };
-
-  const bool useUpdateAfterBind = m_context.supportsDescriptorIndexingSampledImageUpdateAfterBind();
-  std::array<vk::DescriptorBindingFlags, 8> bindingFlags{};
-  for (size_t i = 0; i < 5u; ++i) {
-    bindingFlags[i] = vk::DescriptorBindingFlagBits::ePartiallyBound;
-    if (useUpdateAfterBind) {
-      bindingFlags[i] |= vk::DescriptorBindingFlagBits::eUpdateAfterBind;
-    }
-  }
-  vk::DescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{
-    .bindingCount = static_cast<uint32_t>(bindingFlags.size()),
-    .pBindingFlags = bindingFlags.data(),
-  };
-  vk::DescriptorSetLayoutCreateFlags layoutFlags{};
-  if (useUpdateAfterBind) {
-    layoutFlags |= vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
-  }
-  vk::DescriptorSetLayoutCreateInfo layoutInfo{
-    .pNext = &flagsInfo,
-    .flags = layoutFlags,
-    .bindingCount = static_cast<uint32_t>(bindings.size()),
-    .pBindings = bindings.data(),
-  };
-  m_bindlessDescriptorSetLayout.emplace(vkDevice, layoutInfo);
-}
-
 void ZVulkanDevice::ensureBindlessPlaceholderTextures()
 {
   checkOwnerThread("ensure bindless placeholder textures");
@@ -947,7 +835,6 @@ void ZVulkanDevice::prepareBindlessDescriptorState()
     return;
   }
   CHECK(descriptorSetWritesAllowed()) << "Preparing bindless descriptors while a backend is recording";
-  ensureBindlessDescriptorSetLayout();
   ensureBindlessPlaceholderTextures();
 
   const auto& caps = m_context.effectiveBindlessSampledImageCapacities();
@@ -984,7 +871,7 @@ void ZVulkanDevice::prepareBindlessDescriptorState()
                                           .pPoolSizes = poolSizes.data()};
     descriptorPool.emplace(m_context.device(), poolInfo);
 
-    std::vector<vk::DescriptorSetLayout> layouts(m_framesInFlight, **m_bindlessDescriptorSetLayout);
+    std::vector<vk::DescriptorSetLayout> layouts(m_framesInFlight, bindlessSampledImageDescriptorSetLayout());
     vk::DescriptorSetAllocateInfo allocateInfo{.descriptorPool = **descriptorPool,
                                                .descriptorSetCount = m_framesInFlight,
                                                .pSetLayouts = layouts.data()};
@@ -1053,9 +940,7 @@ void ZVulkanDevice::prepareBindlessDescriptorState()
 vk::DescriptorSetLayout ZVulkanDevice::bindlessSampledImageDescriptorSetLayout()
 {
   checkOwnerThread("access bindless descriptor-set layout");
-  ensureBindlessDescriptorSetLayout();
-  CHECK(m_bindlessDescriptorSetLayout.has_value());
-  return **m_bindlessDescriptorSetLayout;
+  return m_context.bindlessSampledImageDescriptorSetLayout();
 }
 
 ZVulkanBindlessDescriptorSet& ZVulkanDevice::bindlessSampledImagesForFrameSlot(uint32_t frameSlot)
