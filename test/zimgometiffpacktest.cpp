@@ -2,11 +2,13 @@
 #include "zimgpack.h"
 #include "ztiff.h"
 
+#include <folly/coro/BlockingWait.h>
 #include <gtest/gtest.h>
 
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
+#include <optional>
 
 namespace nim {
 namespace {
@@ -33,6 +35,39 @@ void writeTiffWithImageDescription(const QString& filename, const QString& image
   ZTiffWriter writer;
   writer.startWriting(filename, Compression::NONE, -1, false);
   writer.writeIFD(img, 0, 0, 0, false, tags);
+}
+
+TEST(ZImgOmeTiffPack, ReusingPackStorageDoesNotReuseDecodedTiles)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  // Reconstruct both packs in exactly the same storage. Bypass the assembled
+  // region cache so each request exercises the underlying decoded tile cache.
+  std::optional<ZImgPack> pack;
+  const ZImgInfo info(32, 16, 2);
+  for (uint8_t value : {37, 93}) {
+    const auto path = directory.filePath(QStringLiteral("tiles-%1.tif").arg(value));
+    ZImg source(info);
+    source.fill(value);
+    source.save(path, FileFormat::Tiff);
+    pack.emplace(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+    const auto brick = folly::coro::blockingWait(pack->readRegionToImgAsync(1,
+                                                                            1,
+                                                                            0,
+                                                                            0,
+                                                                            0,
+                                                                            0,
+                                                                            0,
+                                                                            info,
+                                                                            0.,
+                                                                            255.,
+                                                                            nullptr,
+                                                                            {},
+                                                                            ZImgPack::ReadRegionCachePolicy::Bypass));
+    ASSERT_NE(brick, nullptr);
+    EXPECT_EQ(*brick->data<uint8_t>(0, 0, 0), value);
+    EXPECT_EQ(*brick->data<uint8_t>(0, 0, 1), value);
+  }
 }
 
 TEST(ZImgOmeTiffPack, ReadRatioUsesNativeSubIfdOverview)

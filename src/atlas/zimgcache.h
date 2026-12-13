@@ -3,9 +3,14 @@
 #include "zimg.h"
 #include "zconcurrentlrucache.h"
 
+#include <tuple>
+
 namespace nim {
 
-using ImageCacheHashKeyType = std::tuple<const void*, size_t>;
+// A pack address and tile index can both be reused after closing an image.
+// Keep the actual tile alive for as long as its decoded pixels are cached.
+// Tuple hashing mixes the aligned pointer bits before the LRU chooses a segment.
+using ImageCacheHashKeyType = std::tuple<std::shared_ptr<ZImgSubBlock>>;
 using ZParentImgCache = ZConcurrentLRUCache<ImageCacheHashKeyType, std::shared_ptr<ZImg>>;
 
 class ZImgCache : public ZParentImgCache
@@ -24,17 +29,18 @@ public:
 
   // never return nullptr, throw ZException on error
   std::shared_ptr<ZImg> getOrRead(const ImageCacheHashKeyType& key,
-                                  const ZImgSubBlock& imgBlock,
                                   FindStategy findStategy = FindStategy::UpdateLRUList,
                                   /*optional*/ bool* didRead = nullptr)
   {
+    const auto& [tile] = key;
+    CHECK(tile);
     if (auto resOpt = find(key, findStategy); resOpt) {
       if (didRead) {
         *didRead = false;
       }
       return resOpt.value();
     } else {
-      auto res = imgBlock.read();
+      auto res = tile->read();
       insert(key, res);
       if (didRead) {
         *didRead = true;

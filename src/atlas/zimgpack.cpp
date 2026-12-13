@@ -1046,8 +1046,8 @@ void ZImgPack::save(const QString& fileName, FileFormat format, const ZImgWriteP
   m_imgSource = ZImgSource(fileName);
   m_hasUnsavedChange = false;
 
-  for (size_t i = 0; i < m_allTiles.size(); ++i) {
-    ZImgCache::instance().remove(ImageCacheHashKeyType(this, i));
+  for (const auto& tile : m_allTiles) {
+    ZImgCache::instance().remove(tile);
   }
 
   // Invalidate the dataset fingerprint so any future ZImgRegionCache keys use the new
@@ -1294,7 +1294,7 @@ void ZImgPack::retrieveCoveredImgs(std::vector<std::shared_ptr<ZImg>>& imgs,
           for (size_t i = r.begin(); i != r.end(); ++i) {
             const ZImgSubBlock& tile = *m_allTiles[queryResult[i].second].get();
             locs[i] = QPoint(tile.x, tile.y);
-            imgs[i] = ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, queryResult[i].second), tile);
+            imgs[i] = ZImgCache::instance().getOrRead(m_allTiles[queryResult[i].second]);
           }
         });
         finish = true;
@@ -1325,9 +1325,7 @@ void ZImgPack::retrieveCoveredImgs(std::vector<std::shared_ptr<ZImg>>& imgs,
       const ZImgSubBlock& tile = *m_allTiles[tileIndice[i]].get();
       QRectF tileRect(tile.x, tile.y, tile.width, tile.height);
       if (tileRect.intersects(viewport)) {
-        std::shared_ptr<ZImg>* imgPtr =
-          ZImgCache::instance().getOrRead(boost::hash_value(HashKeyType(this, tileIndice[i])), tile);
-        imgs.push_back(*imgPtr);
+        imgs.push_back(ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]));
         locs.push_back(QPoint(tile.x, tile.y));
         scales.push_back(readRatio);
         // VLOG(1) << level << " " << (1<<level) << " " << x << " " << y << " " << width << " " << height;
@@ -1438,8 +1436,7 @@ double ZImgPack::value(size_t x, size_t y, size_t z, size_t c, size_t t, bool mi
           if (static_cast<index_t>(x) >= tile.x && static_cast<index_t>(x) < tile.x + tile.width &&
               static_cast<index_t>(y) >= tile.y && static_cast<index_t>(y) < tile.y + tile.height &&
               static_cast<index_t>(z) >= tile.z && static_cast<index_t>(z) < tile.z + tile.depth) {
-            std::shared_ptr<ZImg> imgPtr =
-              ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndex), tile);
+            std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndex]);
             return imgPtr->value<double>(x - tile.x, y - tile.y, z - tile.z, c, 0);
           }
         }
@@ -1491,8 +1488,8 @@ const ZImgSubBlock& ZImgPack::tileByIndex(size_t tileIndex) const
 std::shared_ptr<ZImg> ZImgPack::readTileBlocking(size_t tileIndex) const
 {
   CHECK(m_diskCached);
-  const ZImgSubBlock& tile = tileByIndex(tileIndex);
-  return ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndex), tile);
+  CHECK_LT(tileIndex, m_allTiles.size());
+  return ZImgCache::instance().getOrRead(m_allTiles[tileIndex]);
 }
 
 double ZImgPack::displayValue(size_t x, size_t y, size_t z, size_t c, size_t t, bool mip) const
@@ -1535,8 +1532,7 @@ double ZImgPack::displayValue(size_t x, size_t y, size_t z, size_t c, size_t t, 
                 hasTile = true;
               }
 
-              if (std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().get(ImageCacheHashKeyType(this, tileIndex));
-                  imgPtr) {
+              if (std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().get(m_allTiles[tileIndex]); imgPtr) {
                 return imgPtr->value<double>((ix - tile.x) / (ratio[0]),
                                              (iy - tile.y) / (ratio[1]),
                                              (iz - tile.z) / (ratio[2]),
@@ -1639,7 +1635,7 @@ ZImg ZImgPack::crop(const ZImgRegion& region) const
           continue;
         }
 
-        std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndex), tile);
+        std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndex]);
         res.pasteImg(*imgPtr, start);
       }
     }
@@ -1833,8 +1829,7 @@ ZImgPack::resizedImgCachedAsync(size_t width, size_t height, size_t depth, size_
 
           maybeCancel(cancellationToken);
 
-          std::shared_ptr<ZImg> imgPtr =
-            ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndice[i]), tile);
+          std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
 
           maybeCancel(cancellationToken);
 
@@ -2066,7 +2061,7 @@ folly::Future<std::shared_ptr<ZImg>> ZImgPack::readRegionToImg(index_t xyRatio,
         const ZImgSubBlock* tile = m_allTiles[tileIndex].get();
         tileFutures.push_back(folly::via(cpuExecutor).then([=, this](auto&&) {
           maybeCancel(cancellationToken);
-          auto imgPtr = ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndex), *tile);
+          auto imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndex]);
           ZVoxelCoordinate start(std::round((tile->x * 1.0 / xyRatio - sx) * xyRatio / readRatio[0]),
                                  std::round((tile->y * 1.0 / xyRatio - sy) * xyRatio / readRatio[1]),
                                  std::round((tile->z * 1.0 / zRatio - sz) * zRatio / readRatio[2]),
@@ -2203,7 +2198,7 @@ folly::Future<std::shared_ptr<ZImg>> ZImgPack::readRegionToImg(index_t xyRatio,
                                                  std::round((tile->z * 1.0 / zRatio - sz) * zRatio / readRatio[2]),
                                                  -ZVoxelCoordinate::value_type(sc),
                                                  0),
-                                ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndex), *tile));
+                                ZImgCache::instance().getOrRead(m_allTiles[tileIndex]));
                             }));
                           }
                         }
@@ -2305,7 +2300,7 @@ folly::coro::Task<void> ZImgPack::readTileToImgAsync(size_t tileIndex,
   auto cancellationToken = co_await folly::coro::co_current_cancellation_token;
   maybeCancel(cancellationToken);
 
-  const ZImgSubBlock* tile = m_allTiles[tileIndex].get();
+  const auto& tile = m_allTiles[tileIndex];
   std::optional<ZIoReadStatsScope> ioScope;
   if (statsSink) {
     ZIoReadStatsHooks hooks;
@@ -2316,10 +2311,7 @@ folly::coro::Task<void> ZImgPack::readTileToImgAsync(size_t tileIndex,
   }
 
   bool didRead = false;
-  auto imgPtr = ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndex),
-                                                *tile,
-                                                ZImgCache::FindStategy::UpdateLRUList,
-                                                &didRead);
+  auto imgPtr = ZImgCache::instance().getOrRead(tile, ZImgCache::FindStategy::UpdateLRUList, &didRead);
   if (didRead && statsSink) {
     statsSink->onSourceLogicalBytes(statsContext, imgPtr ? imgPtr->byteNumber() : 0);
   }
@@ -2786,13 +2778,13 @@ void ZImgPack::createSliceTiles(ZImg* img, size_t z, size_t t)
         std::shared_ptr<ZImg> simg(img);
         m_allTiles.emplace_back(new ZImgPackSubBlock(simg, ratio, t, z, 0, 0, width, height));
 
-        ZImgCache::instance().insert(ImageCacheHashKeyType(this, m_allTiles.size() - 1), simg);
+        ZImgCache::instance().insert(m_allTiles.back(), simg);
         break;
       } else {
         std::shared_ptr<ZImg> simg(new ZImg(*img));
         m_allTiles.emplace_back(new ZImgPackSubBlock(simg, ratio, t, z, 0, 0, width, height));
 
-        ZImgCache::instance().insert(ImageCacheHashKeyType(this, m_allTiles.size() - 1), simg);
+        ZImgCache::instance().insert(m_allTiles.back(), simg);
 
         img->zoom(0.5, 0.5);
         ratio *= 2;
@@ -2813,7 +2805,7 @@ void ZImgPack::createSliceTiles(ZImg* img, size_t z, size_t t)
 
           m_allTiles.emplace_back(new ZImgPackSubBlock(cropped, ratio, t, z, startX, startY, width, height));
 
-          ZImgCache::instance().insert(ImageCacheHashKeyType(this, m_allTiles.size() - 1), cropped);
+          ZImgCache::instance().insert(m_allTiles.back(), cropped);
         }
       }
 
@@ -3097,8 +3089,7 @@ void ZImgPack::computeQuickWindowIfNeeded()
       }
       // Read tiles and sample
       for (size_t tileIdx : tileIndices) {
-        const ZImgSubBlock* tile = m_allTiles[tileIdx].get();
-        auto imgPtr = ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIdx), *tile);
+        auto imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIdx]);
         if (!imgPtr || imgPtr->isEmpty()) continue;
         // Sample across XY with stride
         for (size_t c = 0; c < m_imgInfo.numChannels; ++c) {
@@ -3192,8 +3183,7 @@ void ZImgPack::buildFastReadIndex(const std::vector<std::shared_ptr<ZImgSubBlock
     if (tiit != m_rtToTileIndice.end()) {
       const std::vector<size_t>& tileIndice = tiit->second;
       for (auto idx : tileIndice) {
-        const ZImgSubBlock& tile = *m_allTiles[idx].get();
-        std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, idx), tile);
+        std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[idx]);
         imgPtr->computeMinMax(minV, maxV);
         m_minIntensity = std::min(m_minIntensity, minV);
         m_maxIntensity = std::max(m_maxIntensity, maxV);
@@ -3292,8 +3282,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio) const
                                  0,
                                  t);
 
-          std::shared_ptr<ZImg> imgPtr =
-            ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndice[i]), tile);
+          std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
           res.pasteImg(*imgPtr, start);
         }
       });
@@ -3375,8 +3364,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t t) const
                                0,
                                0);
 
-        std::shared_ptr<ZImg> imgPtr =
-          ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndice[i]), tile);
+        std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
         res.pasteImg(*imgPtr, start);
       }
     });
@@ -3464,8 +3452,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t c, size_t t) cons
                                -static_cast<index_t>(c),
                                0);
 
-        std::shared_ptr<ZImg> imgPtr =
-          ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndice[i]), tile);
+        std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
         res.pasteImg(*imgPtr, start);
       }
     });
@@ -3573,8 +3560,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t z, int c, size_t 
                                  allChannels ? 0 : -static_cast<index_t>(sc),
                                  0);
 
-          std::shared_ptr<ZImg> imgPtr =
-            ZImgCache::instance().getOrRead(ImageCacheHashKeyType(this, tileIndice[i]), tile);
+          std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
           res.pasteImg(*imgPtr, start);
         }
       }

@@ -297,6 +297,10 @@ Neuroglancer Precomputed (HTTP)
     - Multi-process RW: multiple Atlas processes may concurrently read/write the same cache DB. SQLite contention yields best-effort behavior (writes may be dropped; reads degrade to cache misses).
     - On disk, the cache lives at `<root>/atlas_disk_cache_v1/http.sqlite` (WAL mode).
   - Additional persistent cache buckets can live under the same `<root>/atlas_disk_cache_v1/` directory (each bucket is its own SQLite DB).
+  - The in-memory decoded tile cache (`ZImgCache`) identifies a tile by its shared `ZImgSubBlock`. Holding that
+    object until eviction prevents a new image at the same `ZImgPack` address from retrieving the old pixels.
+    The cache accounts for decoded image bytes. The tile descriptor stays alive with the entry. Saving the image
+    removes the old entries before the pack rebuilds its tile index.
   - Optional persistent image-region disk cache (SQLite-backed) can be enabled behind `ZImgRegionCache` to persist computed `ZImg` region blocks for file-backed datasets:
     - Integrated behind the in-memory cache (call sites do not contain disk-cache logic): `src/img/zconcurrentlrucache.h` + `src/atlas/zimgregioncache.h` / `src/atlas/zimgregioncache.cpp`.
     - Enable with `--atlas_disk_cache_imgregion_max_bytes=<N>` (default 20 GiB; set to 0 to disable).
