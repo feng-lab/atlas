@@ -1,0 +1,40 @@
+// One RGBA texel per invocation, one slot per lane. Each candidate can have
+// at most LOCAL_SIZE - 1 other insertions ahead of it, so a full probe always
+// finds its ID or an empty slot.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const uint EMPTY = 0xFFFFFFFFu;
+const uint LOCAL_THREADS = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+const uint LOCAL_SIZE = 4u * LOCAL_THREADS;
+shared uint localBlockIds[LOCAL_SIZE];
+
+void clearLocalBlockIds()
+{
+    for (uint i = gl_LocalInvocationIndex; i < LOCAL_SIZE; i += LOCAL_THREADS) {
+        localBlockIds[i] = EMPTY;
+    }
+}
+
+void insertLocalBlockId(uint id)
+{
+    if (id == 0u || id == EMPTY) return;
+
+    // The low bits choose the first slot. An odd step from the high bits
+    // visits every slot of this power-of-two table, even for strided IDs.
+    // Keys never move, so concurrent inserts of the same ID meet at one slot.
+    uint hash = id * 2654435761u;
+    uint step = (hash >> 16u) | 1u;
+    for (uint probe = 0u; probe < LOCAL_SIZE; ++probe) {
+        uint slot = (hash + probe * step) & (LOCAL_SIZE - 1u);
+        uint prev = atomicCompSwap(localBlockIds[slot], EMPTY, id);
+        if (prev == EMPTY || prev == id) return;
+    }
+}
+
+void insertLocalBlockIds(uvec4 ids)
+{
+    insertLocalBlockId(ids.r);
+    if (ids.g != ids.r) insertLocalBlockId(ids.g);
+    if (ids.b != ids.r && ids.b != ids.g) insertLocalBlockId(ids.b);
+    if (ids.a != ids.r && ids.a != ids.g && ids.a != ids.b) insertLocalBlockId(ids.a);
+}

@@ -194,8 +194,7 @@ Image Management
 Dynamic Block Construction & Eviction (On‑Demand Paging)
 
 - Discovery
-  - Block IDs are generated per frame by the slice or raycaster block‑ID shaders and deduplicated on CPU; `updateAndUploadPageDirectoryCaches(...)` consumes these IDs.
-    - Entry point: src/atlas/z3dimg.cpp:550
+  - Slice and raycaster shaders generate block IDs. OpenGL collects them on the CPU. The default Vulkan path compacts them on the GPU before readback. Both pass the resulting IDs to `Z3DImg::updateAndUploadPageDirectoryCaches(...)`.
 - Mapping a block ID to cache actions
   1) Determine pyramid `level` from `m_posToBlockIDs` thresholds and compute `pageTableEntryKey=(x,y,z,level)`.
   2) Locate the page‑directory entry: `pageDirectoryEntryKey = pageTableEntryKey / m_pageTableBlockSize`, then `coord = m_pageDirectoryBases[level] + key.xyz`.
@@ -269,12 +268,13 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
 - Purpose: Find which bricks are traversed by rays for the current view, so they can be uploaded to the image cache.
 - Slice of 3D:
   - Shader: `image3d_slice_with_transfun_blockID.frag`
-  - Flow: for each visible channel, render current slice mesh into a single‑attachment `BlockId` RT (RGBA32UI), download IDs to CPU, deduplicate via TBB concurrent set, and filter out 0 and UINT_MAX sentinels.
+  - For each visible channel, render the current slice mesh into one RGBA32UI attachment. Exclude the 0 and UINT_MAX sentinels from the requested IDs.
   - Files: src/atlas/z3dimgslicerenderer.cpp:268, 304, 315
 - 3D Raycaster:
   - Shader: `image3d_raycaster_blockID.frag`
-  - Flow: render a screen‑quad pass using entry/exit and the last round accumulators to generate block IDs where rays still need refinement. The pool may provide multiple color attachments; the renderer reads back and merges them until enough unique IDs are collected or no progress is observed.
+  - Render a screen quad using ray entry/exit and the previous accumulators to discover requests on unfinished rays. The pool may provide multiple RGBA32UI attachments. Keep per-attachment occupancy separate from the set of requested IDs when deciding whether another pass is needed.
   - Files: src/atlas/z3dimgraycasterrenderer.cpp:1264, 1312, 1375
+- Vulkan slices and volumes share the parallel-flush shaders. Each 16 × 16 workgroup deduplicates up to four IDs per pixel in a table with room for all inputs. The default path combines the groups in a global bitset and emits a unique list. See the [developer guide](DEVELOPER_GUIDE.md) for alternate methods and the [rendering roadmap](VULKAN_RENDERING_ROADMAP.md) for regression checks.
 
 4.2) Upload Missing Bricks and Update Caches
 

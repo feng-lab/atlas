@@ -12,7 +12,17 @@
 #include "zrenderthreadexecutor_tls.h"
 #include "zswc.h"
 #include "zswcdoc.h"
+#include "zvulkanbindlessdescriptorset.h"
+#include "zvulkanbuffer.h"
+#include "zvulkancontext.h"
+#include "zvulkandescriptorpool.h"
+#include "zvulkandescriptorset.h"
+#include "zvulkandevice.h"
 #include "zvulkanlinearscript.h"
+#include "zvulkanpipelinecontext_raii.h"
+#include "zvulkanrenderconversions.h"
+#include "zvulkanshader.h"
+#include "zvulkantexture.h"
 
 #include <absl/flags/flag.h>
 #include <folly/ScopeGuard.h>
@@ -189,6 +199,167 @@ TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWa
   releaseCancellationSource.dismiss();
   canonical.reset();
   EXPECT_EQ(currentRenderThreadExecutorOrNull(), nullptr);
+}
+
+TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the block-ID smoke";
+  }
+
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  device->prepareBindlessDescriptorState();
+
+  // Fill an entire workgroup with distinct IDs that collide in the low ten bits.
+  // The partial group repeats IDs within and across pixels and includes both sentinels.
+  constexpr uint32_t kWidth = 16u;
+  constexpr uint32_t kHeight = kWidth + 1u;
+  constexpr uint32_t kFullGroup = kWidth * kWidth * 4u;
+  constexpr uint32_t kDistinct = kFullGroup + kWidth;
+  constexpr auto blockId = [](uint32_t i) {
+    return 1u + kFullGroup * i;
+  };
+  constexpr uint32_t kMaxId = blockId(kDistinct - 1u);
+  std::array<uint32_t, kWidth * kHeight * 4u> pixels{};
+  for (uint32_t i = 0; i < kFullGroup; ++i) {
+    pixels[i] = blockId(i);
+  }
+  for (uint32_t x = 0; x < kWidth; ++x) {
+    auto* pixel = pixels.data() + kFullGroup + 4u * x;
+    pixel[0] = pixel[1] = blockId(kFullGroup + x);
+    pixel[2] = blockId(kFullGroup + (x + 1u) % kWidth);
+    pixel[3] = x == 0u ? 0xffffffffu : 0u;
+  }
+  using Usage = vk::ImageUsageFlagBits;
+  auto input = device->createTexture(kWidth,
+                                     kHeight,
+                                     vk::Format::eR32G32B32A32Uint,
+                                     Usage::eSampled | Usage::eStorage | Usage::eTransferDst,
+                                     vk::MemoryPropertyFlagBits::eDeviceLocal);
+  input->uploadData(pixels.data(), sizeof(pixels), vk::ImageLayout::eGeneral);
+  auto frame = device->frameExecutor().beginFrame();
+  device->beginBindlessFrameSlot(frame);
+  auto& table = device->bindlessSampledImagesForFrame(frame);
+  const uint32_t sampledIndex =
+    table.registerTexture({.kind = ZVulkanBindlessDescriptorSet::Kind::UTexture2D, .texture = input.get()});
+
+  // All three shaders can share the same layout. The sampled variant uses only binding 0 of set 1.
+  constexpr auto stage = vk::ShaderStageFlagBits::eCompute;
+  const std::array bindings{
+    vk::DescriptorSetLayoutBinding{0u, vk::DescriptorType::eStorageBuffer, 1u, stage},
+    vk::DescriptorSetLayoutBinding{1u, vk::DescriptorType::eStorageImage,  1u, stage}
+  };
+  vk::raii::DescriptorSetLayout ioLayout(
+    context.device(),
+    vk::DescriptorSetLayoutCreateInfo{.bindingCount = bindings.size(), .pBindings = bindings.data()});
+  const std::array layouts{device->bindlessSampledImageDescriptorSetLayout(), *ioLayout};
+  const vk::PushConstantRange range{.stageFlags = stage, .size = 6u * sizeof(uint32_t)};
+  vk::raii::PipelineLayout layout(context.device(),
+                                  vk::PipelineLayoutCreateInfo{.setLayoutCount = layouts.size(),
+                                                               .pSetLayouts = layouts.data(),
+                                                               .pushConstantRangeCount = 1u,
+                                                               .pPushConstantRanges = &range});
+  auto pool = device->createTransientDescriptorPool();
+  using Method = VulkanBlockIdCompactionMethod;
+  const auto verify = [&](Method method, uint32_t maxId) {
+    SCOPED_TRACE(std::string(blockIdCompactionMethodName(method)));
+    SCOPED_TRACE(maxId);
+    const bool mark = method == Method::AppendStorageParallelFlushGpuUnique;
+    constexpr uint32_t kHeaderWords = 1u + 8u; // Count or presence flag, then eight attachment counts.
+    constexpr uint32_t kAttachment = 1u;
+    const uint32_t capacity = mark ? maxId / 32u + 1u : static_cast<uint32_t>(pixels.size());
+    const uint32_t words = kHeaderWords + capacity;
+    using BufferUsage = vk::BufferUsageFlagBits;
+    using Memory = vk::MemoryPropertyFlagBits;
+    const size_t bytes = words * sizeof(uint32_t);
+    // Match the renderer's device-local atomics and separate host readback.
+    auto output =
+      device->createBuffer(bytes,
+                           BufferUsage::eStorageBuffer | BufferUsage::eTransferSrc | BufferUsage::eTransferDst,
+                           Memory::eDeviceLocal);
+    auto staging = device->createBufferInPool(bytes,
+                                              BufferUsage::eTransferDst,
+                                              Memory::eHostVisible | Memory::eHostCoherent | Memory::eHostCached,
+                                              device->readbackStagingPool());
+    auto io = device->createDescriptorSet(*pool, *ioLayout);
+    io->updateStorageBuffer(0u, *output);
+    io->updateStorageImage(1u, *input);
+    const std::array sets{table.descriptorSet(), io->descriptorSet()};
+    const auto spirv =
+      ZVulkanShader::readSPIRVFile(ZVulkanShader::spirvResourcePath(blockIdCompactionShaderFile(method)));
+    vk::raii::ShaderModule module(
+      context.device(),
+      vk::ShaderModuleCreateInfo{.codeSize = spirv.size() * sizeof(uint32_t), .pCode = spirv.data()});
+    const vk::PipelineShaderStageCreateInfo shader{.stage = stage, .module = *module, .pName = "main"};
+    vk::raii::Pipeline pipeline(context.device(),
+                                nullptr,
+                                vk::ComputePipelineCreateInfo{.stage = shader, .layout = *layout});
+    const std::array push{kWidth, kHeight, kWidth, capacity, kAttachment, mark ? maxId : sampledIndex};
+    device->frameExecutor().executeImmediate([&](vk::raii::CommandBuffer& cmd) {
+      using Stage = vk::PipelineStageFlagBits2;
+      using Access = vk::AccessFlagBits2;
+      const auto barrier = [&](vk::MemoryBarrier2 dependency) {
+        cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1u, .pMemoryBarriers = &dependency});
+      };
+      cmd.fillBuffer(output->buffer(), 0u, bytes, 0u);
+      barrier({.srcStageMask = Stage::eTransfer,
+               .srcAccessMask = Access::eTransferWrite,
+               .dstStageMask = Stage::eComputeShader,
+               .dstAccessMask = Access::eShaderRead | Access::eShaderWrite});
+      ZVulkanPipelineCommandRecorder recorder(cmd);
+      recorder.recordComputePass({.pipeline = &pipeline,
+                                  .pipelineLayout = &layout,
+                                  .descriptorSets = sets,
+                                  .pushConstantsData = push.data(),
+                                  .pushConstantsSize = sizeof(push),
+                                  .pushConstantsStages = stage,
+                                  .groupY = 2u});
+      barrier({.srcStageMask = Stage::eComputeShader | Stage::eTransfer,
+               .srcAccessMask = Access::eShaderWrite | Access::eTransferWrite,
+               .dstStageMask = Stage::eTransfer,
+               .dstAccessMask = Access::eTransferRead});
+      cmd.copyBuffer(output->buffer(), staging->buffer(), vk::BufferCopy{.size = bytes});
+      barrier({.srcStageMask = Stage::eTransfer,
+               .srcAccessMask = Access::eTransferWrite,
+               .dstStageMask = Stage::eHost,
+               .dstAccessMask = Access::eHostRead});
+    });
+
+    auto mapping = staging->mapRange(0u, bytes);
+    auto* result = mapping.as<uint32_t>();
+    std::vector<uint32_t> expected(words);
+    for (uint32_t i = 0; i < kDistinct; ++i) {
+      const uint32_t id = blockId(i);
+      if (id > maxId) {
+        expected[1] = 0x80000000u; // Invalid block-ID flag in counts[0].
+        continue;
+      }
+      ++expected[1u + kAttachment];
+      if (mark) {
+        expected[0] = 1u;
+        expected[kHeaderWords + id / 32u] |= 1u << (id % 32u);
+      } else {
+        expected[kHeaderWords + i] = id;
+        ++expected[0];
+      }
+    }
+    if (!mark) {
+      // Workgroups append in arbitrary order. Sort only the expected payload
+      // length so even a corrupt GPU count cannot extend the mapped range.
+      std::sort(result + kHeaderWords, result + kHeaderWords + expected[0]);
+    }
+    const auto [want, got] = std::mismatch(expected.begin(), expected.end(), result);
+    if (want != expected.end()) {
+      ADD_FAILURE() << "SSBO word " << (want - expected.begin()) << " expected " << *want << " but got " << *got;
+    }
+  };
+  verify(Method::AppendStorageParallelFlushGpuUnique, kMaxId);
+  verify(Method::AppendStorageParallelFlushGpuUnique, kMaxId - 1u);
+  verify(Method::AppendStorageParallelFlush, kMaxId);
+  verify(Method::AppendSampledParallelFlush, kMaxId);
 }
 
 void runPpllTileWorkerSmoke(WorkerExecution execution)

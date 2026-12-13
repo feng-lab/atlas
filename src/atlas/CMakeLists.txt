@@ -466,7 +466,7 @@ endif ()
 
 set(ATLAS_VK_SPV_OUTPUTS)
 # Track GLSL include changes to trigger SPIR-V rebuilds
-file(GLOB ATLAS_VK_SHADER_INCLUDES ${ATLAS_VULKAN_SHADER_DIR}/include/*.glslinc)
+file(GLOB ATLAS_VK_SHADER_INCLUDES CONFIGURE_DEPENDS ${ATLAS_VULKAN_SHADER_DIR}/include/*.glslinc)
 foreach(SRC ${ATLAS_VK_SHADER_SOURCES})
   set(OUT ${ATLAS_VULKAN_SHADER_OUT}/${SRC}.spv)
   add_custom_command(
@@ -1166,6 +1166,9 @@ add_executable(${APP_NAME} WIN32 MACOSX_BUNDLE
                main.cpp
                ${FORMS} ${RESOURCES} ${ASSETS})
 add_dependencies(${APP_NAME} vulkan_shaders)
+# Shader-only builds must rerun the app's POST_BUILD resource copy and macOS
+# signing. Target ordering alone leaves the previous SPIR-V in the bundle.
+set_property(TARGET ${APP_NAME} APPEND PROPERTY LINK_DEPENDS ${ATLAS_VK_SPV_OUTPUTS})
 # The core libraries enable IPO for Release. Ensure the final link step also
 # participates so Release builds actually perform LTO (important for both MSVC
 # and clang-cl + lld-link).

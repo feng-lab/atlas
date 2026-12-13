@@ -389,11 +389,9 @@ Testing (Linking Atlas Code)
   or CPU software ICD. The tests verify context, logical-device, VMA startup, and device-owned bindless slot/retirement
   lifetimes. This is an explicit local correctness check; normal platform CI remains limited to its existing build and
   packaging workflow. Do not put performance assertions in this smoke test.
-- `zvulkantileworkerpooltest` is an opt-in Vulkan smoke executable. Its linear-script cancellation regression and the
-  `CanonicalAdapterPpllBatchPreservesParityAndCanonicalEngine` and
-  `DistinctPhysicalDevicesCompleteBatchAndPreserveCanonicalEngine` worker cases require
-  `ATLAS_ENABLE_VULKAN_SMOKE_TEST=1`; each test checks that gate before constructing `QApplication`, a rendering engine, or
-  a `ZVulkanContext`. `CancelledPreFrameFlushDiscardsPendingWorkWithoutWarning` verifies that expected pre-frame
+- `zvulkantileworkerpooltest` covers block-ID compaction, linear-script cancellation and tile workers on the canonical
+  adapter or two distinct devices. Every case checks for `ATLAS_ENABLE_VULKAN_SMOKE_TEST=1` before constructing
+  `QApplication`, a rendering engine or a `ZVulkanContext`. `CancelledPreFrameFlushDiscardsPendingWorkWithoutWarning` verifies that expected pre-frame
   cancellation releases deferred CPU work without opening a Vulkan frame or emitting the unexpected-abandonment warning.
   The executable is built but is not registered with CTest. With the variable unset, an explicit run requires no Vulkan ICD
   or physical device and all cases report skipped. The distinct-device case also skips unless the canonical engine exposes
@@ -1033,6 +1031,12 @@ recorder.recordComputePass(compute);
 Vulkan Block-ID Compaction
 
 - Raycaster candidates are grouped into append payload methods, dense-bitset readback methods, and an append-storage GPU-unique method. Hash/CAS global-set variants are deprecated.
+- The three parallel-flush shaders share `include/block_id_workgroup.glslinc`. A 16 × 16 group processes one
+  RGBA32UI texel per invocation, so 1,024 slots can hold every distinct input. Each ID follows a fixed odd stride
+  through the power-of-two table until it claims an empty slot or finds itself. No slot is reused during insertion.
+  The flush therefore counts each valid ID once per group and attachment. Only the GPU-unique method deduplicates
+  across groups and attachments before emitting a list. Run `ZVulkanBlockIdCompactionTest.*` in
+  `zvulkantileworkerpooltest` to check collisions, duplicates, sentinels and invalid-ID reporting on a device.
 - Methods:
   - `--atlas_vk_blockid_compaction_method=append_storage_parallel_flush_gpu_unique|append_storage_parallel_flush|append_sampled_parallel_flush|dense_bitset_readback|dense_bitset_flags_readback`
     - `append_storage_parallel_flush_gpu_unique` (default): Read via `uimage2D + imageLoad` with the append-style workgroup-local scan, atomically mark IDs into a GPU bitset, emit a unique ID payload on GPU, and read back only `unique_count * sizeof(uint32_t)`.
