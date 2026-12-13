@@ -5511,6 +5511,20 @@ def build_vtk(src_dir: str, install_dir: str):
                 r"-Wall",
             ],
         ),
+        # With _GNU_SOURCE, <sys/mman.h> already declares variadic mremap.
+        # Keep netCDF's fallback declaration under its missing-flag guard.
+        FilePatcher(
+            orig_file=os.path.join(
+                src_dir, "ThirdParty", "netcdf", "vtknetcdf", "libsrc", "mmapio.c"
+            ),
+            from_texts=[
+                "  extern void *mremap(void*,size_t,size_t,int);\n# ifndef MREMAP_MAYMOVE",
+            ],
+            to_texts=[
+                "# ifndef MREMAP_MAYMOVE\n  extern void *mremap(void*,size_t,size_t,int);",
+            ],
+            patch_condition=is_linux,
+        ),
         FilePatcher(
             orig_file=os.path.join(
                 src_dir,
