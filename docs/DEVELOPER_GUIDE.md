@@ -46,6 +46,7 @@ ROI Mask Import
 Key References
 
 - Image Paging & Progressive Rendering: [Atlas_Image_Paging_and_Progressive_Rendering.md](Atlas_Image_Paging_and_Progressive_Rendering.md)
+- [Vulkan rendering roadmap](VULKAN_RENDERING_ROADMAP.md) tracks the next correctness, performance and architecture changes and how to verify each one.
 - Vulkan Multi-Device Rendering Design: [VULKAN_MULTI_GPU_DESIGN.md](VULKAN_MULTI_GPU_DESIGN.md)
 - Agents Overview and Tools: [AGENTS_GUIDE.md](AGENTS_GUIDE.md)
 
