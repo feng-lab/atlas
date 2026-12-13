@@ -754,7 +754,7 @@ void ZAnimation::exportFixedSize3DAnimation(const QString& fn,
       return;
     }
   }
-  if (dir.exists(fn)) {
+  if (QFileInfo::exists(fn)) {
     QMessageBox msgBox(QApplication::activeWindow());
     msgBox.setText(tr("File %1 exists, overwrite?").arg(fn));
     msgBox.setInformativeText("");
@@ -765,12 +765,7 @@ void ZAnimation::exportFixedSize3DAnimation(const QString& fn,
     if (ret == QMessageBox::Cancel) {
       return;
     }
-    if (!QFile::remove(dir.filePath(fn))) {
-      QMessageBox::critical(QApplication::activeWindow(),
-                            QApplication::applicationName(),
-                            QString("Can not replace %1").arg(dir.filePath(fn)));
-      return;
-    }
+    // The engine replaces the video only after all frames have rendered successfully.
   }
 
   // todo: remove these and correctly handle these in Z3DRenderingEngine

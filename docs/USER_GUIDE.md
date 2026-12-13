@@ -1453,6 +1453,15 @@ If the limit stops refinement before Atlas can confirm completion, a command-lin
 and still succeeds. Finishing naturally on the last round produces no warning. Each export process logs
 this warning at most once, so a multi-process animation can report it once per worker.
 
+Slices use the preview wherever the requested blocks do not fit in the cache. Smaller tiles such as
+`--output_tile_size=512 --output_tile_border=64` can help. If Atlas cannot read image data after retries,
+the interactive view shows the available data and a brief warning. A capture or export stops before
+saving the affected frame.
+
+If rendering fails or you cancel, Atlas leaves the previous screenshot or video in place. Completed frames
+in an explicitly selected image folder remain available. Once video encoding starts, the usual overwrite
+setting applies.
+
 ### 8.5 Headless 3D Scene Export
 
 For reproducible still-image capture from saved workspaces:

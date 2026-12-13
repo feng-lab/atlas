@@ -62,6 +62,7 @@ ABSL_DECLARE_FLAG(bool, atlas_enable_benchmark_screen_space_sufficiency_audit);
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QSignalBlocker>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QThread>
 #include <algorithm>
@@ -71,7 +72,9 @@ ABSL_DECLARE_FLAG(bool, atlas_enable_benchmark_screen_space_sufficiency_audit);
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
+#include <utility>
 
 ABSL_FLAG(bool,
           atlas_debug_opengl,
@@ -398,7 +401,21 @@ void updateGenericGpuInfoFromVulkanPhysicalDevice(vk::raii::PhysicalDevice& phys
   VLOG(1) << "Updated Z3DGpuInfo caps from Vulkan device";
 }
 
-folly::coro::Task<void> composeAnimationFrameAsync(const QString& tempDirPath,
+std::pair<QString, QString> animationTilePaths(const QDir& directory,
+                                               int frameIndex,
+                                               const Z3DTileDescriptor& tile,
+                                               Z3DScreenShotType screenshotType)
+{
+  const auto origin = tile.validOutputOrigin();
+  const auto path = directory.filePath(QString("%1_%2_%3").arg(frameIndex).arg(origin.x).arg(origin.y));
+  if (screenshotType == Z3DScreenShotType::MonoView) {
+    return {path + ".png", {}};
+  }
+  return {path + "_left.png", path + "_right.png"};
+}
+
+folly::coro::Task<void> composeAnimationFrameAsync(QDir tileDirectory,
+                                                   QDir frameDirectory,
                                                    const QString& namePrefix,
                                                    int fieldWidth,
                                                    int frameIndex,
@@ -413,19 +430,8 @@ folly::coro::Task<void> composeAnimationFrameAsync(const QString& tempDirPath,
   CHECK(!tiles->empty());
   maybeCancel(cancellationToken);
 
-  QDir tmpdir(tempDirPath);
   QString targetFilename = QString("%1%2.png").arg(namePrefix).arg(frameIndex, fieldWidth, 10, QChar('0'));
-  const QString targetFilepath = tmpdir.filePath(targetFilename);
-  std::vector<QString> tileFilesToDelete;
-  CHECK_LE(tiles->size(), tileFilesToDelete.max_size() / (screenshotType == Z3DScreenShotType::MonoView ? 1u : 2u));
-  tileFilesToDelete.reserve(tiles->size() * (screenshotType == Z3DScreenShotType::MonoView ? 1u : 2u));
-  auto removeComposedTiles = [&tileFilesToDelete]() {
-    for (const QString& tileFilepath : tileFilesToDelete) {
-      if (QFile::exists(tileFilepath) && !QFile::remove(tileFilepath)) {
-        LOG(WARNING) << "Failed to remove composed tile file: " << tileFilepath;
-      }
-    }
-  };
+  const QString targetFilepath = frameDirectory.filePath(targetFilename);
 
   ZImg img(ZImgInfo(width, height, 1, 4));
   img.infoRef().lastChannelIsAlphaChannel = true;
@@ -440,47 +446,18 @@ folly::coro::Task<void> composeAnimationFrameAsync(const QString& tempDirPath,
     maybeCancel(cancellationToken);
 
     const auto pasteOrigin = saveAssemblyOrigin(tile, flipYForSave);
-    const int tileStartX = static_cast<int>(tile.validOutputOrigin().x);
-    const int tileStartY = static_cast<int>(tile.validOutputOrigin().y);
     const ZVoxelCoordinate pasteCoordinate(pasteOrigin.x, pasteOrigin.y);
-
-    if (screenshotType == Z3DScreenShotType::MonoView) {
-      const QString filepath = tmpdir.filePath(QString("_%1%2_%3_%4.png")
-                                                 .arg(namePrefix)
-                                                 .arg(frameIndex, fieldWidth, 10, QChar('0'))
-                                                 .arg(tileStartX)
-                                                 .arg(tileStartY));
-      if (QFileInfo::exists(filepath)) {
-        img.pasteImg(ZImg::readImgPixelsOnly(filepath), pasteCoordinate);
-        tileFilesToDelete.push_back(filepath);
-      } else {
-        LOG(ERROR) << "Could not find file: " << filepath;
+    const auto [filepath, rightFilepath] = animationTilePaths(tileDirectory, frameIndex, tile, screenshotType);
+    auto pasteTile = [&pasteCoordinate](ZImg& target, const QString& path) {
+      // A missing or unreadable tile must fail the frame before it is saved.
+      target.pasteImg(ZImg::readImgPixelsOnly(path), pasteCoordinate);
+      if (!QFile::remove(path)) {
+        LOG(WARNING) << "Failed to remove composed tile file: " << path;
       }
-      continue;
-    }
-
-    const QString leftFilepath = tmpdir.filePath(QString("_%1%2_%3_%4_left.png")
-                                                   .arg(namePrefix)
-                                                   .arg(frameIndex, fieldWidth, 10, QChar('0'))
-                                                   .arg(tileStartX)
-                                                   .arg(tileStartY));
-    if (QFileInfo::exists(leftFilepath)) {
-      img.pasteImg(ZImg::readImgPixelsOnly(leftFilepath), pasteCoordinate);
-      tileFilesToDelete.push_back(leftFilepath);
-    } else {
-      LOG(ERROR) << "Could not find left file: " << leftFilepath;
-    }
-
-    const QString rightFilepath = tmpdir.filePath(QString("_%1%2_%3_%4_right.png")
-                                                    .arg(namePrefix)
-                                                    .arg(frameIndex, fieldWidth, 10, QChar('0'))
-                                                    .arg(tileStartX)
-                                                    .arg(tileStartY));
-    if (QFileInfo::exists(rightFilepath)) {
-      rightImg.pasteImg(ZImg::readImgPixelsOnly(rightFilepath), pasteCoordinate);
-      tileFilesToDelete.push_back(rightFilepath);
-    } else {
-      LOG(ERROR) << "Could not find right file: " << rightFilepath;
+    };
+    pasteTile(img, filepath);
+    if (screenshotType != Z3DScreenShotType::MonoView) {
+      pasteTile(rightImg, rightFilepath);
     }
   }
 
@@ -492,7 +469,6 @@ folly::coro::Task<void> composeAnimationFrameAsync(const QString& tempDirPath,
     } else {
       img.save(targetFilepath);
     }
-    removeComposedTiles();
     LOG(INFO) << fmt::format("Saved rendering ({}, {}) to file: {}", img.width(), img.height(), targetFilepath);
     co_return;
   }
@@ -503,7 +479,6 @@ folly::coro::Task<void> composeAnimationFrameAsync(const QString& tempDirPath,
     } else {
       ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X).save(targetFilepath);
     }
-    removeComposedTiles();
     LOG(INFO) << fmt::format("Saved stereo rendering ({} x 2, {}) to file: {}",
                              img.width(),
                              img.height(),
@@ -519,7 +494,6 @@ folly::coro::Task<void> composeAnimationFrameAsync(const QString& tempDirPath,
   } else {
     ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X).zoom(0.5, 1).save(targetFilepath);
   }
-  removeComposedTiles();
   LOG(INFO) << fmt::format("Saved half sbs stereo rendering ({}, {}) to file: {}",
                            img.width(),
                            img.height(),
@@ -1416,24 +1390,23 @@ void Z3DRenderingEngine::resetCameraClippingRange()
   m_mutex.unlock();
 }
 
-void Z3DRenderingEngine::takeFixedSizeScreenShot(const QString& filename,
+bool Z3DRenderingEngine::takeFixedSizeScreenShot(const QString& filename,
                                                  int width,
                                                  int height,
                                                  Z3DScreenShotType sst,
                                                  int tileSize,
                                                  int tileBorder)
 {
-  takeFixedSizeScreenShotImpl(filename, width, height, sst, tileSize, tileBorder);
+  return takeFixedSizeScreenShotImpl(filename, width, height, sst, tileSize, tileBorder);
 }
 
-void Z3DRenderingEngine::takeFixedSizeScreenShotImpl(const QString& filename,
+bool Z3DRenderingEngine::takeFixedSizeScreenShotImpl(const QString& filename,
                                                      int width,
                                                      int height,
                                                      Z3DScreenShotType sst,
                                                      int tileSize,
                                                      int tileBorder)
 {
-  Q_EMIT progressChanged(5);
   auto progressGuard = folly::makeGuard([this]() {
     Q_EMIT progressChanged(100);
   });
@@ -1446,6 +1419,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotImpl(const QString& filename,
     Z3DRenderGlobalState::instance().resetCaptureCancellationSource();
   });
   try {
+    Q_EMIT progressChanged(5);
     prepareCanonicalEngineForNonRegionalRendering();
     if (m_canvas && m_vulkanInteractivePresentationActive) {
       QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
@@ -1461,6 +1435,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotImpl(const QString& filename,
                                                          tileSize,
                                                          tileBorder);
     Q_EMIT progressChanged(98);
+    return true;
   }
   catch (const ZCancellationException&) {
     LOG(INFO) << "takeFixedSizeScreenShot cancelled";
@@ -1483,6 +1458,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotImpl(const QString& filename,
     LOG(ERROR) << errorMsg;
     reportRenderingError(errorMsg);
   }
+  return false;
 }
 
 void Z3DRenderingEngine::checkVulkanTileWorkerExecutionContext() const
@@ -1610,26 +1586,12 @@ Z3DRenderingEngine::submitVulkanInteractiveRegion(const Z3DTileDescriptor& regio
 
   m_vkDevice->ensureSubmissionUsable();
   maybeCancel(cancellationToken);
-  const bool startedDeferredErrorFrame = beginDeferredRenderingErrorFrame();
-  auto deferredErrorFrameGuard = folly::makeGuard([this, startedDeferredErrorFrame]() {
-    endDeferredRenderingErrorFrame(startedDeferredErrorFrame);
-  });
-
   FrameProcessResult result = processFrameWithIdentity(false, true, cancellationToken);
   CHECK_GT(result.renderFrameToken, 0u);
 
   auto pendingRegion = std::make_unique<PendingVulkanTile>(region, false);
   pendingRegion->renderFrameToken = result.renderFrameToken;
   m_pendingVulkanTile = std::move(pendingRegion);
-  auto pendingRegionFailureGuard = folly::makeGuard([this]() {
-    m_compositor->invalidatePendingVulkanFinalReadbacks();
-    m_pendingVulkanTile.reset();
-  });
-  if (!m_deferredRenderingErrors.empty()) {
-    throw ZException(
-      fmt::format("Interactive Vulkan regional rendering failed: {}", takeDeferredRenderingErrors().toStdString()));
-  }
-  pendingRegionFailureGuard.dismiss();
   return result;
 }
 
@@ -1694,11 +1656,6 @@ uint64_t Z3DRenderingEngine::submitVulkanTile(const Z3DTileDescriptor& tile,
   const double normalizedBottom = tile.normalizedBottom();
   const double normalizedTop = tile.normalizedTop();
 
-  const bool startedDeferredErrorFrame = beginDeferredRenderingErrorFrame();
-  auto deferredErrorFrameGuard = folly::makeGuard([this, startedDeferredErrorFrame]() {
-    endDeferredRenderingErrorFrame(startedDeferredErrorFrame);
-  });
-
   // The output extent and tile projection remain immutable until final
   // readback publication. On a pre-publication failure there is no pending
   // tile to collect, so restore the full-frame projection immediately.
@@ -1715,10 +1672,6 @@ uint64_t Z3DRenderingEngine::submitVulkanTile(const Z3DTileDescriptor& tile,
   m_compositor->setRenderingRegion(normalizedLeft, normalizedRight, normalizedBottom, normalizedTop);
 
   const FrameProcessResult frameResult = processFrameWithIdentity(renderStereoPair, false, cancellationToken);
-  if (!m_deferredRenderingErrors.empty()) {
-    throw ZException(
-      fmt::format("Vulkan worker tile rendering failed: {}", takeDeferredRenderingErrors().toStdString()));
-  }
   CHECK_GT(frameResult.renderFrameToken, 0u);
   pendingTile->renderFrameToken = frameResult.renderFrameToken;
   m_pendingVulkanTile = std::move(pendingTile);
@@ -1792,7 +1745,6 @@ Z3DRenderedTile Z3DRenderingEngine::collectVulkanTile(uint64_t renderFrameToken)
 
 void Z3DRenderingEngine::takeScreenShot(const QString& filename, Z3DScreenShotType sst)
 {
-  Q_EMIT progressChanged(5);
   auto progressGuard = folly::makeGuard([this]() {
     Q_EMIT progressChanged(100);
   });
@@ -1802,6 +1754,7 @@ void Z3DRenderingEngine::takeScreenShot(const QString& filename, Z3DScreenShotTy
     Z3DRenderGlobalState::instance().resetCaptureCancellationSource();
   });
   try {
+    Q_EMIT progressChanged(5);
     prepareCanonicalEngineForNonRegionalRendering();
     if (m_canvas && m_vulkanInteractivePresentationActive) {
       QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
@@ -1888,22 +1841,18 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
     tileSize,
     tileBorder);
 
-  QDir dir(QFileInfo(fn).absolutePath());
+  const QString videoPath = QFileInfo(fn).absoluteFilePath();
   if (!skipVideoCompression) {
+    QDir dir = QFileInfo(videoPath).absoluteDir();
     if (!dir.exists()) {
       if (!dir.mkpath(".")) {
         Q_EMIT renderingError(QString("Can not create folder %1").arg(dir.path()));
         return;
       }
     }
-    if (dir.exists(fn)) {
-      if (!overwriteFileIfExist) {
-        Q_EMIT renderingError(QString("File %1 already exists").arg(dir.filePath(fn)));
-        return;
-      } else if (!QFile::remove(dir.filePath(fn))) {
-        Q_EMIT renderingError(QString("Can not replace existed file %1").arg(dir.filePath(fn)));
-        return;
-      }
+    if (!overwriteFileIfExist && QFileInfo::exists(videoPath)) {
+      Q_EMIT renderingError(QString("File %1 already exists").arg(videoPath));
+      return;
     }
   }
   if (imageOuputFolder) {
@@ -1950,11 +1899,6 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
     const auto token = captureCancellationSource->getToken();
     maybeCancel(token);
 
-    const bool startedDeferredErrorFrame = beginDeferredRenderingErrorFrame();
-    auto deferredErrorFrameGuard = folly::makeGuard([this, startedDeferredErrorFrame]() {
-      endDeferredRenderingErrorFrame(startedDeferredErrorFrame);
-    });
-
     if (width % 2 == 1) {
       ++width;
     }
@@ -1967,7 +1911,13 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
     int numFrame = endFrame - startFrame;
     int fieldWidth = std::max(absl::GetFlag(FLAGS_output_image_name_field_width), numDigits(totalNumFrames - 1));
     QString namePrefix = QString::fromStdString(absl::GetFlag(FLAGS_output_image_name_prefix));
-    auto tempdir = std::make_shared<QTemporaryDir>();
+    std::optional<QTemporaryDir> tempdir;
+    if (!imageOuputFolder) {
+      tempdir.emplace();
+      if (!tempdir->isValid()) {
+        throw ZException(fmt::format("Could not create temporary animation directory: {}", tempdir->errorString()));
+      }
+    }
     QDir tmpdir(imageOuputFolder ? *imageOuputFolder : tempdir->path());
     if (tileSize == 0 || (tileSize >= width && tileSize >= height)) {
       for (int i = startFrame; i < endFrame; ++i) {
@@ -1989,6 +1939,12 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
                                                              tileBorder);
       }
     } else {
+      // Keep scratch files on the frame volume and clean them up even when a tile fails or is cancelled.
+      QTemporaryDir tileScratch(tmpdir.absoluteFilePath(".atlas-tiles-XXXXXX"));
+      if (!tileScratch.isValid()) {
+        throw ZException(fmt::format("Could not create animation tile directory: {}", tileScratch.errorString()));
+      }
+      const QDir tileDirectory(tileScratch.path());
       constexpr int kAnimationMinimumTileBorder = 16;
       const int resolvedTileBorder = std::max(tileBorder, kAnimationMinimumTileBorder);
       auto tileDescriptors = std::make_shared<const std::vector<Z3DTileDescriptor>>(
@@ -2007,38 +1963,13 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
       bool forwardFrame = false;
       for (const Z3DTileDescriptor& tile : *tileDescriptors) {
         maybeCancel(token);
-        const int tileStartX = static_cast<int>(tile.validOutputOrigin().x);
-        const int tileStartY = static_cast<int>(tile.validOutputOrigin().y);
         forwardFrame = !forwardFrame;
         for (int i = forwardFrame ? startFrame : (endFrame - 1); forwardFrame ? (i < endFrame) : (i >= startFrame);
              forwardFrame ? ++i : --i) {
           maybeCancel(token);
 
           animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
-          QString filename = QString("_%1%2_%3_%4.png")
-                               .arg(namePrefix)
-                               .arg(i, fieldWidth, 10, QChar('0'))
-                               .arg(tileStartX)
-                               .arg(tileStartY);
-          QString filepath = tmpdir.filePath(filename);
-
-          QString rightFilepath;
-
-          if (sst != Z3DScreenShotType::MonoView) {
-            filename = QString("_%1%2_%3_%4_left.png")
-                         .arg(namePrefix)
-                         .arg(i, fieldWidth, 10, QChar('0'))
-                         .arg(tileStartX)
-                         .arg(tileStartY);
-            filepath = tmpdir.filePath(filename);
-            filename = QString("_%1%2_%3_%4_right.png")
-                         .arg(namePrefix)
-                         .arg(i, fieldWidth, 10, QChar('0'))
-                         .arg(tileStartX)
-                         .arg(tileStartY);
-            rightFilepath = tmpdir.filePath(filename);
-          }
-
+          const auto [filepath, rightFilepath] = animationTilePaths(tileDirectory, i, tile, sst);
           takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePrivate(filepath, rightFilepath, sst, tile, token);
           ++completedTileFrames;
           Q_EMIT progressChanged(std::clamp<int>(
@@ -2051,7 +1982,7 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
       const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
       const bool flipYForSave = shouldFlipYWhenSaving(backend);
       const size_t composeFrameCount = static_cast<size_t>(endFrame - startFrame);
-      const QString tmpdirPath = tmpdir.absolutePath();
+      const QDir frameDirectory(tmpdir.absolutePath());
       auto cpuExecutor = folly::getGlobalCPUExecutor();
       const uint64_t availableMemoryBytes = std::max<uint64_t>(1, ZCpuInfo::instance().nPhysicalRAM);
       const uint64_t estimatedComposeTaskBytes =
@@ -2068,7 +1999,8 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
       for (int i = startFrame; i < endFrame; ++i) {
         maybeCancel(token);
         composeTasks.push_back(folly::coro::co_withExecutor(cpuExecutor,
-                                                            composeAnimationFrameAsync(tmpdirPath,
+                                                            composeAnimationFrameAsync(tileDirectory,
+                                                                                       frameDirectory,
                                                                                        namePrefix,
                                                                                        fieldWidth,
                                                                                        i,
@@ -2095,18 +2027,18 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
                                   framePerSecond,
                                   startFrame,
                                   static_cast<size_t>(numFrame),
-                                  dir.filePath(fn));
+                                  videoPath);
     } else {
+      // Only replace a previous export once all new frames have rendered successfully.
+      if (overwriteFileIfExist && QFileInfo::exists(videoPath) && !QFile::remove(videoPath)) {
+        Q_EMIT renderingError(QString("Cannot replace existing file %1").arg(videoPath));
+        return;
+      }
       connect(&videoEncoder, &ZVideoEncoder::error, this, &Z3DRenderingEngine::renderingError);
       connect(&videoEncoder, &ZVideoEncoder::finished, this, &Z3DRenderingEngine::videoEncoderFinished);
       connect(&videoEncoder, &ZVideoEncoder::canceled, this, &Z3DRenderingEngine::reportCancelError);
-      videoEncoder.encode(tmpdir,
-                          namePrefix,
-                          fieldWidth,
-                          framePerSecond,
-                          startFrame,
-                          static_cast<size_t>(numFrame),
-                          dir.filePath(fn));
+      videoEncoder
+        .encode(tmpdir, namePrefix, fieldWidth, framePerSecond, startFrame, static_cast<size_t>(numFrame), videoPath);
       while (!videoEncoder.waitForFinished(3000)) {
         if (token.isCancellationRequested()) {
           videoEncoder.cancel();
@@ -2114,10 +2046,7 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
         }
       }
       maybeCancel(token);
-      LOG(INFO) << dir.filePath(fn) << " saved";
-    }
-    if (startedDeferredErrorFrame) {
-      reportDeferredRenderingErrorsIfAny();
+      LOG(INFO) << videoPath << " saved";
     }
   }
   catch (const ZCancellationException&) {
@@ -2927,74 +2856,6 @@ Z3DRenderingEngine::processFrameWithIdentity(bool stereo,
                             .renderFrameToken = renderFrameToken};
 }
 
-bool Z3DRenderingEngine::beginDeferredRenderingErrorFrame()
-{
-  CHECK(QThread::currentThread() == this->thread()) << "Deferred rendering error frame must start on engine thread";
-  if (m_deferredRenderingErrorFrameActive) {
-    return false;
-  }
-
-  clearDeferredRenderingErrors();
-  m_deferredRenderingErrorFrameActive = true;
-  return true;
-}
-
-void Z3DRenderingEngine::endDeferredRenderingErrorFrame(bool startedFrame)
-{
-  CHECK(QThread::currentThread() == this->thread()) << "Deferred rendering error frame must end on engine thread";
-  if (!startedFrame) {
-    return;
-  }
-
-  m_deferredRenderingErrorFrameActive = false;
-}
-
-void Z3DRenderingEngine::appendDeferredRenderingError(const QString& error)
-{
-  CHECK(QThread::currentThread() == this->thread()) << "Deferred rendering errors must be appended on engine thread";
-  if (error.isEmpty()) {
-    return;
-  }
-
-  if (!m_deferredRenderingErrorFrameActive) {
-    return;
-  }
-
-  m_deferredRenderingErrors.push_back(error);
-}
-
-void Z3DRenderingEngine::clearDeferredRenderingErrors()
-{
-  CHECK(QThread::currentThread() == this->thread()) << "Deferred rendering errors must be cleared on engine thread";
-  m_deferredRenderingErrors.clear();
-}
-
-QString Z3DRenderingEngine::takeDeferredRenderingErrors()
-{
-  CHECK(QThread::currentThread() == this->thread()) << "Deferred rendering errors must be consumed on engine thread";
-  CHECK(!m_deferredRenderingErrors.empty());
-
-  QString combined;
-  for (size_t i = 0; i < m_deferredRenderingErrors.size(); ++i) {
-    if (i > 0) {
-      combined += QStringLiteral("\n\n");
-    }
-    combined += m_deferredRenderingErrors[i];
-  }
-  clearDeferredRenderingErrors();
-  return combined;
-}
-
-void Z3DRenderingEngine::reportDeferredRenderingErrorsIfAny()
-{
-  CHECK(QThread::currentThread() == this->thread()) << "Deferred rendering errors must be reported on engine thread";
-  if (m_deferredRenderingErrors.empty()) {
-    return;
-  }
-
-  reportRenderingError(takeDeferredRenderingErrors());
-}
-
 ZImg Z3DRenderingEngine::localColorBufferToRGBAImg(const Z3DLocalColorBuffer& buffer)
 {
   if (buffer.width == 0 || buffer.height == 0) {
@@ -3654,11 +3515,6 @@ void Z3DRenderingEngine::renderFast(bool stereo)
   auto cancellationGuard = folly::makeGuard([&renderState, &cancellationSource]() {
     renderState.releaseCancellationSource(cancellationSource);
   });
-  const bool startedDeferredErrorFrame = beginDeferredRenderingErrorFrame();
-  auto deferredErrorFrameGuard = folly::makeGuard([this, startedDeferredErrorFrame]() {
-    endDeferredRenderingErrorFrame(startedDeferredErrorFrame);
-  });
-
   try {
     const auto token = cancellationSource->getToken();
     m_progress = processFrame(stereo, true, token);
@@ -3705,9 +3561,6 @@ void Z3DRenderingEngine::renderFast(bool stereo)
   } else {
     Q_EMIT progressChanged(100);
   }
-  if (startedDeferredErrorFrame && m_progress >= 1.0) {
-    reportDeferredRenderingErrorsIfAny();
-  }
 }
 
 void Z3DRenderingEngine::render(bool stereo)
@@ -3750,10 +3603,6 @@ void Z3DRenderingEngine::render(bool stereo)
     // fire while we are inside this tight progressive loop.
     maybeStartVulkanCompletionPolling();
   });
-  const bool startedDeferredErrorFrame = beginDeferredRenderingErrorFrame();
-  auto deferredErrorFrameGuard = folly::makeGuard([this, startedDeferredErrorFrame]() {
-    endDeferredRenderingErrorFrame(startedDeferredErrorFrame);
-  });
   try {
     while (m_progress < 1.0) {
       auto token = cancellationSource->getToken();
@@ -3784,9 +3633,6 @@ void Z3DRenderingEngine::render(bool stereo)
               << " elapsed_ms=" << elapsedMs << " progress=" << m_progress << " source=render";
   }
   Q_EMIT progressChanged(100);
-  if (!renderFailed && startedDeferredErrorFrame && m_progress >= 1.0) {
-    reportDeferredRenderingErrorsIfAny();
-  }
 }
 
 Z3DLocalColorBuffer* Z3DRenderingEngine::monoReadyLocalBuffer() const
@@ -3815,10 +3661,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
   int tileSize,
   int tileBorder)
 {
-  const bool startedDeferredErrorFrame = beginDeferredRenderingErrorFrame();
-  auto deferredErrorFrameGuard = folly::makeGuard([this, startedDeferredErrorFrame]() {
-    endDeferredRenderingErrorFrame(startedDeferredErrorFrame);
-  });
   CHECK_GT(width, 0);
   CHECK_GT(height, 0);
   CHECK(tileSize >= 0 && tileBorder >= 0);
@@ -4035,9 +3877,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
       Q_EMIT progressChanged(95);
     }
   }
-  if (startedDeferredErrorFrame) {
-    reportDeferredRenderingErrorsIfAny();
-  }
 }
 
 void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePrivate(
@@ -4047,11 +3886,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
   const Z3DTileDescriptor& tile,
   folly::CancellationToken cancellationToken)
 {
-  const bool startedDeferredErrorFrame = beginDeferredRenderingErrorFrame();
-  auto deferredErrorFrameGuard = folly::makeGuard([this, startedDeferredErrorFrame]() {
-    endDeferredRenderingErrorFrame(startedDeferredErrorFrame);
-  });
-
   maybeCancel(cancellationToken);
 
   const glm::uvec2 fullOutputExtent = tile.fullOutputExtent();
@@ -4132,10 +3966,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
     // bindless identities.
     m_scratchPool->reclaimVulkanScratchMemory(Z3DScratchResourcePool::VulkanScratchReclaimMode::WaitForIdle);
   }
-
-  if (startedDeferredErrorFrame) {
-    reportDeferredRenderingErrorsIfAny();
-  }
 }
 
 void Z3DRenderingEngine::takeScreenShotPrivate(const QString& filename,
@@ -4143,11 +3973,6 @@ void Z3DRenderingEngine::takeScreenShotPrivate(const QString& filename,
                                                bool reportProgress,
                                                folly::CancellationToken cancellationToken)
 {
-  const bool startedDeferredErrorFrame = beginDeferredRenderingErrorFrame();
-  auto deferredErrorFrameGuard = folly::makeGuard([this, startedDeferredErrorFrame]() {
-    endDeferredRenderingErrorFrame(startedDeferredErrorFrame);
-  });
-
   maybeCancel(cancellationToken);
 
   if (reportProgress) {
@@ -4164,10 +3989,10 @@ void Z3DRenderingEngine::takeScreenShotPrivate(const QString& filename,
   const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
   const bool flipYForSave = shouldFlipYWhenSaving(backend);
   processFrame(sst != Z3DScreenShotType::MonoView, false, cancellationToken);
-  maybeCancel(cancellationToken);
   if (reportProgress) {
     Q_EMIT progressChanged(85);
   }
+  maybeCancel(cancellationToken);
 
   if (sst == Z3DScreenShotType::MonoView) {
     auto img = localColorBufferToRGBAImg(*m_compositor->monoReadyLocalBuffer());
@@ -4204,9 +4029,6 @@ void Z3DRenderingEngine::takeScreenShotPrivate(const QString& filename,
   }
   if (reportProgress) {
     Q_EMIT progressChanged(95);
-  }
-  if (startedDeferredErrorFrame) {
-    reportDeferredRenderingErrorsIfAny();
   }
 }
 

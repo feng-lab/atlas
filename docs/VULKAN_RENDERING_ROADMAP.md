@@ -25,16 +25,21 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   A two-tile export used a 2 GiB R8 cache on AMD and a 256 MiB cache on Intel. Both the Intel and combined
   results were within one RGB level of AMD at 1,280 × 960. The AMD reference also matched with a half budget
   ratio and 256 MiB reserve. See `Z3DPagingCacheBudgetTest` for tier, grid and allocation boundary cases.
-- [ ] **Next — distinguish a completed capture from a stopped refinement.** Track the outcome for the
-  current eye, channel and revision in the shared image renderer. Progress is a UI estimate. Only a confirmed final round and
-  successful page fills may validate the result. An image cache with free slots can still exhaust its page tables.
-  Preserve an interactive preview on interruption. A strict export that reaches its configured limit with unfinished
-  rays must report the failure and leave no new partial output. Completion on the last allowed round must succeed.
-  Check `Z3DImgRaycasterRenderer`, `Z3DImgSliceRenderer`, both Vulkan image pipeline contexts, `Z3DImgFilter` and
-  `Z3DRenderingEngine`. Exercise both backends, sparse page tables, multiple channels, stereo, cancellation and retry,
-  resizing and tiled assembly. Keep slice discovery and drawing independent of the volume round budget.
-- [ ] **Isolate cross-device differences in mixed volume and slice output.** Each adapter reproduces its own
-  constrained reference. Volume-only and Z-slice-only renders agree across adapters within one RGB level.
+- [x] **Honor the volume round limit and surface read errors.** Finish each visible channel when its
+  requests are satisfied or its last allowed draw resolves the samples collected so far. OpenGL and Vulkan
+  use the same rule for interactive views and exports. Slices page independently of this limit.
+  When a read fails after retries, keep the interactive result and warn in the status bar. Abort a capture
+  before writing the affected frame. See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md).
+  With the constrained cache below, both single-device and tiled two-device captures succeeded at one
+  round. On AMD, the two-round and 100-round images matched byte for byte. On a long ray through two
+  slabs, both backends preserved the dim front slab at one round and reached the brighter rear slab
+  with more rounds. After an HTTP 500 on a preview or a full-resolution block, a Vulkan window could
+  capture the healthy reference again in the same session. Single-process and two-worker animation
+  exports preserved the existing video on read failure.
+  Keep stereo, interactive cancellation during a page read, resize and retry, and forced page-table eviction
+  in the release checks.
+- [ ] **Next — isolate cross-device differences in mixed volume and slice output.** Each adapter reproduces
+  its own constrained reference. Volume-only and Z-slice-only renders agree across adapters within one RGB level.
   In the combined scene, 77,768 of 1,228,800 pixels differed by more than ten levels in at least one channel.
   The difference also occurs with the original shaders and a constrained cache. Compare per-layer depth and
   color before compositing, then check the combined output and tile edges on each worker.
@@ -42,12 +47,17 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   and unseen bricks, evict them and compare slice and volume output with a fresh B render. The host shadow lookup in
   `ZVulkanPagedImageBlockUploader` precedes the range-aware source cache. If stale pages are reproduced, key converted
   bytes by content and conversion revision independently of camera and mapping generations.
-- [ ] **Check Vulkan capabilities on each adapter.** Verify the complete bindless layout, including immutable samplers,
-  against device support in `ZVulkanContext` and `ZVulkanDevice`. The validation layer reported 2,051 descriptors
-  against a 1,212 per-set limit on the local discrete MoltenVK device. Reproduce with the Khronos validation layer
-  enabled for `ZVulkanDeviceSupportTest.VulkanIcdStartupSmoke` and check for `VUID-vkCreateDescriptorSetLayout-support-09582`.
-  Cover reduced capacities and unsupported layouts. Separately investigate the integer-attachment blend diagnostic
-  with blending disabled.
+- [ ] **Check the complete bindless layout on each adapter.** The five image tables request 2,048 descriptors.
+  Three immutable samplers bring the total to 2,051. Both reference MoltenVK devices reject this layout.
+  With validation enabled and all other capacities at their defaults, setting
+  `--atlas_vk_bindless_texture2d_capacity=569` fits exactly 1,212 descriptors. At 570 both devices report
+  `VUID-vkCreateDescriptorSetLayout-support-09582`. Check the actual layout with
+  [vkGetDescriptorSetLayoutSupport](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetDescriptorSetLayoutSupport.html)
+  and preserve larger tables where supported. Keep the pool and advertised capacities consistent.
+- [ ] **Retest the integer-attachment diagnostic after updating MoltenVK.** Atlas disables blending on both
+  block-ID pipelines. The [SDK 1.4.363.1 driver](https://github.com/KhronosGroup/MoltenVK/blob/db66022459ffb663aa2b50f6b018bc2e124f5edf/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1835-L1836)
+  warns for non-blendable formats even with blending disabled. [Upstream](https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1807-L1808)
+  checks the attachment's blend enable flag. Recheck a volume and a slice with validation enabled.
 
 ### Reproducing the paging failures
 
@@ -72,11 +82,14 @@ python3 util/benchmark/export_scene_animation_stability.py \
   --vulkan-perf-mode light --extra-arg=--v=1 --extra-arg=--atlas_vk_device_index="$GPU"
 ```
 
-For a capture completion check, set `SCENE` to a paged scene that needs two rounds at the selected budget. The reference run
-used `testscene6.scene` at 2,560 × 1,920 with 1,680 MiB. The first tile needed 1,672 blocks for 1,024 cache slots.
-The one-round export incorrectly succeeded and differed from the converged image in 27.39% of RGB pixels.
-The two-round and 100-round PNGs were byte-identical. Confirm the pressure condition in the paging log on other
-devices. Run each limit separately so an expected failure cannot hide the successful cases.
+To test the round limit, use a paged scene that needs two rounds at the selected budget. With `testscene6.scene`
+at 2,560 × 1,920 and 1,680 MiB on AMD, the first tile needed 1,672 blocks for 1,024 cache slots. Confirm the
+pressure condition in the paging log on other devices. All three exports should succeed. On the reference
+device, the one-round export should warn once and the two-round and 100-round exports should finish
+without a round-limit warning. Compare the latter two PNGs byte for byte.
+
+Separately, make a required network block unavailable after the preview loads. Check that the interactive view
+keeps drawing, the export exits with an error and an existing output survives. Restore the block and retry.
 
 ```sh
 out=$(mktemp -d)

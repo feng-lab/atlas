@@ -779,15 +779,6 @@ ZRpcUiDispatcher::Screenshot3DResult ZRpcUiDispatcher::takeScreenshot3D(const Sc
     }
   }
 
-  if (QFileInfo(outPath).exists() && req.overwrite) {
-    if (!QFile::remove(outPath)) {
-      out.ok = false;
-      out.path = outPath;
-      out.error = QString("take_screenshot_3d: failed to replace existing file: %1").arg(outPath).toStdString();
-      return out;
-    }
-  }
-
   out.path = outPath;
 
   engine->cancelLongRendering();
@@ -809,18 +800,15 @@ ZRpcUiDispatcher::Screenshot3DResult ZRpcUiDispatcher::takeScreenshot3D(const Sc
         },
         Qt::DirectConnection);
 
-      engine->takeFixedSizeScreenShot(outPath, width, height, Z3DScreenShotType::MonoView);
+      const bool saved = engine->takeFixedSizeScreenShot(outPath, width, height, Z3DScreenShotType::MonoView);
 
       QObject::disconnect(conn);
 
-      if (QFileInfo(outPath).exists()) {
-        r.ok = true;
-        return r;
+      r.ok = saved && err.isEmpty() && QFileInfo(outPath).isFile();
+      if (!r.ok) {
+        r.error = err.isEmpty() ? QString("take_screenshot_3d: no new image was saved: %1").arg(outPath).toStdString()
+                                : err.toStdString();
       }
-
-      r.ok = false;
-      r.error = err.isEmpty() ? QString("take_screenshot_3d: screenshot failed (no output file): %1").arg(outPath).toStdString()
-                              : err.toStdString();
       return r;
     },
     "take_screenshot_3d");
@@ -902,15 +890,6 @@ ZRpcUiDispatcher::RawMIPResult ZRpcUiDispatcher::exportRawMIP3D(const RawMIPRequ
       out.path = outPath;
       out.error =
         QString("export_raw_mip_3d: failed to create output folder: %1").arg(dir.absolutePath()).toStdString();
-      return out;
-    }
-  }
-
-  if (QFileInfo(outPath).exists() && req.overwrite) {
-    if (!QFile::remove(outPath)) {
-      out.ok = false;
-      out.path = outPath;
-      out.error = QString("export_raw_mip_3d: failed to replace existing file: %1").arg(outPath).toStdString();
       return out;
     }
   }

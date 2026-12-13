@@ -70,15 +70,9 @@ bool prepareOutputFile(const QString& outputFilename, bool overwriteExisting, QS
     return false;
   }
 
-  if (outputInfo.exists()) {
-    if (!overwriteExisting) {
-      error = QString("File %1 already exists").arg(outputInfo.absoluteFilePath());
-      return false;
-    }
-    if (!QFile::remove(outputInfo.absoluteFilePath())) {
-      error = QString("Can not replace existed file %1").arg(outputInfo.absoluteFilePath());
-      return false;
-    }
+  if (!overwriteExisting && outputInfo.exists()) {
+    error = QString("File %1 already exists").arg(outputInfo.absoluteFilePath());
+    return false;
   }
 
   return true;
@@ -349,19 +343,21 @@ int ZRunExport3DScene::run()
     LOG(ERROR) << errorMsg;
     return 1;
   }
-  engine.takeFixedSizeScreenShot(outputFilename,
-                                 absl::GetFlag(FLAGS_output_width),
-                                 absl::GetFlag(FLAGS_output_height),
-                                 Z3DScreenShotType::MonoView,
-                                 tileSize,
-                                 tileBorder);
-
-  if (!m_hasError && !QFile::exists(outputFilename)) {
+  const bool saved = engine.takeFixedSizeScreenShot(outputFilename,
+                                                    absl::GetFlag(FLAGS_output_width),
+                                                    absl::GetFlag(FLAGS_output_height),
+                                                    Z3DScreenShotType::MonoView,
+                                                    tileSize,
+                                                    tileBorder);
+  if (m_hasError) {
+    return 1;
+  }
+  if (!saved || !QFileInfo(outputFilename).isFile()) {
     LOG(ERROR) << "scene export did not produce an output image";
     return 1;
   }
 
-  return m_hasError ? 1 : 0;
+  return 0;
 }
 
 void ZRunExport3DScene::logError(const QString& err)

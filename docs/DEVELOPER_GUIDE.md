@@ -1520,11 +1520,25 @@ Notes
   - Paged-image page-directory and page-table metadata uploads are demand driven: texture accessors restore metadata when backend textures are missing or invalidated, and `Z3DImg::updateAndUploadPageDirectoryCaches()` uploads after actual page-table changes. OpenGL and Vulkan upload the full page-directory and page-table cache after paging changes, but skip the upload entirely when a paging pass discovers that no metadata changed. Render prep must not reupload the full metadata textures every pass because page-table caches can be hundreds of MiB.
   - `Z3DImg` owns the canonical CPU page-directory/page-table state and exposes a per-channel page-cache generation. Vulkan image renderers share the backend-owned `ZVulkanPagedImageBlockUploader`, so raycaster and slice paths sample the same page-directory/page-table/image-cache texture owner for a backend. The uploader records the generation uploaded into its metadata textures and refreshes when the shared CPU generation changes, preserving the no-op upload fast path without allowing stale metadata after cache resets or future uploader recreation.
 
-- Progressive Accumulation
-  - Raycaster maintains per-eye `m_channelIdx[eye]` and `m_round[eye]` and persistent `m_progressiveLayerLease` across rounds.
-  - Each round renders a subset of rays/blocks; after enough rounds or when all requested blocks are uploaded, the channel is complete.
-  - Depth/color ping-pong RTs (`m_lastImageRenderTargets`/`m_currentImageRenderTargets`) support iterative integration.
-  - Vulkan: channel/round progression is advanced by backend finalization callbacks. After recording work in `ZVulkanImgRaycasterPipelineContext` / `ZVulkanImgSlicePipelineContext`, the backend consumes `takePendingFinalization()` and calls `finalizeImgRaycasterRoundByKey(...)` / `finalizeImgSliceRoundByKey(...)` on the originating renderer.
+- Progressive accumulation
+  - `Z3DImgRaycasterRenderer` tracks the current channel and completed draws per eye. Each draw swaps
+    `m_lastRaycastAccum` and `m_currentRaycastAccum`. Progress is a display estimate. The renderer advances a
+    channel when paging finishes or it reaches the configured limit (default 100 draws). On that last draw,
+    both shaders resolve accumulated samples at the first unavailable page without a final readback.
+  - Both backends call `volume_refinement::finishChannelAfterDraw` with the paging result and round-limit
+    condition separately. A CLI export warns once per process only if the limit ends refinement before
+    discovery can confirm completion. A full discovery buffer can leave completion uncertain even when
+    the image already matches a longer render.
+  - The Vulkan completion hook records the page-fill result for the matching stream, eye, generation, channel
+    and round. The draw checks that the page-cache generation still matches. `Z3DImgFilter` checks both
+    renderers after flushing the script and resets the affected eye on failure or cancellation. A switch
+    from an interactive paged preview to capture invalidates the previous result even at the same size.
+  - Blocking captures request one discovery sample per output pixel. Slices use the preview for individual
+    pixels that cannot fit in the cache. A failed preview or block read stops capture before the affected
+    frame is saved. Interactive views retain available data and send a queued status-bar warning.
+    The engine isolates temporary tiles per export and delays video replacement until rendering succeeds.
+  - See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the completion protocol and
+    [the Vulkan roadmap](VULKAN_RENDERING_ROADMAP.md) for the constrained-cache reproduction.
 
 - Aliases and Correctness
   - `ZImgDoc::makeAlias(id)` returns a new ID pointing to the same `ZImgPack` (shared backing data). Each 3D alias gets its own `Z3DImgFilter` with independent transforms and parameters.

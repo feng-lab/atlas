@@ -152,7 +152,7 @@ bool validateFrameSequence(const QDir& directory,
   return true;
 }
 
-bool prepareVideoOutput(const QString& outputFilename, bool overwriteExisting, QString& error)
+bool prepareVideoOutput(const QString& outputFilename, bool overwriteExisting, bool forEncoding, QString& error)
 {
   const QFileInfo outputInfo(outputFilename);
   QDir outputDir = outputInfo.absoluteDir();
@@ -168,7 +168,8 @@ bool prepareVideoOutput(const QString& outputFilename, bool overwriteExisting, Q
     error = QString("File %1 already exists").arg(outputInfo.absoluteFilePath());
     return false;
   }
-  if (!QFile::remove(outputInfo.absoluteFilePath())) {
+  // The supervisor only validates the destination. Its encoding child runs after all frames succeed.
+  if (forEncoding && !QFile::remove(outputInfo.absoluteFilePath())) {
     error = QString("Can not replace existed file %1").arg(outputInfo.absoluteFilePath());
     return false;
   }
@@ -330,7 +331,7 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
       }
     }
     QString outputError;
-    if (!prepareVideoOutput(outputFilename, absl::GetFlag(FLAGS_overwrite), outputError)) {
+    if (!prepareVideoOutput(outputFilename, absl::GetFlag(FLAGS_overwrite), /*forEncoding=*/true, outputError)) {
       LOG(ERROR) << outputError;
       return 1;
     }
@@ -499,7 +500,7 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
         }
         if (!absl::GetFlag(FLAGS_skip_video_compression)) {
           QString outputError;
-          if (!prepareVideoOutput(outputFilename, absl::GetFlag(FLAGS_overwrite), outputError)) {
+          if (!prepareVideoOutput(outputFilename, absl::GetFlag(FLAGS_overwrite), /*forEncoding=*/false, outputError)) {
             LOG(ERROR) << outputError;
             return 1;
           }

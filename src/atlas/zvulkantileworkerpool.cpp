@@ -243,6 +243,12 @@ struct Z3DRenderingEngine::ZVulkanTileWorkerPool::Lane
           },
           Qt::QueuedConnection);
         CHECK(runtimeErrorConnection) << "Failed to forward Vulkan worker rendering diagnostics";
+        const auto warningConnection = QObject::connect(candidate.get(),
+                                                        &Z3DRenderingEngine::renderingWarning,
+                                                        &canonicalEngine,
+                                                        &Z3DRenderingEngine::renderingWarning,
+                                                        Qt::QueuedConnection);
+        CHECK(warningConnection) << "Failed to forward Vulkan worker rendering warnings";
 
         engine = candidate.release();
       }).get();

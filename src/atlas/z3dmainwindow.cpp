@@ -85,6 +85,14 @@ Z3DMainWindow::Z3DMainWindow(ZDoc& doc, ZMainWindow& win2d, bool stereoView, QWi
   setCurrentFile("");
 
   connect(m_engine, &Z3DRenderingEngine::renderingError, this, &Z3DMainWindow::onRenderingError);
+  connect(
+    m_engine,
+    &Z3DRenderingEngine::renderingWarning,
+    this,
+    [this](const QString& warning) {
+      statusBar()->showMessage(warning, 2000);
+    },
+    Qt::QueuedConnection);
   connect(m_engine, &Z3DRenderingEngine::progressChanged, this, &Z3DMainWindow::onProgressChanged);
 
   // Keep a thread-safe snapshot of Trace Settings on the rendering thread so

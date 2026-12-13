@@ -131,7 +131,8 @@ public:
 
   void write(json::object& json) const;
 
-  void takeFixedSizeScreenShot(const QString& filename,
+  // Returns false on rendering or save failure and on cancellation, even if a previous file exists.
+  bool takeFixedSizeScreenShot(const QString& filename,
                                int width,
                                int height,
                                Z3DScreenShotType sst = Z3DScreenShotType::MonoView,
@@ -322,8 +323,6 @@ public:
     Q_EMIT renderingError("cancelled");
   }
 
-  void appendDeferredRenderingError(const QString& error);
-
   // Render-thread executor: a folly::Executor that schedules work onto the
   // engine thread via QMetaObject::invokeMethod. Intended for Vulkan/GL
   // continuations that must run on the rendering thread.
@@ -352,6 +351,9 @@ Q_SIGNALS:
   void renderingFinished();
 
   void renderingError(const QString& error) const;
+
+  // Interactive degradation is nonfatal. Capture failures use renderingError.
+  void renderingWarning(const QString& warning) const;
 
   void progressChanged(int v);
 
@@ -450,7 +452,7 @@ private:
 
   void rotateZM();
 
-  void takeFixedSizeScreenShotImpl(const QString& filename,
+  bool takeFixedSizeScreenShotImpl(const QString& filename,
                                    int width,
                                    int height,
                                    Z3DScreenShotType sst,
@@ -500,11 +502,6 @@ private:
   [[nodiscard]] bool shouldDeferVulkanNetworkProcessing() const;
   void deferRenderUntilVulkanIdle(QEvent::Type deferredType);
   void maybeKickDeferredRenderAfterVulkanPoll();
-  [[nodiscard]] bool beginDeferredRenderingErrorFrame();
-  void endDeferredRenderingErrorFrame(bool startedFrame);
-  void clearDeferredRenderingErrors();
-  [[nodiscard]] QString takeDeferredRenderingErrors();
-  void reportDeferredRenderingErrorsIfAny();
 
   struct FrameProcessResult
   {
@@ -671,8 +668,6 @@ private:
   double m_progress = 0;
   bool m_vulkanInteractivePresentationActive = false;
   QMetaObject::Connection m_vulkanInteractiveInvalidationConnection;
-  std::vector<QString> m_deferredRenderingErrors;
-  bool m_deferredRenderingErrorFrameActive = false;
 
   // Backend switch deferred
   bool m_backendSwitchScheduled = false;
