@@ -175,14 +175,16 @@ ZImgSource tag_invoke(const json::value_to_tag<ZImgSource>&, const json::value& 
   } else {
     filenames = json::value_to<QStringList>(jo.at("filenames"));
   }
-  // VLOG(1) << filenames;
 
+  // Prefer the current spelling when a source also contains a legacy alias.
   auto catDim = Dimension::Z;
-  if (jo.contains("CatDimension")) { // compat to old version
-    catDim = stringToEnum<Dimension>(jo.at("catDimension").as_string());
-  } else if (jo.contains("CatDim")) {
-    catDim = stringToEnum<Dimension>(jo.at("catDim").as_string());
+  for (const auto* key : {"catDim", "CatDim", "catDimension", "CatDimension"}) {
+    if (const auto* value = jo.if_contains(key)) {
+      catDim = stringToEnum<Dimension>(value->as_string());
+      break;
+    }
   }
+
   size_t scene = 0;
   if (jo.contains("TileIndex")) { // compat to old version
     scene = json::value_to<size_t>(jo.at("TileIndex"));

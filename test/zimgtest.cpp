@@ -1,5 +1,6 @@
 #include "zimgregioniterator.h"
 #include "ztest.h"
+#include <QTemporaryFile>
 
 namespace {
 
@@ -14,6 +15,40 @@ inline uint8_t addOther(uint8_t current, uint8_t other)
 }
 
 }  // namespace
+
+TEST(ImgSource, RoundTripsConcatenationDimension)
+{
+  using namespace nim;
+
+  QTemporaryFile first;
+  QTemporaryFile second;
+  ASSERT_TRUE(first.open());
+  ASSERT_TRUE(second.open());
+  const ZImgSource source(QStringList{first.fileName(), second.fileName()}, Dimension::C);
+  const auto encoded = json::value_from(source);
+  EXPECT_EQ(encoded.at("catDim").as_string(), "C");
+  EXPECT_EQ(json::value_to<ZImgSource>(encoded).catDim, Dimension::C);
+}
+
+TEST(ImgSource, ReadsLegacyConcatenationDimensionsAndPrefersCurrentKey)
+{
+  using namespace nim;
+
+  json::value encoded = json::object{
+    {"filenames", json::array{}}
+  };
+  EXPECT_EQ(json::value_to<ZImgSource>(encoded).catDim, Dimension::Z);
+  auto& fields = encoded.as_object();
+  for (const auto* key : {"CatDim", "catDimension", "CatDimension"}) {
+    SCOPED_TRACE(key);
+    fields[key] = "T";
+    EXPECT_EQ(json::value_to<ZImgSource>(encoded).catDim, Dimension::T);
+    fields["catDim"] = "C";
+    EXPECT_EQ(json::value_to<ZImgSource>(encoded).catDim, Dimension::C);
+    fields.erase("catDim");
+    fields.erase(key);
+  }
+}
 
 TEST(Img, UnaryOperator)
 {

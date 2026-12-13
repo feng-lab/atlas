@@ -94,6 +94,8 @@ Entry Points
     - `--run_export_3d_animation` exports a frame sequence / video from a `.animation3d`.
     - `--run_export_3d_scene` exports a single image from a `.scene` after applying `View3DGeneral` plus per-object
       `View3D` state and waiting for deferred object-view readiness to settle.
+    - For image sequences, `ZImgSource` writes the concatenation dimension as `catDim`. Readers prefer this key,
+      accept `CatDim`, `catDimension` and `CatDimension` in that order, and default to Z when the key is absent.
     - `--atlas_vk_multi_device_tile_worker_indices=0,1,...` configures a canonical engine's private Vulkan worker pool.
       For a Vulkan 3D canvas, a nonempty preference-sorted list is normalized by prepending the independently selected
       canonical device when it is absent; a list that already contains it keeps its order. The resulting set assigns one
