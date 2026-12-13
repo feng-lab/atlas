@@ -425,7 +425,7 @@ target_link_libraries(${LIBRARY_NAME} PUBLIC ${ITK_INTERFACE_LIBRARIES} cpuinfo:
         hdf5_cpp-static hdf5-static Ceres::ceres ${SUITESPARSE_LIBRARIES}
         Folly::folly Eigen3::Eigen
         Boost::headers Boost::charconv
-        absl::bits absl::int128
+        absl::bits
         absl::flags_parse absl::flags_reflection absl::flags_usage
         absl::check absl::failure_signal_handler absl::log absl::log_globals
         absl::log_initialize absl::log_sink absl::log_sink_registry absl::symbolize

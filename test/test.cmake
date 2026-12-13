@@ -216,7 +216,7 @@ find_package(benchmark REQUIRED
 print_target_properties(benchmark::benchmark)
 
 add_executable(zbenchmark ${CMAKE_CURRENT_LIST_DIR}/zbenchmark.cpp)
-target_link_libraries(zbenchmark PRIVATE atlas_test_paths atlas_lib benchmark::benchmark)
+target_link_libraries(zbenchmark PRIVATE atlas_test_paths atlas_lib benchmark::benchmark absl::int128)
 
 add_executable(zimgcompressionbenchmark EXCLUDE_FROM_ALL ${CMAKE_CURRENT_LIST_DIR}/zimgcompressionbenchmark.cpp)
 target_link_libraries(zimgcompressionbenchmark PRIVATE img)

@@ -643,6 +643,16 @@ TEST(saturate, mul)
   ASSERT_EQ(INT64_MIN, saturate_mul(int64_t(INT64_MIN), INT64_MAX));
   ASSERT_EQ(INT64_MIN, saturate_mul(int64_t(INT64_MIN), 1_u64));
 
+  constexpr int64_t signedHalfRange = int64_t{1} << 62;
+  ASSERT_EQ(INT64_MAX - 1, saturate_mul(signedHalfRange - 1, int64_t{2}));
+  ASSERT_EQ(INT64_MAX, saturate_mul(signedHalfRange, int64_t{2}));
+  ASSERT_EQ(INT64_MIN, saturate_mul(-signedHalfRange, int64_t{2}));
+  ASSERT_EQ(INT64_MIN, saturate_mul(-signedHalfRange - 1, int64_t{2}));
+
+  constexpr uint64_t unsignedHalfRange = uint64_t{1} << 63;
+  ASSERT_EQ(UINT64_MAX - 1, saturate_mul(unsignedHalfRange - 1, uint64_t{2}));
+  ASSERT_EQ(UINT64_MAX, saturate_mul(unsignedHalfRange, uint64_t{2}));
+
   ASSERT_EQ(uint64_t(0), saturate_mul(uint64_t(UINT64_MAX), 0));
   ASSERT_EQ(UINT64_MAX, saturate_mul(uint64_t(UINT64_MAX - 5), 4));
   ASSERT_EQ(uint64_t(0), saturate_mul(uint64_t(UINT64_MAX - 5), -5));

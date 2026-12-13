@@ -25,7 +25,7 @@ with `--dry-run` before publishing. The sync removes remote keys absent from the
 
 | Source | Download for Atlas |
 | --- | --- |
-| [Boost release archives](https://archives.boost.io/release/) | In the version's `source/` folder, take `boost_X_Y_Z.7z` and verify against the adjacent `.7z.json`. The archive includes the libraries and bootstrap scripts. |
+| [Boost release archives](https://archives.boost.io/release/) | Use Boost 1.93 or later for Boost.Int128 on compilers without native 128-bit integers. In the version's `source/` folder, take `boost_X_Y_Z.7z` and verify against the adjacent `.7z.json`. |
 | [Kitware CMake](https://cmake.org/download/) | Binary archives for `linux-x86_64.tar.gz`, `macos-universal.tar.gz` and `windows-x86_64.zip`, all from the same stable release. |
 | [Ninja](https://github.com/ninja-build/ninja/releases) | Keep the exact names `ninja-linux.zip`, `ninja-mac.zip` and `ninja-win.zip`. Compare hashes to detect updates. `install_ninja()` reuses an existing executable, so refresh the cached binary when testing a new version. |
 | [NASM release builds](https://www.nasm.us/pub/nasm/releasebuilds/) | Use the official `win64` ZIP for Windows and the [universal MacPorts package](#nasm-for-macos) for macOS. Linux uses the system package. |

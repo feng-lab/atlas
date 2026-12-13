@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #if !defined(__SIZEOF_INT128__)
-#include <absl/numeric/int128.h>
+#include <boost/int128/int128.hpp>
 #endif
 
 namespace nim::detail {
@@ -12,8 +12,8 @@ namespace nim::detail {
 using int128 = __int128;
 using uint128 = unsigned __int128;
 #else
-using int128 = absl::int128;
-using uint128 = absl::uint128;
+using int128 = boost::int128::int128;
+using uint128 = boost::int128::uint128;
 #endif
 
 } // namespace nim::detail
