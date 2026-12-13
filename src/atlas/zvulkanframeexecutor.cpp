@@ -1,5 +1,6 @@
 #include "zvulkanframeexecutor.h"
 
+#include "z3dperfcollector.h"
 #include "zlog.h"
 #include "zvulkancontext.h"
 #include "zvulkandevice.h"
@@ -493,7 +494,8 @@ void ZVulkanFrameExecutor::executeImmediate(const std::function<void(vk::raii::C
     return;
   }
   m_device.ensureSubmissionUsable();
-  const bool logTiming = VLOG_IS_ON(1);
+  const bool collectTiming = Z3DPerfCollector::enabled();
+  const bool logTiming = collectTiming || VLOG_IS_ON(1);
   const auto beginTime = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   // Use a transient command buffer and fence to avoid interfering with any
@@ -582,10 +584,15 @@ void ZVulkanFrameExecutor::executeImmediate(const std::function<void(vk::raii::C
     << "Immediate Vulkan fence wait returned " << enumOrUnderlying(waitResult2, 16);
   if (logTiming) {
     const auto endTime = std::chrono::steady_clock::now();
+    const double totalMs = std::chrono::duration<double, std::milli>(endTime - beginTime).count();
+    const double waitMs = std::chrono::duration<double, std::milli>(endTime - waitBeginTime).count();
+    if (collectTiming) {
+      Z3DPerfCollector::instance().noteImmediate(totalMs, waitMs);
+    }
     VLOG(1) << fmt::format("VK immediate submission: label='{}' submissions=1 waits=1 total_ms={:.3f} wait_ms={:.3f}",
                            debugLabel.empty() ? std::string_view("<unlabeled>") : debugLabel,
-                           std::chrono::duration<double, std::milli>(endTime - beginTime).count(),
-                           std::chrono::duration<double, std::milli>(endTime - waitBeginTime).count());
+                           totalMs,
+                           waitMs);
   }
 }
 

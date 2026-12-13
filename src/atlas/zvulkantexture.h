@@ -3,6 +3,7 @@
 #include "zvulkan.h"
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 #include <cstddef>
@@ -131,6 +132,13 @@ public:
 
   void uploadData(const void* data, size_t size, vk::ImageLayout finalLayout);
   void uploadSubImage(const void* data, size_t size, const UploadRegion& region);
+  // Equal-sized, tightly packed bricks in distinct slots of an R8 3D texture.
+  struct R8BlockUpload
+  {
+    vk::Offset3D offset;
+    std::span<const uint8_t> data;
+  };
+  void uploadR8Blocks(vk::Extent3D extent, std::span<const R8BlockUpload> blocks);
   void downloadData(void* data, size_t size);
   void downloadSubImage(void* data,
                         size_t size,
@@ -306,6 +314,10 @@ private:
   void createSampler();
   vk::Extent3D mipExtent(uint32_t mipLevel) const;
   void uploadInternal(const void* data, size_t size, const UploadRegion& region);
+  void submitStagedUpload(vk::Buffer staging,
+                          size_t bytes,
+                          std::span<const vk::BufferImageCopy> regions,
+                          vk::ImageLayout finalLayout);
   vk::ImageView imageViewForAspect(vk::ImageAspectFlags aspect) const;
 
   ZVulkanDevice& m_device;

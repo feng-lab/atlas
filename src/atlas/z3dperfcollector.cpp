@@ -119,17 +119,36 @@ void Z3DPerfCollector::addSubmission(uint64_t token,
   maybeFlush(false);
 }
 
-void Z3DPerfCollector::markClosed(uint64_t token)
+Z3DPerfCollector::ImmediateStats Z3DPerfCollector::ImmediateStats::since(const ImmediateStats& start) const
 {
-  auto it = m_tokens.find(token);
-  if (it == m_tokens.end()) {
-    // Create and mark closed; ingestion will arrive later.
-    TokenData td;
-    td.closed = true;
-    m_tokens.emplace(token, std::move(td));
-  } else {
-    it->second.closed = true;
-  }
+  return {.submissions = submissions - start.submissions,
+          .uploads = uploads - start.uploads,
+          .uploadRegions = uploadRegions - start.uploadRegions,
+          .uploadBytes = uploadBytes - start.uploadBytes,
+          .hostRestores = hostRestores - start.hostRestores,
+          .totalMs = totalMs - start.totalMs,
+          .waitMs = waitMs - start.waitMs};
+}
+
+void Z3DPerfCollector::noteImmediate(double totalMs, double waitMs)
+{
+  ++m_immediate.submissions;
+  m_immediate.totalMs += totalMs;
+  m_immediate.waitMs += waitMs;
+}
+
+void Z3DPerfCollector::noteTextureUpload(size_t bytes, size_t regions)
+{
+  ++m_immediate.uploads;
+  m_immediate.uploadRegions += regions;
+  m_immediate.uploadBytes += bytes;
+}
+
+void Z3DPerfCollector::markClosed(uint64_t token, const ImmediateStats& start)
+{
+  auto& td = m_tokens[token];
+  td.immediate = m_immediate.since(start);
+  td.closed = true;
 
   // Closure can be the last missing piece for a token that has already ingested
   // its final submission (e.g. fast frames). Try flushing now.
@@ -397,6 +416,19 @@ void Z3DPerfCollector::flush(uint64_t token)
                          agg.scriptCommandsNodeCount,
                          agg.scriptPreRecordNodeCount,
                          agg.scriptBatchCount);
+  }
+  const auto& immediate = td.immediate;
+  if (immediate.submissions > 0) {
+    stats += fmt::format(" | immediate: submissions={} waits={} total_ms={:.3f} wait_ms={:.3f} "
+                         "texture_uploads={} regions={} bytes={} host_restores={}",
+                         immediate.submissions,
+                         immediate.submissions,
+                         immediate.totalMs,
+                         immediate.waitMs,
+                         immediate.uploads,
+                         immediate.uploadRegions,
+                         immediate.uploadBytes,
+                         immediate.hostRestores);
   }
   LOG(INFO) << (msg + stats);
 

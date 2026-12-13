@@ -891,9 +891,10 @@ Render-frame Identity and Performance Instrumentation
   waits include both an explicit completion/readback boundary and a blocking frame-ring slot reuse; zero-time fence polls
   are not counted as waits. The central graphics/compute command recorder reports pipeline binds, including callers that
   pass raw handles.
-- Immediate submissions emit concise `VLOG(1)` records with submission, wait, and timing counts; their CPU clocks are read
-  only when that verbosity is enabled. They remain
-  feature-local synchronous boundaries and are not hidden in a device-global upload runtime.
+- Each rendering lane snapshots its immediate transfers at frame entry and close. The `immediate` section of the frame
+  log counts synchronous submissions, waits, wall time, texture copies, regions, bytes and host restores separately
+  from frame submissions. The versioned JSON/CSV fields retain their existing meanings. `--v=1` also logs each
+  immediate submission, including work outside a frame.
 - Modes (Abseil flags):
   - `--atlas_perf_mode=off|light|full` (default `light`). `off` keeps only the functional render-frame identity and skips
     collector timing, GPU timestamp queries, filter/script CPU timing, pipeline-bind accounting, and collector ingestion.

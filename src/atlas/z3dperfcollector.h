@@ -115,6 +115,33 @@ public:
   [[nodiscard]] static bool enabled();
   [[nodiscard]] static bool nestedGpuScopesEnabled();
 
+  // Immediate work completes synchronously on this lane, even between frame
+  // submissions. Snapshot at scope boundaries so late frame callbacks never
+  // attribute the next frame's transfers to the previous one.
+  struct ImmediateStats
+  {
+    uint64_t submissions = 0; // one fence wait per successful submission
+    uint64_t uploads = 0;
+    uint64_t uploadRegions = 0;
+    uint64_t uploadBytes = 0;
+    uint64_t hostRestores = 0;
+    double totalMs = 0.0;
+    double waitMs = 0.0;
+
+    [[nodiscard]] ImmediateStats since(const ImmediateStats& start) const;
+  };
+
+  [[nodiscard]] ImmediateStats immediateStats() const
+  {
+    return m_immediate;
+  }
+  void noteImmediate(double totalMs, double waitMs);
+  void noteTextureUpload(size_t bytes, size_t regions);
+  void noteHostRestores(size_t blocks)
+  {
+    m_immediate.hostRestores += blocks;
+  }
+
   // Ingest a submission's scopes under a token.
   void addSubmission(uint64_t token,
                      uint32_t submissionId,
@@ -128,7 +155,11 @@ public:
   // Actual flush happens once all submissions that were started for this token
   // have been ingested (may be later; Vulkan submissions for different tokens
   // can be interleaved).
-  void markClosed(uint64_t token);
+  void markClosed(uint64_t token, const ImmediateStats& start);
+  void markClosed(uint64_t token)
+  {
+    markClosed(token, m_immediate);
+  }
 
   // Tell the collector that a submission has been started for this token.
   // This must be called once per actual GPU submission. The collector uses the
@@ -144,11 +175,13 @@ private:
   struct TokenData
   {
     std::vector<Submission> submissions;
+    ImmediateStats immediate;
     uint32_t startedSubmissions = 0; // count of submissions started (expected ingestions) for this token
     bool closed = false;
     bool flushed = false;
   };
 
+  ImmediateStats m_immediate;
   std::map<uint64_t, TokenData> m_tokens; // ordered by token
 
   // Rolling statistics for diagnostics

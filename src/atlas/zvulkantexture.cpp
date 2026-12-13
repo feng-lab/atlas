@@ -1,4 +1,5 @@
 #include "zvulkantexture.h"
+#include "z3dperfcollector.h"
 #include "zvulkanlayoutstate.h"
 #include "zvulkandevice.h"
 #include "zvulkanbuffer.h"
@@ -1703,31 +1704,75 @@ void ZVulkanTexture::uploadInternal(const void* data, size_t size, const UploadR
   auto& stagingBuffer = m_device.immediateUploadStagingBuffer(size);
   stagingBuffer.copyData(data, size);
 
-  CHECK(region.finalLayout != vk::ImageLayout::eUndefined) << "UploadRegion finalLayout must be specified";
-  const vk::ImageLayout finalLayout = region.finalLayout;
+  vk::BufferImageCopy copy{};
+  copy.bufferRowLength = region.bufferRowLength;
+  copy.bufferImageHeight = region.bufferImageHeight;
+  copy.imageSubresource =
+    vk::ImageSubresourceLayers{m_aspectMask, region.mipLevel, region.baseArrayLayer, region.layerCount};
+  copy.imageOffset = region.offset;
+  copy.imageExtent = region.extent;
+  submitStagedUpload(stagingBuffer.buffer(), size, std::span(&copy, 1), region.finalLayout);
+}
+
+void ZVulkanTexture::uploadR8Blocks(vk::Extent3D extent, std::span<const R8BlockUpload> blocks)
+{
+  CHECK(m_createInfo.imageType == vk::ImageType::e3D && m_format == vk::Format::eR8Unorm);
+  CHECK(m_image && !blocks.empty());
+  CHECK(extent.width && extent.height && extent.depth);
+  CHECK(extent.width <= m_extent.width && extent.height <= m_extent.height && extent.depth <= m_extent.depth);
+  const size_t blockBytes = static_cast<size_t>(extent.width) * extent.height * extent.depth;
+  CHECK_EQ(blockBytes % 4u, 0u) << "Padded R8 brick offsets must be four-byte aligned";
+  CHECK_LE(blocks.size(), std::numeric_limits<size_t>::max() / blockBytes);
+  const size_t bytes = blocks.size() * blockBytes;
+
+  // Growing the staging allocation can trigger a residency reclaim. Keep this
+  // backing pinned from allocation through the synchronous transfer fence.
+  ScopedManagedTexturePin residencyPin(m_device, *this);
+  auto& staging = m_device.immediateUploadStagingBuffer(bytes);
+  std::vector<vk::BufferImageCopy> regions;
+  regions.reserve(blocks.size());
+  {
+    auto mapped = staging.mapRange(0, bytes);
+    CHECK(mapped.data());
+    for (const auto& block : blocks) {
+      CHECK_EQ(block.data.size(), blockBytes);
+      const auto& pos = block.offset;
+      CHECK(pos.x >= 0 && pos.y >= 0 && pos.z >= 0);
+      CHECK(static_cast<uint32_t>(pos.x) <= m_extent.width - extent.width &&
+            static_cast<uint32_t>(pos.y) <= m_extent.height - extent.height &&
+            static_cast<uint32_t>(pos.z) <= m_extent.depth - extent.depth);
+      const size_t offset = regions.size() * blockBytes;
+      std::memcpy(mapped.as<uint8_t>() + offset, block.data.data(), blockBytes);
+      regions.push_back(vk::BufferImageCopy{
+        .bufferOffset = offset,
+        .imageSubresource = {m_aspectMask, 0u, 0u, 1u},
+        .imageOffset = pos,
+        .imageExtent = extent
+      });
+    }
+  }
+  submitStagedUpload(staging.buffer(), bytes, regions, vk::ImageLayout::eShaderReadOnlyOptimal);
+}
+
+void ZVulkanTexture::submitStagedUpload(vk::Buffer staging,
+                                        size_t bytes,
+                                        std::span<const vk::BufferImageCopy> regions,
+                                        vk::ImageLayout finalLayout)
+{
+  CHECK(finalLayout != vk::ImageLayout::eUndefined) << "UploadRegion finalLayout must be specified";
+  CHECK_LE(regions.size(), std::numeric_limits<uint32_t>::max());
   m_device.frameExecutor().executeImmediate(
     [&](vk::raii::CommandBuffer& cmdBuffer) {
       transitionLayout(cmdBuffer, m_currentLayout, vk::ImageLayout::eTransferDstOptimal, m_aspectMask);
-
-      vk::BufferImageCopy copyRegion{};
-      copyRegion.bufferOffset = 0;
-      copyRegion.bufferRowLength = region.bufferRowLength;
-      copyRegion.bufferImageHeight = region.bufferImageHeight;
-      copyRegion.imageSubresource.aspectMask = m_aspectMask;
-      copyRegion.imageSubresource.mipLevel = region.mipLevel;
-      copyRegion.imageSubresource.baseArrayLayer =
-        m_createInfo.imageType == vk::ImageType::e3D ? 0u : region.baseArrayLayer;
-      copyRegion.imageSubresource.layerCount = m_createInfo.imageType == vk::ImageType::e3D ? 1u : region.layerCount;
-      copyRegion.imageOffset = region.offset;
-      copyRegion.imageExtent = region.extent;
-
-      cmdBuffer.copyBufferToImage(stagingBuffer.buffer(), m_image, vk::ImageLayout::eTransferDstOptimal, copyRegion);
-
+      cmdBuffer.copyBufferToImage(staging, m_image, vk::ImageLayout::eTransferDstOptimal, regions);
       transitionLayout(cmdBuffer, vk::ImageLayout::eTransferDstOptimal, finalLayout, m_aspectMask);
     },
     "texture_upload");
+  if (Z3DPerfCollector::enabled()) {
+    Z3DPerfCollector::instance().noteTextureUpload(bytes, regions.size());
+  }
 
-  if (finalLayout != vk::ImageLayout::eUndefined && finalLayout != vk::ImageLayout::eTransferDstOptimal) {
+  if (finalLayout != vk::ImageLayout::eTransferDstOptimal) {
     m_descriptorLayout = finalLayout;
   }
 }

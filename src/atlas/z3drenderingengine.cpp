@@ -2761,7 +2761,9 @@ Z3DRenderingEngine::processFrameWithIdentity(bool stereo,
   const bool collectPerf = !glMode && Z3DPerfCollector::enabled();
   const uint64_t renderFrameToken = renderState.beginNewRenderFrameToken(collectPerf);
   const uint64_t perfFrameToken = collectPerf ? renderFrameToken : 0u;
-  auto closePerfTokenGuard = folly::makeGuard([perfFrameToken]() {
+  const auto immediateStart =
+    collectPerf ? Z3DPerfCollector::instance().immediateStats() : Z3DPerfCollector::ImmediateStats{};
+  auto closePerfTokenGuard = folly::makeGuard([perfFrameToken, &immediateStart]() {
     // Progressive rendering is intentionally interruptible: deep render loops
     // (raycaster paging, compaction, etc.) poll the cancellation token and can
     // throw ZCancellationException mid-frame. If we don't close the perf token
@@ -2769,7 +2771,7 @@ Z3DRenderingEngine::processFrameWithIdentity(bool stereo,
     // refuse to flush later ones (ordered summaries), making perf logs appear
     // to never trigger.
     if (perfFrameToken != 0u) {
-      nim::Z3DPerfCollector::instance().markClosed(perfFrameToken);
+      nim::Z3DPerfCollector::instance().markClosed(perfFrameToken, immediateStart);
     }
   });
 
