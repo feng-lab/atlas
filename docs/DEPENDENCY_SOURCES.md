@@ -62,7 +62,7 @@ has SHA-256 `9327faa4e56d74443ddc4fe5444dfc9f4ad1b43aa93bfbce40a6c6413c616ee5`.
 1. Verify the adjacent `.sig` with the matching [MacPorts archive public key](https://github.com/macports/macports-base/tree/master/keys/archives).
 2. Copy `./opt/local/bin/nasm` and `./opt/local/bin/ndisasm` from the archive to a new directory named
    `nasm-X.Y-macosx-universal`. Include `LICENSE` from the same upstream NASM release.
-3. Check both binaries with `lipo <binary> -verify_arch x86_64 arm64` and `otool -arch all -L`. Select builds with
+3. Confirm `lipo -archs <binary>` lists both `x86_64` and `arm64` for each tool. Use `otool -arch all -L` to select builds with
    system libraries only. Check the minimum macOS version of each slice with `vtool -show-build`.
 4. Preserve executable permissions and archive the whole directory as `nasm-X.Y-macosx-universal.tar.xz`.
    Keep only this macOS archive in the staged set. The x86_64 build uses the extracted executable directly.
@@ -81,7 +81,7 @@ on all platforms. Select the release build for each Mac architecture. Rename the
 | Linux and Windows x86_64 | [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/latest). Use the matching numbered `nX.Y` branch, `linux64-gpl` tar.xz and `win64-gpl` ZIP. Skip master, shared and LGPL variants. Check `checksums.sha256` from the same build. The archive directory must contain `bin/ffmpeg` or `bin/ffmpeg.exe`. |
 
 When changing Mac providers, check each slice's architecture, minimum macOS version and linked libraries with
-`lipo -archs`, `otool -l` and `otool -L`. Verify the merged output with `lipo ffmpeg -verify_arch x86_64 arm64`.
+`lipo -archs`, `otool -l` and `otool -L`. Confirm `lipo -archs ffmpeg` lists both `x86_64` and `arm64`.
 
 ## Networking, compression and data formats
 

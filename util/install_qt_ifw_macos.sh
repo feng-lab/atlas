@@ -25,10 +25,16 @@ required_tools=(
 
 ifw_has_required_tools() {
   local root="$1"
-  local tool
+  local tool archs
   for tool in "${required_tools[@]}"; do
     # Qt's 4.11.1 archive is named "universal" but contains Intel-only tools.
-    if [ ! -x "${root}/bin/${tool}" ] || ! /usr/bin/lipo "${root}/bin/${tool}" -verify_arch x86_64 arm64; then
+    if [ ! -x "${root}/bin/${tool}" ]; then
+      return 1
+    fi
+    # Xcode 27's lipo rejects multiple architectures in one -verify_arch call.
+    archs="$(/usr/bin/lipo -archs "${root}/bin/${tool}")" || return 1
+    if [[ " ${archs} " != *" x86_64 "* || " ${archs} " != *" arm64 "* ]]; then
+      echo "Unsupported architectures for ${root}/bin/${tool}: ${archs}" >&2
       return 1
     fi
   done
@@ -71,7 +77,6 @@ mkdir -p "${stage_root}"
 
 if ! ifw_has_required_tools "${stage_root}"; then
   echo "Error: expected universal x86_64 and arm64 Qt IFW tools under ${stage_root}/bin." >&2
-  find "${stage_root}" -maxdepth 3 -type f | sort >&2
   exit 1
 fi
 

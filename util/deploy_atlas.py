@@ -777,7 +777,9 @@ def _macos_bioformats_turbojpeg(tmp_dir: str, identity: str) -> dict[str, bytes]
     # universal JNI library in both slots, including for ad hoc deployments.
     binary = Path(tmp_dir) / "libturbojpeg.dylib"
     shutil.copyfile(Path(common_dirs.ext_build_dir()) / "jars" / binary.name, binary)
-    _macos_run_checked(["lipo", str(binary), "-verify_arch", "x86_64", "arm64"])
+    archs = _macos_lipo_archs(str(binary))
+    if not archs or not {"x86_64", "arm64"}.issubset(archs):
+        raise RuntimeError(f"Expected x86_64 and arm64 in {binary}, found {archs}")
     _macos_codesign_target(
         str(binary), identity=identity, entitlements=None, file_descriptions={}
     )
