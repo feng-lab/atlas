@@ -1,6 +1,6 @@
 param(
-  [string]$LlvmVersion = '22.1.8',
-  [string]$LlvmWin64TarXzSha256 = 'd96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234'
+  [string]$LlvmVersion = '23.1.7',
+  [string]$LlvmWin64TarXzSha256 = '3e54d03209f260e806a303304766ce1c8451b931f846fbfb94938416c632eac0'
 )
 
 Set-StrictMode -Version Latest

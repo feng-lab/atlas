@@ -33,22 +33,35 @@ with `--dry-run` before publishing. The sync removes remote keys absent from the
 | [Eclipse Temurin](https://adoptium.net/temurin/releases/) · [25 LTS assets](https://github.com/adoptium/temurin25-binaries/releases) | Choose HotSpot **JRE** archives from one build. Use macOS `aarch64` and `x64`, Linux `x64` (all `.tar.gz`), and Windows `x64` (`.zip`). Check that both macOS slices are available before changing JRE lines. |
 | [OME Bio-Formats](https://downloads.openmicroscopy.org/bio-formats/) | Take the stable release's `artifacts/bioformats_package.jar` as `jars/bioformats_package.jar`. Check the separate [Python download pin](../python/zimg/src/zimg/bioformats.py) when upgrading. |
 
+### Qt Installer Framework
+
+[install_qt_ifw.py](../util/install_qt_ifw.py) pins the IFW release for each platform.
+[deploy_atlas.py](../util/deploy_atlas.py) uses that release as the `fenglab.maintenance` component version.
+When raising the version, update the component's release date and verify the maintenance tool upgrade
+from an existing installation.
+
+GitHub-hosted jobs cache the original IFW archive separately from the Qt SDK. The cache key includes
+the installer script hash. Extracting a fresh copy keeps changes to `installerbase` out of the cache.
+
+For Linux and Windows, the installer downloads x64 tools from Qt's
+[Linux](https://download.qt.io/online/qtsdkrepository/linux_x64/ifw/) and
+[Windows](https://download.qt.io/online/qtsdkrepository/windows_x86/ifw/) repositories.
+When updating the script, use each archive's `.mirrorlist` page to verify its byte size and SHA-256.
+
 ### Qt Installer Framework for macOS
 
-Run [install_qt_ifw_macos.sh](../util/install_qt_ifw_macos.sh) to install the universal 4.11.0 tools.
 Keep `qt-ifw-4.11.0-macos-universal.7z` in the `atlas_deps` manifest for R2 publication.
-The library build skips this archive. On a cache miss the macOS installer runs
-`download_atlas_deps.py --macos-qt-ifw FILE` in CI to fetch just this package from the configured Atlas
-hosts or copy it from the internal Dropbox mirror. The hosted IFW cache key includes the installer script.
-
 Qt removed this build from its [package index](https://download.qt.io/online/qtsdkrepository/mac_x64/ifw/tools_ifw_411/qt.tools.ifw.411/).
-The [archived 4.11.0 download](https://mirrors.aliyun.com/qt/online/qtsdkrepository/mac_x64/ifw/tools_ifw_411/qt.tools.ifw.411/4.11.0-0-202603311245ifw-mac-universal.7z)
-matches the original SHA-256 pinned in the script. Qt's 4.11.1 archive is labeled universal but contains only
-Intel executables.
+Qt labels the 4.11.1 archive as universal, but its executables contain only Intel code.
 
-**Prefer Qt's official download URL.** At the next IFW update, verify that every tool listed in
-`required_tools` contains both `x86_64` and `arm64` and supports Atlas's minimum macOS version.
-Once an official release passes those checks, switch CI and standalone installs back to `download.qt.io`,
+The external library build skips the archive. When CI needs the tools,
+[install_qt_ifw.py](../util/install_qt_ifw.py) fetches just this package from the configured Atlas
+hosts or copies it from the internal mirror. It checks the pinned SHA-256 before extraction.
+
+**Prefer Qt's official download URL.** At the next IFW update, run `lipo -archs` on every tool in
+`REQUIRED_TOOLS`, including `maintenanceToolUpdater`. Verify that each contains both `x86_64` and
+`arm64` and that both slices support Atlas's minimum macOS version.
+Once an official release passes these checks, switch CI and standalone installs back to `download.qt.io`,
 update the version and SHA-256 in the script, and retire the IFW-specific download from `atlas_deps`.
 
 ### NASM for macOS
@@ -109,6 +122,14 @@ the same filename and different contents.
 | [TurboJPEG JNI source, tag 2.1.5.1](https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/2.1.5.1) | Rename the unmodified GitHub source archive to `turbojpeg-jni-2.1.5.1.tar.gz` to keep it separate from the `libjpeg*` codec archive. SHA-256 `61846251941e5791005fb7face196eec24541fce04f12570c308557529e92c75`. Only the Java wrapper is compiled from this pin. See the [Bio-Formats packaging notes](DEVELOPER_GUIDE.md#bio-formats-image-bridge). |
 | [OpenJPEG](https://github.com/uclouvain/openjpeg/releases) | GitHub **Source code (zip)** for the `v` tag. |
 | [giflib](https://sourceforge.net/projects/giflib/files/) · [libpng](https://sourceforge.net/projects/libpng/files/libpng16/) | SourceForge release `.tar.gz` files. Use the giflib major series and the libpng16 release directory. |
+
+### Bio-Formats and TurboJPEG on macOS
+
+Keep the upstream JAR intact in the mirror. Bio-Formats 8.5.0 ships an Intel library linked with
+[SDK 10.8, which Apple rejects](https://github.com/ome/bioformats/issues/4170). Before switching from
+Atlas's universal JNI library to the upstream binaries, verify that both architectures meet Apple's SDK
+requirements and support Atlas's minimum macOS version. After updating either dependency, verify tiled
+JPEG reads, malformed input handling and decoder recovery in the packaged JAR on both architectures.
 
 ## Atlas-maintained packages
 

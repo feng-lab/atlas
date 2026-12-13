@@ -25,7 +25,7 @@ permissions:
 
 env:
   # Centralize Qt version to make upgrades easy
-  QT_VERSION: "6.9.2"
+  QT_VERSION: "6.9.3"
   # Minimum supported Python version; used by the Conda packaging environment.
   PYTHON_VERSION_MIN: "3.12"
   # Stock CPython used by CI build and publishing automation.
@@ -177,8 +177,8 @@ jobs:
           path: |
             src/3rdparty/build
           key: ${{ runner.os }}-ext-p2-${{ hashFiles('util/atlas_deps_filelist.py') }}
-          restore-keys: |
-            ${{ runner.os }}-ext-p1-
+          restore-keys: ${{ runner.os }}-ext-p1-${{ hashFiles('util/atlas_deps_filelist.py') }}
+          fail-on-cache-miss: true
 
       - name: Build external deps
         if: steps.cache-extlibs-p2.outputs.cache-hit != 'true'
@@ -321,9 +321,7 @@ jobs:
       - name: Cache Qt (installed)
         uses: actions/cache@v5
         with:
-          path: |
-            ~/Qt/${{ env.QT_VERSION }}
-            ~/Qt/Tools/QtInstallerFramework
+          path: ~/Qt/${{ env.QT_VERSION }}
           key: ${{ runner.os }}-qt-${{ env.QT_VERSION }}
 
       - name: Install Qt 6 (aqt)
@@ -334,20 +332,21 @@ jobs:
           New-Item -ItemType Directory -Force -Path $qtRoot | Out-Null
           $qtVer = $env:QT_VERSION
           $qtMSVC = Join-Path (Join-Path $qtRoot $qtVer) 'msvc2022_64'
-          if (Test-Path $qtMSVC) {
+          if (Test-Path (Join-Path $qtMSVC 'bin\qmake.exe') -PathType Leaf) {
             Write-Host 'Qt already cached'
           } else {
             python -m aqt install-qt --outputdir "$qtRoot" windows desktop $qtVer win64_msvc2022_64
             if ($LASTEXITCODE -ne 0) { Write-Error "aqt install-qt failed"; exit $LASTEXITCODE }
           }
-          $ifwDir = Join-Path (Join-Path $qtRoot 'Tools') 'QtInstallerFramework'
-          if (Test-Path $ifwDir) {
-            Write-Host 'Qt IFW cached'
-          } else {
-            python -m aqt install-tool --outputdir "$qtRoot" windows desktop tools_ifw qt.tools.ifw.47
-            if ($LASTEXITCODE -ne 0) { Write-Error "aqt install-tool failed"; exit $LASTEXITCODE }
-          }
-          Get-ChildItem -Force $qtRoot | Select-Object FullName
+
+      - name: Cache Qt Installer Framework archive
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/atlas/qt-ifw
+          key: ${{ runner.os }}-qt-ifw-${{ hashFiles('util/install_qt_ifw.py') }}
+
+      - name: Install Qt Installer Framework
+        run: python util/install_qt_ifw.py
 
       - name: Cache 3rdparty build (final)
         uses: actions/cache@v5

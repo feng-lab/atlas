@@ -14,6 +14,12 @@
 ### All: Python >=3.12 (required for build scripts)
 Atlas build scripts require Python >=3.12 plus a few packages from PyPI (via `pip`). Any Python installers work (e.g. conda, `uv`, pyenv, or a custom install).
 
+Clone Atlas, open the repository root and activate your Python environment. Install the build tools.
+
+```bash
+python -m pip install --upgrade --no-cache-dir aqtinstall requests packaging build twine boto3
+```
+
 ### macOS:
 * Install full Xcode and open it once to finish setup. Select it as the active developer directory
   if `xcode-select -p` points elsewhere.
@@ -22,37 +28,22 @@ Atlas build scripts require Python >=3.12 plus a few packages from PyPI (via `pi
     ```
 * Install a JDK for the Bio-Formats JNI headers. CI uses [Temurin 25](https://adoptium.net/temurin/releases/?version=25).
   The build uses `JAVA_HOME` when set and otherwise locates the JDK with `/usr/libexec/java_home`.
-* install qt6 (by aqt or installer from the qt website)
+* Install Qt and the universal Qt Installer Framework.
     ```bash
-    # Activate your Python environment (conda/venv/uv/etc.)
-    # e.g. conda activate pt12
-    # install qt by aqt
-    python -m pip install --upgrade --no-cache-dir aqtinstall requests packaging build twine boto3
     aqt install-qt --outputdir ~/Qt mac desktop 6.9.3 clang_64
-    # Install the universal Qt Installer Framework from the Atlas repository after cloning it.
-    bash util/install_qt_ifw_macos.sh
+    python util/install_qt_ifw.py
     ```
 * install Vulkan SDK 1.3+ (and ensure your GPU driver exposes Vulkan 1.3): https://vulkan.lunarg.com/home/welcome
 
 ### Windows:
 * install visual studio 2022 and git
-* for Atlas' clang-cl Windows path, install the official LLVM for Windows into the repository-local `llvm/` folder. Atlas probes `<repo>/llvm` first and also supports `C:\Program Files\LLVM`.
+* Run `./util/install_llvm_windows.ps1` in PowerShell to install the LLVM toolchain used by CI.
+  Atlas probes `<repo>/llvm` first and also supports `C:\Program Files\LLVM`.
 * install Perl 5.10.0 or newer and add it to `PATH`; use a Perl 5 distribution, not Perl 6. Strawberry Perl is a good default choice.
-* install qt6 (by aqt or installer from the qt website)
+* Install Qt and the Qt Installer Framework.
     ```powershell
-    # Activate your Python environment (conda/venv/uv/etc.)
-    # e.g. conda activate pt12
-    # install qt by aqt
-    python -m pip install --upgrade --no-cache-dir aqtinstall requests packaging build twine boto3
-    cd c:
-    rm -r Qt
-    mkdir Qt
-    # refer to https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/
     aqt install-qt --outputdir c:/Qt windows desktop 6.9.3 win64_msvc2022_64
-    # install tools: refer to https://download.qt.io/online/qtsdkrepository/windows_x86/ifw/
-    aqt install-tool --outputdir c:/Qt windows desktop tools_ifw qt.tools.ifw.47
-    # list modules
-    aqt list-tool windows desktop
+    python util/install_qt_ifw.py --qt-root C:/Qt
     ```
 * install Vulkan SDK 1.3+ (and ensure your GPU driver exposes Vulkan 1.3): https://vulkan.lunarg.com/home/welcome
 
@@ -68,33 +59,22 @@ Atlas build scripts require Python >=3.12 plus a few packages from PyPI (via `pi
          libxcb-xinerama0 libxkbcommon0 libfontconfig1 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 \
          libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxkbcommon-x11-0
     ```
-* install LLVM/clang (Atlas currently builds with clang on Linux; GitHub Actions uses clang 22)
+* Install LLVM/Clang. Set `ATLAS_CLANG_MAJOR` in each shell used to build Atlas and its dependencies.
     ```bash
+    export ATLAS_CLANG_MAJOR=23
     curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
     chmod +x /tmp/llvm.sh
-    sudo /tmp/llvm.sh 22
-    sudo apt-get install clang-22 lld-22 clang-tools-22
+    sudo /tmp/llvm.sh "$ATLAS_CLANG_MAJOR"
+    sudo apt-get install "clang-${ATLAS_CLANG_MAJOR}" "lld-${ATLAS_CLANG_MAJOR}" "clang-tools-${ATLAS_CLANG_MAJOR}"
     ```
-* install qt6 (by aqt or installer from the qt website)
+* Install Qt and the Qt Installer Framework.
     ```bash
-    # Activate your Python environment (conda/venv/uv/etc.)
-    # e.g. conda activate pt12
-    # install qt by aqt
-    python -m pip install --upgrade --no-cache-dir aqtinstall requests packaging build twine boto3
-    cd ~
-    rm -rf Qt
-    mkdir Qt
-    # refer to https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/
     aqt install-qt --outputdir ~/Qt linux desktop 6.9.3 linux_gcc_64
-    # install tools: refer to https://download.qt.io/online/qtsdkrepository/linux_x64/ifw/
-    aqt install-tool --outputdir ~/Qt linux desktop tools_ifw qt.tools.ifw.47
-    # list modules
-    aqt list-tool linux desktop
+    python util/install_qt_ifw.py
     ```
 * install Vulkan SDK 1.3+ (and ensure your GPU driver exposes Vulkan 1.3): https://vulkan.lunarg.com/home/welcome
 
 ### All:
-* clone atlas repo
 * get submodules
     ```bash
     # in atlas repo

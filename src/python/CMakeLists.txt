@@ -218,6 +218,11 @@ if (IMG_PY_FREE_THREADED)
 endif ()
 
 nanobind_add_module(${module_name} ${NB_ARGS} imgpy.cpp)
+if (IMG_PY_STABLE_ABI AND NOT WIN32)
+  # FindPython can select abi3t on regular CPython 3.15. Our cp312-abi3
+  # extension needs the classic suffix so older interpreters can import it.
+  set_target_properties(${module_name} PROPERTIES SUFFIX ".abi3${CMAKE_SHARED_MODULE_SUFFIX}")
+endif ()
 target_link_libraries(${module_name} PRIVATE img)
 
 # Keep nanobind's static support library in the same Release IPO mode as `img`
@@ -346,17 +351,12 @@ if (APPLE)
       endif()
 
       set(_sign_targets
-        "${_install_root}/zimg/_imgpy.abi3.so"
+        "${_install_root}/zimg/$<TARGET_FILE_NAME:_imgpy>"
         "${_install_root}/zimg/lib/libtbb.12.dylib"
         "${_install_root}/zimg/lib/QtCore.framework/Versions/A/QtCore"
       )
 
       foreach(_path IN LISTS _sign_targets)
-        if(NOT EXISTS "${_path}")
-          message(STATUS "codesign: skipping missing file: ${_path}")
-          continue()
-        endif()
-
         message(STATUS "codesign: signing installed zimg Mach-O: ${_path}")
         execute_process(
           COMMAND codesign --force --sign "${_codesign_identity}" --timestamp=none "${_path}"

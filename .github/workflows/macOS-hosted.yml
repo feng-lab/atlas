@@ -66,7 +66,7 @@ jobs:
 
       - name: Install Python dependencies for external libraries
         if: ${{ steps.cache-extlibs.outputs.cache-hit != 'true' }}
-        shell: bash -l {0}
+        shell: bash
         run: |
           set -euo pipefail
           python --version
@@ -82,7 +82,7 @@ jobs:
 
       - name: Build external libraries
         if: ${{ steps.cache-extlibs.outputs.cache-hit != 'true' }}
-        shell: bash -l {0}
+        shell: bash
         run: |
           set -euo pipefail
           python util/build_ext_libs.py all
@@ -120,7 +120,7 @@ jobs:
           python-version: ${{ env.CI_PYTHON_VERSION }}
 
       - name: Install stock-Python build and publishing tools
-        shell: bash -l {0}
+        shell: bash
         run: |
           set -euo pipefail
           python --version
@@ -139,11 +139,11 @@ jobs:
           path: ~/Qt/${{ env.QT_VERSION }}
           key: ${{ runner.os }}-qt-${{ env.QT_VERSION }}
 
-      - name: Cache Qt Installer Framework
+      - name: Cache Qt Installer Framework archive
         uses: actions/cache@v5
         with:
-          path: ~/Qt/Tools/QtInstallerFramework
-          key: ${{ runner.os }}-qt-ifw-${{ hashFiles('util/install_qt_ifw_macos.sh') }}
+          path: ~/.cache/atlas/qt-ifw
+          key: ${{ runner.os }}-qt-ifw-${{ hashFiles('util/install_qt_ifw.py') }}
 
       - name: Cache Atlas test data
         uses: actions/cache@v5

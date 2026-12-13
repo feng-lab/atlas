@@ -27,9 +27,9 @@ env:
   # Pin a Vulkan SDK version
   VULKAN_SDK_VERSION: 1.4.363.1
   # Choose LLVM/Clang major version; mirrored in build scripts via ATLAS_CLANG_MAJOR
-  CLANG_MAJOR: "22"
+  CLANG_MAJOR: "23"
   # Centralize Qt version to make upgrades easy
-  QT_VERSION: "6.9.2"
+  QT_VERSION: "6.9.3"
   # Minimum supported Python version; used by the Conda packaging environment.
   PYTHON_VERSION_MIN: "3.12"
   # Stock CPython used by CI build and publishing automation.
@@ -132,6 +132,7 @@ jobs:
         if: steps.cache-extlibs.outputs.cache-hit != 'true'
         shell: bash -l {0}
         run: |
+          set -euo pipefail
           curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh ${CLANG_MAJOR}
@@ -231,6 +232,7 @@ jobs:
       - name: Install LLVM clang
         shell: bash -l {0}
         run: |
+          set -euo pipefail
           curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh ${CLANG_MAJOR}
@@ -275,20 +277,26 @@ jobs:
       - name: Cache Qt (installed)
         uses: actions/cache@v5
         with:
-          path: |
-            ~/Qt/${{ env.QT_VERSION }}
-            ~/Qt/Tools/QtInstallerFramework
+          path: ~/Qt/${{ env.QT_VERSION }}
           key: ${{ runner.os }}-qt-${{ env.QT_VERSION }}
 
       - name: Install Qt 6 (aqt)
         shell: bash -l {0}
         run: |
           set -euo pipefail
-          # Match readme.md recommendation for Linux
-          mkdir -p "$HOME/Qt"
-          if [ -d "$HOME/Qt/${QT_VERSION}/gcc_64" ]; then echo "Qt already cached"; else python -m aqt install-qt --outputdir "$HOME/Qt" linux desktop ${QT_VERSION} linux_gcc_64; fi
-          if [ -d "$HOME/Qt/Tools/QtInstallerFramework" ]; then echo "Qt IFW cached"; else python -m aqt install-tool --outputdir "$HOME/Qt" linux desktop tools_ifw qt.tools.ifw.47; fi
-          ls -la "$HOME/Qt" || true
+          if [ ! -x "$HOME/Qt/${QT_VERSION}/gcc_64/bin/qmake" ]; then
+            mkdir -p "$HOME/Qt"
+            python -m aqt install-qt --outputdir "$HOME/Qt" linux desktop "${QT_VERSION}" linux_gcc_64
+          fi
+
+      - name: Cache Qt Installer Framework archive
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/atlas/qt-ifw
+          key: ${{ runner.os }}-qt-ifw-${{ hashFiles('util/install_qt_ifw.py') }}
+
+      - name: Install Qt Installer Framework
+        run: python util/install_qt_ifw.py
 
       - name: Cache 3rdparty build
         uses: actions/cache@v5

@@ -10,6 +10,18 @@ inputs:
 runs:
   using: composite
   steps:
+    # Login shells can put the runner's system Python ahead of the one selected by CI.
+    - name: Verify stock Python before building Atlas
+      shell: python
+      run: |
+        import os
+        import sys
+
+        expected = os.environ["CI_PYTHON_VERSION"]
+        actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+        if actual != expected:
+            sys.exit(f"Expected Python {expected}, found {actual} at {sys.executable}")
+
     - name: Install Vulkan SDK (LunarG macOS CLI)
       shell: bash -l {0}
       env:
@@ -65,7 +77,7 @@ runs:
         ls -R "${INSTALL_ROOT}" || true
 
     - name: Install Qt 6 (aqt)
-      shell: bash -l {0}
+      shell: bash
       env:
         QT_VERSION: ${{ inputs.qt-version }}
       run: |
@@ -76,11 +88,13 @@ runs:
         else
           python -m aqt install-qt --outputdir "$HOME/Qt" mac desktop "${QT_VERSION}" clang_64
         fi
-        bash "${GITHUB_WORKSPACE}/util/install_qt_ifw_macos.sh"
-        ls -la "$HOME/Qt" || true
+
+    - name: Install Qt Installer Framework
+      shell: bash
+      run: python util/install_qt_ifw.py
 
     - name: Build and deploy Atlas
-      shell: bash -l {0}
+      shell: bash
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"
@@ -154,21 +168,21 @@ runs:
         retry 5 5 60 publish_release
 
     - name: Publish artifacts to R2
-      shell: bash -l {0}
+      shell: bash
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"
         python util/publish_r2.py publish-ifw --os macOS
 
     - name: Deploy artifacts (SSH)
-      shell: bash -l {0}
+      shell: bash
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"
         python util/deploy_artifacts_ssh.py --os macOS
 
     - name: Publish zimg wheel (PyPI)
-      shell: bash -l {0}
+      shell: bash
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"
@@ -181,7 +195,7 @@ runs:
 
     - name: Cleanup macOS signing assets
       if: ${{ always() }}
-      shell: bash -l {0}
+      shell: bash
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"

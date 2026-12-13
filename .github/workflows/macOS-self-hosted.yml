@@ -56,7 +56,7 @@ jobs:
           "${ciVenv}/bin/python" --version
 
       - name: Install stock-Python build and publishing tools
-        shell: bash -l {0}
+        shell: bash
         run: |
           set -euo pipefail
           python --version
@@ -105,7 +105,7 @@ jobs:
 
       - name: Build external libraries
         if: ${{ steps.cache-extlibs.outputs.cache-hit != 'true' }}
-        shell: bash -l {0}
+        shell: bash
         run: |
           set -euo pipefail
 

@@ -26,6 +26,7 @@ import atlas_version
 import build_ext_libs
 import common_dirs
 import download_utils
+import install_qt_ifw
 import linuxdeployqt
 from logger import setup_logger
 
@@ -1732,13 +1733,10 @@ def update_pacakge_xml_version(template_file: str, file: str):
     tree.write(file, encoding="utf-8", xml_declaration=True)
 
 
-def update_maintenance_pacakge_xml_version(template_file: str, file: str):
+def update_maintenance_package_xml_version(template_file: str, file: str):
     tree = eTree.parse(template_file)
-    tree.find(
-        "Version"
-    ).text = "4.8.0"  # todo: get version and date from qt components.xml
-    tree.find("ReleaseDate").text = "2026-04-13"
-    # Write back to file
+    tree.find("Version").text = install_qt_ifw.IFW_VERSION
+    tree.find("ReleaseDate").text = "2026-12-13"
     tree.write(file, encoding="utf-8", xml_declaration=True)
 
 
@@ -1756,7 +1754,7 @@ def _refresh_builtin_ifw_package_metadata() -> None:
         (
             os.path.join(deploy_dir, "maintenance_package.xml"),
             os.path.join(deploy_dir, "packages", "fenglab.maintenance"),
-            update_maintenance_pacakge_xml_version,
+            update_maintenance_package_xml_version,
         ),
         (
             os.path.join(deploy_dir, "atlas_package.xml"),
