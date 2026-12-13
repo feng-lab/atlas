@@ -57,16 +57,19 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   Dual Depth Peeling. For both weighted methods, a two-worker export with 1,024-pixel tiles and a 32-pixel
   border matched the corresponding single-device tiled references at the join and differed by at most three
   RGB levels elsewhere.
-- [ ] **Check MIP sample selection across devices.** At the four remaining pixels above, both adapters agree
+- [ ] **Next — check MIP sample selection across devices.** At the four remaining pixels above, both adapters agree
   on each layer’s RGB values, but the volume and slice depths have opposite order before blending. Fetching
   the exact depth texel reproduced the same ordering. Compare the winning ray samples and their intensities
   before quantization, including tied peaks on either side of the slice. Also compare tiled and untiled capture
   on a single GPU. With both weighted methods, changing the tiling alone moved 12 pixels on AMD and 11 on
   Intel by more than ten levels.
-- [ ] **Next — verify converted page identity.** Warm a paged 16-bit gradient at display range A. Switch to B, revisit warm
-  and unseen bricks, evict them and compare slice and volume output with a fresh B render. The host shadow lookup in
-  `ZVulkanPagedImageBlockUploader` precedes the range-aware source cache. If stale pages are reproduced, key converted
-  bytes by content and conversion revision independently of camera and mapping generations.
+- [x] **Verify converted page identity.** After changing a 16-bit gradient's display range from 0–65,535
+  to 0–32,768, all 76,800 pixels in both the slice and volume retained the old intensities on AMD and Intel.
+  The host copy in `ZVulkanResidencyManager` bypassed the range-aware source cache. Reuse now requires a
+  matching display range, level sampling scale and padded extent for the same image, channel and block.
+  On both GPUs, the slice and volume matched fresh renders pixel for pixel after the edit, after panning to
+  unseen blocks and after returning. GPU readback also matched after slot eviction, backing reclamation and
+  a change in the source sampling scale at level 1.
 - [ ] **Retest the integer-attachment diagnostic after updating MoltenVK.** Atlas disables blending on both
   block-ID pipelines. The [SDK 1.4.363.1 driver](https://github.com/KhronosGroup/MoltenVK/blob/db66022459ffb663aa2b50f6b018bc2e124f5edf/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1835-L1836)
   warns for non-blendable formats even with blending disabled. [Upstream](https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1807-L1808)
@@ -90,6 +93,15 @@ must show the front slab and hide the rear slab with Stay On Top both off and on
 ```sh
 ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest \
   --gtest_filter='ZVulkanImageDepthTest.*' --atlas_vk_device_index="$GPU"
+```
+
+To check converted pages, the following test reads back R8 bricks from a one-slot GPU cache. It changes
+the display range, visits a new brick, revisits the first one and reclaims the entire cache backing.
+It also changes the sampling scale at level 1. The uploaded bytes must match a fresh conversion in each case.
+
+```sh
+ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest \
+  --gtest_filter='ZVulkanImagePagingTest.*' --atlas_vk_device_index="$GPU"
 ```
 
 To test cache sizing, use a paged volume with a known nonempty result. Set `SCENE` to the scene path and

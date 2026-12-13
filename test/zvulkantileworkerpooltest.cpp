@@ -1,13 +1,17 @@
 #include "z3dcompositor.h"
+#include "z3dgpuinfo.h"
+#include "z3dimg.h"
 #include "z3drendererbase.h"
 #include "z3drenderervulkanbackend.h"
 #include "z3drenderglobalstate.h"
 #include "z3drenderingengine.h"
 #include "z3dtiledescriptor.h"
+#include "zbenchtimer.h"
 #include "zcancellation.h"
 #include "zcommandlineflags.h"
 #include "zdoc.h"
 #include "zimgdoc.h"
+#include "zimgpack.h"
 #include "zjson.h"
 #include "zlog.h"
 #include "zrenderthreadexecutor_tls.h"
@@ -20,8 +24,10 @@
 #include "zvulkandescriptorset.h"
 #include "zvulkandevice.h"
 #include "zvulkanlinearscript.h"
+#include "zvulkanpagedimageblockuploader.h"
 #include "zvulkanpipelinecontext_raii.h"
 #include "zvulkanrenderconversions.h"
+#include "zvulkanresidencymanager.h"
 #include "zvulkanshader.h"
 #include "zvulkantexture.h"
 
@@ -362,6 +368,112 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
   verify(Method::AppendStorageParallelFlushGpuUnique, kMaxId - 1u);
   verify(Method::AppendStorageParallelFlush, kMaxId);
   verify(Method::AppendSampledParallelFlush, kMaxId);
+}
+
+TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the image paging smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  ZVulkanPagedImageBlockUploader uploader(*device);
+
+  // Exceed the 3D texture width without needing a large source or a large GPU cache.
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("gradient.tif"));
+  ZImg source(ZImgInfo(Z3DGpuInfo::instance().max3DTextureSize() + 1u, 32, 8, 1, 1, sizeof(uint16_t)));
+  for (size_t z = 0; z < source.depth(); ++z) {
+    for (size_t y = 0; y < source.height(); ++y) {
+      for (size_t x = 0; x < source.width(); ++x) {
+        *source.data<uint16_t>(x, y, z) = static_cast<uint16_t>(16384 + x * 4 + z * 512);
+      }
+    }
+  }
+  source.save(path, FileFormat::Tiff);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+
+  // One padded R8 brick and one page-table block. Each new brick replaces the previous slot.
+  constexpr Z3DPagingCacheBudget budget{64u * 64 * 64, 32u * 32 * 32 * sizeof(glm::uvec4)};
+  const std::vector<glm::dvec2> rangeA{
+    {0., 65535.}
+  };
+  const std::vector<glm::dvec2> rangeB{
+    {0., 32768.}
+  };
+  Z3DImg image(pack, glm::vec3(1.f), rangeA, budget);
+  ASSERT_TRUE(image.isVolumeDownsampled());
+  ASSERT_GE(image.maxPagedBlockID(), 2u);
+  ASSERT_EQ(image.numCachedImages(0), 1u);
+  image.attachVulkanImageBlockUploader(&uploader);
+  image.setChannelDisplayRanges(rangeA);
+
+  const auto readBrick = [&](Z3DImg& owner, uint32_t x, size_t level = 0) {
+    ZBenchTimer timer;
+    const uint32_t id = owner.posToBlockIDsLevels().at(level).x + x;
+    const auto fill = owner.updateAndUploadPageDirectoryCaches({id}, 0, {}, timer);
+    EXPECT_TRUE(fill.filled);
+    EXPECT_EQ(fill.failedBlockCount, 0u);
+    std::vector<uint8_t> bytes(owner.imageBlockByteSize());
+    uploader.imageCacheTexture(owner, 0)->downloadData(bytes.data(), bytes.size());
+    return bytes;
+  };
+
+  const auto firstA = readBrick(image, 0);
+  image.setChannelDisplayRanges(rangeB);
+  std::vector<uint8_t> shadow;
+  const auto copyFirstShadow = [&]() {
+    return device->residencyManager().copyPagedImageCacheBlockShadow(image,
+                                                                     0,
+                                                                     glm::uvec4(0),
+                                                                     image.imageBlockExtent(),
+                                                                     shadow);
+  };
+  EXPECT_FALSE(copyFirstShadow());
+  const auto firstB = readBrick(image, 0);
+  EXPECT_NE(firstB, firstA);
+  const auto secondB = readBrick(image, 1);
+  EXPECT_NE(secondB, firstB);
+  EXPECT_EQ(readBrick(image, 0), firstB);
+
+  // Evict the whole GPU backing and require the restored image to agree with a fresh B owner.
+  using Manager = ZVulkanResidencyManager;
+  const auto generation = image.pageCacheGeneration(0);
+  const auto reclaimed = device->residencyManager().reclaimMemory({
+    .requestClass = Manager::ResourceClass::PagedImageCacheR8,
+    .force = true,
+    .reason = "display_range_test",
+    .scope = Manager::ReclaimScope::RequestedClassOnly,
+  });
+  ASSERT_EQ(reclaimed.resourcesReleased, 1u);
+  ASSERT_GT(image.pageCacheGeneration(0), generation);
+  ASSERT_TRUE(copyFirstShadow());
+  EXPECT_EQ(shadow, firstB);
+  Z3DImg reference(pack, glm::vec3(1.f), rangeB, budget);
+  reference.attachVulkanImageBlockUploader(&uploader);
+  reference.setChannelDisplayRanges(rangeB);
+  for (const uint32_t x : {0u, 1u}) {
+    SCOPED_TRACE(x);
+    const auto expected = readBrick(reference, x);
+    EXPECT_EQ(x == 0 ? firstB : secondB, expected);
+    EXPECT_EQ(readBrick(image, x), expected);
+  }
+
+  // Without physical spacing metadata the transform also determines the source sampling at each LOD.
+  const auto isotropic = readBrick(image, 0, 1);
+  const glm::vec3 anisotropicScale(1.f, 1.f, 4.f);
+  image.setScale(anisotropicScale);
+  ASSERT_NE(image.pageSourceScale(1), reference.pageSourceScale(1));
+  const auto anisotropic = readBrick(image, 0, 1);
+  EXPECT_NE(anisotropic, isotropic);
+  reference.setScale(anisotropicScale);
+  EXPECT_EQ(anisotropic, readBrick(reference, 0, 1));
 }
 
 TEST(ZVulkanImageDepthTest, OpaqueSliceOccludesOnlyTheVolumeBehindIt)

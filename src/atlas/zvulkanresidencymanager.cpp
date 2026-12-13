@@ -707,7 +707,7 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockUpload(Z3DImg& owner,
                                          pageTableEntryKey.z,
                                          pageTableEntryKey.w};
   auto& shadow = record.hostBlocks[blockKey];
-  shadow.extent = extent;
+  shadow.conversion = {owner.displayRange(channel), owner.pageSourceScale(blockKey.level), extent};
   shadow.imageBlock.reset();
   shadow.data.resize(size);
   std::memcpy(shadow.data.data(), data, size);
@@ -750,7 +750,7 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockUpload(Z3DImg& owner,
                                          pageTableEntryKey.z,
                                          pageTableEntryKey.w};
   auto& shadow = record.hostBlocks[blockKey];
-  shadow.extent = extent;
+  shadow.conversion = {owner.displayRange(channel), owner.pageSourceScale(blockKey.level), extent};
   shadow.data.clear();
   shadow.imageBlock = std::move(imageBlock);
 
@@ -785,7 +785,10 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockRestoredFromShadow(Z3DIm
   CHECK(blockIt != record.hostBlocks.end()) << "Paged image-cache host-shadow restore missing source block";
 
   const ManagedTexture::HostBlockShadow& shadow = blockIt->second;
-  CHECK(glm::all(glm::equal(shadow.extent, extent))) << "Paged image-cache restored shadow extent mismatch";
+  const ManagedTexture::BlockConversion conversion{owner.displayRange(channel),
+                                                   owner.pageSourceScale(blockKey.level),
+                                                   extent};
+  CHECK(shadow.conversion == conversion) << "Paged image-cache conversion changed during restore";
   const uint64_t blockBytes = static_cast<uint64_t>(extent.x) * extent.y * extent.z;
   const uint64_t shadowBytes = shadow.imageBlock ? static_cast<uint64_t>(shadow.imageBlock->byteNumber())
                                                  : static_cast<uint64_t>(shadow.data.size());
@@ -825,7 +828,14 @@ bool ZVulkanResidencyManager::copyPagedImageCacheBlockShadow(Z3DImg& owner,
   }
 
   const ManagedTexture::HostBlockShadow& shadow = blockIt->second;
-  CHECK(glm::all(glm::equal(shadow.extent, extent))) << "Paged image-cache host shadow extent mismatch";
+  const ManagedTexture::BlockConversion conversion{owner.displayRange(channel),
+                                                   owner.pageSourceScale(blockKey.level),
+                                                   extent};
+  // Remapping or evicting the GPU cache preserves matching host data. A different
+  // conversion requires a new read through the range-aware source cache.
+  if (shadow.conversion != conversion) {
+    return false;
+  }
   const uint64_t blockBytes = static_cast<uint64_t>(extent.x) * extent.y * extent.z;
   if (shadow.imageBlock != nullptr) {
     CHECK_EQ(static_cast<uint64_t>(shadow.imageBlock->byteNumber()), blockBytes)

@@ -208,6 +208,12 @@ public:
     return m_pageTableBlockSize;
   }
 
+  [[nodiscard]] glm::uvec3 pageSourceScale(size_t level) const
+  {
+    CHECK_LT(level, m_levelScales.size());
+    return m_levelScales[level];
+  }
+
   [[nodiscard]] const std::vector<glm::uvec3>& imageDimensionsLevels() const
   {
     return m_imageDimensions;

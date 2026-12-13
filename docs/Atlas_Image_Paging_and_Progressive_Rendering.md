@@ -209,6 +209,9 @@ Dynamic Block Construction & Eviction (On‑Demand Paging)
   4) Decide emptiness. Using `isImageBlockEmpty(...)`, test the brick region in the source at `(blockImagePos = pageTableEntryKey * m_imageBlockSize)`, expanded by half‑pad on each side. If empty, write `m_emptyPageTableEntry` to the page‑table entry and continue.
      - Emptiness check: src/atlas/z3dimg.h:286
   5) Stage non‑empty bricks as pending tasks. Async readers fetch brick data (with padding) via `ZImgPack::readRegionToImgAsync(...)` and upload to the atlas texture (`updateSubImage`). A PBO path is used when batches exceed a threshold.
+     - Vulkan first looks for a host copy of the converted R8 brick for this image, channel and `(x,y,z,level)`.
+       The display range, source sampling scale and padded extent must all match. A range edit can change the
+       bytes at the same coordinates, while evicting a GPU slot leaves the conversion valid.
      - Async read/upload path: src/atlas/z3dimg.cpp:1049
   6) Insert image blocks into the atlas LRU via `insertImageBlockToCache(...)`, which returns `(x,y,z)` coordinates. The corresponding page‑table entry is set to `(atlasPos, 1)`.
      - Insert image block: src/atlas/z3dimg.cpp:879

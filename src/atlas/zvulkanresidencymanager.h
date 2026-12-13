@@ -266,9 +266,20 @@ private:
       size_t operator()(const PagedBlockKey& key) const noexcept;
     };
 
+    // A logical block can map to different R8 bytes after range or LOD changes.
+    // Keep one conversion per position so edits do not grow the shadow map.
+    struct BlockConversion
+    {
+      glm::dvec2 displayRange;
+      glm::uvec3 sourceScale;
+      glm::uvec3 extent;
+
+      bool operator==(const BlockConversion&) const = default;
+    };
+
     struct HostBlockShadow
     {
-      glm::uvec3 extent{0u};
+      BlockConversion conversion{};
       std::vector<uint8_t> data;
       std::shared_ptr<const ZImg> imageBlock;
     };
