@@ -15,30 +15,22 @@
 Atlas build scripts require Python >=3.12 plus a few packages from PyPI (via `pip`). Any Python installers work (e.g. conda, `uv`, pyenv, or a custom install).
 
 ### macOS:
-* install xcode
-* install homebrew **without installing xcode command line tools** and some required packages
+* Install full Xcode and open it once to finish setup. Select it as the active developer directory
+  if `xcode-select -p` points elsewhere.
     ```bash
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/feng-lab/homebrew-install/master/install.sh)"
-    # if xcode command line tools are already installed, disable it:
-    sudo xcode-select -switch /Applications/Xcode.app`
-    # some required packages
-    brew install p7zip git golang autoconf nasm
+    sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
     ```
+* Install a JDK for the Bio-Formats JNI headers. CI uses [Temurin 25](https://adoptium.net/temurin/releases/?version=25).
+  The build uses `JAVA_HOME` when set and otherwise locates the JDK with `/usr/libexec/java_home`.
 * install qt6 (by aqt or installer from the qt website)
     ```bash
     # Activate your Python environment (conda/venv/uv/etc.)
     # e.g. conda activate pt12
     # install qt by aqt
     python -m pip install --upgrade --no-cache-dir aqtinstall requests packaging build twine boto3
-    cd ~
-    rm -rf Qt
-    mkdir Qt
-    # refer to https://download.qt.io/online/qtsdkrepository/mac_x64/desktop/
     aqt install-qt --outputdir ~/Qt mac desktop 6.9.3 clang_64
-    # install tools: refer to https://download.qt.io/online/qtsdkrepository/mac_x64/ifw/
-    aqt install-tool --outputdir ~/Qt mac desktop tools_ifw qt.tools.ifw.47
-    # list modules
-    aqt list-tool mac desktop
+    # Install the universal Qt Installer Framework from the Atlas repository after cloning it.
+    bash util/install_qt_ifw_macos.sh
     ```
 * install Vulkan SDK 1.3+ (and ensure your GPU driver exposes Vulkan 1.3): https://vulkan.lunarg.com/home/welcome
 
@@ -63,7 +55,6 @@ Atlas build scripts require Python >=3.12 plus a few packages from PyPI (via `pi
     aqt list-tool windows desktop
     ```
 * install Vulkan SDK 1.3+ (and ensure your GPU driver exposes Vulkan 1.3): https://vulkan.lunarg.com/home/welcome
-* install golang: https://golang.org, add to path
 
 ### Linux:
 * install some required packages
@@ -75,8 +66,7 @@ Atlas build scripts require Python >=3.12 plus a few packages from PyPI (via `pi
          nasm gperf patchelf libgl1-mesa-dev libxrender-dev libxcursor-dev libglfw3-dev \
          libfreetype6-dev libfontconfig1-dev \
          libxcb-xinerama0 libxkbcommon0 libfontconfig1 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 \
-         libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxkbcommon-x11-0 \
-         golang-go
+         libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxkbcommon-x11-0
     ```
 * install LLVM/clang (Atlas currently builds with clang on Linux; GitHub Actions uses clang 22)
     ```bash

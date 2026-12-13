@@ -13,7 +13,6 @@ env:
   CI_PYTHON_VERSION: "3.14"
   # Python used only after the stock-Python work, for the Conda package publication phase.
   PYTHON_VERSION_MIN: "3.12"
-  HOMEBREW_NO_AUTO_UPDATE: "1"
 
 jobs:
   ext-cache-probe:
@@ -74,12 +73,12 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --no-cache-dir requests packaging boto3
 
-      - name: Install external-library prerequisites
+      - name: Install JDK for the Bio-Formats JNI wrapper
         if: ${{ steps.cache-extlibs.outputs.cache-hit != 'true' }}
-        shell: bash -l {0}
-        run: |
-          set -euo pipefail
-          brew install p7zip git golang autoconf nasm || true
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
 
       - name: Build external libraries
         if: ${{ steps.cache-extlibs.outputs.cache-hit != 'true' }}
@@ -128,12 +127,6 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --no-cache-dir aqtinstall requests packaging build twine boto3
 
-      - name: Install base packages
-        shell: bash -l {0}
-        run: |
-          set -euo pipefail
-          brew install p7zip git golang autoconf || true
-
       - name: Cache Vulkan SDK
         uses: actions/cache@v5
         with:
@@ -143,10 +136,14 @@ jobs:
       - name: Cache Qt
         uses: actions/cache@v5
         with:
-          path: |
-            ~/Qt/${{ env.QT_VERSION }}
-            ~/Qt/Tools/QtInstallerFramework
+          path: ~/Qt/${{ env.QT_VERSION }}
           key: ${{ runner.os }}-qt-${{ env.QT_VERSION }}
+
+      - name: Cache Qt Installer Framework
+        uses: actions/cache@v5
+        with:
+          path: ~/Qt/Tools/QtInstallerFramework
+          key: ${{ runner.os }}-qt-ifw-${{ hashFiles('util/install_qt_ifw_macos.sh') }}
 
       - name: Cache Atlas test data
         uses: actions/cache@v5

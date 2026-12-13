@@ -76,11 +76,7 @@ runs:
         else
           python -m aqt install-qt --outputdir "$HOME/Qt" mac desktop "${QT_VERSION}" clang_64
         fi
-        if [ -d "$HOME/Qt/Tools/QtInstallerFramework" ]; then
-          echo "Qt IFW cached"
-        else
-          bash "${GITHUB_WORKSPACE}/util/install_qt_ifw_macos.sh"
-        fi
+        bash "${GITHUB_WORKSPACE}/util/install_qt_ifw_macos.sh"
         ls -la "$HOME/Qt" || true
 
     - name: Build and deploy Atlas

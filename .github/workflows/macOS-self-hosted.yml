@@ -63,12 +63,6 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --no-cache-dir aqtinstall requests packaging build twine boto3
 
-      - name: Install base packages
-        shell: bash -l {0}
-        run: |
-          set -euo pipefail
-          brew install p7zip git golang autoconf nasm || true
-
       - name: Restore local 3rdparty build cache
         id: cache-extlibs
         shell: bash -l {0}
@@ -101,6 +95,13 @@ jobs:
             echo "Local extlibs cache miss for key: ${CACHE_KEY}"
             echo "cache-hit=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Install JDK for the Bio-Formats JNI wrapper
+        if: ${{ steps.cache-extlibs.outputs.cache-hit != 'true' }}
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
 
       - name: Build external libraries
         if: ${{ steps.cache-extlibs.outputs.cache-hit != 'true' }}

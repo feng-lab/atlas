@@ -172,6 +172,7 @@ if (BUILD_TESTING AND (NOT ATLAS_SANITIZE_ADDRESS) AND (NOT CMAKE_CROSSCOMPILING
   if (ATLAS_HAS_INTERNAL_NEUROLABI)
     add_subdirectory(src/3rdparty/neurolabi/c)
     add_subdirectory(src/3rdparty/neurolabi/gui)
+    target_link_libraries(neutu PRIVATE Boost::filesystem)
   endif ()
   include(test/test.cmake)
 endif ()

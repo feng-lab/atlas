@@ -112,8 +112,8 @@ find_package(hwy CONFIG REQUIRED
              PATHS ${CMAKE_CURRENT_LIST_DIR}/../3rdparty/build NO_DEFAULT_PATH)
 print_target_properties(hwy::hwy)
 
-# Our vendored zlib build is static-only. On Windows upstream zlib names that
-# archive `zs.lib`, which CMake's FindZLIB searches only in static mode. Create
+# Our vendored zlib build is static-only. CMake searches for the Windows
+# archive `libzs.lib` (zlib 1.4) only in static mode. Create
 # ZLIB::ZLIB before importing packages whose static interfaces reference it.
 set(ZLIB_USE_STATIC_LIBS ON)
 find_package(ZLIB MODULE REQUIRED)

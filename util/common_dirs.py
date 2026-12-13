@@ -726,11 +726,17 @@ def get_package_top_level_folder(file: str):
         with tarfile.open(file, mode="r|*") as tf:
             names = [nm for nm in tf.getnames() if not nm == "."]
             res = os.path.commonpath(names)
+    elif file.lower().endswith(".7z") and is_mac():
+        # macOS ships bsdtar with 7-Zip support. Use the system tool even if
+        # another tar (such as GNU tar) appears earlier on PATH.
+        names = subprocess.check_output(["/usr/bin/tar", "-tf", file], encoding="utf-8")
+        res = os.path.commonpath(names.splitlines())
     elif file.lower().endswith(".7z"):
         cp = subprocess.run(
             [get_7za_binary(), "l", "-slt", "-sccUTF-8", file],
             stdout=subprocess.PIPE,
             encoding="utf-8",
+            check=True,
         )
         started = False
         filenames = []
@@ -761,6 +767,9 @@ def unpack_file_to_folder(file: str, folder: str):
     ):
         with tarfile.open(file, mode="r|*") as tf:
             tf.extractall(path=folder)
+    elif file.lower().endswith(".7z") and is_mac():
+        os.makedirs(folder, exist_ok=True)
+        subprocess.run(["/usr/bin/tar", "-xf", file, "-C", folder], check=True)
     elif file.lower().endswith(".7z"):
         subprocess.run(
             [get_7za_binary(), "x", "-y", "-o" + folder, file], shell=False, check=True

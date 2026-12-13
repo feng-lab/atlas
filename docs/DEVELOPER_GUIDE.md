@@ -3,6 +3,19 @@ Atlas Developer Guide
 Build, Run, and Layout
 
 - Build instructions: see `readme.md` (macOS/Linux/Windows, Qt 6.9.x, Intel oneAPI, Vulkan SDK 1.3+, Ninja, Conda recipe for `zimg`).
+  - See [Dependency package sources](DEPENDENCY_SOURCES.md) for upstream downloads, platform variants, archive layouts and the review process for `atlas_deps`.
+  - `python util/build_ext_libs.py all` removes the existing `src/3rdparty/build` prefix. After fixing a failure,
+    resume with `python util/build_ext_libs.py all --start-from <library>`. Start at the earliest affected library.
+    Folly, SuiteSparse, Ceres, JPEG XR and Assimp build from temporary copies to keep generated files and patches
+    out of their submodule worktrees.
+  - On Intel and Apple Silicon Macs, libjpeg-turbo uses the [bundled universal NASM](DEPENDENCY_SOURCES.md#nasm-for-macos)
+    to assemble its x86_64 SIMD code.
+  - gRPC builds and installs the Abseil revision pinned by Ceres via `ABSL_ROOT_DIR`. Keep gRPC, Protobuf and
+    Ceres on this single installation when updating their submodules.
+  - gRPC uses Atlas's OpenSSL installation through `gRPC_SSL_PROVIDER=package` on all platforms.
+  - The hosted macOS `build-env` job caches only `src/3rdparty/build`. The `build` job restores Qt and
+    Qt Installer Framework (IFW) separately. Both runner types check the installed IFW tools and fetch
+    only the [universal IFW package](DEPENDENCY_SOURCES.md#qt-installer-framework-for-macos) if needed.
   - Python build/tooling uses the repository's minimum supported Python version or newer.
   - `zimg` wheel builds keep a fixed Stable ABI floor, but the build interpreter may be newer regular CPython.
   - Local developer note: when `ATLAS_DEBUG_VERSION=ON`, Atlas still configures a Release build but disables Release IPO/LTO so
@@ -210,7 +223,7 @@ Native TIFF And OME-TIFF
 - BigTIFF output is selected automatically for `.ome.tf2/.ome.tf8/.ome.btf` filenames or when the projected full-resolution plus pyramid payload is too large for classic TIFF offsets.
 - Targeted regression coverage lives in `test/zimgtifftest.cpp`, `test/zimgometifftest.cpp`, and `test/zimgometiffpacktest.cpp`; fixtures are generated at runtime for native TIFF tiled/stripped paging, multi-series `TiffData` mapping, multi-file and binary-only metadata resolution, SubIFD pyramid reads, tiled pyramidal writes, and pack overview selection.
 
-Bio-Formats Image Bridge
+### Bio-Formats Image Bridge
 
 - Atlas reads Bio-Formats-backed image files through `ZImgBioFormats`.
   - Protocol definition: `src/protos/bioformats_bridge.proto`.
@@ -221,6 +234,16 @@ Bio-Formats Image Bridge
   - `bioformats_package.jar`
   - `atlas-bioformats-bridge.jar`
   - Java 11 or newer runtime.
+- macOS packaging keeps the upstream JAR intact in the mirror and build cache. During deployment,
+  `util/deploy_atlas.py` signs Atlas's universal TurboJPEG JNI library and writes it into the app's copy of the
+  JAR under both `META-INF/lib/osx_64` and `META-INF/lib/osx_arm64`. SciJava chooses the resource by host architecture.
+  This applies to Developer ID and ad hoc builds. Bio-Formats 8.5.0 ships an Intel library linked with
+  [SDK 10.8, which Apple rejects](https://github.com/ome/bioformats/issues/4170). Before using the upstream
+  libraries, verify that both architectures meet Apple's SDK requirements and support Atlas's minimum macOS version.
+- `build_macos_libturbojpeg_dylib()` compiles the JNI wrapper from 2.1.5.1 against JDK headers and links it with
+  Atlas's current static TurboJPEG and zlib. The older Java classes need this interface and lack `TJException`,
+  so the adapter reports codec errors through `java.io.IOException`. When refreshing the dependencies,
+  verify tiled JPEG reads, malformed input and decoder recovery in the packaged JAR on both architectures.
 - Reader selection keeps native C++ readers first. `ZImgBioFormats` is registered as the fallback reader after native formats and can also probe extensionless or uncommon Bio-Formats files by content.
 - Subblocks created by the Bio-Formats reader use `FileFormat::BioFormats` explicitly. This avoids repeatedly rediscovering the reader during tiled 2D/3D paging and prevents native extension matches from stealing Bio-Formats-managed tile reads.
 - Bio-Formats sub-resolutions are exposed in the bridge metadata. Atlas keeps resolution 0 as the canonical image geometry and adds compatible integer-ratio Bio-Formats pyramid levels directly to the `ZImgPack` tile index, so large pyramidal files can serve overview tiles from Bio-Formats instead of forcing Atlas to synthesize every pyramid level from full-resolution reads.

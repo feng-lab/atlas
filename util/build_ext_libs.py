@@ -1,6 +1,7 @@
 import argparse
 import difflib
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -10,9 +11,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from pathlib import Path
 
+from atlas_deps_filelist import files_to_download as atlas_deps_files
 from common_dirs import (
     atlas_repository_dir,
     clang_cl_binary,
@@ -185,14 +189,19 @@ def update_git_submodule(target_folder: str, tag: str = None):
         )
 
 
-def cleanup_git_submodule(target_folder: str):
-    assert os.path.isfile(os.path.join(target_folder, ".git")), (
-        f"{target_folder} is not git submodule"
-    )
-    subprocess.run(
-        ["git", "reset", "--hard"], cwd=target_folder, shell=False, check=True
-    )
-    subprocess.run(["git", "clean", "-dff"], cwd=target_folder, shell=False, check=True)
+@contextmanager
+def temporary_source_tree(component: str):
+    # Some upstream builds generate or delete files in the source tree. Keep
+    # their writes and our patches out of the developer's submodule entirely.
+    with tempfile.TemporaryDirectory(dir=ext_build_dir()) as work:
+        source = os.path.join(work, component)
+        shutil.copytree(
+            os.path.join(ext_dir(), component),
+            source,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".git"),
+        )
+        yield source
 
 
 def create_build_dir(src_dir: str):
@@ -639,10 +648,10 @@ _THIRD_PARTY_LICENSE_SEARCH_SUBDIRS: tuple[str, ...] = (
 )
 
 # Extra notices for code vendored inside a dependency rather than represented
-# by its own top-level source component. ITKCommon directly links and uses its
-# bundled double-conversion implementation.
+# by its own top-level source component.
 _THIRD_PARTY_LICENSE_EXTRA_FILES: dict[str, tuple[str, ...]] = {
     "ITK": ("Modules/ThirdParty/DoubleConversion/src/LICENSE",),
+    "ceres-solver": ("third_party/abseil-cpp/LICENSE",),
 }
 
 _THIRD_PARTY_LICENSE_SOURCE_SKIP_DIRS: frozenset[str] = frozenset(
@@ -745,6 +754,40 @@ def _curl_root_dir_from_package(package_name: str) -> str:
     )
 
 
+def _install_windows_curl_ca_bundle(package: Path, sdk_dir: Path) -> None:
+    # curl-for-win stopped shipping the CA bundle in 8.23.0_3. Refresh it
+    # independently of SDK extraction, including on a cache hit.
+    destination = sdk_dir / "bin" / "curl-ca-bundle.crt"
+    pem_files = sorted(package.parent.glob("cacert-*.pem"))
+    if len(pem_files) > 1:
+        raise RuntimeError(f"Multiple curl CA bundles found: {pem_files}")
+    if pem_files:
+        pem = pem_files[0]
+        data = pem.read_bytes()
+        # Internal builds use the local mirror directly, bypassing download checks.
+        expected = {
+            item["filename"]: item["expected_sha256"] for item in atlas_deps_files
+        }
+        if hashlib.sha256(data).hexdigest() != expected.get(pem.name):
+            raise RuntimeError(
+                f"curl CA bundle {pem} does not match atlas_deps_filelist.py"
+            )
+    else:
+        # A cached CRT may be left over from a previous standalone PEM.
+        # Only accept a fallback actually shipped in the selected SDK.
+        with zipfile.ZipFile(package) as archive:
+            try:
+                data = archive.read(f"{sdk_dir.name}/bin/curl-ca-bundle.crt")
+            except KeyError as error:
+                raise FileNotFoundError(
+                    f"{package.name} has no bundled curl-ca-bundle.crt. "
+                    f"Expected cacert-YYYY-MM-DD.pem in {package.parent}."
+                ) from error
+    if not destination.is_file() or destination.read_bytes() != data:
+        logger.info("Installing curl CA bundle at %s", destination)
+        destination.write_bytes(data)
+
+
 def ensure_windows_curl_sdk() -> str:
     assert is_windows()
 
@@ -756,6 +799,7 @@ def ensure_windows_curl_sdk() -> str:
         unpack_file_to_folder(package_name, ext_build_dir())
         assert os.path.exists(package_unpack_folder)
 
+    _install_windows_curl_ca_bundle(Path(package_name), Path(package_unpack_folder))
     dll_path = curl_dll_path()
     def_path = curl_def_path()
     import_lib_path = curl_import_lib_path()
@@ -1062,9 +1106,8 @@ def get_cmake_cmd_common_part(
             "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_PREFIX_PATH=" + ext_build_dir(),
             # '-DCMAKE_MODULE_PATH=' + ext_build_dir(),
-            # zlib 1.3.2's CMake build installs the Windows static archive as
-            # zs.lib. CMake's FindZLIB only searches that name when static
-            # lookup is requested.
+            # FindZLIB searches for libzs.lib (zs.lib before zlib 1.4)
+            # only when static lookup is requested.
             "-DZLIB_USE_STATIC_LIBS:BOOL=ON",
             "-DCMAKE_INSTALL_PREFIX=" + install_dir,
             "" if no_hidden_visibility else "-DCMAKE_VISIBILITY_INLINES_HIDDEN=ON",
@@ -1446,13 +1489,18 @@ def build_zlib(src_dir: str, install_dir: str):
 
         cmakecmd.extend([src_dir])
         build_and_install_cmakecmd(cmakecmd, build_dir)
+        # zlib 1.4 checks for both targets when no components are requested.
+        # Use its component lookup for Atlas's static-only installation.
         patch_file(
             os.path.join(install_dir, "lib", "cmake", "zlib", "ZLIBConfig.cmake"),
             from_texts=[
                 'set(_ZLIB_supported_components "shared" "static")',
             ],
             to_texts=[
-                'set(_ZLIB_supported_components "static")',
+                """set(_ZLIB_supported_components "static")
+if(NOT ZLIB_FIND_COMPONENTS)
+    set(ZLIB_FIND_COMPONENTS static)
+endif()""",
             ],
             keep_bak_file=False,
         )
@@ -2346,7 +2394,6 @@ def build_curl(src_dir: str, install_dir: str):
                 "-DCURL_USE_LIBSSH:BOOL=OFF",
                 "-DCURL_USE_LIBUV:BOOL=OFF",
                 "-DENABLE_ARES:BOOL=OFF",
-                "-DCURL_ENABLE_NTLM:BOOL=ON",
                 "-DCURL_DISABLE_KERBEROS_AUTH:BOOL=ON",
                 "-DCURL_DISABLE_NEGOTIATE_AUTH:BOOL=ON",
                 "-DCURL_DISABLE_ALTSVC:BOOL=OFF",
@@ -2363,7 +2410,6 @@ def build_curl(src_dir: str, install_dir: str):
                 "-DCURL_DISABLE_MQTT:BOOL=ON",
                 "-DCURL_DISABLE_POP3:BOOL=ON",
                 "-DCURL_DISABLE_RTSP:BOOL=ON",
-                "-DCURL_ENABLE_SMB:BOOL=OFF",
                 "-DCURL_DISABLE_SMTP:BOOL=ON",
                 "-DCURL_DISABLE_TELNET:BOOL=ON",
                 "-DCURL_DISABLE_TFTP:BOOL=ON",
@@ -2752,6 +2798,7 @@ def build_libsodium(src_dir: str, install_dir: str):
                 to_texts=["#define SODIUM_STATIC\n#ifdef SODIUM_STATIC"],
             )
         else:
+
             def build_arch(active_install_dir: str, *, arm64_only: bool):
                 env = get_env_for_config_make(arm64_only=arm64_only)
                 configure_cmd = [
@@ -2789,7 +2836,7 @@ def build_folly(src_dir: str, install_dir: str, use_asan: bool = False):
     fmt_format_include_files = [
         ["folly", "cli", "Args.cpp"],
         ["folly", "concurrency", "CacheLocality.cpp"],
-        ["folly", "detail", "IPAddressSource.h"],
+        ["folly", "detail", "PerfScoped.cpp"],
         ["folly", "futures", "detail", "Core.cpp"],
         ["folly", "io", "async", "fdsock", "AsyncFdSocket.cpp"],
         ["folly", "IPAddress.cpp"],
@@ -2798,19 +2845,35 @@ def build_folly(src_dir: str, install_dir: str, use_asan: bool = False):
         ["folly", "logging", "LogStreamProcessor.h"],
         ["folly", "observer", "WithJitter-inl.h"],
         ["folly", "python", "import.h"],
-        ["folly", "result", "rich_error_base.h"],
-        ["folly", "settings", "CommandLineParser.cpp"],
         ["folly", "SocketAddress.cpp"],
         ["folly", "system", "MemoryMapping.cpp"],
     ]
 
     patches = [
+        # Folly already preserves SSE2 for the simple implementation on Mac.
+        # Its two disabled variants still pass -mno-sse2, which makes the
+        # SDK's _Float16 declarations invalid on x86_64. Select the same
+        # fallback branches without disabling SSE2 in the compiler target.
         FilePatcher(
-            orig_file=os.path.join(src_dir, "CMake", "folly-config.cmake.in"),
+            orig_file=os.path.join(
+                src_dir, "folly", "crypto", "detail", "CMakeLists.txt"
+            ),
+            from_texts=["      -mno-avx2\n      -mno-sse2"],
+            to_texts=["      -mno-avx2\n      -U__SSE2__"],
+            patch_condition=is_mac,
+        ),
+        FilePatcher(
+            orig_file=os.path.join(src_dir, "cmake", "folly-config.cmake.in"),
             from_texts=[
                 r"""# Find glog before loading targets, since targets reference the glog::glog target
 if(NOT TARGET glog::glog)
   find_package(Glog QUIET)
+endif()
+
+# Likewise for gflags, which the targets name when folly built it as a
+# subproject rather than finding it on the system.
+if(@FOLLY_HAVE_LIBGFLAGS@ AND NOT TARGET gflags::gflags_static)
+  find_package(gflags QUIET)
 endif()""",
                 r"""# Set FOLLY_LIBRARIES from our Folly::folly target
 set(FOLLY_LIBRARIES Folly::folly)
@@ -2822,18 +2885,17 @@ find_dependency(fmt)""",
                 r"""# Find dependencies before loading targets, since targets reference them.
 find_dependency(fmt)
 find_dependency(gflags CONFIG)
-
 find_dependency(glog CONFIG)""",
                 r"""# Set FOLLY_LIBRARIES from our Folly::folly target
 set(FOLLY_LIBRARIES Folly::folly)""",
             ],
         ),
         FilePatcher(
-            orig_file=os.path.join(src_dir, "CMake", "folly-deps.cmake"),
+            orig_file=os.path.join(src_dir, "cmake", "folly-deps.cmake"),
             from_texts=[
                 r"${ZLIB_INCLUDE_DIRS}",
                 r"${BZIP2_INCLUDE_DIRS}",
-                r"find_package(OpenSSL 1.1.1 MODULE REQUIRED)",
+                r"find_package(OpenSSL 1.1.1 MODULE)",
                 r"find_package(BZip2 MODULE)",
                 r"find_package(LibLZMA MODULE)",
                 r"find_package(LZ4 MODULE)",
@@ -2842,89 +2904,50 @@ set(FOLLY_LIBRARIES Folly::folly)""",
                 r"find_package(Libsodium)",
                 r"find_package(Gflags MODULE)",
                 r"find_package(Glog MODULE)",
-                r"set(FOLLY_HAVE_LIBGLOG ${GLOG_FOUND})",
-                r"find_package(LibDwarf)" if is_mac() else "",
-                r"find_package(Libiberty)" if is_mac() else "",
-                r"find_package(LibAIO)" if is_mac() else "",
-                r"find_package(LibUring)" if is_mac() else "",
-                r"find_package(LibUnwind)" if is_mac() else "",
+                r"find_package(LibEvent MODULE)",
+                r"find_package(FastFloat MODULE)",
+                r"find_package(fmt 8 CONFIG)",
                 r"set(FOLLY_USE_SYMBOLIZER ON)",
             ],
             to_texts=[
                 r"",
                 r"",
-                "find_package(OpenSSL 1.1.1 MODULE REQUIRED)\n"
-                "if (WIN32)\n"
-                "list(APPEND OPENSSL_LIBRARIES ${OPENSSL_LIBRARIES} Bcrypt.lib Crypt32.lib Ws2_32.lib)\n"
-                "endif (WIN32)\n",
+                r"find_package(OpenSSL 1.1.1 MODULE REQUIRED)",
                 r"find_package(BZip2 MODULE REQUIRED)",
                 r"find_package(LibLZMA MODULE REQUIRED)",
                 r"find_package(LZ4 MODULE REQUIRED)",
-                f"find_package({'ZSTD' if is_mac() else 'Zstd'} MODULE REQUIRED)",
-                f"find_package({'SNAPPY' if is_mac() else 'Snappy'} MODULE REQUIRED)",
-                f"find_package({'LIBSODIUM' if is_mac() else 'Libsodium'} REQUIRED)",
+                r"find_package(Zstd MODULE REQUIRED)",
+                r"find_package(Snappy MODULE REQUIRED)",
+                r"find_package(Libsodium MODULE REQUIRED)",
                 r"find_package(Gflags MODULE REQUIRED)",
-                r"find_package(Glog CONFIG REQUIRED)",
-                r"set(FOLLY_HAVE_LIBGLOG ON)",
-                r"find_package(LIBDWARF)",
-                r"find_package(LIBIBERTY)",
-                r"find_package(LIBAIO)",
-                r"find_package(LIBURING)",
-                r"find_package(LIBUNWIND)",
+                # Folly checks the FindGlog variables before falling back to
+                # FetchContent. Supply them from Atlas's installed glog target.
+                r"""find_package(glog CONFIG REQUIRED)
+set(GLOG_FOUND ${glog_FOUND})
+set(GLOG_LIBRARIES glog::glog)
+get_target_property(GLOG_INCLUDE_DIR glog::glog INTERFACE_INCLUDE_DIRECTORIES)""",
+                r"find_package(LibEvent MODULE REQUIRED)",
+                r"find_package(FastFloat MODULE REQUIRED)",
+                r"find_package(fmt 8 CONFIG REQUIRED)",
                 r"set(FOLLY_USE_SYMBOLIZER OFF)",
             ],
         ),
         FilePatcher(
-            orig_file=os.path.join(src_dir, "folly", "lang", "Exception.h"),
-            from_texts=[
-                r"""#include <exception>
-#include <functional>""",
-            ],
-            to_texts=[
-                r"""#include <exception>
-#include <cstring>
-#include <functional>""",
-            ],
-        ),
-        FilePatcher(
-            orig_file=os.path.join(
-                src_dir, "folly", "crypto", "detail", "CMakeLists.txt"
-            ),
-            from_texts=[
-                r"""if (IS_X86_64_ARCH)
-  target_compile_options(folly_crypto_detail_math_operation_simple_obj
-    PRIVATE -mno-avx -mno-avx2 -mno-sse2)
-endif()""",
-            ],
-            to_texts=[
-                r"""if (IS_X86_64_ARCH)
-  if (APPLE)
-    # Recent macOS SDK headers require SSE2 on x86_64. Keep the simple path
-    # free of AVX/AVX2 without forcing an SDK-incompatible -mno-sse2 mode.
-    target_compile_options(folly_crypto_detail_math_operation_simple_obj
-      PRIVATE -mno-avx -mno-avx2)
-  else()
-    target_compile_options(folly_crypto_detail_math_operation_simple_obj
-      PRIVATE -mno-avx -mno-avx2 -mno-sse2)
-  endif()
-endif()""",
-            ],
-            patch_condition=is_mac,
-        ),
-        FilePatcher(
             orig_file=os.path.join(src_dir, "CMakeLists.txt"),
             from_texts=[
-                r"""if(NOT DEFINED IS_X86_64_ARCH AND ${CMAKE_SYSTEM_PROCESSOR} MATCHES "x86_64|AMD64")
+                r"""if (NOT DEFINED IS_X86_64_ARCH
+    AND ${CMAKE_SYSTEM_PROCESSOR} MATCHES "x86_64|AMD64"
+)
   set(IS_X86_64_ARCH TRUE)
-else()
+else ()
   set(IS_X86_64_ARCH FALSE)
-endif()
+endif ()
 
-if(NOT DEFINED IS_AARCH64_ARCH AND ${CMAKE_SYSTEM_PROCESSOR} MATCHES "aarch64")
+if (NOT DEFINED IS_AARCH64_ARCH AND ${CMAKE_SYSTEM_PROCESSOR} MATCHES "aarch64")
   set(IS_AARCH64_ARCH TRUE)
-else()
+else ()
   set(IS_AARCH64_ARCH FALSE)
-endif()""",
+endif ()""",
             ],
             to_texts=[
                 r"""# Atlas note:
@@ -2956,9 +2979,9 @@ endif()""",
             patch_condition=is_mac,
         ),
         FilePatcher(
-            orig_file=os.path.join(src_dir, "CMake", "FollyCompilerMSVC.cmake"),
+            orig_file=os.path.join(src_dir, "cmake", "FollyCompilerMSVC.cmake"),
             from_texts=[
-                r"list(APPEND FOLLY_LINK_LIBRARIES Iphlpapi.lib Ws2_32.lib)",
+                r"list(APPEND FOLLY_LINK_LIBRARIES Iphlpapi.lib Ws2_32.lib Dbghelp.lib Bcrypt.lib)",
                 r"/favor:${MSVC_FAVORED_ARCHITECTURE} # Architecture to prefer when generating code.",
                 r"$<$<BOOL:${MSVC_ENABLE_PARALLEL_BUILD}>:/MP> # Enable multi-processor compilation if requested.",
                 r"/Qpar # Enable parallel code generation.",
@@ -2969,7 +2992,7 @@ endif()""",
                 r"/EHs #",
             ],
             to_texts=[
-                r"list(APPEND FOLLY_LINK_LIBRARIES Iphlpapi.lib Ws2_32.lib Bcrypt.lib Crypt32.lib)",
+                r"list(APPEND FOLLY_LINK_LIBRARIES Iphlpapi.lib Ws2_32.lib Dbghelp.lib Bcrypt.lib Crypt32.lib)",
                 r"$<$<NOT:$<CXX_COMPILER_ID:Clang>>:/favor:${MSVC_FAVORED_ARCHITECTURE}> # Architecture to prefer when generating code.",
                 r"$<$<AND:$<BOOL:${MSVC_ENABLE_PARALLEL_BUILD}>,$<NOT:$<CXX_COMPILER_ID:Clang>>>:/MP> # Enable multi-processor compilation if requested.",
                 r"$<$<NOT:$<CXX_COMPILER_ID:Clang>>:/Qpar> # Enable parallel code generation.",
@@ -2979,31 +3002,28 @@ endif()""",
                 r"/DGLOG_NO_ABBREVIATED_SEVERITIES #/std:${MSVC_LANGUAGE_VERSION}",
                 r"/EHsc #",
             ],
+            patch_condition=is_windows,
         ),
         FilePatcher(
             orig_file=os.path.join(src_dir, "CMakeLists.txt"),
             from_texts=[
-                r"""target_include_directories(folly_deps
-  INTERFACE
-    $<INSTALL_INTERFACE:include>
-)""",
+                r"target_include_directories(folly_deps INTERFACE $<INSTALL_INTERFACE:include>)",
                 r"""file(
   GENERATE
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/libfolly.pc
-  INPUT ${CMAKE_CURRENT_BINARY_DIR}/libfolly.pc.gen
-  ${target_arg}
+  INPUT
+    ${CMAKE_CURRENT_BINARY_DIR}/libfolly.pc.gen
+    ${target_arg}
 )
 install(
-  FILES ${CMAKE_CURRENT_BINARY_DIR}/libfolly.pc
+  FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/libfolly.pc
   DESTINATION ${LIB_INSTALL_DIR}/pkgconfig
   COMPONENT dev
 )""",
             ],
             to_texts=[
-                r"""target_include_directories(folly_deps
-  INTERFACE
-    $<INSTALL_INTERFACE:include>
-)
+                r"""target_include_directories(folly_deps INTERFACE $<INSTALL_INTERFACE:include>)
 if (WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_compile_definitions(folly_deps INTERFACE LLVM_COROUTINES_CPP20)
 endif()""",
@@ -3012,7 +3032,7 @@ endif()""",
             patch_condition=use_windows_clang_cl,
         ),
         FilePatcher(
-            orig_file=os.path.join(src_dir, "CMake", "FindLibsodium.cmake"),
+            orig_file=os.path.join(src_dir, "cmake", "FindLibsodium.cmake"),
             from_texts=[
                 r"find_library(LIBSODIUM_LIBRARY NAMES sodium)",
             ],
@@ -3199,25 +3219,9 @@ void BridgeFromGoogleLogging::send(
         cmakecmd.extend(cmakecmd_options)
         build_and_install_cmakecmd(cmakecmd, build_dir)
 
-        # if is_mac():
-        #     build_dir = create_build_dir(src_dir)
-        #     arm64_install_dir = create_arm64_install_dir(src_dir)
-        #     try:
-        #         cmakecmd = get_cmake_cmd_common_part(arm64_install_dir, cpp_extention=True, arm64_only=True)
-        #         cmakecmd_options.extend(['-DFOLLY_HAVE_UNALIGNED_ACCESS_EXITCODE=0',
-        #                                  '-DFOLLY_HAVE_LINUX_VDSO_EXITCODE=1',
-        #                                  '-DFOLLY_HAVE_WCHAR_SUPPORT_EXITCODE=0',
-        #                                  '-DHAVE_VSNPRINTF_ERRORS_EXITCODE=1',
-        #                                  ])
-        #         cmakecmd.extend(cmakecmd_options)
-        #         build_and_install_cmakecmd(cmakecmd, build_dir)
-        #         create_universal_binaries(arm64_install_dir, install_dir)
-        #     finally:
-        #         rm_tree(arm64_install_dir)
     finally:
         shutil.rmtree(build_dir, ignore_errors=False)
         patch_manager.restore_files()
-        cleanup_git_submodule(src_dir)
 
 
 def build_suitesparse(src_dir: str, install_dir: str):
@@ -3345,10 +3349,6 @@ include(libs)""",
             )
             if os.path.exists(backup_path):
                 os.remove(backup_path)
-        os.remove(
-            os.path.join(src_dir, "SuiteSparse_config", "cmake_modules", "libs.cmake")
-        )
-        cleanup_git_submodule(src_dir)
 
 
 def build_ceres_solver(src_dir: str, install_dir: str):
@@ -3385,7 +3385,7 @@ endif()""",
 else ()
   # Preserve Atlas's existing TBB-threaded oneMKL selection on Windows, Linux,
   # and macOS x86_64. FindBLAS does not model this link combination.
-  include("${Ceres_SOURCE_DIR}/../suitesparse-cmake/libs.cmake")
+  include("${ATLAS_BLAS_CONFIG}")
 endif ()
 if (NOT BLAS_LIBRARIES OR NOT LAPACK_LIBRARIES)
   message(FATAL_ERROR
@@ -3433,66 +3433,26 @@ endif()""",
         FilePatcher(
             orig_file=os.path.join(src_dir, "cmake", "CeresConfig.cmake.in"),
             from_texts=[
-                r"""@METIS_DEPENDENCY@
-@SuiteSparse_DEPENDENCY@
-@CUDAToolkit_DEPENDENCY@"""
+                "  @AccelerateSparse_DEPENDENCY@",
+                "  @SuiteSparse_DEPENDENCY@",
             ],
-            to_texts=[
-                r"""@METIS_DEPENDENCY@
-@CUDAToolkit_DEPENDENCY@"""
-            ],
+            to_texts=["", ""],
         ),
-        # SuiteSparse uses *_static.lib names for MSVC static builds. Atlas
-        # builds SuiteSparse and Ceres as static archives, then supplies their
-        # private dependency closure at the final application link. Ceres's
-        # standalone SuiteSparse link probes do not model that link and must
-        # not decide which features are compiled into the Ceres archive.
+        # Ceres now handles the MSVC _static suffix and embedded METIS. Its
+        # standalone link probes still lack Atlas's final archive ordering.
+        # Compile the upstream Partition check against the installed header
+        # so missing CHOLMOD partition support still fails configuration.
         FilePatcher(
             orig_file=os.path.join(src_dir, "cmake", "FindSuiteSparse.cmake"),
             from_texts=[
-                r"""  suitesparse_find_component(${component}
-    FILES ${component_header}
-    LIBRARIES ${component_library})""",
                 r"""check_library_exists(rt shm_open "" HAVE_LIBRT)""",
                 r"""if (SuiteSparse_FOUND AND SuiteSparse_LINK_TARGET)
   get_target_property(SuiteSparse_ORIGINAL_CONFIG_LINK
     SuiteSparse::Config INTERFACE_LINK_LIBRARIES)""",
-                r"""if (TARGET SuiteSparse::CHOLMOD)
-  # NOTE If SuiteSparse was compiled as a static library we'll need to link
-  # against METIS already during the check. Otherwise, the check can fail due to
-  # undefined references even though SuiteSparse was compiled with METIS.
-  if (NOT DEFINED METIS_FOUND)
-    find_package (METIS)
-  endif()
-
-  if (TARGET METIS::METIS)
-    cmake_push_check_state (RESET)
-    set (CMAKE_REQUIRED_LIBRARIES SuiteSparse::CHOLMOD METIS::METIS)
-    check_symbol_exists (cholmod_metis cholmod.h SuiteSparse_CHOLMOD_USES_METIS)
-    cmake_pop_check_state ()
-
-    if (SuiteSparse_CHOLMOD_USES_METIS)
-      set_property (TARGET SuiteSparse::CHOLMOD APPEND PROPERTY
-        INTERFACE_LINK_LIBRARIES $<LINK_ONLY:METIS::METIS>)
-
-      # Provide the SuiteSparse::Partition component whose availability indicates
-      # that CHOLMOD was compiled with the Partition module.
-      if (NOT TARGET SuiteSparse::Partition)
-        add_library (SuiteSparse::Partition IMPORTED INTERFACE)
-      endif (NOT TARGET SuiteSparse::Partition)
-
-      set_property (TARGET SuiteSparse::Partition APPEND PROPERTY
-        INTERFACE_LINK_LIBRARIES SuiteSparse::CHOLMOD)
-    endif (SuiteSparse_CHOLMOD_USES_METIS)
-  endif (TARGET METIS::METIS)
-endif (TARGET SuiteSparse::CHOLMOD)""",
+                r"""  check_cxx_source_compiles ("${_SuiteSparse_PARTITION_CHECK_SOURCE}"
+    SuiteSparse_CHOLMOD_HAS_PARTITION)""",
             ],
             to_texts=[
-                r"""  # SuiteSparse appends _static to static-library names on MSVC.
-  # Keep both forms for shared builds and Unix static builds.
-  suitesparse_find_component(${component}
-    FILES ${component_header}
-    LIBRARIES ${component_library} ${component_library}_static)""",
                 r"""if (NOT ATLAS_CERES_SKIP_SUITESPARSE_LINK_CHECK)
   check_library_exists(rt shm_open "" HAVE_LIBRT)
 endif ()""",
@@ -3504,41 +3464,18 @@ if (SuiteSparse_FOUND AND SuiteSparse_LINK_TARGET AND
     NOT ATLAS_CERES_SKIP_SUITESPARSE_LINK_CHECK)
   get_target_property(SuiteSparse_ORIGINAL_CONFIG_LINK
     SuiteSparse::Config INTERFACE_LINK_LIBRARIES)""",
-                r"""if (TARGET SuiteSparse::CHOLMOD)
-  # Atlas builds its pinned SuiteSparse 7.13 with CHOLMOD's Partition module
-  # enabled. That module compiles SuiteSparse's namespaced
-  # METIS directly into CHOLMOD, so no external METIS target is required.
-  set (SuiteSparse_CHOLMOD_EMBEDS_METIS TRUE)
-  set (SuiteSparse_CHOLMOD_USES_METIS TRUE)
-  set (METIS_VERSION "SuiteSparse-embedded")
-
-  # Partition is a CHOLMOD feature, not a separate installed library.
-  if (NOT TARGET SuiteSparse::Partition)
-    add_library (SuiteSparse::Partition IMPORTED INTERFACE)
-  endif ()
-  set_property (TARGET SuiteSparse::Partition APPEND PROPERTY
-    INTERFACE_LINK_LIBRARIES SuiteSparse::CHOLMOD)
-endif ()""",
+                r"""  block(PROPAGATE SuiteSparse_CHOLMOD_HAS_PARTITION)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_cxx_source_compiles ("${_SuiteSparse_PARTITION_CHECK_SOURCE}"
+      SuiteSparse_CHOLMOD_HAS_PARTITION)
+  endblock()""",
             ],
         ),
         FilePatcher(
             orig_file=os.path.join(src_dir, "internal", "ceres", "CMakeLists.txt"),
             from_texts=[
-                r"""if (_Ceres_FEATURE_SUITESPARSE)
-  # Define version information for use in Solver::FullReport.
-  add_definitions(-DCERES_SUITESPARSE_VERSION="${SuiteSparse_VERSION}")
-  list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES SuiteSparse::CHOLMOD
-    SuiteSparse::SPQR)
-
-  if (SuiteSparse_Partition_FOUND)
-    list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES SuiteSparse::Partition)
-  endif (SuiteSparse_Partition_FOUND)
-endif (_Ceres_FEATURE_SUITESPARSE)""",
-                r"""if (_Ceres_FEATURE_CHOLMOD_PARTITION OR _Ceres_FEATURE_EIGEN_METIS)
-  # Define version information for use in Solver::FullReport.
-  add_definitions(-DCERES_METIS_VERSION="${METIS_VERSION}")
-  list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES METIS::METIS)
-endif (_Ceres_FEATURE_CHOLMOD_PARTITION OR _Ceres_FEATURE_EIGEN_METIS)""",
+                r"""list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES SuiteSparse::CHOLMOD
+    SuiteSparse::SPQR)""",
                 r"""if (_Ceres_FEATURE_ACCELERATE)
   list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES AccelerateSparse::Accelerate)
 endif()""",
@@ -3547,30 +3484,9 @@ endif()""",
 endif ()""",
             ],
             to_texts=[
-                r"""if (_Ceres_FEATURE_SUITESPARSE)
-  # Define version information for use in Solver::FullReport.
-  add_definitions(-DCERES_SUITESPARSE_VERSION="${SuiteSparse_VERSION}")
-  # Atlas consumes this static package and owns the final dependency link.
-  # Keep these targets in the Ceres build without exporting them to consumers.
-  list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES
+                r"""list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES
     $<BUILD_INTERFACE:SuiteSparse::CHOLMOD>
-    $<BUILD_INTERFACE:SuiteSparse::SPQR>)
-
-  if (SuiteSparse_Partition_FOUND)
-    list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES
-      $<BUILD_INTERFACE:SuiteSparse::Partition>)
-  endif (SuiteSparse_Partition_FOUND)
-endif (_Ceres_FEATURE_SUITESPARSE)""",
-                r"""if (_Ceres_FEATURE_CHOLMOD_PARTITION OR _Ceres_FEATURE_EIGEN_METIS)
-  # Define version information for use in Solver::FullReport.
-  add_definitions(-DCERES_METIS_VERSION="${METIS_VERSION}")
-  # SuiteSparse may embed METIS inside CHOLMOD instead of exporting a
-  # standalone METIS target. Only link the latter when it actually exists.
-  if (TARGET METIS::METIS)
-    list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES
-      $<BUILD_INTERFACE:METIS::METIS>)
-  endif ()
-endif (_Ceres_FEATURE_CHOLMOD_PARTITION OR _Ceres_FEATURE_EIGEN_METIS)""",
+    $<BUILD_INTERFACE:SuiteSparse::SPQR>)""",
                 r"""if (_Ceres_FEATURE_ACCELERATE)
   # Accelerate is supplied by Atlas's final static link on macOS.
   list(APPEND CERES_LIBRARY_PRIVATE_DEPENDENCIES
@@ -3587,14 +3503,15 @@ endif()""",
     try:
         patch_manager.apply_patches()
 
-        os.rename(
-            os.path.join(src_dir, "third_party", "abseil-cpp", "CMakeLists.txt"),
-            os.path.join(src_dir, "third_party", "abseil-cpp", "__CMakeLists.txt"),
-        )
+        # Use the Abseil installed by gRPC. Ceres detects its bundled copy
+        # by looking for this file in the disposable source tree.
+        os.remove(os.path.join(src_dir, "third_party", "abseil-cpp", "CMakeLists.txt"))
 
         cmakecmd = get_cmake_cmd_common_part(install_dir)
         cmakecmd_options = [
             "-DBUILD_TESTING:BOOL=OFF",
+            "-DATLAS_BLAS_CONFIG:FILEPATH="
+            + os.path.join(ext_dir(), "suitesparse-cmake", "libs.cmake"),
             "-DWITH_SUITESPARSE:BOOL=ON",
             "-DWITH_ACCELERATESPARSE:BOOL=" + ("ON" if is_mac() else "OFF"),
             "-DWITH_CUDA:STRING=OFF",
@@ -3634,12 +3551,7 @@ endif()""",
 
     finally:
         shutil.rmtree(build_dir, ignore_errors=False)
-        os.rename(
-            os.path.join(src_dir, "third_party", "abseil-cpp", "__CMakeLists.txt"),
-            os.path.join(src_dir, "third_party", "abseil-cpp", "CMakeLists.txt"),
-        )
         patch_manager.restore_files()
-        cleanup_git_submodule(src_dir)
 
 
 def build_grpc(src_dir: str, install_dir: str):
@@ -3674,6 +3586,10 @@ def build_grpc(src_dir: str, install_dir: str):
                 "-DgRPC_SSL_PROVIDER=package",
                 f"-DOPENSSL_ROOT_DIR:PATH={install_dir}",
                 "-DgRPC_ABSL_PROVIDER:STRING=module",
+                # Ceres requires a newer Abseil than gRPC's bundled copy.
+                # Build and install one version for gRPC, protobuf and Ceres.
+                "-DABSL_ROOT_DIR:PATH="
+                + os.path.join(ext_dir(), "ceres-solver", "third_party", "abseil-cpp"),
                 "-DgRPC_RE2_PROVIDER:STRING=module",
                 "-DgRPC_USE_SYSTEMD:STRING=OFF",
                 "-DgRPC_DOWNLOAD_ARCHIVES:BOOL=OFF",
@@ -3770,66 +3686,184 @@ def build_libjpeg(src_dir: str, install_dir: str, nasm: str):
 
     build_macos_split_or_single(src_dir, install_dir, build_arch)
     if is_mac():
-        build_macos_libturbojpeg_dylib(src_dir, install_dir, nasm)
+        build_macos_libturbojpeg_dylib(install_dir)
 
 
-def build_macos_libturbojpeg_dylib(src_dir: str, install_dir: str, nasm: str):
+def _patch_bioformats_turbojpeg_jni(source: Path) -> None:
+    """Adapt just the 2.1.5.1 JNI bridge in the temporary source tree."""
+    text = source.read_text(encoding="utf-8")
+
+    def replace(old: str, new: str, count: int):
+        nonlocal text
+        if text.count(old) != count:
+            raise RuntimeError(f"Unexpected TurboJPEG JNI source in {source}: {old}")
+        text = text.replace(old, new)
+
+    # Bio-Formats 8.5 ships the 1.2 Java API. Its JAR has no TJException
+    # class or matching two-argument constructor.
+    start = text.index("#define THROW_TJ() {")
+    end = text.index("\n}", start) + 2
+    replace(
+        text[start:end],
+        '#define THROW_TJ() THROW(tjGetErrorStr2(handle), "java/io/IOException")',
+        1,
+    )
+    replace(
+        'THROW(tjGetErrorStr(), "org/libjpegturbo/turbojpeg/TJException")',
+        'THROW(tjGetErrorStr(), "java/io/IOException")',
+        3,
+    )
+
+    # The 1.2 byte[] decoder passes desired dimensions through unchanged.
+    # Match tjDecompress2's choice of scale before checking the real buffer,
+    # including zero (automatic) and dimensions between two supported scales.
+    replace(
+        '    THROW_ARG("Source buffer is not large enough");\n  actualPitch =',
+        """    THROW_ARG("Source buffer is not large enough");
+  BAILIF0(_fid = (*env)->GetFieldID(env, _cls, "jpegWidth", "I"));
+  int jpegWidth = (*env)->GetIntField(env, obj, _fid);
+  BAILIF0(_fid = (*env)->GetFieldID(env, _cls, "jpegHeight", "I"));
+  int jpegHeight = (*env)->GetIntField(env, obj, _fid);
+  if (width == 0) width = jpegWidth;
+  if (height == 0) height = jpegHeight;
+  int i, count = 0;
+  tjscalingfactor *factors = tjGetScalingFactors(&count);
+  if (!factors) THROW_TJ();
+  for (i = 0; i < count; i++) {
+    int w = TJSCALED(jpegWidth, factors[i]);
+    int h = TJSCALED(jpegHeight, factors[i]);
+    if (w <= width && h <= height) {
+      width = w;
+      height = h;
+      break;
+    }
+  }
+  if (i == count) THROW_ARG("Could not scale down to desired image dimensions");
+  actualPitch =""",
+        1,
+    )
+
+    # Backport the buffer checks from the 3.x bridge, including the old
+    # encodeYUV overload. Compute byte spans in 64 bits before comparing
+    # against Java array lengths. The native pitch argument is still an int.
+    replace(
+        "if (tjPixelSize[pf] != sizeof(jint))",
+        """if (stride < 0 || stride > INT_MAX / (int)sizeof(jint))
+    THROW_ARG("Invalid stride");
+  if (tjPixelSize[pf] != sizeof(jint))""",
+        7,
+    )
+    replace("jsize arraySize = 0", "size_t arraySize = 0", 5)
+    replace(
+        """  actualPitch = (pitch == 0) ? width * tjPixelSize[pf] : pitch;
+  arraySize = (y + height - 1) * actualPitch + (x + width) * tjPixelSize[pf];""",
+        """  if (x < 0 || y < 0 || width < 1 || height < 1 || pitch < 0 ||
+      width > INT_MAX / tjPixelSize[pf])
+    THROW_ARG("Invalid image dimensions");
+  actualPitch = pitch ? pitch : width * tjPixelSize[pf];
+  size_t offset = y * actualPitch + (size_t)x * tjPixelSize[pf];
+  arraySize = offset + (height - 1) * actualPitch + width * tjPixelSize[pf];""",
+        4,
+    )
+    replace("[y * actualPitch + x * tjPixelSize[pf]]", "[offset]", 4)
+    replace(
+        "  arraySize = (pitch == 0) ? width * tjPixelSize[pf] * height : pitch * height;",
+        """  if (width > INT_MAX / tjPixelSize[pf])
+    THROW_ARG("Image is too large");
+  size_t rowSize = width * tjPixelSize[pf];
+  arraySize = (height - 1) * (pitch ? pitch : rowSize) + rowSize;""",
+        1,
+    )
+    replace("* srcElementSize < arraySize", "* (size_t)srcElementSize < arraySize", 3)
+    replace("* dstElementSize < arraySize", "* (size_t)dstElementSize < arraySize", 2)
+    replace("int planeSize = tjPlaneSizeYUV(", "jlong planeSize = tjPlaneSizeYUV(", 4)
+    replace(
+        "if (planeSize < 0 || pw < 0)",
+        """if (planeSize > INT_MAX)
+      THROW_ARG("Image is too large");
+    if (planeSize < 0 || pw < 0)""",
+        4,
+    )
+    replace(
+        "(*env)->GetArrayLength(env, dst) < (jsize)jpegSize",
+        "(unsigned long)(*env)->GetArrayLength(env, dst) < jpegSize",
+        2,
+    )
+    replace(
+        "(*env)->GetArrayLength(env, dst) <\n      (jsize)tjBufSizeYUV(",
+        "(unsigned long)(*env)->GetArrayLength(env, dst) <\n      tjBufSizeYUV(",
+        2,
+    )
+    for array, count in (("src", 4), ("jsrcBuf", 1)):
+        check = f"(*env)->GetArrayLength(env, {array}) < jpegSize"
+        replace(f"if ({check})", f"if (jpegSize < 1 || {check})", count)
+    source.write_text(text, encoding="utf-8")
+
+
+def build_macos_libturbojpeg_dylib(install_dir: str):
     assert is_mac()
-
-    def create_libturbojpeg_install_dir(arch: str) -> str:
-        path = os.path.normpath(
-            os.path.join(
-                ext_build_dir(), f"__{arch}_libturbojpeg_" + Path(src_dir).name
-            )
+    java_home = (
+        os.environ.get("JAVA_HOME")
+        or subprocess.run(
+            ["/usr/libexec/java_home"], capture_output=True, text=True, check=False
+        ).stdout.strip()
+    )
+    jni = Path(java_home) / "include"
+    if (
+        not java_home
+        or not (jni / "jni.h").is_file()
+        or not (jni / "darwin/jni_md.h").is_file()
+    ):
+        raise RuntimeError(
+            "Building the Bio-Formats TurboJPEG bridge requires a macOS JDK. "
+            "Set JAVA_HOME to a JDK with include/jni.h and include/darwin/jni_md.h."
         )
-        if os.path.exists(path):
-            shutil.rmtree(path, ignore_errors=False, onexc=handleRemoveReadonly)
-        os.mkdir(path)
-        return path
 
-    x86_install_dir = create_libturbojpeg_install_dir("x86_64")
-    arm64_install_dir = create_libturbojpeg_install_dir("arm64")
-
-    def build_shared(target_install_dir: str, *, arm64_only: bool):
-        build_dir = create_build_dir(src_dir)
-        try:
-            cmakecmd = get_cmake_cmd_common_part(
-                target_install_dir, arm64_only=arm64_only
-            )
-            cmakecmd.extend(
-                [
-                    "-DENABLE_SHARED:BOOL=ON",
-                    "-DENABLE_STATIC:BOOL=OFF",
-                    "-DWITH_TESTS:BOOL=OFF",
-                    "-DWITH_TOOLS:BOOL=OFF",
-                    "-DWITH_SYSTEM_ZLIB:BOOL=ON",
-                ]
-            )
-            if not arm64_only:
-                cmakecmd.append("-DREQUIRE_SIMD:BOOL=ON")
-                cmakecmd.append("-DCMAKE_ASM_NASM_COMPILER:FILEPATH=" + nasm)
-            cmakecmd.append(src_dir)
-            build_and_install_libjpeg_cmakecmd(src_dir, cmakecmd, build_dir)
-        finally:
-            shutil.rmtree(build_dir, ignore_errors=False)
-
-    try:
-        build_shared(x86_install_dir, arm64_only=False)
-        build_shared(arm64_install_dir, arm64_only=True)
-
-        x86_dylib = os.path.join(x86_install_dir, "lib", "libturbojpeg.dylib")
-        arm64_dylib = os.path.join(arm64_install_dir, "lib", "libturbojpeg.dylib")
-        output_dir = os.path.join(install_dir, "jars")
-        os.makedirs(output_dir, exist_ok=True)
-        output_dylib = os.path.join(output_dir, "libturbojpeg.dylib")
+    # Only the legacy JNI entry points come from this archive. Link them
+    # with the universal codec and zlib that Atlas has already built.
+    package = find_src_package_with_glob(
+        os.path.join(src_package_dir(), "turbojpeg-jni-*.tar.gz")
+    )
+    with tempfile.TemporaryDirectory(
+        dir=install_dir, prefix="__turbojpeg_jni_"
+    ) as work:
+        unpack_file_to_folder(package, work)
+        root = Path(work) / get_package_top_level_folder(package)
+        source = root / "turbojpeg-jni.c"
+        _patch_bioformats_turbojpeg_jni(source)
+        # INLINE is the only generated private setting jinclude.h needs here.
+        (root / "jconfigint.h").write_text("#define INLINE inline\n", encoding="utf-8")
+        prefix = Path(install_dir)
+        dylib = Path(work) / "libturbojpeg.dylib"
         subprocess.run(
-            ["lipo", "-create", x86_dylib, arm64_dylib, "-output", output_dylib],
-            shell=False,
+            [
+                "clang",
+                "-arch",
+                "x86_64",
+                "-arch",
+                "arm64",
+                f"-mmacosx-version-min={macos_min_version()}",
+                "-O2",
+                "-fPIC",
+                "-dynamiclib",
+                "-install_name",
+                f"@rpath/{dylib.name}",
+                f"-I{jni}",
+                f"-I{jni / 'darwin'}",
+                f"-I{prefix / 'include'}",
+                source,
+                prefix / "lib/libturbojpeg.a",
+                prefix / "lib/libz.a",
+                "-o",
+                dylib,
+            ],
             check=True,
         )
-    finally:
-        rm_tree(x86_install_dir)
-        rm_tree(arm64_install_dir)
+        copy_third_party_license_files(
+            Path(package).name.removesuffix(".tar.gz"), str(root)
+        )
+        (prefix / "jars").mkdir(exist_ok=True)
+        dylib.replace(prefix / "jars" / dylib.name)
 
 
 def build_libpng(src_dir: str, install_dir: str):
@@ -3961,7 +3995,7 @@ def build_libjxl(src_dir: str, install_dir: str, skcms_package: str):
     populate_libjxl_skcms(src_dir, skcms_package)
 
     patches = [
-        # libjxl 0.12 keys skcms' x86-only source flags off the host processor.
+        # libjxl selects skcms' x86-only source flags from the host processor.
         # In an x86_64 macOS process CMake still reports x86_64 while compiling
         # the arm64 slice, which adds invalid -march=x86-64 flags. Require the
         # selected macOS target architecture to be x86_64 as well.
@@ -4069,6 +4103,7 @@ def build_libtiff(src_dir: str, install_dir: str):
             [
                 "-DBUILD_SHARED_LIBS:BOOL=OFF",
                 "-Dtiff-static:BOOL=ON",
+                "-Dtiff-cxx:BOOL=ON",
                 "-Dtiff-tools:BOOL=OFF",
                 "-Dtiff-tests:BOOL=OFF",
                 "-Dtiff-contrib:BOOL=OFF",
@@ -4077,9 +4112,14 @@ def build_libtiff(src_dir: str, install_dir: str):
                 "-Dtiff-install:BOOL=ON",
                 "-Dtiff-opengl:BOOL=OFF",
                 "-Dstrip-chopping:BOOL=OFF",
-                # Atlas does not currently build these optional codec
-                # dependencies. Keep the exported TIFF target constrained to
-                # dependencies already managed by util/build_ext_libs.py.
+                # libtiff now exports the dependencies of the codecs it builds.
+                # Require the Atlas codecs so a failed lookup cannot silently
+                # drop support or change the installed static link interface.
+                "-Dzlib:BOOL=ON",
+                "-Djpeg:BOOL=ON",
+                "-Dlzma:BOOL=ON",
+                "-Dzstd:BOOL=ON",
+                "-Dwebp:BOOL=ON",
                 "-Dlibdeflate:BOOL=OFF",
                 "-Djbig:BOOL=OFF",
                 "-Dlerc:BOOL=OFF",
@@ -4089,71 +4129,6 @@ def build_libtiff(src_dir: str, install_dir: str):
         build_and_install_cmakecmd(cmakecmd, build_dir)
     finally:
         shutil.rmtree(build_dir, ignore_errors=False)
-
-    # The static exported target needs its codec dependencies recreated before
-    # tiff-targets.cmake is loaded. libtiff deliberately installs the
-    # lowercase package filename, which CMake accepts for every TIFF spelling.
-    cmake_dir = os.path.join(install_dir, "lib", "cmake", "tiff")
-    patch_file(
-        os.path.join(cmake_dir, "tiff-config.cmake"),
-        from_texts=[
-            """if(NOT "OFF")
-    # TODO: import dependencies
-endif()
-"""
-        ],
-        to_texts=[
-            """include(CMakeFindDependencyMacro)
-
-if(NOT TARGET ZLIB::ZLIB)
-    find_dependency(ZLIB)
-    if(TARGET ZLIB::ZLIBSTATIC AND NOT TARGET ZLIB::ZLIB)
-        add_library(ZLIB::ZLIB INTERFACE IMPORTED)
-        set_target_properties(ZLIB::ZLIB PROPERTIES
-                              INTERFACE_LINK_LIBRARIES ZLIB::ZLIBSTATIC)
-    endif()
-endif()
-
-if(NOT TARGET JPEG::JPEG)
-    find_dependency(libjpeg-turbo CONFIG)
-    if(TARGET libjpeg-turbo::jpeg)
-        add_library(JPEG::JPEG INTERFACE IMPORTED)
-        set_target_properties(JPEG::JPEG PROPERTIES
-                              INTERFACE_LINK_LIBRARIES libjpeg-turbo::jpeg)
-    elseif(TARGET libjpeg-turbo::jpeg-static)
-        add_library(JPEG::JPEG INTERFACE IMPORTED)
-        set_target_properties(JPEG::JPEG PROPERTIES
-                              INTERFACE_LINK_LIBRARIES libjpeg-turbo::jpeg-static)
-    else()
-        find_dependency(JPEG)
-    endif()
-endif()
-
-if(NOT TARGET liblzma::liblzma)
-    find_dependency(liblzma CONFIG)
-endif()
-
-if(NOT TARGET ZSTD::ZSTD)
-    find_dependency(zstd CONFIG)
-    if(TARGET zstd::libzstd_static)
-        add_library(ZSTD::ZSTD INTERFACE IMPORTED)
-        set_target_properties(ZSTD::ZSTD PROPERTIES
-                              INTERFACE_LINK_LIBRARIES zstd::libzstd_static)
-    elseif(TARGET zstd::libzstd)
-        add_library(ZSTD::ZSTD INTERFACE IMPORTED)
-        set_target_properties(ZSTD::ZSTD PROPERTIES
-                              INTERFACE_LINK_LIBRARIES zstd::libzstd)
-    endif()
-endif()
-
-if(NOT TARGET WebP::webp)
-    find_dependency(WebP CONFIG)
-endif()
-
-"""
-        ],
-        keep_bak_file=False,
-    )
 
 
 def build_openimageio(src_dir: str, install_dir: str):
@@ -4272,23 +4247,6 @@ def build_openimageio(src_dir: str, install_dir: str):
                     f"{opencolorio_targets}: missing minizip-ng link entry"
                 )
 
-    def patch_openimageio_config(active_install_dir: str):
-        patch_file(
-            os.path.join(
-                active_install_dir,
-                "lib",
-                "cmake",
-                "OpenImageIO",
-                "OpenImageIOConfig.cmake",
-            ),
-            from_texts=["find_dependency(fmt)", "find_dependency(TIFF)"],
-            to_texts=[
-                "find_dependency(fmt CONFIG)",
-                "find_dependency(TIFF CONFIG)",
-            ],
-            keep_bak_file=False,
-        )
-
     def openimageio_build_env(*, arm64_only: bool) -> dict[str, str]:
         env = {"CMAKE_BUILD_PARALLEL_LEVEL": str(parallel_jobs_count())}
         if use_ninja():
@@ -4351,7 +4309,9 @@ def build_openimageio(src_dir: str, install_dir: str):
                     "-DOpenColorIO_BUILD_SHARED_LIBS:BOOL=OFF",
                     "-DLINKSTATIC:BOOL=ON",
                     "-DEMBEDPLUGINS:BOOL=ON",
+                    # Keep OIIO and its consumers on the same compiled fmt target.
                     "-DOIIO_INTERNALIZE_FMT:BOOL=OFF",
+                    "-DOIIO_USE_COMPILED_FMT:BOOL=ON",
                     "-Dfmt_DIR=" + fmt_config_dir,
                     "-DTBB_DIR:PATH=" + tbb_dir(),
                     "-DOIIO_BUILD_TOOLS:BOOL=OFF",
@@ -4361,9 +4321,6 @@ def build_openimageio(src_dir: str, install_dir: str):
                     "-DINSTALL_FONTS:BOOL=OFF",
                     "-DUSE_PYTHON:BOOL=OFF",
                     "-DUSE_QT:BOOL=OFF",
-                    # OIIO 3.1 still compiles color_ocio.cpp into libOpenImageIO,
-                    # so disabling OCIO leaves unresolved OpenColorIO symbols at
-                    # downstream static-link time.
                     "-DUSE_OpenColorIO:BOOL=ON",
                     "-DUSE_OpenCV:BOOL=OFF",
                     "-DUSE_TBB:BOOL=ON",
@@ -4383,8 +4340,6 @@ def build_openimageio(src_dir: str, install_dir: str):
                     "-DOpenImageIO_BUILD_MISSING_DEPS=required",
                     "-DOpenImageIO_LOCAL_DEPS_ROOT="
                     + cmake_path(active_local_deps_root),
-                    "-DOpenImageIO_LOCAL_DEPS_INSTALL_DIR="
-                    + cmake_path(active_install_dir),
                     # Make CMake 4.x tolerate older minimum-version declarations
                     # in OIIO's local dependency bootstrap projects.
                     "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
@@ -4397,7 +4352,6 @@ def build_openimageio(src_dir: str, install_dir: str):
                 additional_env=openimageio_build_env(arm64_only=arm64_only),
             )
             patch_opencolorio_minizip_link(active_install_dir)
-            patch_openimageio_config(active_install_dir)
             rm_tree(active_local_deps_root)
         finally:
             shutil.rmtree(active_build_dir, ignore_errors=False)
@@ -4455,113 +4409,45 @@ def build_openimageio(src_dir: str, install_dir: str):
             ],
             patch_condition=is_windows,
         ),
+        # Use the Atlas package exports during both configuration and consumption.
         FilePatcher(
             orig_file=os.path.join(src_dir, "src", "cmake", "externalpackages.cmake"),
             from_texts=[
-                """checked_find_package (TIFF REQUIRED
-                      VERSION_MIN 4.0
-""",
-                """checked_find_package (OpenColorIO REQUIRED
-                      VERSION_MIN 2.3
-                      VERSION_MAX 2.9
-                     )
-if (NOT OPENCOLORIO_INCLUDES)
-    get_target_property(OPENCOLORIO_INCLUDES OpenColorIO::OpenColorIO INTERFACE_INCLUDE_DIRECTORIES)
-endif ()
-include_directories(BEFORE ${OPENCOLORIO_INCLUDES})
-""",
+                "checked_find_package (TIFF REQUIRED\n",
+                "checked_find_package (GIF VERSION_MIN",
             ],
             to_texts=[
-                """checked_find_package (TIFF REQUIRED CONFIG
-                      VERSION_MIN 4.0
-""",
-                """checked_find_package (OpenColorIO REQUIRED
-                      VERSION_MIN 2.3
-                      VERSION_MAX 2.9
-                     )
-if (OpenColorIO_FOUND)
-    if (NOT OPENCOLORIO_INCLUDES AND TARGET OpenColorIO::OpenColorIO)
-        get_target_property(OPENCOLORIO_INCLUDES OpenColorIO::OpenColorIO INTERFACE_INCLUDE_DIRECTORIES)
-    endif ()
-    include_directories(BEFORE ${OPENCOLORIO_INCLUDES})
-endif ()
-""",
+                "checked_find_package (TIFF REQUIRED CONFIG\n",
+                "checked_find_package (GIF CONFIG VERSION_MIN",
             ],
         ),
-        FilePatcher(
-            orig_file=os.path.join(src_dir, "src", "cmake", "externalpackages.cmake"),
-            from_texts=[
-                """set (OPENIMAGEIO_CONFIG_DO_NOT_FIND_IMATH OFF CACHE BOOL
-     "Exclude find_dependency(Imath) from the exported OpenImageIOConfig.cmake")
-"""
-            ],
-            to_texts=[
-                """set (OPENIMAGEIO_CONFIG_DO_NOT_FIND_IMATH OFF CACHE BOOL
-     "Exclude find_dependency(Imath) from the exported OpenImageIOConfig.cmake")
-set (OPENIMAGEIO_CONFIG_DO_NOT_FIND_OPENEXR OFF CACHE BOOL
-     "Exclude find_dependency(OpenEXR) from the exported OpenImageIOConfig.cmake")
-"""
-            ],
-        ),
+        # OIIO 3.2 looks next to libjxl for Unix archives. Atlas also builds
+        # static .lib files on Windows and splits macOS prefixes by architecture.
         FilePatcher(
             orig_file=os.path.join(src_dir, "src", "cmake", "modules", "FindJXL.cmake"),
             from_texts=[
-                """find_library(JXL_THREADS_LIBRARY
-  NAMES jxl_threads)
-mark_as_advanced(JXL_THREADS_LIBRARY)
-
-find_package_handle_standard_args(JXL
-  REQUIRED_VARS JXL_LIBRARY JXL_THREADS_LIBRARY JXL_INCLUDE_DIR)
-
-if(JXL_FOUND)
-  set(JXL_LIBRARIES ${JXL_LIBRARY} ${JXL_THREADS_LIBRARY})
-  set(JXL_INCLUDES ${JXL_INCLUDE_DIR})
-endif(JXL_FOUND)
+                r"""  # A static libjxl does not carry its dependencies, which are installed
+  # alongside it, so link those too.
+  # ponytail: can't tell a static .lib from an import .lib on Windows, where
+  # local builds default to shared anyway.
+  if (JXL_LIBRARY MATCHES "\\.a$")
+    get_filename_component (_jxl_libdir ${JXL_LIBRARY} DIRECTORY)
+    foreach (_jxl_dep jxl_cms brotlienc brotlidec brotlicommon hwy)
+      if (EXISTS ${_jxl_libdir}/lib${_jxl_dep}.a)
+        list (APPEND JXL_LIBRARIES ${_jxl_libdir}/lib${_jxl_dep}.a)
+      endif ()
+    endforeach ()
+  endif ()
 """
             ],
             to_texts=[
-                """find_library(JXL_THREADS_LIBRARY
-  NAMES jxl_threads)
-mark_as_advanced(JXL_THREADS_LIBRARY)
-
-find_library(JXL_CMS_LIBRARY
-  NAMES jxl_cms)
-mark_as_advanced(JXL_CMS_LIBRARY)
-
-find_library(HWY_LIBRARY
-  NAMES hwy)
-mark_as_advanced(HWY_LIBRARY)
-
-find_library(BROTLIENC_LIBRARY
-  NAMES brotlienc)
-find_library(BROTLIDEC_LIBRARY
-  NAMES brotlidec)
-find_library(BROTLICOMMON_LIBRARY
-  NAMES brotlicommon)
-mark_as_advanced(BROTLIENC_LIBRARY BROTLIDEC_LIBRARY BROTLICOMMON_LIBRARY)
-
-find_library(CMATH_LIBRARY m)
-mark_as_advanced(CMATH_LIBRARY)
-
-find_package_handle_standard_args(JXL
-  REQUIRED_VARS JXL_LIBRARY JXL_THREADS_LIBRARY JXL_CMS_LIBRARY HWY_LIBRARY
-                BROTLIENC_LIBRARY BROTLIDEC_LIBRARY BROTLICOMMON_LIBRARY
-                JXL_INCLUDE_DIR)
-
-if(JXL_FOUND)
-  set(JXL_LIBRARIES
-      ${JXL_LIBRARY}
-      ${JXL_THREADS_LIBRARY}
-      ${JXL_CMS_LIBRARY}
-      ${HWY_LIBRARY}
-      ${BROTLIENC_LIBRARY}
-      ${BROTLIDEC_LIBRARY}
-      ${BROTLICOMMON_LIBRARY})
-  if(CMATH_LIBRARY)
-    list(APPEND JXL_LIBRARIES ${CMATH_LIBRARY})
+                """  foreach (_jxl_dep jxl_cms hwy brotlienc brotlidec brotlicommon)
+    find_library(JXL_${_jxl_dep}_LIBRARY NAMES ${_jxl_dep} REQUIRED)
+    list(APPEND JXL_LIBRARIES ${JXL_${_jxl_dep}_LIBRARY})
+  endforeach()
+  if (NOT WIN32)
+    list(APPEND JXL_LIBRARIES m)
   endif()
-  set(JXL_INCLUDES ${JXL_INCLUDE_DIR})
-endif(JXL_FOUND)
 """
             ],
         ),
@@ -4633,27 +4519,27 @@ endif ()
 """
             ],
         ),
+        # OIIO now checks all three nested CMake steps. Keep the source and
+        # build trees temporary, but install their outputs into the active
+        # Atlas prefix and forward the same toolchain to every sub-build.
         FilePatcher(
             orig_file=os.path.join(src_dir, "src", "cmake", "dependency_utils.cmake"),
             from_texts=[
+                "${${PROJECT_NAME}_LOCAL_DEPS_ROOT}/dist",
+                """        # Both tag and commit: checkout tag, verify it matches expected commit.
+        execute_process(COMMAND ${GIT_EXECUTABLE} checkout ${_pkg_GIT_TAG}
+                        WORKING_DIRECTORY ${${pkgname}_LOCAL_SOURCE_DIR}
+                        ${_pkg_exec_quiet})
+""",
                 """    # Make sure to inherit CMAKE_IGNORE_PATH
     set(_pkg_CMAKE_ARGS ${_pkg_CMAKE_ARGS} ${_pkg_CMAKE_ARGS})
-    if (CMAKE_IGNORE_PATH)
-        string(REPLACE ";" "\\\\;" CMAKE_IGNORE_PATH_ESCAPED "${CMAKE_IGNORE_PATH}")
-        list(APPEND _pkg_CMAKE_ARGS "-DCMAKE_IGNORE_PATH=${CMAKE_IGNORE_PATH_ESCAPED}")
-    endif()
-
-    # Pass along any CMAKE_MSVC_RUNTIME_LIBRARY
-""",
-                """set_cache (${PROJECT_NAME}_LOCAL_DEPS_ROOT "${PROJECT_BINARY_DIR}/deps"
-           "Directory were we do local builds of dependencies")
-list (APPEND CMAKE_PREFIX_PATH ${${PROJECT_NAME}_LOCAL_DEPS_ROOT}/dist)
-include_directories(BEFORE ${${PROJECT_NAME}_LOCAL_DEPS_ROOT}/include)
-""",
-                """    set (${pkgname}_LOCAL_INSTALL_DIR "${${PROJECT_NAME}_LOCAL_DEPS_ROOT}/dist")
 """,
             ],
             to_texts=[
+                "${CMAKE_INSTALL_PREFIX}",
+                """        # This clean clone already selected the tag with -b.
+        # Verify the resulting HEAD against OIIO's pinned commit.
+""",
                 """    # Local dependency configures must inherit the parent toolchain,
     # architecture, and package-search policy as intact command-line arguments.
     set(_pkg_INHERITED_CMAKE_ARGS)
@@ -4677,7 +4563,10 @@ include_directories(BEFORE ${${PROJECT_NAME}_LOCAL_DEPS_ROOT}/include)
              CMAKE_RC_COMPILER
              CMAKE_MT
              CMAKE_PREFIX_PATH
-             CMAKE_IGNORE_PREFIX_PATH
+             CMAKE_OSX_ARCHITECTURES
+             CMAKE_OSX_DEPLOYMENT_TARGET
+             CMAKE_OSX_SYSROOT
+             ZLIB_USE_STATIC_LIBS
              CMAKE_C_FLAGS
              CMAKE_CXX_FLAGS
              CMAKE_EXE_LINKER_FLAGS
@@ -4697,86 +4586,6 @@ include_directories(BEFORE ${${PROJECT_NAME}_LOCAL_DEPS_ROOT}/include)
         endif()
     endforeach()
     list(PREPEND _pkg_CMAKE_ARGS "${_pkg_INHERITED_CMAKE_ARGS}")
-
-    if (CMAKE_IGNORE_PATH)
-        string(REPLACE ";" "\\\\;" CMAKE_IGNORE_PATH_ESCAPED "${CMAKE_IGNORE_PATH}")
-        list(APPEND _pkg_CMAKE_ARGS "-DCMAKE_IGNORE_PATH=${CMAKE_IGNORE_PATH_ESCAPED}")
-    endif()
-
-    if (APPLE AND CMAKE_OSX_ARCHITECTURES)
-        string(REPLACE ";" "\\\\;" CMAKE_OSX_ARCHITECTURES_ESCAPED "${CMAKE_OSX_ARCHITECTURES}")
-        list(APPEND _pkg_CMAKE_ARGS "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES_ESCAPED}")
-        if (CMAKE_OSX_DEPLOYMENT_TARGET)
-            list(APPEND _pkg_CMAKE_ARGS "-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
-        endif()
-        if (CMAKE_OSX_SYSROOT)
-            list(APPEND _pkg_CMAKE_ARGS "-DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}")
-        endif()
-    endif()
-
-    # Pass along any CMAKE_MSVC_RUNTIME_LIBRARY
-""",
-                """set_cache (${PROJECT_NAME}_LOCAL_DEPS_ROOT "${PROJECT_BINARY_DIR}/deps"
-           "Directory were we do local builds of dependencies")
-set_cache (${PROJECT_NAME}_LOCAL_DEPS_INSTALL_DIR "${${PROJECT_NAME}_LOCAL_DEPS_ROOT}/dist"
-           "Directory where locally built dependencies are installed")
-list (PREPEND CMAKE_PREFIX_PATH ${${PROJECT_NAME}_LOCAL_DEPS_INSTALL_DIR})
-include_directories(BEFORE ${${PROJECT_NAME}_LOCAL_DEPS_INSTALL_DIR}/include)
-""",
-                """    set (${pkgname}_LOCAL_INSTALL_DIR "${${PROJECT_NAME}_LOCAL_DEPS_INSTALL_DIR}")
-""",
-            ],
-        ),
-        FilePatcher(
-            orig_file=os.path.join(src_dir, "src", "cmake", "dependency_utils.cmake"),
-            from_texts=[
-                """                ${_pkg_CMAKE_ARGS}
-        ${_pkg_exec_quiet}
-        )
-""",
-                """    execute_process (COMMAND ${CMAKE_COMMAND}
-                        --build ${${pkgname}_LOCAL_BUILD_DIR}
-                        --config ${${PROJECT_NAME}_DEPENDENCY_BUILD_TYPE}
-                     ${_pkg_exec_quiet}
-                    )
-""",
-                """        execute_process (COMMAND ${CMAKE_COMMAND}
-                            --build ${${pkgname}_LOCAL_BUILD_DIR}
-                            --config ${${PROJECT_NAME}_DEPENDENCY_BUILD_TYPE}
-                            --target install
-                         ${_pkg_exec_quiet}
-                        )
-""",
-            ],
-            to_texts=[
-                """                ${_pkg_CMAKE_ARGS}
-        ${_pkg_exec_quiet}
-        RESULT_VARIABLE _pkg_configure_result
-        )
-    if (_pkg_configure_result)
-        message(FATAL_ERROR "Configuring local ${pkgname} failed with exit code ${_pkg_configure_result}")
-    endif()
-""",
-                """    execute_process (COMMAND ${CMAKE_COMMAND}
-                        --build ${${pkgname}_LOCAL_BUILD_DIR}
-                        --config ${${PROJECT_NAME}_DEPENDENCY_BUILD_TYPE}
-                     ${_pkg_exec_quiet}
-                     RESULT_VARIABLE _pkg_build_result
-                    )
-    if (_pkg_build_result)
-        message(FATAL_ERROR "Building local ${pkgname} failed with exit code ${_pkg_build_result}")
-    endif()
-""",
-                """        execute_process (COMMAND ${CMAKE_COMMAND}
-                            --build ${${pkgname}_LOCAL_BUILD_DIR}
-                            --config ${${PROJECT_NAME}_DEPENDENCY_BUILD_TYPE}
-                            --target install
-                         ${_pkg_exec_quiet}
-                         RESULT_VARIABLE _pkg_install_result
-                        )
-        if (_pkg_install_result)
-            message(FATAL_ERROR "Installing local ${pkgname} failed with exit code ${_pkg_install_result}")
-        endif()
 """,
             ],
         ),
@@ -4793,21 +4602,6 @@ include_directories(BEFORE ${${PROJECT_NAME}_LOCAL_DEPS_INSTALL_DIR}/include)
         -D "CMAKE_C_FLAGS=${CMAKE_C_FLAGS} -Dmz_zip_writer_add_file=oiio_mz_zip_writer_add_file"
 """
             ],
-        ),
-        FilePatcher(
-            orig_file=os.path.join(src_dir, "src", "cmake", "build_libdeflate.cmake"),
-            from_texts=[
-                """        -D CMAKE_INSTALL_LIBDIR=lib
-        -D LIBDEFLATE_BUILD_GZIP=OFF
-"""
-            ],
-            to_texts=[
-                """        -D CMAKE_INSTALL_LIBDIR=lib
-        -D LIBDEFLATE_BUILD_GZIP=OFF
-        -D "CMAKE_C_FLAGS=${CMAKE_C_FLAGS} -D__EVEX512__"
-"""
-            ],
-            patch_condition=use_windows_clang_cl,
         ),
         FilePatcher(
             orig_file=os.path.join(src_dir, "src", "cmake", "build_OpenColorIO.cmake"),
@@ -4858,35 +4652,6 @@ include_directories(BEFORE ${${PROJECT_NAME}_LOCAL_DEPS_INSTALL_DIR}/include)
             patch_condition=is_windows,
         ),
         FilePatcher(
-            orig_file=os.path.join(
-                src_dir, "src", "include", "OpenImageIO", "detail", "fmt.h"
-            ),
-            from_texts=[
-                """// We want the header-only implementation of fmt
-#ifndef FMT_HEADER_ONLY
-#    define FMT_HEADER_ONLY
-#endif
-"""
-            ],
-            to_texts=[
-                """// Atlas links OpenImageIO against the same compiled fmt target as the
-// rest of the dependency graph. Do not force header-only fmt here: doing so
-// emits fmt definitions into OpenImageIO.lib and conflicts with fmt.lib.
-"""
-            ],
-        ),
-        FilePatcher(
-            orig_file=os.path.join(src_dir, "src", "libOpenImageIO", "CMakeLists.txt"),
-            from_texts=[
-                """            OpenColorIO::OpenColorIO
-"""
-            ],
-            to_texts=[
-                """            $<TARGET_NAME_IF_EXISTS:OpenColorIO::OpenColorIO>
-"""
-            ],
-        ),
-        FilePatcher(
             orig_file=os.path.join(src_dir, "src", "libOpenImageIO", "CMakeLists.txt"),
             from_texts=[
                 """if (WIN32)
@@ -4911,19 +4676,6 @@ endif ()
         FilePatcher(
             orig_file=os.path.join(src_dir, "src", "libutil", "CMakeLists.txt"),
             from_texts=[
-                """        target_link_libraries (${targetname}
-                               PUBLIC fmt::fmt-header-only)
-"""
-            ],
-            to_texts=[
-                """        target_link_libraries (${targetname}
-                               PUBLIC fmt::fmt)
-"""
-            ],
-        ),
-        FilePatcher(
-            orig_file=os.path.join(src_dir, "src", "libutil", "CMakeLists.txt"),
-            from_texts=[
                 """    if (WIN32)
         configure_file(../build-scripts/version_win32.rc.in "${CMAKE_CURRENT_BINARY_DIR}/version_win32.rc" @ONLY)
         add_library (${targetname} ${libtype} ${libOpenImageIO_Util_srcs} ${CMAKE_CURRENT_BINARY_DIR}/version_win32.rc)
@@ -4943,40 +4695,26 @@ endif ()
             ],
             patch_condition=use_windows_clang_cl,
         ),
+        # Static OIIO 3.2 exports a link-only reference to tsl::robin_map.
+        # Resolve it alongside the imported targets of the Atlas codecs.
         FilePatcher(
             orig_file=os.path.join(src_dir, "src", "cmake", "Config.cmake.in"),
             from_texts=[
-                """if (NOT @OPENIMAGEIO_CONFIG_DO_NOT_FIND_IMATH@ AND NOT OPENIMAGEIO_CONFIG_DO_NOT_FIND_IMATH)
-    find_dependency(Imath @Imath_VERSION@
-                    HINTS @Imath_DIR@)
-endif ()
-""",
-                """    find_dependency(TIFF)
-    find_dependency(OpenColorIO)
-""",
-                """        find_dependency(TBB)
-""",
+                "find_dependency(fmt)",
+                "find_dependency(TIFF)",
+                "find_dependency(OpenEXR)",
+                "find_dependency(GIF)",
+                "find_dependency(TBB)",
             ],
             to_texts=[
-                """if (NOT @OPENIMAGEIO_CONFIG_DO_NOT_FIND_IMATH@ AND NOT OPENIMAGEIO_CONFIG_DO_NOT_FIND_IMATH)
-    find_dependency(Imath @Imath_VERSION@
-                    HINTS @Imath_DIR@)
-endif ()
-if (NOT @OPENIMAGEIO_CONFIG_DO_NOT_FIND_OPENEXR@ AND NOT OPENIMAGEIO_CONFIG_DO_NOT_FIND_OPENEXR)
-    find_dependency(OpenEXR CONFIG
-                    HINTS @OpenEXR_DIR@)
-endif ()
-""",
-                """    find_dependency(TIFF)
-    if (@GIF_FOUND@)
-        find_dependency(GIF CONFIG)
-    endif()
-    if (@OpenColorIO_FOUND@)
-        find_dependency(OpenColorIO)
-    endif()
-""",
-                """        find_dependency(TBB CONFIG)
-""",
+                "find_dependency(fmt CONFIG)",
+                "find_dependency(TIFF CONFIG)",
+                """find_dependency(OpenEXR CONFIG)
+    if (NOT TARGET tsl::robin_map)
+        find_dependency(tsl-robin-map CONFIG)
+    endif()""",
+                "find_dependency(GIF CONFIG)",
+                "find_dependency(TBB CONFIG)",
             ],
         ),
     ]
@@ -5000,8 +4738,8 @@ endif ()
         patch_manager.restore_files()
 
 
-def build_jxrlib(src_dir: str, install_dir: str):
-    try:
+def build_jxrlib(install_dir: str):
+    with temporary_source_tree("jxrlib") as src_dir:
         orig_file = os.path.join(src_dir, "Makefile")
         make_python = shlex.quote(sys.executable)
         from_texts = [
@@ -5322,11 +5060,6 @@ ERR CloseWS_File(struct WMPStream** ppWS)""",
                 shell=False,
                 check=True,
             )
-    finally:
-        # if not is_windows():
-        #     shutil.rmtree(os.path.join(src_dir, 'build'), ignore_errors=True)
-        #     os.replace(bak_file, orig_file)
-        cleanup_git_submodule(src_dir)
 
 
 def build_assimp(src_dir: str, install_dir: str):
@@ -5430,7 +5163,6 @@ def build_assimp(src_dir: str, install_dir: str):
     finally:
         shutil.rmtree(build_dir, ignore_errors=False)
         patch_manager.restore_files()
-        cleanup_git_submodule(src_dir)
 
 
 def build_hdf5(src_dir: str, install_dir: str):
@@ -5975,26 +5707,6 @@ def build_opencv(src_dir: str, install_dir: str):
             orig_file=os.path.join(src_dir, "modules", "geometry", "CMakeLists.txt"),
             from_texts=[r"${LAPACK_LIBRARIES}"],
             to_texts=[r""],
-        ),
-        FilePatcher(
-            # The HarfBuzz implementation opens namespace cv inside its
-            # enabled branch, but the fallback branch forgot to do so.
-            orig_file=os.path.join(
-                src_dir, "modules", "imgproc", "src", "drawing_text.cpp"
-            ),
-            from_texts=[
-                """#else // HAVE_HARFBUZZ
-
-// Text rendering is implemented entirely on top of HarfBuzz."""
-            ],
-            to_texts=[
-                """#else // HAVE_HARFBUZZ
-
-namespace cv
-{
-
-// Text rendering is implemented entirely on top of HarfBuzz."""
-            ],
         ),
     ]
     patch_manager = PatchManager(patches)
@@ -6567,12 +6279,14 @@ def build_fizz(src_dir: str, install_dir: str):
     build_dir = create_build_dir(src_dir)
 
     patches = [
+        # Upstream can now omit libsodium. Atlas builds it on every platform
+        # and exports its static target to downstream Fizz consumers.
         FilePatcher(
             orig_file=os.path.join(src_dir, "CMakeLists.txt"),
             from_texts=[
-                r"""find_package(Sodium REQUIRED)
+                r"""find_package(Sodium)
 set(FIZZ_HAVE_SODIUM ${Sodium_FOUND})""",
-                r"    ${sodium_INCLUDE_DIR}",
+                r"  target_include_directories(fizz PUBLIC ${sodium_INCLUDE_DIR})",
             ],
             to_texts=[
                 r"""if (WIN32)
@@ -6604,20 +6318,27 @@ endif()
 set(FIZZ_HAVE_SODIUM ${Sodium_FOUND})""",
                 r"",
             ],
-            patch_condition=use_windows_clang_cl,
         ),
         FilePatcher(
             orig_file=os.path.join(src_dir, "cmake", "fizz-config.cmake.in"),
             from_texts=[
-                r"""set(FIZZ_HAVE_SODIUM "@FIZZ_HAVE_SODIUM@")
-
-if (NOT TARGET fizz::fizz)""",
-                r"find_dependency(Sodium)",
+                r"""if(FIZZ_HAVE_SODIUM)
+    # Through the FindSodium.cmake installed next to this file.
+    set(_fizz_module_path "${CMAKE_MODULE_PATH}")
+    set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}" ${CMAKE_MODULE_PATH})
+    find_package(Sodium QUIET)
+    set(CMAKE_MODULE_PATH "${_fizz_module_path}")
+    unset(_fizz_module_path)
+    if(NOT Sodium_FOUND)
+        set(fizz_NOT_FOUND_MESSAGE
+            "fizz could not be found because dependency Sodium could not be found.")
+        set(fizz_FOUND FALSE)
+        return()
+    endif()
+endif()""",
             ],
             to_texts=[
-                r"""set(FIZZ_HAVE_SODIUM "@FIZZ_HAVE_SODIUM@")
-
-if (FIZZ_HAVE_SODIUM AND NOT TARGET sodium)
+                r"""if (FIZZ_HAVE_SODIUM AND NOT TARGET sodium)
   set(_ATLAS_SODIUM_INCLUDE "${PACKAGE_PREFIX_DIR}/include")
   if (WIN32)
     set(_ATLAS_SODIUM_LIBRARY "${PACKAGE_PREFIX_DIR}/lib/libsodium.lib")
@@ -6639,10 +6360,7 @@ if (FIZZ_HAVE_SODIUM AND NOT TARGET sodium)
   else()
     message(FATAL_ERROR "Expected Atlas-installed libsodium under ${PACKAGE_PREFIX_DIR}")
   endif()
-endif()
-
-if (NOT TARGET fizz::fizz)""",
-                r"",
+endif()""",
             ],
         ),
         # Lifetime safety:
@@ -7660,22 +7378,16 @@ def build_libs(libs: OrderedDict, use_asan: bool):
             build_libsodium(src_dir, ext_build_dir())
 
         if lib_name == "folly":
-            src_dir = os.path.join(ext_dir(), "folly")
-            build_folly(src_dir, ext_build_dir(), use_asan=use_asan)
+            with temporary_source_tree("folly") as src_dir:
+                build_folly(src_dir, ext_build_dir(), use_asan=use_asan)
 
         if lib_name == "suitesparse":
-            # package_name = find_src_package_with_glob(os.path.join(src_package_dir(), 'SuiteSparse*'))
-            # src_dir = get_package_top_level_folder(package_name, ext_dir())
-            # if not os.path.exists(src_dir):
-            #     remove_old_src_folder_with_glob(os.path.join(ext_dir(), 'SuiteSparse*'))
-            #     unpack_file_to_folder(package_name, ext_dir())
-            #     assert os.path.exists(src_dir)
-            src_dir = os.path.join(ext_dir(), "SuiteSparse")
-            build_suitesparse(src_dir, ext_build_dir())
+            with temporary_source_tree("SuiteSparse") as src_dir:
+                build_suitesparse(src_dir, ext_build_dir())
 
         if lib_name == "ceres-solver":
-            src_dir = os.path.join(ext_dir(), "ceres-solver")
-            build_ceres_solver(src_dir, ext_build_dir())
+            with temporary_source_tree("ceres-solver") as src_dir:
+                build_ceres_solver(src_dir, ext_build_dir())
 
         if lib_name == "grpc":
             src_dir = os.path.join(ext_dir(), "grpc")
@@ -7692,13 +7404,13 @@ def build_libs(libs: OrderedDict, use_asan: bool):
                 )
                 nasm = os.path.join(nasm_dir, "nasm.exe")
             elif is_mac():
-                # CMake's dependency search excludes Homebrew prefixes.
-                nasm = shutil.which("nasm")
-                if nasm is None:
-                    raise FileNotFoundError(
-                        "NASM is required for libjpeg-turbo's x86_64 SIMD routines. "
-                        "Install it with 'brew install nasm' and ensure nasm is on PATH."
-                    )
+                # Both hosts assemble the x86_64 SIMD pass of the universal build.
+                nasm_dir = unpack_tool_to_target_dir(
+                    src_package_dir(), "nasm-*-macosx-universal.tar.xz", "nasm-*"
+                )
+                nasm = os.path.join(nasm_dir, "nasm")
+                if not {"arm64", "x86_64"}.issubset(_lipo_architectures(nasm)):
+                    raise RuntimeError(f"Expected a universal macOS NASM at {nasm}")
             else:
                 nasm = "nasm"
             package_name = find_src_package_with_glob(
@@ -7834,12 +7546,11 @@ def build_libs(libs: OrderedDict, use_asan: bool):
             build_openimageio(src_dir, ext_build_dir())
 
         if lib_name == "jxrlib":
-            src_dir = os.path.join(ext_dir(), "jxrlib")
-            build_jxrlib(src_dir, ext_build_dir())
+            build_jxrlib(ext_build_dir())
 
         if lib_name == "assimp":
-            src_dir = os.path.join(ext_dir(), "assimp")
-            build_assimp(src_dir, ext_build_dir())
+            with temporary_source_tree("assimp") as src_dir:
+                build_assimp(src_dir, ext_build_dir())
 
         if lib_name == "hdf5":
             package_name = find_src_package_with_glob(

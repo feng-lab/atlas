@@ -46,7 +46,7 @@ ZCsvTable readCsvTable(const QString& filename, const ZCsvReadOptions& options)
     for (csv::CSVRow& row : reader) {
       ZCsvRow fields;
       fields.reserve(row.size());
-      for (csv::CSVField& field : row) {
+      for (csv::CSVField field : row) {
         fields.push_back(field.get<>());
       }
       table.push_back(std::move(fields));

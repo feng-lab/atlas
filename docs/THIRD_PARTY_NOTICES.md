@@ -9,6 +9,14 @@ Atlas includes and/or redistributes third-party software. License texts and requ
   - Linux: `Atlas.AppDir/Resources/licenses/`
   - Windows: `Atlas/Resources/licenses/`
 
+## libjpeg-turbo
+
+This software is based in part on the work of the Independent JPEG Group.
+Atlas uses [libjpeg-turbo](https://libjpeg-turbo.org/) for JPEG support. The macOS Bio-Formats package
+includes an adapted [TurboJPEG JNI wrapper](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/2.1.5.1/turbojpeg-jni.c)
+with changes to Java exception reporting and buffer checks. See `libjpeg-turbo-*/LICENSE.md` and
+`turbojpeg-jni-2.1.5.1/LICENSE.md` in the bundled licenses.
+
 ## NVIDIA shader sources
 
 Atlas includes shader source derived from NVIDIA samples for order-independent transparency (OIT):
@@ -35,8 +43,9 @@ family. The following permissively licensed sources are relevant to the implemen
 
 ## Runtime binary sources
 
-- FFmpeg binaries are sourced from:
-  - macOS: https://www.osxexperts.net/
-  - Linux/Windows: https://github.com/BtbN/FFmpeg-Builds/releases
+- FFmpeg binary sources by platform
+  - macOS Intel — [Evermeet](https://evermeet.cx/ffmpeg/)
+  - macOS Apple Silicon — [Martin Riedl](https://ffmpeg.martin-riedl.de/)
+  - Linux and Windows — [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)
 - JRE binaries are sourced from Eclipse Temurin (Adoptium): https://adoptium.net/temurin/releases/
 - Vulkan SDK binaries/tools are sourced from LunarG: https://vulkan.lunarg.com/sdk/home

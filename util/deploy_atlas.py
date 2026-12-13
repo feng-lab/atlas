@@ -771,35 +771,21 @@ def _macos_strip_disallowed_macho_archs_in_place(path: str) -> None:
     os.replace(input_path, path)
 
 
-def _macos_macho_sdk_version(path: str) -> Optional[Version]:
-    try:
-        proc = subprocess.run(
-            ["vtool", "-show-build", path],
-            shell=False,
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-    except FileNotFoundError:
-        return None
-
-    if proc.returncode != 0:
-        logger.debug("vtool -show-build failed for %s: %s", path, proc.stdout)
-        return None
-
-    for line in (proc.stdout or "").splitlines():
-        line = line.strip()
-        if not line.startswith("sdk "):
-            continue
-        value = line.removeprefix("sdk ").strip()
-        try:
-            return Version(value)
-        except Exception:
-            logger.debug("Could not parse Mach-O SDK version for %s: %s", path, value)
-            return None
-
-    return None
+def _macos_bioformats_turbojpeg(tmp_dir: str, identity: str) -> dict[str, bytes]:
+    # Bio-Formats 8.5 ships an Intel library linked against SDK 10.8. Its
+    # Java loader selects a separate resource on Apple Silicon. Use Atlas's
+    # universal JNI library in both slots, including for ad hoc deployments.
+    binary = Path(tmp_dir) / "libturbojpeg.dylib"
+    shutil.copyfile(Path(common_dirs.ext_build_dir()) / "jars" / binary.name, binary)
+    _macos_run_checked(["lipo", str(binary), "-verify_arch", "x86_64", "arm64"])
+    _macos_codesign_target(
+        str(binary), identity=identity, entitlements=None, file_descriptions={}
+    )
+    data = binary.read_bytes()
+    return {
+        f"META-INF/lib/{platform}/libturbojpeg.dylib": data
+        for platform in ("osx_64", "osx_arm64")
+    }
 
 
 def _macos_zipinfo_clone(info: zipfile.ZipInfo) -> zipfile.ZipInfo:
@@ -828,7 +814,8 @@ def _macos_codesign_macho_files_in_jar(
     embedded Mach-O binaries to be signed with the same Developer ID identity and a
     secure timestamp.
     """
-    if identity == "-":
+    is_bioformats = os.path.basename(jar_path) == "bioformats_package.jar"
+    if identity == "-" and not is_bioformats:
         return
     if not os.path.exists(jar_path):
         raise RuntimeError(f"Jar path does not exist: {jar_path}")
@@ -840,8 +827,15 @@ def _macos_codesign_macho_files_in_jar(
         prefix="atlas-jar-codesign-", dir=tmp_parent_dir
     ) as tmp_dir:
         with zipfile.ZipFile(jar_path, "r") as zin:
+            if is_bioformats:
+                if "META-INF/lib/osx_64/libturbojpeg.dylib" not in zin.namelist():
+                    raise RuntimeError(
+                        f"Unexpected Bio-Formats TurboJPEG layout in {jar_path}"
+                    )
+                replacements.update(_macos_bioformats_turbojpeg(tmp_dir, identity))
+
             for info in zin.infolist():
-                if info.is_dir():
+                if info.is_dir() or info.filename in replacements or identity == "-":
                     continue
 
                 if info.filename in _MACOS_JAR_ENTRY_REMOVE_LIST:
@@ -861,34 +855,6 @@ def _macos_codesign_macho_files_in_jar(
                 os.makedirs(os.path.dirname(tmp_file_path), exist_ok=True)
                 with open(tmp_file_path, "wb") as f:
                     f.write(zin.read(info.filename))
-
-                if info.filename == "META-INF/lib/osx_64/libturbojpeg.dylib":
-                    sdk_version = _macos_macho_sdk_version(tmp_file_path)
-                    minimum_sdk_version = Version("10.9")
-                    if sdk_version is None or sdk_version < minimum_sdk_version:
-                        replacement_path = os.path.join(
-                            common_dirs.ext_build_dir(),
-                            "jars",
-                            "libturbojpeg.dylib",
-                        )
-                        logger.info(
-                            "Replacing %s in %s with %s (jar sdk=%s, minimum=%s)",
-                            info.filename,
-                            os.path.basename(jar_path),
-                            replacement_path,
-                            sdk_version if sdk_version is not None else "<unknown>",
-                            minimum_sdk_version,
-                        )
-                        with open(replacement_path, "rb") as replacement:
-                            with open(tmp_file_path, "wb") as f:
-                                shutil.copyfileobj(replacement, f)
-                    else:
-                        logger.info(
-                            "Keeping %s in %s (jar sdk=%s)",
-                            info.filename,
-                            os.path.basename(jar_path),
-                            sdk_version,
-                        )
 
                 desc = _macos_file_description(tmp_file_path)
                 if not desc or "Mach-O" not in desc:
@@ -932,10 +898,12 @@ def _macos_codesign_macho_files_in_jar(
                     continue
                 if info.filename in excluded_entries:
                     continue
-                payload = replacements.get(info.filename)
+                payload = replacements.pop(info.filename, None)
                 if payload is None:
                     payload = zin.read(info.filename)
                 zout.writestr(cloned, payload)
+            for name, payload in replacements.items():
+                zout.writestr(name, payload, compress_type=zipfile.ZIP_DEFLATED)
 
         os.replace(tmp_jar_path, jar_path)
         _macos_run_checked(["xattr", "-c", jar_path])
@@ -944,8 +912,6 @@ def _macos_codesign_macho_files_in_jar(
 def _macos_codesign_macho_files_in_jars_under_dir(
     root_dir: str, *, identity: str, tmp_parent_dir: str
 ) -> None:
-    if identity == "-":
-        return
     for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
         dirnames[:] = [
             name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))
