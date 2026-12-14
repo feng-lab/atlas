@@ -231,8 +231,7 @@ size_t UniformArenaBudgetTraits<ImgRaycasterPayload>::estimateAdditionalBytes(co
     if (levelCount == 0u) {
       return 0u;
     }
-    const size_t bytes = 64u + 64u * levelCount; // matches buildPageDataBuffer packing contract
-    return alignUp(bytes, uniformAlignment);
+    return alignUp(ImgPageDataUBOStd140::byteSize(levelCount), uniformAlignment);
   };
 
   switch (payload.stage) {
@@ -276,8 +275,7 @@ size_t UniformArenaBudgetTraits<ImgSlicePayload>::estimateAdditionalBytes(const 
     if (levelCount == 0u) {
       return 0u;
     }
-    const size_t bytes = 64u + 64u * levelCount; // matches PageData packing contract
-    return alignUp(bytes, uniformAlignment);
+    return alignUp(ImgPageDataUBOStd140::byteSize(levelCount), uniformAlignment);
   };
 
   switch (payload.stage) {
@@ -3075,14 +3073,39 @@ vk::DescriptorSet Z3DRendererVulkanBackend::sharedImgIndicesDescriptorSet() cons
   return m_activeFrame->sharedImgIndices->descriptorSet();
 }
 
-vk::DescriptorSet Z3DRendererVulkanBackend::sharedImgPageDataDescriptorSet() const
+uint32_t Z3DRendererVulkanBackend::imgPageDataLevelCount(const Z3DImg& image)
 {
-  if (!m_activeFrame || !m_activeFrameHandle || !m_activeFrameHandle->valid()) {
-    return vk::DescriptorSet{};
+  const auto maxRange = device().context().physicalDevice().getProperties().limits.maxUniformBufferRange;
+  const auto levels = std::min(image.numLevels(), ImgPageDataUBOStd140::levelCapacity(maxRange));
+  CHECK_GT(levels, 0u) << "PageData requires at least one paging level";
+  return static_cast<uint32_t>(levels);
+}
+
+void Z3DRendererVulkanBackend::ensureImgPageDataDescriptorSet(const Z3DImg& image)
+{
+  CHECK(m_activeFrame && !isRecording());
+  const uint32_t levels = imgPageDataLevelCount(image);
+  auto& set = m_activeFrame->sharedImgPageDataByLevels[levels];
+  if (!set) {
+    const auto layout = imgPageDataDescriptorSetLayout();
+    CHECK(layout) << "Shared image page-data descriptor set layout missing";
+    set = allocatePersistentDescriptorSet(layout);
+    CHECK(set) << "Failed to allocate shared image page-data descriptor set";
   }
-  CHECK(m_activeFrame->sharedImgPageData != nullptr)
-    << "Shared image page-data descriptor set missing on active frame-slot";
-  return m_activeFrame->sharedImgPageData->descriptorSet();
+}
+
+vk::DescriptorSet Z3DRendererVulkanBackend::sharedImgPageDataDescriptorSet(uint32_t levelCount,
+                                                                           uint32_t dynamicOffset) const
+{
+  CHECK(m_activeFrame && m_activeFrameHandle && m_activeFrameHandle->valid());
+  const auto& sets = m_activeFrame->sharedImgPageDataByLevels;
+  const auto it = sets.find(levelCount);
+  CHECK(it != sets.end() && it->second) << "PageData descriptor missing for " << levelCount << " levels";
+  const size_t capacity = m_activeFrame->uniformArena.capacity;
+  CHECK(ImgPageDataUBOStd140::fits(levelCount, dynamicOffset, capacity))
+    << "PageData outside uniform arena: offset=" << dynamicOffset
+    << " range=" << ImgPageDataUBOStd140::byteSize(levelCount) << " capacity=" << capacity;
+  return it->second->descriptorSet();
 }
 
 namespace {
@@ -3348,6 +3371,10 @@ void Z3DRendererVulkanBackend::bindlessPreWarmupImgRaycaster(Z3DImg* image,
   desc.wants2D = wants2D;
   desc.wantsVolume3D = wantsVolume3D;
   desc.wantsPaging = wantsPaging;
+  if (wantsPaging) {
+    CHECK(image);
+    ensureImgPageDataDescriptorSet(*image);
+  }
   m_imgRaycasterContext->preRecordBindlessWarmup(desc);
 }
 
@@ -3372,6 +3399,10 @@ void Z3DRendererVulkanBackend::bindlessPreWarmupImgSlice(Z3DImg* image,
   desc.wantsVolume3D = wantsVolume3D;
   desc.wantsColormap = wantsColormap;
   desc.wantsPaging = wantsPaging;
+  if (wantsPaging) {
+    CHECK(image);
+    ensureImgPageDataDescriptorSet(*image);
+  }
   m_imgSliceContext->preRecordBindlessWarmup(desc);
 }
 
@@ -3835,7 +3866,8 @@ void Z3DRendererVulkanBackend::ensureUniformArena(FrameResources& frame)
   } else {
     // If an existing arena is smaller than the requested capacity, recreate it now (safe point).
     if (frame.uniformArena.capacity < requested) {
-      frame.uniformArena.buffer.reset();
+      // Keep the old buffer alive until creation succeeds. Descriptor caches
+      // compare raw handles, so a recycled handle would hide the replacement.
       frame.uniformArena.buffer = m_sharedDevice->createBuffer(requested,
                                                                vk::BufferUsageFlagBits::eUniformBuffer,
                                                                vk::MemoryPropertyFlagBits::eHostVisible |
@@ -6555,13 +6587,6 @@ void Z3DRendererVulkanBackend::ensureSharedDescriptorSetsOnFrame(FrameResources&
     CHECK(frame.sharedImgIndices != nullptr) << "Failed to allocate shared image indices descriptor set";
   }
 
-  const vk::DescriptorSetLayout imgPageDataLayout = imgPageDataDescriptorSetLayout();
-  CHECK(imgPageDataLayout) << "Shared image page-data descriptor set layout missing";
-  if (!frame.sharedImgPageData) {
-    frame.sharedImgPageData = allocatePersistentDescriptorSet(imgPageDataLayout);
-    CHECK(frame.sharedImgPageData != nullptr) << "Failed to allocate shared image page-data descriptor set";
-  }
-
   // Update shared dynamic UBO bindings to point at the current arena buffers.
   // These updates are no-ops when the underlying VkBuffer + range are unchanged.
   CHECK(m_activeFrame != nullptr) << "Shared descriptor set priming requires an active frame";
@@ -6603,12 +6628,13 @@ void Z3DRendererVulkanBackend::ensureSharedDescriptorSetsOnFrame(FrameResources&
   constexpr vk::DeviceSize kIndicesRange = sizeof(uint32_t) * 8u; // std140 padded (32B)
   frame.sharedImgIndices->updateUniformBufferDynamic(0, uniformArenaBuffer(), kIndicesRange);
 
-  const auto limits = device().context().physicalDevice().getProperties().limits;
-  const size_t arenaBytes = uniformArenaBuffer().size();
-  const size_t maxUbo = static_cast<size_t>(limits.maxUniformBufferRange);
-  const vk::DeviceSize pageRange = static_cast<vk::DeviceSize>(std::min(arenaBytes, maxUbo));
-  CHECK_GT(pageRange, 0u) << "Shared image page-data UBO range computed as zero";
-  frame.sharedImgPageData->updateUniformBufferDynamic(2, uniformArenaBuffer(), pageRange);
+  // Dynamic offsets move the entire declared range. Prime only the bytes
+  // consumed by each LEVEL_COUNT, including after the slot's arena grows.
+  for (auto& [levels, set] : frame.sharedImgPageDataByLevels) {
+    const size_t range = ImgPageDataUBOStd140::byteSize(levels);
+    CHECK_LE(range, frame.uniformArena.capacity);
+    set->updateUniformBufferDynamic(2, uniformArenaBuffer(), range);
+  }
 }
 
 void Z3DRendererVulkanBackend::applyPendingArenaReset(FrameResources& frame)

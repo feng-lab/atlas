@@ -113,6 +113,29 @@ struct MaterialUBOStd140
   glm::vec4 custom_color{1.0f};
 };
 
+// PageData in raycaster_common.glslinc and the paged slice shaders. Both
+// the header and each specialization-dependent level occupy four vec4 slots.
+struct ImgPageDataUBOStd140
+{
+  static constexpr size_t kHeaderBytes = 64u;
+  static constexpr size_t kLevelBytes = 64u;
+
+  [[nodiscard]] static constexpr size_t byteSize(size_t levels)
+  {
+    return kHeaderBytes + levels * kLevelBytes;
+  }
+
+  [[nodiscard]] static constexpr size_t levelCapacity(size_t bytes)
+  {
+    return bytes < kHeaderBytes ? 0u : (bytes - kHeaderBytes) / kLevelBytes;
+  }
+
+  [[nodiscard]] static constexpr bool fits(size_t levels, size_t offset, size_t capacity)
+  {
+    return levels > 0 && offset <= capacity && levels <= levelCapacity(capacity - offset);
+  }
+};
+
 struct ImgRaySetupUBOStd140
 {
   glm::mat4 ndc_to_tex{1.0f};

@@ -3,6 +3,7 @@
 #include "zcommandlineflags.h"
 #include "z3drendererbackend.h"
 #include "zvulkanfinalreadbackcompletion_p.h"
+#include "zvulkanuniforms.h"
 #include <gtest/gtest.h>
 #include <array>
 
@@ -32,6 +33,26 @@ private:
 #endif
 
 } // namespace
+
+TEST(VulkanImgPageDataTest, DynamicRangeMatchesShaderLevelsAndFitsAtArenaEnd)
+{
+  using PageData = nim::ImgPageDataUBOStd140;
+  constexpr size_t arena = 256u * 1024u;
+  EXPECT_EQ(PageData::byteSize(4), 320u);
+  EXPECT_EQ(PageData::byteSize(7), 512u);
+  EXPECT_TRUE(PageData::fits(4, 2448, arena));
+  EXPECT_TRUE(PageData::fits(7, 2160, arena));
+
+  // A single maximum range would overrun the arena for the smaller draw.
+  constexpr size_t lastOffset = arena - 320u;
+  EXPECT_TRUE(PageData::fits(4, lastOffset, arena));
+  EXPECT_FALSE(PageData::fits(7, lastOffset, arena));
+  EXPECT_FALSE(PageData::fits(4, lastOffset + 16u, arena));
+  EXPECT_FALSE(PageData::fits(4, arena + 16u, arena));
+  EXPECT_FALSE(PageData::fits(0, 0, arena));
+  EXPECT_EQ(PageData::levelCapacity(16384), 255u);
+  EXPECT_EQ(PageData::levelCapacity(16383), 254u);
+}
 
 TEST(VulkanAttachmentTransitionPolicyTest, UsesTrackedLayoutIndependentlyOfLoadOperation)
 {

@@ -11,6 +11,7 @@
 #include "zvulkandescriptorset.h"
 #include "zvulkantexture.h"
 #include "zvulkanbuffer.h"
+#include "zvulkanuniforms.h"
 #include "zvulkanlututils.h"
 #include "zvulkanrenderconversions.h"
 #include "zvulkanresourcemetadata.h"
@@ -128,19 +129,6 @@ inline void appendScalar(std::vector<uint8_t>& buffer, float value)
   appendVec(buffer, glm::vec4(value, 0.0f, 0.0f, 0.0f));
 }
 
-// Device-driven cap for paging levels given PageData pack: 64B header + 64B per-level
-inline uint32_t deviceLevelCap(nim::ZVulkanDevice& device)
-{
-  const auto limits = device.context().physicalDevice().getProperties().limits;
-  const uint32_t header = 64u;
-  const uint32_t stride = 64u;
-  if (limits.maxUniformBufferRange <= header) {
-    return 0u;
-  }
-  const uint64_t maxBytes = static_cast<uint64_t>(limits.maxUniformBufferRange);
-  return static_cast<uint32_t>((maxBytes - header) / stride);
-}
-
 std::vector<uint8_t>
 buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVoxelSize, uint32_t levelCount)
 {
@@ -148,7 +136,7 @@ buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVo
   CHECK_GT(levelCount, 0u) << "Image has zero paging levels (incomplete setup)";
 
   std::vector<uint8_t> data;
-  data.reserve(256);
+  data.reserve(ImgPageDataUBOStd140::byteSize(levelCount));
 
   const auto& pageDirectoryBases = image.pageDirectoryBases();
   const auto& imageDimensions = image.imageDimensionsLevels();
@@ -199,7 +187,7 @@ buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVo
   }
 
   // Sanity: std140 pack size should be 64B header + 64B per level
-  const size_t expectedBytes = 64u + static_cast<size_t>(levelCount) * 64u;
+  const size_t expectedBytes = ImgPageDataUBOStd140::byteSize(levelCount);
   CHECK_EQ(data.size(), expectedBytes) << "Unexpected PageData UBO size: got=" << data.size()
                                        << " expected=" << expectedBytes << " (levels=" << levelCount << ")";
 
@@ -650,17 +638,13 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       CHECK(inputs.pageDirectory && inputs.pageTable) << "Slice BlockIdDiscovery paging tables missing";
 
       const vk::DescriptorSet dsIndices = m_backend.sharedImgIndicesDescriptorSet();
-      const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet();
-      CHECK(dsIndices && dsPageData)
-        << "Slice BlockIdDiscovery missing backend-shared descriptor sets (indices/page-data)";
+      CHECK(dsIndices) << "Slice BlockIdDiscovery missing shared indices descriptor set";
 
       const auto formats = vulkan::extractAttachmentFormats(batch);
       CHECK(!formats.colorFormats.empty()) << "Slice BlockIdDiscovery batch missing color attachment formats";
       const vk::Format blockFormat = formats.colorFormats.front();
 
-      const uint32_t devCap = deviceLevelCap(m_backend.device());
-      const uint32_t levelCount = static_cast<uint32_t>(std::min<size_t>(payload.image->numLevels(), devCap));
-      CHECK_GT(levelCount, 0u) << "Slice BlockIdDiscovery has no paging levels";
+      const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
       resources.levelCount = levelCount;
 
       const std::vector<uint8_t> pageData =
@@ -671,6 +655,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       CHECK(pageSlice.offset <= std::numeric_limits<uint32_t>::max())
         << "Slice page-data dynamic offset exceeds uint32 range: " << pageSlice.offset;
       const uint32_t pageDynOffset = static_cast<uint32_t>(pageSlice.offset);
+      const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet(levelCount, pageDynOffset);
 
       BlockIdPipelineKey blockKey{levelCount, blockFormat};
       auto& blockPipeline = ensureBlockIdPipeline(blockKey, blockFormat);
@@ -1055,12 +1040,9 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       CHECK(inputs.pageDirectory && inputs.pageTable && inputs.imageCache)
         << "Slice paging missing paging textures for channel " << channelIndex;
       const vk::DescriptorSet dsIndices = m_backend.sharedImgIndicesDescriptorSet();
-      const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet();
-      CHECK(dsIndices && dsPageData) << "Slice paging draw missing backend-shared descriptor sets (indices/page-data)";
+      CHECK(dsIndices) << "Slice paging draw missing shared indices descriptor set";
 
-      const uint32_t devCap = deviceLevelCap(m_backend.device());
-      const uint32_t levelCount = static_cast<uint32_t>(std::min<size_t>(payload.image->numLevels(), devCap));
-      CHECK_GT(levelCount, 0u) << "Slice paging draw has no paging levels";
+      const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
       resources.levelCount = levelCount;
 
       const std::vector<uint8_t> pageData =
@@ -1071,6 +1053,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       CHECK(pageSlice.offset <= std::numeric_limits<uint32_t>::max())
         << "Slice page-data dynamic offset exceeds uint32 range: " << pageSlice.offset;
       const uint32_t pageDynOffset = static_cast<uint32_t>(pageSlice.offset);
+      const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet(levelCount, pageDynOffset);
 
       sliceKey.levelCount = levelCount;
       PipelineInstance& pipeline = ensureSlicePipeline(sliceKey, formats);

@@ -384,19 +384,6 @@ inline void appendScalar(std::vector<uint8_t>& data, float value)
   appendStd140Vec4(data, glm::vec4(value, 0.0f, 0.0f, 0.0f));
 }
 
-// Device-driven cap for paging levels given PageData pack: 64B header + 64B per-level
-inline uint32_t deviceLevelCap(nim::ZVulkanDevice& device)
-{
-  const auto limits = device.context().physicalDevice().getProperties().limits;
-  const uint32_t header = 64u;
-  const uint32_t stride = 64u;
-  if (limits.maxUniformBufferRange <= header) {
-    return 0u;
-  }
-  const uint64_t maxBytes = static_cast<uint64_t>(limits.maxUniformBufferRange);
-  return static_cast<uint32_t>((maxBytes - header) / stride);
-}
-
 std::vector<uint8_t>
 buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVoxelSize, uint32_t levelCount)
 {
@@ -404,7 +391,7 @@ buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVo
   CHECK_GT(levelCount, 0u) << "Image has zero paging levels (incomplete setup)";
 
   std::vector<uint8_t> data;
-  data.reserve(256);
+  data.reserve(ImgPageDataUBOStd140::byteSize(levelCount));
 
   CHECK_LT(channel, image.numChannels()) << "Channel index out of range in buildPageDataBuffer: channel=" << channel
                                          << " channels=" << image.numChannels();
@@ -495,7 +482,7 @@ buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVo
   }
 
   // Sanity: std140 pack size should be 64B header + 64B per level
-  const size_t expectedBytes = 64u + static_cast<size_t>(levelCount) * 64u;
+  const size_t expectedBytes = ImgPageDataUBOStd140::byteSize(levelCount);
   CHECK_EQ(data.size(), expectedBytes) << "Unexpected PageData UBO size: got=" << data.size()
                                        << " expected=" << expectedBytes << " (levels=" << levelCount << ")";
 
@@ -757,10 +744,6 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
                                                                    const ImgRaycasterPayload& payload)
 {
   ensureQuadVertexBuffer();
-  const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet();
-  const vk::DescriptorSet dsRaySetup = m_backend.sharedImgRaySetupDescriptorSet();
-  CHECK(dsPageData && dsRaySetup)
-    << "Raycaster progressive path missing backend-shared ray-setup/page-data descriptor sets (unexpected)";
 
   const auto key = ProgressivePrepKey::from(batch.eye, payload);
   if (m_progressivePrep && m_progressivePrep->key == key) {
@@ -857,9 +840,7 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
   prep.zeToZW_a = farClip * nearClip / (farClip - nearClip);
   prep.zeToZW_b = 0.5f * (farClip + nearClip) / (farClip - nearClip) + 0.5f;
 
-  const uint32_t devCap = deviceLevelCap(m_backend.device());
-  const uint32_t levelCount = static_cast<uint32_t>(std::min<size_t>(payload.image->numLevels(), devCap));
-  CHECK_GT(levelCount, 0u) << "Raycaster progressive path has no paging levels";
+  const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
 
   // Validate that paging metadata arrays have at least levelCount entries so
   // shader-side indexing stays in-bounds.
@@ -943,9 +924,7 @@ ZVulkanImgRaycasterPipelineContext::preparePlanarPagedInputs(Z3DRendererBase& re
   const float zeToScreenPixelVoxelSize =
     -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / nearClip * sceneState.devicePixelRatio;
 
-  const uint32_t devCap = deviceLevelCap(m_backend.device());
-  const uint32_t levelCount = static_cast<uint32_t>(std::min<size_t>(payload.image->numLevels(), devCap));
-  CHECK_GT(levelCount, 0u) << "Planar paged path has no paging levels";
+  const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
   inputs.levelCount = levelCount;
   resources.levelCount = levelCount;
 
@@ -1014,7 +993,8 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarBlockId(Z3D
   PipelineInstance& pipeline = ensurePlanarBlockIdPipeline(pipelineKey, blockFormat);
 
   const vk::DescriptorSet dsIndices = m_backend.sharedImgIndicesDescriptorSet();
-  const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet();
+  const vk::DescriptorSet dsPageData =
+    m_backend.sharedImgPageDataDescriptorSet(inputs.levelCount, inputs.pageDataDynOffset);
   CHECK(dsIndices && dsPageData) << "ProgressivePlanarBlockId missing shared descriptor sets";
 
   struct SlicePushConstant
@@ -1113,7 +1093,8 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarDrawLayer(Z
   PipelineInstance& pipeline = ensurePlanarPagedPipeline(pipelineKey, formats);
 
   const vk::DescriptorSet dsIndices = m_backend.sharedImgIndicesDescriptorSet();
-  const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet();
+  const vk::DescriptorSet dsPageData =
+    m_backend.sharedImgPageDataDescriptorSet(inputs.levelCount, inputs.pageDataDynOffset);
   CHECK(dsIndices && dsPageData) << "ProgressivePlanarDrawLayer missing shared descriptor sets";
 
   struct SlicePushConstant
@@ -1842,7 +1823,8 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveBlockId(Z3DRender
   drawSpec.pipelineLayoutHandle = blockPipeline.pipeline->pipelineLayoutHandle();
 
   const vk::DescriptorSet dsRaySetup = m_backend.sharedImgRaySetupDescriptorSet();
-  const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet();
+  const vk::DescriptorSet dsPageData =
+    m_backend.sharedImgPageDataDescriptorSet(prep.levelCount, prep.pageDataDynOffset);
   CHECK(dsRaySetup && dsPageData)
     << "Vulkan raycaster progressive Block-ID stage missing shared ray-setup/page-data descriptor sets";
   const std::array<vk::DescriptorSet, 3> descriptorSets{m_backend.bindlessSampledImageDescriptorSet(),
@@ -1930,7 +1912,8 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRender
   drawSpec.pipelineLayoutHandle = progressivePipeline.pipeline->pipelineLayoutHandle();
 
   const vk::DescriptorSet dsRaySetup = m_backend.sharedImgRaySetupDescriptorSet();
-  const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet();
+  const vk::DescriptorSet dsPageData =
+    m_backend.sharedImgPageDataDescriptorSet(prep.levelCount, prep.pageDataDynOffset);
   CHECK(dsRaySetup && dsPageData)
     << "Vulkan raycaster progressive raycast stage missing shared ray-setup/page-data descriptor sets";
   const std::array<vk::DescriptorSet, 3> descriptorSets{m_backend.bindlessSampledImageDescriptorSet(),

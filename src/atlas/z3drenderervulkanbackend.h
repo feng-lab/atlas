@@ -369,7 +369,8 @@ public:
   [[nodiscard]] uint32_t sharedOITDescriptorSetRingIndex() const noexcept;
   [[nodiscard]] vk::DescriptorSet sharedImgRaySetupDescriptorSet() const;
   [[nodiscard]] vk::DescriptorSet sharedImgIndicesDescriptorSet() const;
-  [[nodiscard]] vk::DescriptorSet sharedImgPageDataDescriptorSet() const;
+  [[nodiscard]] uint32_t imgPageDataLevelCount(const Z3DImg& image);
+  [[nodiscard]] vk::DescriptorSet sharedImgPageDataDescriptorSet(uint32_t levelCount, uint32_t dynamicOffset) const;
 
   // Bindless sampled-image table (descriptor indexing). This is a per-frame-slot
   // descriptor set that is bound at set=0 for Atlas graphics pipelines.
@@ -1112,6 +1113,7 @@ private:
   struct FrameResources;
   FrameResources& ensureFrameResourcesForKey(void* key);
   void ensureSharedDescriptorSetsOnFrame(FrameResources& frame);
+  void ensureImgPageDataDescriptorSet(const Z3DImg& image);
   struct GpuScopeRecord
   {
     std::string label;
@@ -1195,7 +1197,8 @@ private:
     std::vector<std::unique_ptr<ZVulkanDescriptorSet>> sharedOITByRing;
     std::unique_ptr<ZVulkanDescriptorSet> sharedImgRaySetup;
     std::unique_ptr<ZVulkanDescriptorSet> sharedImgIndices;
-    std::unique_ptr<ZVulkanDescriptorSet> sharedImgPageData;
+    // One exact PageData range per shader specialization used by this slot.
+    std::unordered_map<uint32_t, std::unique_ptr<ZVulkanDescriptorSet>> sharedImgPageDataByLevels;
     uint32_t descriptorSetsAllocated = 0; // VLOG(1) counter per frame
     bool arenaResetScheduled = false; // scheduled at endRender()
     uint32_t arenaResetsPerformed = 0; // count performed resets (debug)

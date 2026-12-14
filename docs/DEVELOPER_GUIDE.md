@@ -503,6 +503,13 @@ Lookup Tables (LUTs)
     not resize a wrapper. Changing the count requires replacing the context/logical device; there is no supported
     frame-ring resize/trim operation.
   - Backend-shared per-frame-slot descriptor sets: Atlas centralizes common descriptor state (lighting UBO, transforms UBOs, OIT SSBOs, and image helper UBO views) in backend-owned descriptor sets allocated from the persistent pool and reused across pipeline contexts. Pipeline contexts should bind these shared sets rather than allocating duplicate “common UBO sets” each submission.
+  - Paged volume, planar and slice draws use a dynamic `PageData` uniform at set 2, binding 2. The shader's
+    `LEVEL_COUNT` determines its std140 range of 64 header bytes plus 64 bytes per level. The warmup step
+    selects a persistent descriptor for each distinct level count in the frame slot. Before recording, the
+    backend primes those descriptors against the slot's current uniform buffer. When the arena grows, Atlas
+    creates the new buffer while the old handle is still live so the descriptor cache detects the replacement.
+    At bind time the dynamic offset plus the declared range must fit in the arena. Even a valid shader read
+    can trigger `VUID-vkCmdBindDescriptorSets-pDescriptorSets-01979` if the descriptor spans the whole arena.
   - Frame-completion safe point: the backend defines a frame-slot “completion safe point” (`applyPendingArenaReset`) that is reached after the executor observes a slot fence as complete (slot reuse, explicit waits, and opportunistic pumping after `pollCompletions()`). At that point it:
     - resets per-frame descriptor resources,
     - frees cached draw secondary command buffers that stream eviction or signature replacement detached from lookup (each cached secondary is keyed to one frame slot and remains owned by that slot until its fence completes),

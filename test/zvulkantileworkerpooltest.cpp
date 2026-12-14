@@ -86,25 +86,24 @@ std::unique_ptr<QApplication> makeSmokeTestApplicationIfNeeded()
   return std::make_unique<QApplication>(argc, argv);
 }
 
-class DroppedUnflushedNodesWarningCapture final : public absl::LogSink
+class ScopedWarningCapture final : public absl::LogSink
 {
 public:
-  DroppedUnflushedNodesWarningCapture()
+  explicit ScopedWarningCapture(std::string_view message)
+    : m_message(message)
   {
     addLogSink(this);
   }
 
-  ~DroppedUnflushedNodesWarningCapture() override
+  ~ScopedWarningCapture() override
   {
     removeLogSink(this);
   }
 
   void Send(const absl::LogEntry& entry) override
   {
-    static constexpr std::string_view kWarning =
-      "ZVulkanLinearScript dropping unflushed nodes during exception unwinding";
     if (entry.log_severity() >= absl::LogSeverity::kWarning &&
-        std::string(entry.text_message_with_prefix()).find(kWarning) != std::string::npos) {
+        entry.text_message().find(m_message) != std::string_view::npos) {
       m_count.fetch_add(1u, std::memory_order_relaxed);
     }
   }
@@ -115,6 +114,7 @@ public:
   }
 
 private:
+  const std::string m_message;
   std::atomic<size_t> m_count = 0u;
 };
 
@@ -188,7 +188,7 @@ TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWa
   bool commandRan = false;
   std::weak_ptr<int> keepAliveSentinel;
   bool keepAliveReleasedBeforeUnwind = false;
-  DroppedUnflushedNodesWarningCapture warningCapture;
+  ScopedWarningCapture warningCapture("ZVulkanLinearScript dropping unflushed nodes during exception unwinding");
 
   EXPECT_THROW(runCancelledLinearScriptFlush(renderer,
                                              *backend,
@@ -668,6 +668,11 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
   ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_maximum_round", "100"));
 
+  // A full-arena PageData range can violate the dynamic binding bounds even
+  // when the shader reads the correct pixels from its much smaller slice.
+  ASSERT_TRUE(setCommandLineOption("atlas_debug_vulkan", "true"));
+  ScopedWarningCapture invalidRange("VUID-vkCmdBindDescriptorSets-pDescriptorSets-01979");
+
   // A 60-voxel interior gives this ray 39 blocks, more than the 32 IDs a single
   // discovery pass can request. An opaque slice separates the two equal peaks.
   QTemporaryDir directory;
@@ -709,6 +714,7 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 5000.f);
   const QString output = directory.filePath(QStringLiteral("peaks.png"));
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 421, 421));
+  EXPECT_EQ(invalidRange.count(), 0u);
   const QImage pixels(output);
   ASSERT_EQ(pixels.size(), QSize(421, 421));
   EXPECT_NEAR(pixels.pixelColor(210, 210).red(), 100, 1);

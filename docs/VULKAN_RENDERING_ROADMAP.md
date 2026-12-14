@@ -77,6 +77,12 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   On both GPUs, the slice and volume matched fresh renders pixel for pixel after the edit, after panning to
   unseen blocks and after returning. GPU readback also matched after slot eviction, backing reclamation and
   a change in the source sampling scale at level 1.
+- [x] **Bound dynamic PageData descriptors to their shader layout.** On the Apple M5 Pro, a 256 KiB
+  descriptor covered the entire uniform arena. Any nonzero dynamic offset then exceeded the buffer.
+  Each frame slot now prepares a descriptor for each required level count before recording. The four-level
+  equal-peak MIP test uses 320 bytes and checks for `VUID-vkCmdBindDescriptorSets-pDescriptorSets-01979`
+  alongside its pixel assertion. With validation enabled on M5 Pro, the reported count fell from six to zero.
+  See `VulkanImgPageDataTest` for the case where a smaller allocation ends exactly at the arena boundary.
 - [ ] **Retest the integer-attachment diagnostic after updating MoltenVK.** Atlas disables blending on both
   block-ID pipelines. The [SDK 1.4.363.1 driver](https://github.com/KhronosGroup/MoltenVK/blob/db66022459ffb663aa2b50f6b018bc2e124f5edf/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1835-L1836)
   warns for non-blendable formats even with blending disabled. [Upstream](https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1807-L1808)
