@@ -1545,7 +1545,9 @@ Notes
   - Vulkan raycaster and slice compaction read the small headers at the frame-completion boundary, then read each
     non-empty exact ID/bitset payload needed by that result. Capacity mismatches remain hard failures; payloads are never
     truncated.
-  - Paged-image page-directory and page-table metadata uploads are demand driven: texture accessors restore metadata when backend textures are missing or invalidated, and `Z3DImg::updateAndUploadPageDirectoryCaches()` uploads after actual page-table changes. OpenGL and Vulkan upload the full page-directory and page-table cache after paging changes, but skip the upload entirely when a paging pass discovers that no metadata changed. Render prep must not reupload the full metadata textures every pass because page-table caches can be hundreds of MiB.
+  - Paged images publish metadata on demand. Texture accessors restore missing or invalidated textures.
+    After a change, `Z3DImg::updateAndUploadPageDirectoryCaches()` publishes the full page directory and,
+    by default, the full page table. Both backends skip publication when the generation is unchanged.
   - `Z3DImg` owns the canonical CPU page-directory/page-table state and exposes a per-channel page-cache generation. Vulkan image renderers share the backend-owned `ZVulkanPagedImageBlockUploader`, so raycaster and slice paths sample the same page-directory/page-table/image-cache texture owner for a backend. The uploader records the generation uploaded into its metadata textures and refreshes when the shared CPU generation changes, preserving the no-op upload fast path without allowing stale metadata after cache resets or future uploader recreation.
 
   - Vulkan fills matching host shadows first. CPU workers read remaining bricks in parallel while the render thread
@@ -1558,6 +1560,23 @@ Notes
     manager protects any existing R8 backing from reclamation so it cannot invalidate its own generation.
     A transfer exception invalidates potentially incomplete mappings. Ordinary source read failures leave just the
     failed pages unmapped.
+
+  - `--atlas_vk_partial_page_table` enables an experimental Vulkan transfer path. Each fill tracks at most
+    one bounding box per physical table block. Track newly reserved entries (including empty pages),
+    displaced brick mappings and the entire cleared block when a table slot changes owners. After reads finish,
+    pack the final CPU rows directly into one staging allocation. Copy all disjoint boxes with one transition
+    pair and one wait. The directory still gets a single full copy. Patch only a pinned, resident texture
+    holding the exact preceding generation. A generation gap, new backing or full coverage requires a full
+    copy. Cancelled fills discard their boxes and use the usual generation-based recovery.
+  - `--atlas_vk_log_paging_memory` adds a `VK paging memory` record after each completed nonempty fill.
+    Match it to `VK paging` by frame, channel, round and generation. Brick, directory and table times include
+    host work and waits. Table bytes count actual copies during the fill, while box bytes include unchanged
+    entries enclosed by the boxes. Texture restoration outside the fill is excluded. The snapshot counts each
+    image payload once across this device's host shadows and the process-wide region cache. Shared payloads
+    appear in both component totals. Do not add the host totals across devices. Device residency, scratch,
+    staging and readback counters describe tracked allocations at sampling time. They exclude allocator
+    overhead and cannot establish peak process memory. Keep this flag off for timing runs because walking
+    the caches can affect subsequent work.
 
 - Progressive accumulation
   - `Z3DImgRaycasterRenderer` tracks the current channel and completed draws per eye. Each draw swaps

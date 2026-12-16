@@ -381,6 +381,8 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
   absl::FlagSaver flagSaver;
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
   ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  // This test needs both owners to hit the same in-memory region cache.
+  ASSERT_TRUE(setCommandLineOption("atlas_image_region_cache_memory_proportion", "0.3"));
   ZVulkanContext context;
   auto device = context.createDevice();
   ASSERT_NE(device, nullptr);
@@ -467,6 +469,16 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
     EXPECT_EQ(readBrick(image, x), expected);
   }
 
+  // Both image owners share the two converted region-cache payloads, even
+  // though each owner has just one GPU slot and keeps two logical shadows.
+  const auto aliases = device->residencyManager().pagingMemoryStats();
+  EXPECT_EQ(aliases.shadowBlocks, 4u);
+  EXPECT_EQ(aliases.uniqueShadowBlocks, 2u);
+  EXPECT_EQ(aliases.shadowBytes, 2u * image.imageBlockByteSize());
+  EXPECT_EQ(aliases.sharedBlocks, 2u);
+  EXPECT_EQ(aliases.sharedBytes, aliases.shadowBytes);
+  EXPECT_EQ(aliases.uniqueHostBytes, aliases.regionBytes);
+
   // Without physical spacing metadata the transform also determines the source sampling at each LOD.
   const auto isotropic = readBrick(image, 0, 1);
   const glm::vec3 anisotropicScale(1.f, 1.f, 4.f);
@@ -490,11 +502,12 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", std::to_string(edge)));
   ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(2 * brickBytes)));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_partial_page_table", "true"));
   ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
   ZVulkanContext context;
   auto device = context.createDevice();
   ASSERT_NE(device, nullptr);
-  ZVulkanPagedImageBlockUploader uploader(*device);
+  ZVulkanPagedImageBlockUploader uploader(*device, /*allowMetadataReadback=*/true);
 
   // Each brick has a unique marker away from the two-texel halo. Leave a
   // hole inside the first batch and request the other bricks out of order.
@@ -505,23 +518,31 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   ASSERT_TRUE(directory.isValid());
   const auto path = directory.filePath(QStringLiteral("markers.tif"));
   constexpr uint32_t halo = 2;
+  constexpr uint32_t interior = edge - 2 * halo;
+  constexpr uint32_t tableEdge = 32;
+  constexpr size_t tableBlockBytes = tableEdge * tableEdge * tableEdge * sizeof(glm::uvec4);
   const glm::uvec3 marker(10, 3, 2);
-  ZImg source(ZImgInfo(Z3DGpuInfo::instance().max3DTextureSize() + 1u, 32, 8));
+  // Three logical page-table blocks compete for two physical blocks.
+  const auto width = std::max(Z3DGpuInfo::instance().max3DTextureSize() + 1u, (2 * tableEdge + 1) * interior);
+  ZImg source(ZImgInfo(width, 32, 8));
   source.fill(0);
   for (uint32_t x = 0; x <= 12; ++x) {
     if (x != empty) {
-      *source.data<uint8_t>(x * (edge - 2 * halo) + marker.x, marker.y, marker.z) = static_cast<uint8_t>(17 + x);
+      *source.data<uint8_t>(x * interior + marker.x, marker.y, marker.z) = static_cast<uint8_t>(17 + x);
     }
   }
+  *source.data<uint8_t>(tableEdge * interior + marker.x, marker.y, marker.z) = 17 + tableEdge;
   source.save(path, FileFormat::Tiff);
   ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
-  constexpr Z3DPagingCacheBudget budget{order.size() * brickBytes, 32u * 32 * 32 * sizeof(glm::uvec4)};
+  constexpr Z3DPagingCacheBudget budget{order.size() * brickBytes, 2 * tableBlockBytes};
   const std::vector<glm::dvec2> ranges{
     {0., 255.}
   };
   Z3DImg image(pack, glm::vec3(1.f), ranges, budget);
   ASSERT_TRUE(image.isVolumeDownsampled());
   ASSERT_EQ(image.imageCacheSize(), glm::uvec3(order.size() * edge, edge, edge));
+  ASSERT_EQ(image.pageTableBlockSize(), glm::uvec3(tableEdge));
+  ASSERT_EQ(image.pageTableCacheSize(), glm::uvec3(2 * tableEdge, tableEdge, tableEdge));
   image.attachVulkanImageBlockUploader(&uploader);
   image.setChannelDisplayRanges(ranges);
   std::vector<uint32_t> ids;
@@ -534,6 +555,19 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
     return (pos.z * edge + pos.y) * image.imageCacheSize().x + originX + pos.x;
   };
   auto& perf = Z3DPerfCollector::instance();
+  const auto verifyMetadata = [&]() {
+    // A lookup must not silently repair an incomplete publication before readback.
+    const auto beforeBind = perf.immediateStats();
+    const auto compare = [](ZVulkanTexture* texture, std::span<const glm::uvec4> cpu) {
+      ASSERT_NE(texture, nullptr);
+      std::vector<std::byte> actual(cpu.size_bytes());
+      texture->downloadData(actual.data(), actual.size());
+      EXPECT_TRUE(std::ranges::equal(actual, std::as_bytes(cpu)));
+    };
+    compare(uploader.pageDirectoryTexture(image, 0), image.pageDirectoryView(0));
+    compare(uploader.pageTableTexture(image, 0), image.pageTableCacheView(0));
+    EXPECT_EQ(perf.immediateStats().since(beforeBind).uploads, 0u);
+  };
   const auto verify = [&](size_t expectedHostHits) {
     // Exclude the initial clear and the later readback from the transfer counters.
     auto* texture = uploader.imageCacheTexture(image, 0);
@@ -569,6 +603,7 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
     std::vector<uint8_t> pixels(expected.size());
     texture->downloadData(pixels.data(), pixels.size());
     EXPECT_EQ(pixels, expected);
+    verifyMetadata();
   };
   ASSERT_NO_FATAL_FAILURE(verify(0));
 
@@ -580,19 +615,39 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
     .scope = Manager::ReclaimScope::RequestedClassOnly,
   };
   auto& residency = device->residencyManager();
+  const auto first = residency.pagingMemoryStats();
+  EXPECT_EQ(first.shadowBlocks, uploads);
+  EXPECT_EQ(first.shadowBytes, uploads * brickBytes);
+  EXPECT_GT(first.gpuImageCacheBytes, 0u);
+  EXPECT_GT(first.gpuMetadataBytes, 0u);
+  EXPECT_GE(first.gpuResidentBytes, first.gpuImageCacheBytes + first.gpuMetadataBytes);
+  EXPECT_GE(first.gpuImmediateUploadBytes, 2u * brickBytes);
   {
     auto protection = residency.protectResidentPagedImageCache(image, 0);
     EXPECT_EQ(residency.reclaimMemory(reclaim).resourcesReleased, 0u);
   }
   ASSERT_EQ(residency.reclaimMemory(reclaim).resourcesReleased, 1u);
+  const auto evicted = residency.pagingMemoryStats();
+  EXPECT_EQ(evicted.gpuImageCacheBytes, 0u);
+  EXPECT_EQ(evicted.shadowBytes, first.shadowBytes);
   ASSERT_NO_FATAL_FAILURE(verify(uploads));
 
   // Pan to a disjoint view, replacing every GPU slot. The previous view
   // still exists in host shadows. Brick 12 has never been requested.
   const auto base = image.posToBlockIDsLevels().front().x;
   ZBenchTimer timer;
+  const auto directoryBytes = image.pageDirectoryView(0).size_bytes();
   const std::vector<uint32_t> away{base + 6, base + 7, base + 8, base + 9, base + 10, base + 11};
+  const auto beforePan = perf.immediateStats();
   ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(away, 0, {}, timer).filled);
+  const auto pan = perf.immediateStats().since(beforePan);
+  // Old entries 0–5 and new entries 6–11 fit in one 12-texel box.
+  EXPECT_EQ(pan.uploadRegions, away.size() + 2u);
+  EXPECT_EQ(pan.uploadBytes, away.size() * brickBytes + directoryBytes + 12u * sizeof(glm::uvec4));
+  verifyMetadata();
+  const auto panned = residency.pagingMemoryStats();
+  EXPECT_EQ(panned.shadowBlocks, uploads + away.size());
+  EXPECT_EQ(panned.shadowBytes, (uploads + away.size()) * brickBytes);
   const std::vector<uint32_t> back{base + 4, base + 5, base, base + 12};
   const auto table = image.pageTableCacheView(0);
   for (auto id : back) {
@@ -635,8 +690,11 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
     const auto beforeBind = perf.immediateStats();
     ASSERT_NE(uploader.pageDirectoryTexture(image, 0), nullptr);
     ASSERT_NE(uploader.pageTableTexture(image, 0), nullptr);
-    EXPECT_EQ(perf.immediateStats().since(beforeBind).uploads, expectedUploads);
+    const auto refresh = perf.immediateStats().since(beforeBind);
+    EXPECT_EQ(refresh.uploads, expectedUploads);
+    EXPECT_EQ(refresh.uploadBytes, expectedUploads ? directoryBytes + table.size_bytes() : 0u);
   }
+  verifyMetadata();
 
   // Retry the same view. Only the remaining shadow and one new source
   // brick need copying, together in one batch. Check actual GPU contents.
@@ -646,6 +704,7 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   EXPECT_EQ(retry.hostRestores, 1u);
   EXPECT_EQ(retry.submissions, 1u + 2u);
   EXPECT_EQ(retry.uploadRegions, 2u + 2u);
+  verifyMetadata();
   std::vector<uint8_t> pixels(order.size() * brickBytes);
   uploader.imageCacheTexture(image, 0)->downloadData(pixels.data(), pixels.size());
   for (auto id : back) {
@@ -655,6 +714,44 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
     ASSERT_LT(offset, pixels.size());
     EXPECT_EQ(pixels[offset], 17u + x);
   }
+
+  // The broker only evicts metadata on the render thread. This isolated device
+  // has no render executor, so release the idle backing directly as eviction
+  // would. Even with a matching generation the next fill must upload it all.
+  auto* directoryTexture = uploader.pageDirectoryTexture(image, 0);
+  auto* tableTexture = uploader.pageTableTexture(image, 0);
+  ASSERT_NE(directoryTexture, nullptr);
+  ASSERT_NE(tableTexture, nullptr);
+  directoryTexture->releaseDeviceResources();
+  tableTexture->releaseDeviceResources();
+  ASSERT_FALSE(directoryTexture->resident());
+  ASSERT_FALSE(tableTexture->resident());
+  const auto beforeRestore = perf.immediateStats();
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches({base + 1}, 0, {}, timer).filled);
+  const auto restore = perf.immediateStats().since(beforeRestore);
+  EXPECT_EQ(restore.uploadBytes, brickBytes + directoryBytes + table.size_bytes());
+  verifyMetadata();
+
+  // A brick in the second table block displaces an image slot in the first.
+  // Both disjoint entries must reach the GPU in one page-table submission.
+  const auto beforeCross = perf.immediateStats();
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches({base + tableEdge}, 0, {}, timer).filled);
+  const auto cross = perf.immediateStats().since(beforeCross);
+  EXPECT_EQ(cross.submissions, 3u);
+  EXPECT_EQ(cross.uploadRegions, 4u);
+  EXPECT_EQ(cross.uploadBytes, brickBytes + directoryBytes + 2u * sizeof(glm::uvec4));
+  verifyMetadata();
+
+  // Reusing the first physical block for an empty page must clear all of
+  // its old entries, including the known-empty marker outside the new box.
+  ASSERT_EQ(table[empty], image.emptyPageTableEntry());
+  const auto beforeReplace = perf.immediateStats();
+  const auto replace = image.updateAndUploadPageDirectoryCaches({base + 2 * tableEdge}, 0, {}, timer);
+  ASSERT_TRUE(replace.filled);
+  EXPECT_TRUE(replace.evictedPageTable);
+  EXPECT_EQ(table[empty], glm::uvec4(0u));
+  EXPECT_EQ(perf.immediateStats().since(beforeReplace).uploadBytes, directoryBytes + tableBlockBytes);
+  verifyMetadata();
 }
 
 TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)

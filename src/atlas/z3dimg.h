@@ -30,6 +30,7 @@ class Z3DShaderProgram;
 
 class ZBenchTimer;
 class ZVulkanImageBlockUploader;
+struct ZVulkanPageTableUpdate;
 
 // coordinates:
 // 1. Voxel Coordinate:    [0, dim.x-1] x [0, dim.y-1] x [0, dim.z-1]
@@ -261,9 +262,12 @@ public:
     setVulkanImageBlockUploader(uploader);
   }
 
-  void mapImageBlockToCache(size_t channel, const glm::uvec4& pageTableEntryKey, glm::uvec4& pageTableEntryRef)
+  void mapImageBlockToCache(size_t channel,
+                            const glm::uvec4& pageTableEntryKey,
+                            glm::uvec4& pageTableEntryRef,
+                            ZVulkanPageTableUpdate& update)
   {
-    insertImageBlockToCache(channel, pageTableEntryKey, pageTableEntryRef);
+    insertImageBlockToCache(channel, pageTableEntryKey, pageTableEntryRef, &update);
   }
 
   void invalidateVulkanPagedImageCache(size_t c);
@@ -353,7 +357,10 @@ protected:
   [[nodiscard]] bool
   insertPageTableBlockToCache(size_t c, const glm::uvec4& pageDirectoryEntryKey, glm::uvec4& pageDirectoryEntryRef);
 
-  void insertImageBlockToCache(size_t c, const glm::uvec4& pageTableEntryKey, glm::uvec4& pageTableEntryRef);
+  void insertImageBlockToCache(size_t c,
+                               const glm::uvec4& pageTableEntryKey,
+                               glm::uvec4& pageTableEntryRef,
+                               /*nullable*/ ZVulkanPageTableUpdate* update = nullptr);
   void ensurePageCacheGenerations();
   void bumpPageCacheGeneration(size_t c);
 
@@ -373,10 +380,10 @@ protected:
                                std::vector<std::optional<std::string>>& failureMessages) const;
 
   // return number of empty (all zero) image blocks
-  size_t readAndUploadImageBlocks(size_t c,
-                                  const std::vector<std::tuple<glm::uvec4, glm::uvec4*>>& pendingTasks,
-                                  const folly::CancellationToken& cancellationToken,
-                                  ZBenchTimer& bt);
+  size_t readAndUploadImageBlocksGL(size_t c,
+                                    const std::vector<std::tuple<glm::uvec4, glm::uvec4*>>& pendingTasks,
+                                    const folly::CancellationToken& cancellationToken,
+                                    ZBenchTimer& bt);
 
   void setVulkanImageBlockUploader(ZVulkanImageBlockUploader* uploader);
 

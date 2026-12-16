@@ -3,6 +3,7 @@
 #include "z3dimg.h"
 #include "zexception.h"
 #include "zimg.h"
+#include "zimgregioncache.h"
 #include "zlog.h"
 #include "zvulkandevice.h"
 #include "zvulkanframeexecutor.h"
@@ -1371,6 +1372,82 @@ std::vector<ZVulkanResidencyManager::ResourceReport> ZVulkanResidencyManager::me
     }
   }
   return reports;
+}
+
+ZVulkanResidencyManager::PagingMemoryStats ZVulkanResidencyManager::pagingMemoryStats() const
+{
+  PagingMemoryStats stats;
+  stats.gpuImmediateUploadBytes = m_device.immediateUploadStagingBufferSize();
+  stats.gpuBudgetBytes = effectiveBrokerBudgetBytes();
+  for (const auto& report : memoryReports()) {
+    if (resourceClassCountsAgainstStrictBudget(report.resourceClass)) {
+      stats.gpuResidentBytes += report.residentBytes;
+    }
+    switch (report.resourceClass) {
+      case ResourceClass::PagedImageCacheR8:
+        stats.gpuImageCacheBytes += report.residentBytes;
+        break;
+      case ResourceClass::PagedImageMetadataTexture:
+        stats.gpuMetadataBytes += report.residentBytes;
+        break;
+      case ResourceClass::ScratchBacking:
+        stats.gpuScratchBytes += report.residentBytes;
+        break;
+      case ResourceClass::TransientUploadPage:
+        stats.gpuUploadBytes += report.residentBytes;
+        break;
+      case ResourceClass::ReadbackStaging:
+        stats.gpuReadbackBytes += report.residentBytes;
+        break;
+      default:
+        break;
+    }
+  }
+
+  // Retain the region values until comparison finishes so a concurrent
+  // eviction cannot cause an address to be recycled. Never nest cache locks.
+  const auto regions = ZImgRegionCache::instance().snapshotMemoryValues();
+  stats.regionBlocks = regions.size();
+  std::unordered_set<const ZImg*> regionImages;
+  regionImages.reserve(regions.size());
+  for (const auto& image : regions) {
+    CHECK(image);
+    if (regionImages.insert(image.get()).second) {
+      stats.regionBytes += image->byteNumber();
+    }
+  }
+  stats.uniqueRegionBlocks = regionImages.size();
+
+  std::unordered_set<const ZImg*> shadowImages;
+  {
+    std::scoped_lock lock(m_mutex);
+    for (const auto& [key, record] : m_textures) {
+      if (key.kind != TextureKind::PagedImageCacheR8) {
+        continue;
+      }
+      stats.shadowBlocks += record.hostBlocks.size();
+      for (const auto& [_, shadow] : record.hostBlocks) {
+        if (!shadow.imageBlock) {
+          // A raw upload owns an independent payload for each logical key.
+          ++stats.uniqueShadowBlocks;
+          stats.shadowBytes += shadow.data.size();
+          continue;
+        }
+        const auto* image = shadow.imageBlock.get();
+        if (shadowImages.insert(image).second) {
+          const auto bytes = image->byteNumber();
+          stats.shadowBytes += bytes;
+          if (regionImages.contains(image)) {
+            ++stats.sharedBlocks;
+            stats.sharedBytes += bytes;
+          }
+        }
+      }
+    }
+  }
+  stats.uniqueShadowBlocks += shadowImages.size();
+  stats.uniqueHostBytes = stats.regionBytes + (stats.shadowBytes - stats.sharedBytes);
+  return stats;
 }
 
 std::string ZVulkanResidencyManager::describeMemoryByClass() const

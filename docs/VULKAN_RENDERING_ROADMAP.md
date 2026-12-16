@@ -196,10 +196,37 @@ changes.
 
 ## 3. Bound memory and feedback bandwidth
 
-- [ ] Measure the combined working set across channels, page metadata, scratch images and staging after initial
-  grid selection. Track unique host bytes retained by both shadows and `ZImgRegionCache`. Measure resident
-  memory, evictions and rereads while panning through disjoint regions.
-  Protect pinned pages and sole recovery copies.
+- [x] Separate brick, directory and page-table transfers with `--atlas_vk_log_paging_memory`. Count shared
+  image payloads once across one device's shadows and the process-wide image-region cache. Record device
+  residency, scratch and staging alongside the existing per-fill counters. Measure timing separately with
+  memory collection disabled.
+- [ ] Extend working-set measurements to multiple channels and simultaneous devices. Track actual source reads
+  and evictions during disjoint pans, including after the host region cache starts evicting data. Protect
+  pinned pages and sole recovery copies.
+- [ ] Evaluate `--atlas_vk_partial_page_table` across discrete, integrated and Apple Silicon GPUs. The earlier
+  experiment in `3187b19b` uploaded individual 32³ blocks. The shared ownership and generation checks from
+  `83db2b28` now let one fill publish smaller regions together and recover with a full copy after eviction
+  or interruption. Retain the full directory copy. Compare matching pixels, render times, tail latency and
+  waits alongside bytes. Keep full-table uploads as the default pending review.
+  - Initial 1280 × 960 checks on the Radeon Pro 5600M and UHD 630 reduced the table write from
+    108 MiB and 64 MiB respectively to 6,912 bytes each. Both retained eight waits and 379 brick uploads.
+    With a 1,680 MiB budget at 2560 × 1920, four table writes fell from 256 MiB combined to 85,920 bytes.
+    Initial texture creation and staging capacity still reflect the full table size.
+  - In a 1280 × 960 A → B → A pan with 1,024 GPU slots, the two disjoint views used 825 and 820 bricks.
+    The return retained 204 bricks and restored 621 from host memory. All 1,645 shadow payloads were shared
+    with the region cache (411.25 MiB total). Each image matched its counterpart across upload modes.
+- [ ] Investigate the separate A → A-return pixel differences after slot reuse. Compare identical logical
+  samples at different physical cache positions and track MIP peak depth against the slice depth. The
+  automatic 8,192-slot Radeon run retained both views and reproduced A exactly. The 1,024-slot runs on
+  both GPUs showed differences with both upload modes, even when each view fit independently. Coloring
+  the slice green preserved the original green channel and all paging counts. Every difference above one
+  intensity level (18 Radeon, 23 Intel) switched between volume and slice colors. The cause of that
+  visibility change remains open.
+- [ ] Profile repeated brick replacement before tuning metadata further. A 50-frame 4K camera sequence
+  needed 14,200 brick uploads on the Radeon and 210,977 on the UHD 630, including 849 and 197,626 host
+  restores respectively. Both modes reproduced all 50 images per device. Partial updates eliminated most
+  page-table traffic but left the Intel render time nearly unchanged. Compare smaller export tiles at fixed
+  quality and measure the cost of repeated discovery and brick uploads separately.
 - [ ] Derive one shared block-ID plan for slices and volumes. Include traversal, active shader outputs, scratch
   leases, ID bounds, dispatch and readback. Specialize the two-attachment interactive path as a unit. Reducing
   the lease alone leaves unmatched fragment outputs. At 4K, two RGBA32UI attachments hold 253 MiB and eight hold

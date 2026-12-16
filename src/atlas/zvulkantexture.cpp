@@ -1,4 +1,5 @@
 #include "zvulkantexture.h"
+#include "zvulkanimageblockuploader.h"
 #include "z3dperfcollector.h"
 #include "zvulkanlayoutstate.h"
 #include "zvulkandevice.h"
@@ -1752,6 +1753,65 @@ void ZVulkanTexture::uploadR8Blocks(vk::Extent3D extent, std::span<const R8Block
     }
   }
   submitStagedUpload(staging.buffer(), bytes, regions, vk::ImageLayout::eShaderReadOnlyOptimal);
+}
+
+size_t ZVulkanTexture::uploadPageTableRegions(const void* data, size_t size, const ZVulkanPageTableUpdate& update)
+{
+  CHECK(data);
+  CHECK(m_image && m_createInfo.imageType == vk::ImageType::e3D && m_format == vk::Format::eR32G32B32A32Uint);
+  CHECK(m_currentLayout == vk::ImageLayout::eShaderReadOnlyOptimal);
+  const glm::uvec3 dimensions(m_extent.width, m_extent.height, m_extent.depth);
+  CHECK(update.grid * update.blockSize == dimensions);
+  constexpr size_t texel = sizeof(glm::uvec4);
+  CHECK_EQ(size, size_t(dimensions.x) * dimensions.y * dimensions.z * texel);
+
+  std::vector<vk::BufferImageCopy> copies;
+  size_t bytes = 0;
+  for (const auto& box : update.boxes) {
+    if (box.end.x == 0) {
+      continue;
+    }
+    CHECK(glm::all(glm::lessThan(box.begin, box.end)) && glm::all(glm::lessThanEqual(box.end, dimensions)));
+    const auto extent = box.end - box.begin;
+    copies.push_back(vk::BufferImageCopy{
+      .bufferOffset = bytes,
+      .imageSubresource = {m_aspectMask, 0u, 0u, 1u},
+      .imageOffset = {static_cast<int32_t>(box.begin.x),
+                           static_cast<int32_t>(box.begin.y),
+                           static_cast<int32_t>(box.begin.z)},
+      .imageExtent = {extent.x, extent.y, extent.z}
+    });
+    bytes += size_t(extent.x) * extent.y * extent.z * texel;
+  }
+  CHECK_GT(bytes, 0u);
+  CHECK_LE(bytes, size);
+  if (bytes == size) {
+    uploadData(data, size, vk::ImageLayout::eShaderReadOnlyOptimal);
+    return bytes;
+  }
+
+  // The caller pins this metadata texture until the synchronous fence.
+  // Pack rows straight from the canonical CPU table, with no scratch copy.
+  auto& staging = m_device.immediateUploadStagingBuffer(bytes);
+  {
+    auto mapped = staging.mapRange(0, bytes);
+    CHECK(mapped.data());
+    for (const auto& copy : copies) {
+      auto* dst = mapped.as<uint8_t>() + copy.bufferOffset;
+      const auto& pos = copy.imageOffset;
+      const size_t rowBytes = size_t(copy.imageExtent.width) * texel;
+      for (uint32_t z = 0; z < copy.imageExtent.depth; ++z) {
+        for (uint32_t y = 0; y < copy.imageExtent.height; ++y) {
+          const size_t row = (size_t(pos.z) + z) * dimensions.y + size_t(pos.y) + y;
+          const size_t index = row * dimensions.x + size_t(pos.x);
+          std::memcpy(dst, static_cast<const uint8_t*>(data) + index * texel, rowBytes);
+          dst += rowBytes;
+        }
+      }
+    }
+  }
+  submitStagedUpload(staging.buffer(), bytes, copies, vk::ImageLayout::eShaderReadOnlyOptimal);
+  return bytes;
 }
 
 void ZVulkanTexture::submitStagedUpload(vk::Buffer staging,

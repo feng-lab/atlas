@@ -4,6 +4,7 @@
 #include "z3drenderervulkanbackend.h"
 #include "z3dimg.h"
 #include "z3dperfcollector.h"
+#include "z3drenderglobalstate.h"
 #include "zbenchtimer.h"
 #include "zcancellation.h"
 #include "zexception.h"
@@ -57,22 +58,26 @@ vk::SamplerCreateInfo makeNearestSampler()
   return sampler;
 }
 
-std::unique_ptr<ZVulkanTexture> createUint3DTexture(ZVulkanDevice& device, glm::uvec3 size)
+std::unique_ptr<ZVulkanTexture> createUint3DTexture(ZVulkanDevice& device, glm::uvec3 size, bool allowMetadataReadback)
 {
   if (size.x == 0u || size.y == 0u || size.z == 0u) {
     return nullptr;
   }
 
-  auto info =
-    ZVulkanTexture::CreateInfo::make3D(size.x,
-                                       size.y,
-                                       size.z,
-                                       vk::Format::eR32G32B32A32Uint,
-                                       vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
-                                       vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                       1u,
-                                       false,
-                                       vk::ImageLayout::eShaderReadOnlyOptimal);
+  auto usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+  // Only the GPU consistency test needs to read these textures back.
+  if (allowMetadataReadback) {
+    usage |= vk::ImageUsageFlagBits::eTransferSrc;
+  }
+  auto info = ZVulkanTexture::CreateInfo::make3D(size.x,
+                                                 size.y,
+                                                 size.z,
+                                                 vk::Format::eR32G32B32A32Uint,
+                                                 usage,
+                                                 vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                                 1u,
+                                                 false,
+                                                 vk::ImageLayout::eShaderReadOnlyOptimal);
   info.createDefaultSampler = false;
   info.residencyClassHint = ZVulkanTexture::ResidencyClassHint::PagedImageMetadataTexture;
   info.samplerInfo = makeNearestSampler();
@@ -81,8 +86,9 @@ std::unique_ptr<ZVulkanTexture> createUint3DTexture(ZVulkanDevice& device, glm::
 
 } // namespace
 
-ZVulkanPagedImageBlockUploader::ZVulkanPagedImageBlockUploader(ZVulkanDevice& device)
+ZVulkanPagedImageBlockUploader::ZVulkanPagedImageBlockUploader(ZVulkanDevice& device, bool allowMetadataReadback)
   : m_device(device)
+  , m_allowMetadataReadback(allowMetadataReadback)
   , m_aliveFlag(std::make_shared<std::atomic_bool>(true))
 {
   m_metadataProviderId = m_device.residencyManager().registerResourceProvider(ZVulkanResidencyManager::ResourceProvider{
@@ -173,6 +179,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   Z3DImg& image,
   size_t channel,
   const std::vector<std::tuple<glm::uvec4, glm::uvec4*>>& pendingTasks,
+  ZVulkanPageTableUpdate& update,
   const folly::CancellationToken& cancellationToken,
   ZBenchTimer& timer)
 {
@@ -228,13 +235,17 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
     // Page metadata is still private to the CPU until all batches finish.
     maybeCancel(cancellationToken);
     const auto submit = [&]() {
+      const auto start = update.measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       imageCacheTexture->uploadR8Blocks({extent.x, extent.y, extent.z}, copies);
+      if (update.measure) {
+        update.brickMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      }
       copies.clear();
       slots.clear();
     };
     for (const auto& block : batch) {
       CHECK(block.entry);
-      image.mapImageBlockToCache(channel, block.key, *block.entry);
+      image.mapImageBlockToCache(channel, block.key, *block.entry, update);
       const glm::uvec3 pos(*block.entry);
       CHECK(pos % extent == glm::uvec3(0));
       // A copy command must never contain overlapping destination regions.
@@ -400,14 +411,15 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   return emptyBlockCount;
 }
 
-ZVulkanPageCacheUploadBytes
-ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image, size_t channel, ZBenchTimer& timer)
+void ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image,
+                                                      size_t channel,
+                                                      ZVulkanPageTableUpdate& update,
+                                                      ZBenchTimer& timer)
 {
   VLOG(2) << "Uploading page caches for channel " << channel;
   // Metadata allocation can reclaim memory. Evicting this channel's R8
   // backing would invalidate the very generation we are publishing.
   auto protection = m_device.residencyManager().protectResidentPagedImageCache(image, channel);
-  ZVulkanPageCacheUploadBytes uploadBytes;
   ZVulkanTexture* pageDirectory = nullptr;
   ZVulkanTexture* pageTableCache = nullptr;
   const uint64_t pageCacheGeneration = image.pageCacheGeneration(channel);
@@ -441,10 +453,14 @@ ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image, size_t channel, 
     if (!pageDirectory->resident()) {
       pageDirectory->recreateDeviceResources();
     }
+    const auto start = update.measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     pageDirectory->uploadData(pageDirectorySpan.data(),
                               pageDirectorySpan.size_bytes(),
                               vk::ImageLayout::eShaderReadOnlyOptimal);
-    uploadBytes.pageDirectoryBytes = static_cast<uint64_t>(pageDirectorySpan.size_bytes());
+    if (update.measure) {
+      update.directoryMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
+    update.directoryBytes = pageDirectorySpan.size_bytes();
     std::scoped_lock lock(m_mutex);
     auto& resources = ensureImageResourcesLocked(image);
     CHECK_LT(channel, resources.channels.size());
@@ -455,11 +471,17 @@ ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image, size_t channel, 
 
   auto pageTableSpan = image.pageTableCacheView(channel);
   if (pageTableCache && !pageTableSpan.empty()) {
+    // Only patch the exact previous generation, and only after pinning
+    // the destination. An interrupted fill or reclaim needs a full refresh.
     {
       std::scoped_lock lock(m_mutex);
       auto& resources = ensureImageResourcesLocked(image);
       CHECK_LT(channel, resources.channels.size());
-      uint32_t& pinCount = resources.channels[channel].pageTableCachePinCount;
+      auto& slot = resources.channels[channel];
+      update.usedPartial = update.partial && pageTableCache->resident() && slot.pageTableCacheUploaded &&
+                           slot.pageTableCacheUploadedGeneration == update.previousGeneration &&
+                           update.previousGeneration + 1u == pageCacheGeneration;
+      uint32_t& pinCount = slot.pageTableCachePinCount;
       CHECK_LT(pinCount, std::numeric_limits<uint32_t>::max()) << "Paged-image page-table upload pin count overflow";
       ++pinCount;
     }
@@ -470,10 +492,21 @@ ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image, size_t channel, 
     if (!pageTableCache->resident()) {
       pageTableCache->recreateDeviceResources();
     }
-    pageTableCache->uploadData(pageTableSpan.data(),
-                               pageTableSpan.size_bytes(),
-                               vk::ImageLayout::eShaderReadOnlyOptimal);
-    uploadBytes.pageTableCacheBytes = static_cast<uint64_t>(pageTableSpan.size_bytes());
+    const auto start = update.measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (update.usedPartial) {
+      update.tableBytes =
+        pageTableCache->uploadPageTableRegions(pageTableSpan.data(), pageTableSpan.size_bytes(), update);
+      // A changed box can cover the whole texture, e.g. a one-block cache.
+      update.usedPartial = update.tableBytes < pageTableSpan.size_bytes();
+    } else {
+      pageTableCache->uploadData(pageTableSpan.data(),
+                                 pageTableSpan.size_bytes(),
+                                 vk::ImageLayout::eShaderReadOnlyOptimal);
+      update.tableBytes = pageTableSpan.size_bytes();
+    }
+    if (update.measure) {
+      update.tableMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
     std::scoped_lock lock(m_mutex);
     auto& resources = ensureImageResourcesLocked(image);
     CHECK_LT(channel, resources.channels.size());
@@ -483,7 +516,61 @@ ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image, size_t channel, 
   }
 
   timer.recordEvent("upload page table");
-  return uploadBytes;
+}
+
+void ZVulkanPagedImageBlockUploader::logPagingMemory(const Z3DImg& image,
+                                                     size_t channel,
+                                                     uint32_t round,
+                                                     const ZVulkanPageTableUpdate& update) const
+{
+  // Sample after the timed fill, outside the uploader lock. Memory providers
+  // include this uploader, and walking the process-wide region cache costs CPU.
+  const auto stats = m_device.residencyManager().pagingMemoryStats();
+  size_t boxes = 0;
+  size_t covered = 0;
+  for (const auto& box : update.boxes) {
+    if (box.end.x != 0) {
+      const auto size = box.end - box.begin;
+      ++boxes;
+      covered += size_t(size.x) * size.y * size.z * sizeof(glm::uvec4);
+    }
+  }
+  LOG(INFO) << fmt::format(
+    "VK paging memory: frame={} channel={} round={} generation={} brick_ms={:.3f} directory_ms={:.3f} table_ms={:.3f} "
+    "directory_bytes={} table_bytes={} full_table_bytes={} boxes={} box_bytes={} partial={} "
+    "shadow_refs={} shadow_blocks={} shadow_bytes={} region_refs={} region_blocks={} region_bytes={} "
+    "shared_blocks={} shared_bytes={} unique_host_bytes={} gpu_budget={} gpu_resident={} gpu_cache={} gpu_metadata={} "
+    "gpu_scratch={} upload_arena={} immediate_staging={} readback={}",
+    Z3DRenderGlobalState::instance().currentRenderFrameToken(),
+    channel,
+    round,
+    image.pageCacheGeneration(channel),
+    update.brickMs,
+    update.directoryMs,
+    update.tableMs,
+    update.directoryBytes,
+    update.tableBytes,
+    image.pageTableCacheView(channel).size_bytes(),
+    boxes,
+    covered,
+    update.usedPartial,
+    stats.shadowBlocks,
+    stats.uniqueShadowBlocks,
+    stats.shadowBytes,
+    stats.regionBlocks,
+    stats.uniqueRegionBlocks,
+    stats.regionBytes,
+    stats.sharedBlocks,
+    stats.sharedBytes,
+    stats.uniqueHostBytes,
+    stats.gpuBudgetBytes,
+    stats.gpuResidentBytes,
+    stats.gpuImageCacheBytes,
+    stats.gpuMetadataBytes,
+    stats.gpuScratchBytes,
+    stats.gpuUploadBytes,
+    stats.gpuImmediateUploadBytes,
+    stats.gpuReadbackBytes);
 }
 
 ZVulkanTexture* ZVulkanPagedImageBlockUploader::pageDirectoryTexture(Z3DImg& image, size_t channel)
@@ -676,7 +763,7 @@ void ZVulkanPagedImageBlockUploader::ensureChannelResourcesLocked(Z3DImg& image,
   (void)channel;
   const glm::uvec3 pdSize = image.pageDirectorySize();
   if (resources.pageDirectorySize != pdSize) {
-    resources.pageDirectory = createUint3DTexture(m_device, pdSize);
+    resources.pageDirectory = createUint3DTexture(m_device, pdSize, m_allowMetadataReadback);
     resources.pageDirectorySize = pdSize;
     resources.pageDirectoryUploaded = false;
     resources.pageDirectoryUploadedGeneration = 0u;
@@ -685,7 +772,7 @@ void ZVulkanPagedImageBlockUploader::ensureChannelResourcesLocked(Z3DImg& image,
 
   const glm::uvec3 ptSize = image.pageTableCacheSize();
   if (resources.pageTableCacheSize != ptSize) {
-    resources.pageTableCache = createUint3DTexture(m_device, ptSize);
+    resources.pageTableCache = createUint3DTexture(m_device, ptSize, m_allowMetadataReadback);
     resources.pageTableCacheSize = ptSize;
     resources.pageTableCacheUploaded = false;
     resources.pageTableCacheUploadedGeneration = 0u;

@@ -183,6 +183,12 @@ public:
   // reallocating a large VMA buffer per channel.
   ZVulkanBuffer& immediateUploadStagingBuffer(size_t size);
 
+  [[nodiscard]] size_t immediateUploadStagingBufferSize() const
+  {
+    checkOwnerThread("query immediate upload staging capacity");
+    return m_immediateUploadStagingBufferSize;
+  }
+
 private:
   struct BindlessSlotState;
 

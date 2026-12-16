@@ -313,6 +313,18 @@ public:
     }
   }
 
+  // Copy only resident values, without touching the LRU or probing disk.
+  // Concurrent insertions and evictions may occur between visited entries.
+  [[nodiscard]] std::vector<TValue> snapshotMemoryValues() const
+  {
+    std::vector<TValue> values;
+    values.reserve(m_map.size());
+    m_map.cvisit_all([&](const auto& entry) {
+      values.push_back(entry.second.value);
+    });
+    return values;
+  }
+
   /**
    * Get the approximate size of the container.
    */

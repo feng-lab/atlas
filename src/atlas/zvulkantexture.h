@@ -16,6 +16,7 @@ class QString;
 namespace nim {
 
 class ZVulkanDevice;
+struct ZVulkanPageTableUpdate;
 
 class ZVulkanTexture
 {
@@ -139,6 +140,8 @@ public:
     std::span<const uint8_t> data;
   };
   void uploadR8Blocks(vk::Extent3D extent, std::span<const R8BlockUpload> blocks);
+  // Pack disjoint RGBA32UI boxes directly into a single staging allocation.
+  size_t uploadPageTableRegions(const void* data, size_t size, const ZVulkanPageTableUpdate& update);
   void downloadData(void* data, size_t size);
   void downloadSubImage(void* data,
                         size_t size,

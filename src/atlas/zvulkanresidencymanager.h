@@ -112,6 +112,32 @@ public:
     std::string label;
   };
 
+  struct PagingMemoryStats
+  {
+    // Logical entries and distinct payloads for this device's paged shadows
+    // and the process-wide in-memory region cache. Exclude object overhead.
+    uint64_t shadowBlocks = 0;
+    uint64_t uniqueShadowBlocks = 0;
+    uint64_t shadowBytes = 0;
+    uint64_t regionBlocks = 0;
+    uint64_t uniqueRegionBlocks = 0;
+    uint64_t regionBytes = 0;
+    uint64_t sharedBlocks = 0;
+    uint64_t sharedBytes = 0;
+    uint64_t uniqueHostBytes = 0;
+
+    // Resident totals cover broker-reported classes subject to the strict
+    // budget. Host-visible staging capacities are reported separately.
+    uint64_t gpuBudgetBytes = 0;
+    uint64_t gpuResidentBytes = 0;
+    uint64_t gpuImageCacheBytes = 0;
+    uint64_t gpuMetadataBytes = 0;
+    uint64_t gpuScratchBytes = 0;
+    uint64_t gpuUploadBytes = 0;
+    uint64_t gpuImmediateUploadBytes = 0;
+    uint64_t gpuReadbackBytes = 0;
+  };
+
   struct EvictionCandidate
   {
     ResourceClass resourceClass = ResourceClass::PersistentCompositorTarget;
@@ -230,6 +256,8 @@ public:
   void unregisterResourceProvider(ResourceProviderId id);
 
   [[nodiscard]] std::vector<ResourceReport> memoryReports() const;
+  // Opt-in diagnostic on the device owner thread. Scans both host caches.
+  [[nodiscard]] PagingMemoryStats pagingMemoryStats() const;
   [[nodiscard]] std::string describeMemoryByClass() const;
   [[nodiscard]] std::string describeMemoryByLabel() const;
   [[nodiscard]] uint64_t effectiveBrokerBudgetBytes() const;

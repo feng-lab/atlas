@@ -20,7 +20,7 @@ class ZVulkanDevice;
 class ZVulkanPagedImageBlockUploader final : public ZVulkanImageBlockUploader
 {
 public:
-  explicit ZVulkanPagedImageBlockUploader(ZVulkanDevice& device);
+  explicit ZVulkanPagedImageBlockUploader(ZVulkanDevice& device, bool allowMetadataReadback = false);
   ~ZVulkanPagedImageBlockUploader() override;
 
   void ensureImageResources(Z3DImg& image) override;
@@ -30,10 +30,16 @@ public:
   size_t readAndUploadImageBlocks(Z3DImg& image,
                                   size_t channel,
                                   const std::vector<std::tuple<glm::uvec4, glm::uvec4*>>& pendingTasks,
+                                  ZVulkanPageTableUpdate& update,
                                   const folly::CancellationToken& cancellationToken,
                                   ZBenchTimer& timer) override;
 
-  ZVulkanPageCacheUploadBytes uploadPageCaches(Z3DImg& image, size_t channel, ZBenchTimer& timer) override;
+  void uploadPageCaches(Z3DImg& image, size_t channel, ZVulkanPageTableUpdate& update, ZBenchTimer& timer) override;
+
+  void logPagingMemory(const Z3DImg& image,
+                       size_t channel,
+                       uint32_t round,
+                       const ZVulkanPageTableUpdate& update) const override;
 
   [[nodiscard]] ZVulkanTexture* pageDirectoryTexture(Z3DImg& image, size_t channel) override;
 
@@ -80,6 +86,7 @@ private:
   [[nodiscard]] const ImageResources* findImageResourcesLocked(const Z3DImg& image) const;
 
   ZVulkanDevice& m_device;
+  const bool m_allowMetadataReadback;
   mutable std::mutex m_mutex;
   std::unordered_map<const Z3DImg*, ImageResources> m_resources;
   std::shared_ptr<std::atomic_bool> m_aliveFlag;
