@@ -17,6 +17,7 @@ set(IMG_SOURCES
         zbenchtimer.h zbenchtimer.cpp
         zbitset.h
         zcpuinfo.h zcpuinfo.cpp
+        zeigencore.h
         zeigenutils.h zeigenutils.cpp
         zglmutils.h
         zexception.h zexception.cpp

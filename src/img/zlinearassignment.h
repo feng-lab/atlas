@@ -1,7 +1,7 @@
 #pragma once
 
 #include "zexception.h"
-#include "zeigenutils.h"
+#include "zeigencore.h"
 #include <cstddef>
 #include <cstdint>
 #include <limits>

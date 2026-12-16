@@ -1,5 +1,6 @@
 #include "zpunctum.h"
 
+#include "zeigenutils.h"
 #include "zgmm.h"
 #include "zrandom.h"
 #include <boost/math/distributions/chi_squared.hpp>

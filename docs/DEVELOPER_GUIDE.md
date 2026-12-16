@@ -1,30 +1,48 @@
-Atlas Developer Guide
+# Atlas Developer Guide
 
-Build, Run, and Layout
+## Local development
 
-- Follow the [build instructions](../readme.md#installation) for your platform.
-  - See [Dependency package sources](DEPENDENCY_SOURCES.md) for upstream downloads, platform variants and archive layouts.
-  - `python util/build_ext_libs.py all` removes the existing `src/3rdparty/build` prefix. After fixing a failure,
-    resume with `python util/build_ext_libs.py all --start-from <library>`. Start at the earliest affected library.
-    Folly, SuiteSparse, Ceres, JPEG XR and Assimp build from temporary copies to keep generated files and patches
-    out of their submodule worktrees.
-  - On Intel and Apple Silicon Macs, libjpeg-turbo uses the [bundled universal NASM](DEPENDENCY_SOURCES.md#nasm-for-macos)
-    to assemble its x86_64 SIMD code.
-  - gRPC builds and installs the Abseil revision pinned by Ceres via `ABSL_ROOT_DIR`. Keep gRPC, Protobuf and
-    Ceres on this single installation when updating their submodules.
-  - gRPC uses Atlas's OpenSSL installation through `gRPC_SSL_PROVIDER=package` on all platforms.
-  - Install the Qt Installer Framework under the same Qt root as the SDK.
-    [AtlasHostSdk.cmake](../src/cmake/AtlasHostSdk.cmake) looks for the tools in `<Qt>/Tools/QtInstallerFramework/<version>/bin`.
-  - Python build/tooling uses the repository's minimum supported Python version or newer.
-  - `zimg` wheel builds keep a fixed Stable ABI floor, but the build interpreter may be newer regular CPython.
-  - Local developer note: when `ATLAS_DEBUG_VERSION=ON`, Atlas still configures a Release build but disables Release IPO/LTO so
-    incremental relinks stay usable during day-to-day development.
-  - Minimum Vulkan runtime/driver: 1.3. The engine assumes 1.3 core features (dynamic rendering, synchronization2) and no longer enables 1.2 KHR fallbacks.
-- Source layout (selected):
-  - `src/atlas/` — application code (UI, engine, docs, filters, views)
-  - `src/img/` — image I/O/processing utilities
-  - `docs/` — documentation
-  - `util/` — build scripts
+Start with the [platform prerequisites](../readme.md#installation), initialize the submodules and build
+the external libraries. Run the commands below from the repository root with your Python environment active.
+
+**First build**
+
+- Install the Qt Installer Framework under the same Qt root as the SDK. Even local CMake configuration
+  checks for `<Qt>/Tools/QtInstallerFramework/<version>/bin` in [AtlasHostSdk.cmake](../src/cmake/AtlasHostSdk.cmake).
+- If a dependency build fails, fix the problem and resume with
+  `python util/build_ext_libs.py all --start-from <library>` at the earliest affected library.
+  Running `python util/build_ext_libs.py all` without `--start-from` removes the existing `src/3rdparty/build` directory.
+- For a direct CMake build, run `python util/download_atlas_runtime_assets.py` to fetch the Java bridge
+  and `python util/download_atlas_test_data.py` to populate the test fixtures.
+
+Configure with `cmake --preset Release` on macOS or Linux, or `cmake --preset windows-clang-cl-release`
+on Windows. On Linux, set `CC` and `CXX` to the same Clang version used for the external libraries
+before configuring. Both [presets](../CMakePresets.json) use `build/Release`.
+
+**Build and test after editing**
+
+```sh
+cmake --build build/Release
+ctest --test-dir build/Release --output-on-failure
+```
+
+Run the `Atlas` target from your IDE. On macOS, you can also launch it with
+`open build/Release/src/atlas/Atlas.app`. The Vulkan backend requires a Vulkan 1.3 driver.
+
+- Keep `ATLAS_DEBUG_VERSION=ON` for faster incremental links. This keeps Release optimization and
+  debug symbols while disabling link-time optimization.
+- For Eigen matrix types, include [zeigencore.h](../src/img/zeigencore.h). It selects the correct
+  LAPACKE settings for each architecture. Include `zeigenutils.h` or a solver module such as
+  `<Eigen/LU>` only where you use it. Pulling `<Eigen/Dense>` into a shared header makes every
+  file that includes it compile the QR solver code on LAPACKE builds.
+
+**Source layout**
+
+- `src/atlas/` — UI, rendering engine, filters and views
+- `src/img/` — image I/O and processing
+- `test/` — C++ tests and benchmarks
+- `docs/` — documentation
+- `util/` — build scripts
 
 ROI Mask Import
 
@@ -239,13 +257,11 @@ Native TIFF And OME-TIFF
   - `bioformats_package.jar`
   - `atlas-bioformats-bridge.jar`
   - Java 11 or newer runtime.
-- macOS packaging keeps the upstream JAR intact in the build cache. During deployment,
-  `util/deploy_atlas.py` signs Atlas's universal TurboJPEG JNI library and writes it into the app's copy of the
-  JAR under both `META-INF/lib/osx_64` and `META-INF/lib/osx_arm64`. SciJava chooses the resource by host architecture.
-  This applies to Developer ID and ad hoc builds. See [why Atlas supplies its own JNI library](DEPENDENCY_SOURCES.md#bio-formats-and-turbojpeg-on-macos).
-- `build_macos_libturbojpeg_dylib()` compiles the JNI wrapper from 2.1.5.1 against JDK headers and links it with
-  Atlas's current static TurboJPEG and zlib. The older Java classes need this interface and lack `TJException`,
-  so the adapter reports codec errors through `java.io.IOException`.
+- For local tests, [ztest.h](../test/ztest.h) looks for both JARs in `src/3rdparty/build/jars/`.
+  It uses the Java runtime in `src/3rdparty/build/jre` on x86_64 or `jre-arm` on arm64.
+  On macOS the runtime home is `Contents/Home` inside that directory.
+- On macOS the TurboJPEG JNI wrapper needs JDK headers. If the dependency build cannot find them,
+  check `JAVA_HOME` or the JDK selected by `/usr/libexec/java_home`.
 - Reader selection keeps native C++ readers first. `ZImgBioFormats` is registered as the fallback reader after native formats and can also probe extensionless or uncommon Bio-Formats files by content.
 - Subblocks created by the Bio-Formats reader use `FileFormat::BioFormats` explicitly. This avoids repeatedly rediscovering the reader during tiled 2D/3D paging and prevents native extension matches from stealing Bio-Formats-managed tile reads.
 - Bio-Formats sub-resolutions are exposed in the bridge metadata. Atlas keeps resolution 0 as the canonical image geometry and adds compatible integer-ratio Bio-Formats pyramid levels directly to the `ZImgPack` tile index, so large pyramidal files can serve overview tiles from Bio-Formats instead of forcing Atlas to synthesize every pyramid level from full-resolution reads.
@@ -276,7 +292,10 @@ Neuroglancer Precomputed (HTTP)
       - Trust-source selection is shared in `src/atlas/zhttptruststore.*`, but the non-Windows defaults are backend-aware: on Windows both backends share `--atlas_http_windows_trust_source=auto|windows_store|bundled_pem`; on macOS the curl backend prefers the native/default trust path, while Proxygen continues to use PEM discovery.
       - OS proxy lookup/parsing is shared in `src/atlas/zhttpsystemproxy.*`, but proxy support remains backend-specific: Proxygen supports only plain HTTP proxies without credentials, while curl additionally accepts SOCKS5 proxies and proxy credentials returned by the OS settings.
       - Retry policy is shared in `src/atlas/zhttpretrypolicy.*`: transport exceptions use shared unstable-network heuristics, anonymous/public `403/404` missing-object responses remain soft misses, credentialed private `403` responses remain access/auth errors, and transient response statuses (`408`, `421`, `425`, `429`, `500`, `502`, `503`, `504`) re-enter the retry/backoff loop instead of being cached as completed responses.
-      - Build/dependency model: Windows uses the curl SDK unpacked under `src/3rdparty/build`; macOS uses `find_package(CURL)` against the system libcurl; Linux builds and links a bundled static libcurl from `util/build_ext_libs.py` so deployment does not pull in the host `libcurl.so` dependency tree. The Linux curl build includes HTTP/1.1, HTTP/2, HTTP/3, HTTPS proxy support, Brotli, zstd, cookies, HSTS, and Alt-Svc, while dependency-heavy non-HTTP protocol/auth stacks remain disabled.
+      - When debugging curl behavior, check which library Atlas links. Windows uses the SDK in
+        `src/3rdparty/build`, macOS uses the system libcurl and Linux links the static libcurl built by
+        `util/build_ext_libs.py`. The Linux build supports HTTP/1.1, HTTP/2, HTTP/3, HTTPS proxies,
+        Brotli, zstd, cookies, HSTS and Alt-Svc.
       - Curl runtime policy is intentionally protocol-neutral: Atlas sets `CURL_HTTP_VERSION_NONE` and logs the negotiated protocol at verbose logging levels. HTTP/3 is a compiled capability on Linux, not a default requirement; forcing HTTP/3 or persistent Alt-Svc cache state should be handled as a separate runtime policy change.
   - Optional persistent HTTP disk cache (SQLite-backed, cross-OS) is implemented in `src/atlas/zhttpdiskcache.h`, `src/atlas/zhttpdiskcache.cpp`, and `src/atlas/zsqlitelrucache.h` / `src/atlas/zsqlitelrucache.cpp` and is integrated into both HTTP backends before/after network fetches (cache lookup before network; store only after non-missing, non-retryable completed responses).
     - Enable with `--atlas_disk_cache_http_max_bytes=<N>` (default 20 GiB; set to 0 to disable).

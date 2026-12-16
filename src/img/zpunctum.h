@@ -1,7 +1,8 @@
 #pragma once
 
-#include "zeigenutils.h"
+#include "zeigencore.h"
 #include "zimginterface.h"
+#include <boost/math/constants/constants.hpp>
 #include <algorithm>
 #include <cmath>
 #include <list>

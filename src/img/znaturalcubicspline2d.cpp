@@ -1,7 +1,9 @@
 #include "znaturalcubicspline2d.h"
 
-#include "zeigenutils.h"
+#include "zeigencore.h"
+#include "zlog.h"
 
+#include <Eigen/LU>
 #include <algorithm>
 #include <cmath>
 #include <iterator>

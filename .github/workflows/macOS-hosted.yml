@@ -91,7 +91,8 @@ jobs:
     needs:
       - ext-cache-probe
       - build-env
-    if: ${{ always() && needs.ext-cache-probe.result == 'success' && (needs.build-env.result == 'success' || needs.build-env.result == 'skipped') }}
+    # A cache hit skips build-env. Allow that path while honoring cancellation by a newer push.
+    if: ${{ !cancelled() && needs.ext-cache-probe.result == 'success' && (needs.build-env.result == 'success' || needs.build-env.result == 'skipped') }}
     runs-on: xcode-27
     permissions:
       contents: write

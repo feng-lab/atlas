@@ -1,7 +1,7 @@
 #pragma once
 
 #include "zimgprocess.h"
-#include "zeigenutils.h"
+#include "zeigencore.h"
 #include "zpuncta.h"
 #include "zimginfo.h"
 #include "zimgregion.h"

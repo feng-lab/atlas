@@ -1,17 +1,13 @@
 #pragma once
 
 #include "zglobal.h"
-#include "zimagearch.h"
+#include "zeigencore.h"
 #include "zioutils.h"
 #include "zrandom.h"
 #include "zlog.h"
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
-#endif
-
-#if !(defined(__APPLE__) && ATLAS_IMG_ARCH_ARM64)
-#define EIGEN_USE_LAPACKE_STRICT
 #endif
 
 #ifndef Q_MOC_RUN

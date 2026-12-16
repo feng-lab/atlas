@@ -7,7 +7,6 @@
 #include "z3drenderglobalstate.h"
 #include "z3dtexture.h"
 #include "zvulkanimageblockuploader.h"
-#include "zkmeans.h"
 #include "zbenchtimer.h"
 #include "zcancellation.h"
 #include "zcpuinfo.h"

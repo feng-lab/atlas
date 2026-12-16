@@ -152,6 +152,17 @@ include(PrintCMakeTargetInfo)
 include(LibsForImg)
 add_subdirectory(src/img)
 
+# The hosted Mac has 7 GB of RAM. Two simultaneous x86_64 Eigen/Dense compiles can
+# exhaust it. Share one Ninja slot across these sources, leaving other work parallel.
+if (APPLE AND CMAKE_GENERATOR MATCHES "^Ninja" AND "$ENV{RUNNER_ENVIRONMENT}" STREQUAL "github-hosted")
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS atlas_eigen_dense=1)
+  set_property(SOURCE
+    src/img/zeigenutils.cpp src/img/zimage2dutils.cpp src/img/zpunctaio.cpp
+    src/img/zpunctum.cpp src/img/zpunctadetection.cpp src/img/zstitchimage.cpp
+    DIRECTORY src/img PROPERTY JOB_POOL_COMPILE atlas_eigen_dense)
+  set_property(SOURCE test/zclustertest.cpp test/zfilereadtest.cpp PROPERTY JOB_POOL_COMPILE atlas_eigen_dense)
+endif ()
+
 # Export the heavy `img` target from the Atlas build tree so other projects
 # (e.g. the standalone zimg Python wheel build) can reuse it without rebuilding.
 export(TARGETS img FILE "${CMAKE_BINARY_DIR}/AtlasImgTargets.cmake")

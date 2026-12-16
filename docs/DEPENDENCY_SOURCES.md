@@ -119,7 +119,7 @@ the same filename and different contents.
 | [OpenImageIO](https://github.com/AcademySoftwareFoundation/OpenImageIO/releases) · [libjxl](https://github.com/libjxl/libjxl/releases) · [libwebp](https://github.com/webmproject/libwebp/tags) | GitHub **Source code (tar.gz)** from each `v` tag. Check `build_openimageio()` against the new source before promotion. |
 | [skcms](https://github.com/google/skcms/tags) | GitHub source tar.gz for the dated tag matching the skcms revision in the selected libjxl release's `deps.sh`. Atlas supplies this dependency separately. |
 | [HDF5](https://github.com/HDFGroup/hdf5/releases) · [Highway](https://github.com/google/highway/releases) · [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo/releases) | Named upstream `.tar.gz` source assets in each release. |
-| [TurboJPEG JNI source, tag 2.1.5.1](https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/2.1.5.1) | Rename the unmodified GitHub source archive to `turbojpeg-jni-2.1.5.1.tar.gz` to keep it separate from the `libjpeg*` codec archive. SHA-256 `61846251941e5791005fb7face196eec24541fce04f12570c308557529e92c75`. Only the Java wrapper is compiled from this pin. See the [Bio-Formats packaging notes](DEVELOPER_GUIDE.md#bio-formats-image-bridge). |
+| [TurboJPEG JNI source, tag 2.1.5.1](https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/2.1.5.1) | Rename the unmodified GitHub source archive to `turbojpeg-jni-2.1.5.1.tar.gz` to keep it separate from the `libjpeg*` codec archive. SHA-256 `61846251941e5791005fb7face196eec24541fce04f12570c308557529e92c75`. Only the Java wrapper is compiled from this pin. See the [Bio-Formats packaging notes](#bio-formats-and-turbojpeg-on-macos). |
 | [OpenJPEG](https://github.com/uclouvain/openjpeg/releases) | GitHub **Source code (zip)** for the `v` tag. |
 | [giflib](https://sourceforge.net/projects/giflib/files/) · [libpng](https://sourceforge.net/projects/libpng/files/libpng16/) | SourceForge release `.tar.gz` files. Use the giflib major series and the libpng16 release directory. |
 
@@ -130,6 +130,14 @@ Keep the upstream JAR intact in the mirror. Bio-Formats 8.5.0 ships an Intel lib
 Atlas's universal JNI library to the upstream binaries, verify that both architectures meet Apple's SDK
 requirements and support Atlas's minimum macOS version. After updating either dependency, verify tiled
 JPEG reads, malformed input handling and decoder recovery in the packaged JAR on both architectures.
+
+[build_macos_libturbojpeg_dylib()](../util/build_ext_libs.py) builds the 2.1.5.1 JNI wrapper against
+JDK headers and links it with Atlas's static TurboJPEG and zlib. The Java classes lack `TJException`,
+so the wrapper reports codec errors through `java.io.IOException`.
+
+For both Developer ID and ad hoc builds, [deploy_atlas.py](../util/deploy_atlas.py) signs the universal
+JNI library and adds it to the app's copy of the JAR under both `META-INF/lib/osx_64` and
+`META-INF/lib/osx_arm64`. SciJava selects the library for the host architecture. The cached JAR stays intact.
 
 ## Atlas-maintained packages
 
