@@ -1579,6 +1579,11 @@ Notes
     the caches can affect subsequent work.
 
 - Progressive accumulation
+  - In the OpenGL production and benchmark raycasters, `sampleBlock()` reuses the logical brick
+    selected by the outer loop. Subtract its origin from the clamped voxel to get the local offset
+    for both the bounds check and the cache address. Check the lower face separately because unsigned
+    subtraction can wrap. Keep the fractional coordinate, two-voxel halo and filtering identical
+    between these shaders so raw MIP and screen-space audits sample the same data as the viewport.
   - Vulkan raycasting and both paged slice shaders share `paged_image_sample.glslinc`. Compute the
     fractional position relative to the clamped logical voxel before adding the physical cache slot.
     Moving a brick can otherwise change a filtered R8 sample just enough to move the winning MIP peak

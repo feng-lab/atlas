@@ -8,6 +8,32 @@
 namespace nim::volume_refinement {
 namespace {
 
+TEST(Z3DVolumeRefinementTest, GuardedBrickOffsetsMatchDivisionAtBrickFaces)
+{
+  // Numerical contract for sampleBlock() in the paged raycasters, one axis at a time.
+  // Include the last partial brick, where subtracting the origin from zero can wrap
+  // to an offset smaller than the brick width.
+  constexpr uint32_t lastVoxel = std::numeric_limits<uint32_t>::max() - 1u;
+  constexpr uint32_t halo = 2u;
+  for (const uint32_t paddedWidth : {64u, 128u, 256u, 512u}) {
+    const uint32_t width = paddedWidth - 2u * halo;
+    const uint32_t lastBlock = lastVoxel / width;
+    const uint32_t lastOrigin = lastBlock * width;
+    for (const uint32_t block : {0u, 1u, lastBlock}) {
+      const uint32_t origin = block * width;
+      for (const uint32_t voxel :
+           {0u, width - 1u, width, 2u * width - 1u, 2u * width, lastOrigin - 1u, lastOrigin, lastVoxel}) {
+        const uint32_t local = voxel - origin;
+        const bool inside = voxel >= origin && local < width;
+        EXPECT_EQ(inside, voxel / width == block);
+        if (inside) {
+          EXPECT_EQ(local, voxel % width);
+        }
+      }
+    }
+  }
+}
+
 TEST(Z3DVolumeRefinementTest, FinishOnCompletionOrTheLastAllowedDraw)
 {
   EXPECT_FALSE(finishChannelAfterDraw(false, false));

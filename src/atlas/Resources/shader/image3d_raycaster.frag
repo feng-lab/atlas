@@ -127,11 +127,18 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
 {
   vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
   uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
-  bool blockFinished = finished || voxelCoord / image_block_size != pageTableCoord || currentRayLength > 1.0;
+  // The outer loop already selected this brick. Reuse its origin for bounds and addressing.
+  uvec3 blockOrigin = pageTableCoord * image_block_size;
 
-  for (int loop0=0; !blockFinished && loop0<255; loop0++) {
+  for (int loop0=0; loop0<255; loop0++) {
+    uvec3 localVoxel = voxelCoord - blockOrigin;
+    // Check the lower bound explicitly: unsigned subtraction can wrap on a backward step.
+    if (finished || currentRayLength > 1.0 || any(lessThan(voxelCoord, blockOrigin)) ||
+        any(greaterThanEqual(localVoxel, image_block_size))) {
+      break;
+    }
     vec3 fFracVoxelCoord = samplePos * image_dimensions[curLevel] - vec3(voxelCoord);
-    vec3 voxelAddress = pageTableEntry.xyz + voxelCoord % image_block_size + fFracVoxelCoord + 2.0;
+    vec3 voxelAddress = pageTableEntry.xyz + localVoxel + fFracVoxelCoord + 2.0;
     float voxel = texture(image_cache, voxelAddress * image_address_to_normalized_texture_coord).r;
 
 #ifdef MIP
@@ -165,7 +172,6 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
 
     samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
     voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
-    blockFinished = finished || voxelCoord / image_block_size != pageTableCoord || currentRayLength > 1.0;
   }
 }
 
