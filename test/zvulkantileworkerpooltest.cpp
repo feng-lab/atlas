@@ -817,6 +817,110 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   EXPECT_NEAR(pixels.pixelColor(210, 210).red(), 100, 1);
 }
 
+TEST(ZVulkanImagePagingTest, CameraReturnPreservesPagedMipAndSliceAfterSlotReuse)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the camera-return smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+
+  // Two disjoint views each span five 252-voxel brick interiors along X.
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("pan.tif"));
+  ZImg volume(ZImgInfo(2520, 160, 64));
+  volume.fill(1);
+  for (size_t y = 0; y < volume.height(); ++y) {
+    for (size_t z = 0; z < volume.depth(); ++z) {
+      auto* row = volume.data<uint8_t>(0, y, z);
+      std::fill_n(row + 1260, 1260, 48);
+      if (z >= 30 && z <= 34) {
+        std::fill_n(row, 1260, 24);
+      }
+      // High-contrast slopes on either side of the opaque slice expose even
+      // small changes in filtering at a fractional sample position.
+      if (z == 12 || z == 50) {
+        for (size_t x = 0; x < 1260; ++x) {
+          row[x] = (x + y + (z == 50)) % 2 == 0 ? 16 : 240;
+        }
+      }
+    }
+  }
+  volume.save(path, FileFormat::Tiff);
+
+  enum class LoadOrder
+  {
+    EvictAndRestore,
+    AFirst,
+    BFirst
+  };
+  QImage reference;
+  for (const auto order : {LoadOrder::EvictAndRestore, LoadOrder::AFirst, LoadOrder::BFirst}) {
+    const bool evict = order == LoadOrder::EvictAndRestore;
+    const uint32_t budgetMiB = evict ? 768 : 1680;
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(budgetMiB * 1024 * 1024)));
+    ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", evict ? "512" : "1024"));
+    ZDoc doc;
+    QString error;
+    const size_t id = doc.imgDoc().loadFile(path, error);
+    ASSERT_NE(id, 0u) << error.toStdString();
+    doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+
+    Z3DRenderingEngine engine(doc);
+    engine.init();
+    constexpr int width = 768;
+    constexpr int height = 96;
+    engine.setOutputSize(glm::uvec2(width, height));
+    engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+    json::object state;
+    engine.write(id, state);
+    state["Full Resolution Rendering Bool"] = true;
+    state["Compositing StringIntOption"] = "MIP Opaque";
+    state["Sampling Rate Float"] = 1.0;
+    state["Channel 1 Display Range DoubleSpan"] = json::array{0.0, 255.0};
+    state["Show Z Slice Bool"] = true;
+    state["Z Slice Position Int"] = 32;
+    engine.read(id, state);
+    engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
+
+    const auto capture = [&](float x, const QString& name) {
+      engine.camera().setCamera({x, 80.f, -768.f}, {x, 80.f, 32.f}, {0.f, -1.f, 0.f});
+      const QString output = directory.filePath(name);
+      EXPECT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+      const QImage pixels(output);
+      EXPECT_EQ(pixels.size(), QSize(width, height));
+      return pixels;
+    };
+
+    // A fresh 5 x 3 x 1 cache has room for both views. Load in opposite
+    // orders to put A in different slots without any eviction.
+    if (order == LoadOrder::AFirst) {
+      reference = capture(630.f, QStringLiteral("first.png"));
+      continue;
+    }
+    if (order == LoadOrder::BFirst) {
+      const QImage b = capture(1890.f, QStringLiteral("firstB.png"));
+      ASSERT_NE(b, reference);
+      EXPECT_EQ(capture(630.f, QStringLiteral("afterB.png")), reference);
+      continue;
+    }
+
+    // An 8 x 1 x 1 cache forces two displaced A bricks to return from host memory.
+    const QImage a = capture(630.f, QStringLiteral("a.png"));
+    const QImage b = capture(1890.f, QStringLiteral("b.png"));
+    ASSERT_NE(a, b);
+    auto& perf = Z3DPerfCollector::instance();
+    const auto beforeReturn = perf.immediateStats();
+    const QImage again = capture(630.f, QStringLiteral("again.png"));
+    EXPECT_EQ(perf.immediateStats().since(beforeReturn).hostRestores, 2u);
+    EXPECT_EQ(a, again);
+  }
+}
+
 TEST(ZVulkanImageDepthTest, OpaqueSliceOccludesOnlyTheVolumeBehindIt)
 {
   if (!vulkanSmokeEnabled()) {

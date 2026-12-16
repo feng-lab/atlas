@@ -1579,6 +1579,16 @@ Notes
     the caches can affect subsequent work.
 
 - Progressive accumulation
+  - Vulkan raycasting and both paged slice shaders share `paged_image_sample.glslinc`. Compute the
+    fractional position relative to the clamped logical voxel before adding the physical cache slot.
+    Moving a brick can otherwise change a filtered R8 sample just enough to move the winning MIP peak
+    from one side of a slice to the other. Preserve strict peak comparison and the frontmost exact tie.
+    - For power-of-two cache extents, round the fraction to 13 bits before translation and use one linear
+      lookup at LOD zero. The 2048-texel edge limit in `Z3DPagingCacheBudget::imageGrid` leaves 13 of
+      binary32's 24 significant bits for the fraction. Revisit this bound if the maximum grows.
+    - Other extents introduce rounding during normalization. Interpolate the eight integer texel reads
+      with weights computed in logical space. The two-voxel halo supplies neighbors across brick faces.
+      Expect repeatable samples within a given layout. Different layouts or GPUs can round differently.
   - `Z3DImgRaycasterRenderer` tracks the current channel and completed draws per eye. Each draw swaps
     `m_lastRaycastAccum` and `m_currentRaycastAccum`. Progress is a display estimate. The renderer advances a
     channel when paging finishes or it reaches the configured limit (default 100 draws). On that last draw,

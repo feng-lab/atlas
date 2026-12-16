@@ -110,7 +110,9 @@ ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest \
 
 The paging tests compare R8 bricks with a fresh conversion after display-range and sampling changes,
 slot eviction and cache reclamation. They also place equal peaks on either side of a dim X slice. The
-front peak must remain visible when the ray reaches the rear peak in a later paging round.
+front peak must remain visible when the ray reaches the rear peak in a later paging round. The camera-return
+test compares captures after eviction from an eight-slot cache and with reversed load order in a 5 × 3 × 1
+cache. Each comparison uses a fixed layout and must reproduce the original A image exactly.
 
 ```sh
 ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest \
@@ -203,11 +205,11 @@ changes.
 - [ ] Extend working-set measurements to multiple channels and simultaneous devices. Track actual source reads
   and evictions during disjoint pans, including after the host region cache starts evicting data. Protect
   pinned pages and sole recovery copies.
-- [ ] Evaluate `--atlas_vk_partial_page_table` across discrete, integrated and Apple Silicon GPUs. The earlier
+- [x] Evaluate `--atlas_vk_partial_page_table` across discrete, integrated and Apple Silicon GPUs. The earlier
   experiment in `3187b19b` uploaded individual 32³ blocks. The shared ownership and generation checks from
   `83db2b28` now let one fill publish smaller regions together and recover with a full copy after eviction
-  or interruption. Retain the full directory copy. Compare matching pixels, render times, tail latency and
-  waits alongside bytes. Keep full-table uploads as the default pending review.
+  or interruption. Retain the full directory copy. Keep full-table uploads as the default and partial
+  uploads opt-in. Repeat the Radeon timing in both orders before reconsidering the default.
   - Initial 1280 × 960 checks on the Radeon Pro 5600M and UHD 630 reduced the table write from
     108 MiB and 64 MiB respectively to 6,912 bytes each. Both retained eight waits and 379 brick uploads.
     With a 1,680 MiB budget at 2560 × 1920, four table writes fell from 256 MiB combined to 85,920 bytes.
@@ -215,13 +217,23 @@ changes.
   - In a 1280 × 960 A → B → A pan with 1,024 GPU slots, the two disjoint views used 825 and 820 bricks.
     The return retained 204 bricks and restored 621 from host memory. All 1,645 shadow payloads were shared
     with the region cache (411.25 MiB total). Each image matched its counterpart across upload modes.
-- [ ] Investigate the separate A → A-return pixel differences after slot reuse. Compare identical logical
-  samples at different physical cache positions and track MIP peak depth against the slice depth. The
-  automatic 8,192-slot Radeon run retained both views and reproduced A exactly. The 1,024-slot runs on
-  both GPUs showed differences with both upload modes, even when each view fit independently. Coloring
-  the slice green preserved the original green channel and all paging counts. Every difference above one
-  intensity level (18 Radeon, 23 Intel) switched between volume and slice colors. The cause of that
-  visibility change remains open.
+  - On the M5 Pro all 568 matched exports agreed between modes. The 50-frame 4K sequence reduced page-table
+    writes from 4,860 MiB to 1.99 MiB. Across four timed pairs the second run won in both orders. Aggregate
+    render time fell 0.52% and wall time rose 0.15%. Peak allocations were unchanged.
+- [x] Trace the separate A → B → A visibility change after slot reuse. At Radeon pixel (99, 667), all 86
+  sample positions and their eight neighboring texels matched on return. Moving the brick changed one
+  filtered value from 153.810 to 153.389. The 153.718 rear peak then won behind the slice, changing the
+  pixel from 154 to 47. Computing the interpolation phase before slot translation preserves the front
+  peak on both visits. See `paged_image_sample.glslinc` and the paging tests above.
+  - With the original shaders the 1,024-slot pan changed 578 pixels on Radeon, 690 on Intel and 287 on
+    M5 Pro. On Radeon and Intel the corrected shaders reproduced A byte for byte under automatic,
+    constrained and over-capacity budgets with both upload modes. Preview fallback still applies when
+    the slice exceeds capacity.
+- [ ] Repeat the corrected camera-return and reversed-load tests on Apple Silicon. Check the cost of
+  non-power-of-two layouts. In two opposite-order pairs the UHD 630 warm raycasting batch went from
+  14.0–14.2 ms to 23.7–23.8 ms on a synthetic 1280 × 768 × 256 cache. The large volume used a power-of-two
+  cache and stayed near 89 ms. Evaluate fixed slots indexed by logical brick ID when the entire hierarchy
+  fits. Preserve existing memory bounds, eviction semantics and deterministic samples after cache resets.
 - [ ] Profile repeated brick replacement before tuning metadata further. A 50-frame 4K camera sequence
   needed 14,200 brick uploads on the Radeon and 210,977 on the UHD 630, including 849 and 197,626 host
   restores respectively. Both modes reproduced all 50 images per device. Partial updates eliminated most

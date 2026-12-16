@@ -26,6 +26,8 @@ layout(std140, set = 2, binding = 2) uniform PageData {
   PageLevelData levels[LEVEL_COUNT];
 } pg;
 
+#include "paged_image_sample.glslinc"
+
 // Raycaster parameters via push constants
 layout(push_constant) uniform RayParams {
   float sampling_rate;
@@ -131,15 +133,12 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
 {
   vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
   uvec3 voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
+  bool exactScale = atlasHasExactCacheScale(rp.image_cache);
   bool blockFinished = finished || voxelCoord / pg.image_block_size.xyz != pageTableCoord || currentRayLength > 1.0;
 
   for (int loop0 = 0; !blockFinished && loop0 < 255; ++loop0) {
-    vec3 fFracVoxelCoord = samplePos * pg.levels[curLevel].image_dimensions.xyz - vec3(voxelCoord);
-    vec3 voxelAddress = pageTableEntry.xyz + (voxelCoord % pg.image_block_size.xyz) + fFracVoxelCoord + 2.0;
-    float voxel =
-      texture(atlas_bindlessSampler3DLinearBorderZero(rp.image_cache),
-              voxelAddress * pg.image_address_to_normalized_texture_coord.xyz)
-        .r;
+    float voxel = atlasSamplePagedBrick(rp.image_cache, pageTableEntry.xyz, voxelCoord,
+                                         samplePos * pg.levels[curLevel].image_dimensions.xyz, exactScale);
 
     if (RAY_MODE == 1) {
       if (LOCAL_MIP) {

@@ -33,6 +33,8 @@ layout(std140, set = 2, binding = 2) uniform PageData {
   PageLevelData levels[LEVEL_COUNT];
 } pg;
 
+#include "include/paged_image_sample.glslinc"
+
 layout(location = 0) in vec3 texCoord0;
 layout(location = 1) in vec4 eyeCoord;
 
@@ -59,10 +61,8 @@ float sliceIntensity(int level)
       return 0.0;
     }
     if (page.w != UNMAPPED) {
-      vec3 fraction = position - vec3(voxelCoord);
-      vec3 address = page.xyz + (voxelCoord % pg.image_block_size.xyz) + fraction + 2.0;
-      return texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.image_cache),
-                     address * pg.image_address_to_normalized_texture_coord.xyz).r;
+      return atlasSamplePagedBrick(sbubo.image_cache, page.xyz, voxelCoord, position,
+                                   atlasHasExactCacheScale(sbubo.image_cache));
     }
   }
 
