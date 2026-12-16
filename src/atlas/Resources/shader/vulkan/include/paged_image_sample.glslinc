@@ -6,13 +6,14 @@ bool atlasHasExactCacheScale(uint cacheIndex)
   return all(equal(extent & (extent - 1), ivec3(0)));
 }
 
-float atlasSamplePagedBrick(uint cacheIndex, uvec3 slot, uvec3 voxel, vec3 position, bool exactScale)
+float atlasSamplePagedVoxel(uint cacheIndex, uvec3 slot, uvec3 voxel, uvec3 local,
+                            vec3 position, bool exactScale)
 {
   // Keep the interpolation phase independent of the physical slot. Subtract
   // the clamped voxel so the upper image face retains a phase of one.
   precise vec3 phase = position - vec3(voxel);
   const uint halo = 2u;
-  uvec3 base = slot + (voxel % pg.image_block_size.xyz) + halo;
+  uvec3 base = slot + local + halo;
 
   if (exactScale) {
     // Z3DPagingCacheBudget limits each cache edge to 2048. Binary32 has 24
@@ -38,4 +39,10 @@ float atlasSamplePagedBrick(uint cacheIndex, uvec3 slot, uvec3 voxel, vec3 posit
   vec4 xy = mix(lo, hi, w.z);
   vec2 x = mix(xy.xy, xy.zw, w.y);
   return mix(x.x, x.y, w.x);
+}
+
+// Single slice samples do not have a ray's current block origin.
+float atlasSamplePagedBrick(uint cacheIndex, uvec3 slot, uvec3 voxel, vec3 position, bool exactScale)
+{
+  return atlasSamplePagedVoxel(cacheIndex, slot, voxel, voxel % pg.image_block_size.xyz, position, exactScale);
 }
