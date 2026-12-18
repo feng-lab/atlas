@@ -1,3 +1,8 @@
+#include "volume_projection.glslinc"
+#ifdef ATLAS_ANALYTIC_RAY_SETUP
+#include "analytic_ray_segment.glslinc"
+#endif
+
 uniform usampler3D page_directory;
 uniform uvec3 page_directory_bases[LEVEL_COUNT];
 uniform usampler3D page_table_cache;
@@ -19,6 +24,10 @@ uniform float local_MIP_threshold;
 uniform float ze_to_zw_a;
 uniform float ze_to_zw_b;
 uniform float ze_to_screen_pixel_voxel_size;
+
+#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
+#include "paged_lod_transition.glslinc"
+#endif
 
 #ifndef ATLAS_ANALYTIC_RAY_SETUP
 uniform sampler2DArray ray_entry_exit_tex_coord;
@@ -168,6 +177,11 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     }
 #endif // MIP
     currentRayLength += stepSize;
+#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
+    if (currentRayLength >= atlasNextLevelT) {
+      break;
+    }
+#endif
 
     samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
     voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
@@ -228,11 +242,13 @@ void main()
     float ch1V = currentRayLength > 0.0 ? decodeMipPeak(result) : 0.0;
 #endif
 
-    //http://www.opengl.org/archives/resources/faq/technical/depthbuffer.htm
-    // zw = a/ze + b;  ze = a/(zw - b);  a = f*n/(f-n);  b = 0.5*(f+n)/(f-n) + 0.5;
     float zeFront = entryTexCoordAndZ.w;
     float zeBack = exitTexCoordAndZ.w;
     int curLevel = 0;
+#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
+    vec2 pixelFootprint = atlasRayFootprint(zeFront, zeBack, ze_to_screen_pixel_voxel_size);
+    atlasNextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
+#endif
 
     vec3 rayVector = exitRayPosition - startRayPosition;
     vec3 numVoxels = abs(rayVector * image_dimensions[curLevel]);
@@ -248,9 +264,16 @@ void main()
     bool hitMissedBlock = false;
     for (int loop0=0; !finished && loop0<255; loop0++) {
       for (int loop1=0; !finished && loop1<255; loop1++) {
-        float desiredVoxelSize = mix(zeFront, zeBack, currentRayLength) * ze_to_screen_pixel_voxel_size;
+#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
+        while (curLevel + 1 < LEVEL_COUNT && currentRayLength >= atlasNextLevelT) {
+#else
+        float desiredVoxelSize = atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), ze_to_screen_pixel_voxel_size);
         while (curLevel+1 < LEVEL_COUNT && voxel_world_sizes[curLevel+1] <= desiredVoxelSize) {
+#endif
           ++curLevel;
+#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
+          atlasNextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
+#endif
           numVoxels = abs(rayVector * image_dimensions[curLevel]);
           stepSize = 1.0 / (sampling_rate * max(max(numVoxels.x, numVoxels.y), numVoxels.z));
         }
@@ -296,6 +319,11 @@ void main()
             // goto next block
             do {
               currentRayLength += stepSize;
+#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
+              if (currentRayLength >= atlasNextLevelT) {
+                break;
+              }
+#endif
               samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
               voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
             } while (voxelCoord / image_block_size == pageTableCoord && currentRayLength <= 1.0);
@@ -305,6 +333,11 @@ void main()
         } else { // empty page directory
           do { // skip empty space page directory entry
             currentRayLength += stepSize;
+#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
+            if (currentRayLength >= atlasNextLevelT) {
+              break;
+            }
+#endif
             samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
             voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
           } while (page_directory_bases[curLevel] + voxelCoord / image_block_size / page_table_block_size == pageDirAddress && currentRayLength <= 1.0);
@@ -336,12 +369,12 @@ void main()
 
     float fragDepth;
     if (rayDepth >= 0.0) {
-      fragDepth = ze_to_zw_a / mix(zeFront, zeBack, rayDepth) + ze_to_zw_b;
+      fragDepth = atlasVolumeDepth(mix(zeFront, zeBack, rayDepth), ze_to_zw_a, ze_to_zw_b);
     } else {
 #ifdef RESULT_OPAQUE
       // No-hit silhouette (RESULT_OPAQUE): use exit depth so it occludes objects behind the
       // volume but does not hide geometry inside the volume footprint.
-      fragDepth = ze_to_zw_a / zeBack + ze_to_zw_b;
+      fragDepth = atlasVolumeDepth(zeBack, ze_to_zw_a, ze_to_zw_b);
 #else
       fragDepth = 1.0;
 #endif

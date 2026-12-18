@@ -2,6 +2,7 @@
 
 #include "z3drendercommands.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <map>
 #include <memory>
@@ -67,15 +68,6 @@ private:
     std::unique_ptr<ZVulkanShader> shader;
     std::unique_ptr<ZVulkanPipeline> pipeline;
     Stage stage = Stage::Blend;
-  };
-
-  // Matches push-constant blocks in dual_peeling_{carry,blend,final}.frag.
-  // Each stage consumes a prefix of this struct.
-  struct DualPeelPushConstants
-  {
-    uint32_t tex0 = 0;
-    uint32_t tex1 = 0;
-    uint32_t tex2 = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

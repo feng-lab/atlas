@@ -21,7 +21,11 @@ void Z3DAnimationView::docAnimationsAdded(const std::vector<size_t>& objs)
       // Sync initial visibility from the document state (object manager checkbox). This is important when
       // the 3D window is reopened while the document retains object visibility state.
       viewControl->setVisible(m_doc.isObjVisible(id));
-      expandBoundBox(viewControl->axisAlignedBoundBox());
+      // Hidden camera paths can extend behind the eye. Match updateBoundBox()
+      // so they don't change the clipping range on the first frame.
+      if (m_doc.isObjVisible(id) || m_doc.isObjSelected(id)) {
+        expandBoundBox(viewControl->axisAlignedBoundBox());
+      }
       m_idToFilter[id].reset(viewControl);
 
       connect(viewControl, &Z3DFilter::invalidated, &m_engine.compositor(), &Z3DCompositor::invalidateResult);
@@ -52,7 +56,9 @@ void Z3DAnimationView::docAnimationAdded(size_t id)
     viewControl->setData(&m_doc.animation(id));
     viewControl->setSelected(m_doc.isObjSelected(id));
     viewControl->setVisible(m_doc.isObjVisible(id));
-    expandBoundBox(viewControl->axisAlignedBoundBox());
+    if (m_doc.isObjVisible(id) || m_doc.isObjSelected(id)) {
+      expandBoundBox(viewControl->axisAlignedBoundBox());
+    }
     m_idToFilter[id].reset(viewControl);
 
     connect(viewControl, &Z3DFilter::invalidated, &m_engine.compositor(), &Z3DCompositor::invalidateResult);

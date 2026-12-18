@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#include "volume_projection.glslinc"
 
 #include "include/bindless.glslinc"
 
@@ -71,7 +72,7 @@ float sliceIntensity(int level)
 
 void main()
 {
-  float desiredVoxelSize = eyeCoord.z * pg.ze_to_screen_pixel_voxel_size;
+  float desiredVoxelSize = atlasPixelFootprint(eyeCoord.z, pg.ze_to_screen_pixel_voxel_size);
   int curLevel = 0;
   while (curLevel + 1 < LEVEL_COUNT && pg.levels[curLevel + 1].voxel_world_size_pad.x <= desiredVoxelSize) {
     ++curLevel;

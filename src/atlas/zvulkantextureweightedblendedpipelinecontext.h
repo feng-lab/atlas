@@ -2,6 +2,7 @@
 
 #include "z3drendercommands.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <map>
 #include <memory>
@@ -59,13 +60,6 @@ private:
   {
     std::unique_ptr<ZVulkanShader> shader;
     std::unique_ptr<ZVulkanPipeline> pipeline;
-  };
-
-  // Matches layout(push_constant) WBlendedFinalPC in Resources/shader/vulkan/wblended_final.frag.
-  struct WBlendedFinalPushConstants
-  {
-    uint32_t accumTex = 0;
-    uint32_t transmittanceTex = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

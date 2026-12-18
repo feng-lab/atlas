@@ -158,6 +158,24 @@ add_dependencies(zvulkantileworkerpooltest
                  zvulkantileworkerpooltest_resources)
 unset(_atlas_vulkan_tile_worker_test_spv_dir)
 
+# Reflect exactly the shader targets built by Atlas, including the native
+# offsets of the host types. No Vulkan instance or ICD is required.
+get_directory_property(_atlas_shaders DIRECTORY src/atlas DEFINITION ATLAS_VK_SHADER_SOURCES)
+get_directory_property(_atlas_shader_dir DIRECTORY src/atlas DEFINITION ATLAS_VULKAN_SHADER_DIR)
+get_directory_property(_atlas_glslc DIRECTORY src/atlas DEFINITION _GLSLC_EXE)
+get_filename_component(_atlas_sdk_bin "${_atlas_glslc}" DIRECTORY)
+find_program(ATLAS_SPIRV_CROSS NAMES spirv-cross HINTS "${_atlas_sdk_bin}" REQUIRED)
+list(REMOVE_DUPLICATES _atlas_shaders)
+list(JOIN _atlas_shaders "\n" _atlas_shader_manifest)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/atlas_shaders.txt" CONTENT "${_atlas_shader_manifest}")
+add_atlas_gtest_executable(zvulkanshaderlayouttest)
+add_dependencies(zvulkanshaderlayouttest vulkan_shaders)
+target_compile_definitions(zvulkanshaderlayouttest PRIVATE
+    ATLAS_SHADER_MANIFEST="${CMAKE_CURRENT_BINARY_DIR}/atlas_shaders.txt"
+    ATLAS_VULKAN_SHADER_DIR="${_atlas_shader_dir}"
+    ATLAS_GLSLC="${_atlas_glslc}"
+    ATLAS_SPIRV_CROSS="${ATLAS_SPIRV_CROSS}")
+
 # Vulkan RAII pipeline recorder debug checks (debug-only assertions in code)
 # This test only exercises header + a few .cpp symbols; there is no GPU work.
 add_atlas_gtest_executable(zvulkanpipelinecontexttest)

@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#include "volume_projection.glslinc"
 
 // Outputs a block ID for the sampled slice position, based on paging.
 
@@ -30,7 +31,7 @@ layout(location = 1) in vec4 eyeCoord; // only .z used
 
 void main()
 {
-  float desiredVoxelSize = eyeCoord.z * pg.ze_to_screen_pixel_voxel_size;
+  float desiredVoxelSize = atlasPixelFootprint(eyeCoord.z, pg.ze_to_screen_pixel_voxel_size);
   int curLevel = 0;
   while (curLevel + 1 < LEVEL_COUNT && pg.levels[curLevel + 1].voxel_world_size_pad.x <= desiredVoxelSize) {
     ++curLevel;

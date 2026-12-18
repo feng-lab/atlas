@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace nim {
@@ -78,6 +79,10 @@ public:
   {
     return static_cast<double>(expandedRenderOrigin().y + attachmentExtent().y) / m_fullOutputExtent.y;
   }
+
+  // Portion of a lower-left square owned by this tile, in the square's
+  // coordinates. The inset projection excludes the tile's discarded guard.
+  [[nodiscard]] std::optional<Z3DTileDescriptor> lowerLeftInset(float ratio) const;
 
   // Converts the descriptor's bottom-left output rectangle to the origin at
   // which a top-left-oriented tile image must be pasted into a top-left frame.

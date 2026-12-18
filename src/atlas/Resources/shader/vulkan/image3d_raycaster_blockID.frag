@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#include "volume_projection.glslinc"
 
 // Block ID capture ray pass
 
@@ -40,6 +41,8 @@ void main()
   float zeFront = entryTexCoordAndZ.w;
   float zeBack  = exitTexCoordAndZ.w;
   int curLevel = 0;
+  vec2 pixelFootprint = atlasRayFootprint(zeFront, zeBack, pg.ze_to_screen_pixel_voxel_size);
+  float nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
 
 #if BLOCKID_DEBUG_ZE_DUMP
   // Debug: emit ze_to_screen_pixel_voxel_size, zeFront, and two highest-level voxel sizes.
@@ -78,9 +81,12 @@ void main()
   bool finished = false;
   for (int loop0=0; !finished && loop0<255; ++loop0) {
     for (int loop1=0; !finished && loop1<255; ++loop1) {
-      float desiredVoxelSize = mix(zeFront, zeBack, currentRayLength) * pg.ze_to_screen_pixel_voxel_size;
-      while (curLevel + 1 < LEVEL_COUNT && pg.levels[curLevel+1].voxel_world_size_pad.x <= desiredVoxelSize) {
+      float desiredVoxelSize = atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), pg.ze_to_screen_pixel_voxel_size);
+      while (curLevel + 1 < LEVEL_COUNT &&
+             (SAMPLE_LOD_TRANSITIONS ? currentRayLength >= nextLevelT
+                                     : pg.levels[curLevel+1].voxel_world_size_pad.x <= desiredVoxelSize)) {
         ++curLevel;
+        nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
         numVoxels = abs(rayVector * pg.levels[curLevel].image_dimensions.xyz);
         stepSize = 1.0 / (rp.sampling_rate * max(max(numVoxels.x, numVoxels.y), numVoxels.z));
       }
@@ -118,6 +124,9 @@ void main()
         // advance to next block
         do {
           currentRayLength += stepSize;
+          if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
+            break;
+          }
           samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
           voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
         } while (voxelCoord / pg.image_block_size.xyz == pageTableCoord && currentRayLength <= 1.0);
@@ -133,12 +142,18 @@ void main()
         // advance to next block
         do {
           currentRayLength += stepSize;
+          if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
+            break;
+          }
           samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
           voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
         } while (voxelCoord / pg.image_block_size.xyz == pageTableCoord && currentRayLength <= 1.0);
       } else { // EMPTY page directory
         do {
           currentRayLength += stepSize;
+          if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
+            break;
+          }
           samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
           voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
         } while (pg.levels[curLevel].page_directory_base.xyz + (voxelCoord / pg.image_block_size.xyz) / pg.page_table_block_size.xyz == pageDirAddress && currentRayLength <= 1.0);

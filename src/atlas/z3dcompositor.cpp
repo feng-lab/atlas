@@ -1,4 +1,5 @@
 #include "z3dcompositor.h"
+#include "z3dvolumeprojection.h"
 #include "zcommandlineflags.h"
 
 #include "z3dgl.h"
@@ -416,7 +417,6 @@ Z3DCompositor::Z3DCompositor(Z3DGlobalParameters& globalParas, QObject* parent)
   , m_axisFontOutlineColor("Font Outline Color", glm::vec4(1.f))
   , m_axisShowFontShadow("Show Font Shadow", false)
   , m_axisFontShadowColor("Font Shadow Color", glm::vec4(0.f, 0.f, 0.f, 1.f))
-  , m_region(0, 1, 0, 1)
 {
   ensureOutputTargets(m_outputSize);
 
@@ -872,7 +872,6 @@ void Z3DCompositor::saveOutputDepthToImage(const QString& filename, Z3DEye eye)
 void Z3DCompositor::setRenderingRegion(double left, double right, double bottom, double top)
 {
   m_backgroundRenderer.setRenderingRegion(left, right, bottom, top);
-  m_region = glm::vec4(left, right - left, bottom, top - bottom);
 }
 
 uint32_t Z3DCompositor::requiredScreenSpaceGuardPixels() const
@@ -1805,6 +1804,27 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   // Its clamped, aggregate weight cannot reliably order the result against opaque depth again.
   const bool weightedBlended = transparencyMode == TransparencyMode::WeightedBlended;
   auto& oitBlendRenderer = weightedBlended ? m_firstOnTopBlendRenderer : m_alphaBlendRenderer;
+  using LayerHandles = std::pair<AttachmentHandle, AttachmentHandle>;
+  auto handlesFromLease = [](const Z3DScratchResourcePool::RenderTargetLease& lease) -> LayerHandles {
+    AttachmentHandle color{};
+    color.backend = RenderBackend::Vulkan;
+    color.id = reinterpret_cast<uint64_t>(lease.colorAttachment(0));
+    AttachmentHandle depth{};
+    depth.backend = RenderBackend::Vulkan;
+    depth.id = reinterpret_cast<uint64_t>(lease.depthAttachmentTexture());
+    CHECK(color.valid() && depth.valid());
+    return {color, depth};
+  };
+
+  // The depth-tested blend puts its first input in front on a tie.
+  // Match OpenGL for both ordinary and Stay On Top layers.
+  auto setOitInputs = [&](const LayerHandles& opaque, const LayerHandles& transparent) {
+    const auto& first = weightedBlended ? transparent : opaque;
+    const auto& second = weightedBlended ? opaque : transparent;
+    oitBlendRenderer.setSourceAttachments0(first.first, first.second);
+    oitBlendRenderer.setSourceAttachments1(second.first, second.second);
+  };
+
   std::vector<Z3DCompositorImageLayer> onTopImageLayers;
   const auto nonOpaqueLayers = collectNonOpaqueImageLayers(eye, useOIT ? &onTopImageLayers : nullptr);
   const bool onTopHasTrans = !onTopTransparentFilters.empty() || !onTopImageLayers.empty();
@@ -2007,25 +2027,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       script.keepAlive(leaseOpaque);
       script.keepAlive(leaseTrans);
 
-      AttachmentHandle opaqueColor{};
-      opaqueColor.backend = RenderBackend::Vulkan;
-      opaqueColor.index = 0;
-      opaqueColor.id = reinterpret_cast<uint64_t>(leaseOpaque->colorAttachment(0));
-      AttachmentHandle opaqueDepth{};
-      opaqueDepth.backend = RenderBackend::Vulkan;
-      opaqueDepth.index = 0;
-      opaqueDepth.id = reinterpret_cast<uint64_t>(leaseOpaque->depthAttachmentTexture());
-      AttachmentHandle transColor{};
-      transColor.backend = RenderBackend::Vulkan;
-      transColor.index = 0;
-      transColor.id = reinterpret_cast<uint64_t>(leaseTrans->colorAttachment(0));
-      AttachmentHandle transDepth{};
-      transDepth.backend = RenderBackend::Vulkan;
-      transDepth.index = 0;
-      transDepth.id = reinterpret_cast<uint64_t>(leaseTrans->depthAttachmentTexture());
-
-      oitBlendRenderer.setSourceAttachments0(transColor, transDepth);
-      oitBlendRenderer.setSourceAttachments1(opaqueColor, opaqueDepth);
+      setOitInputs(handlesFromLease(*leaseOpaque), handlesFromLease(*leaseTrans));
 
       // Preserve the previously rendered background when composing OIT result
       // (GL draws background first and then overlays; mimic by loading color).
@@ -2269,18 +2271,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     applyGlowOverlay(transparentFilters);
     applyGlowOverlay(opaqueFilters);
   }
-
-  using LayerHandles = std::pair<AttachmentHandle, AttachmentHandle>;
-  auto handlesFromLease = [](const Z3DScratchResourcePool::RenderTargetLease& lease) -> LayerHandles {
-    AttachmentHandle color{};
-    color.backend = RenderBackend::Vulkan;
-    color.id = reinterpret_cast<uint64_t>(lease.colorAttachment(0));
-    AttachmentHandle depth{};
-    depth.backend = RenderBackend::Vulkan;
-    depth.id = reinterpret_cast<uint64_t>(lease.depthAttachmentTexture());
-    CHECK(color.valid() && depth.valid());
-    return {color, depth};
-  };
 
   // The blend samples both scene attachments. Alternate scratch targets until
   // the last full-screen draw can write directly to the output.
@@ -2541,12 +2531,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                                        StoreOp::Store,
                                                        LoadOp::Clear,
                                                        StoreOp::Store);
-          // Keep opaque first for depth ties in the depth-tested modes.
-          const auto& first = weightedBlended ? transHandles : opaqueHandles;
-          const auto& second = weightedBlended ? opaqueHandles : transHandles;
           oitBlendRenderer.setEnableFixedBlend(false);
-          oitBlendRenderer.setSourceAttachments0(first.first, first.second);
-          oitBlendRenderer.setSourceAttachments1(second.first, second.second);
+          setOitInputs(opaqueHandles, transHandles);
           m_rendererBase.renderVulkan(eye, oitBlendRenderer);
         });
 
@@ -3946,11 +3932,17 @@ void Z3DCompositor::renderGeomsOIT(const std::vector<Z3DBoundedFilter*>& opaqueF
     glTarget->bind();
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     setViewport(glTarget->size());
-    m_alphaBlendRenderer.setColorTexture1(leaseOpaque.renderTarget->colorTexture());
-    m_alphaBlendRenderer.setDepthTexture1(leaseOpaque.renderTarget->depthTexture());
-    m_alphaBlendRenderer.setColorTexture2(leaseTrans.renderTarget->colorTexture());
-    m_alphaBlendRenderer.setDepthTexture2(leaseTrans.renderTarget->depthTexture());
-    m_rendererBase.render(eye, m_alphaBlendRenderer);
+    // Weighted Blended already tested each fragment against the opaque
+    // depth. A second test with its approximate resolved depth can hide it.
+    const bool weightedBlended = mode == TransparencyMode::WeightedBlended;
+    auto& blend = weightedBlended ? m_firstOnTopBlendRenderer : m_alphaBlendRenderer;
+    auto& first = weightedBlended ? leaseTrans : leaseOpaque;
+    auto& second = weightedBlended ? leaseOpaque : leaseTrans;
+    blend.setColorTexture1(first.renderTarget->colorTexture());
+    blend.setDepthTexture1(first.renderTarget->depthTexture());
+    blend.setColorTexture2(second.renderTarget->colorTexture());
+    blend.setDepthTexture2(second.renderTarget->depthTexture());
+    m_rendererBase.render(eye, blend);
 
     glTarget->release();
   }
@@ -4402,11 +4394,8 @@ void Z3DCompositor::renderTransparentWB(const std::vector<Z3DBoundedFilter*>& fi
   const glm::vec2 wbScreenDimRcp(wbSize.x > 0u ? 1.f / static_cast<float>(wbSize.x) : 0.f,
                                  wbSize.y > 0u ? 1.f / static_cast<float>(wbSize.y) : 0.f);
   m_wbFinalShader->setScreenDimRCPUniform(wbScreenDimRcp);
-  const float nearClip = m_rendererBase.viewState().nearClip;
-  const float farClip = m_rendererBase.viewState().farClip;
-  const float clipDenom = std::max(farClip - nearClip, 1e-6f);
-  const float a = farClip * nearClip / clipDenom;
-  const float b = 0.5f * (farClip + nearClip) / clipDenom + 0.5f;
+  const auto& view = m_rendererBase.viewState();
+  const auto [a, b] = volumeDepthCoefficients(view.nearClip, view.farClip, view.eyes[MonoEye].isPerspective);
   m_wbFinalShader->setUniform("ze_to_zw_a", a);
   m_wbFinalShader->setUniform("ze_to_zw_b", b);
   m_wbFinalShader->setUniform("weighted_blended_depth_scale", m_rendererBase.sceneState().weightedBlendedDepthScale);
@@ -5640,28 +5629,24 @@ void Z3DCompositor::renderTransparentWBVulkan(const std::vector<Z3DBoundedFilter
   resetHooks();
 }
 
-glm::uvec4 Z3DCompositor::axisViewportFor(const glm::uvec4& baseViewport) const
+glm::uvec4 Z3DCompositor::axisViewportFor(const glm::uvec4& baseViewport, Z3DCamera& camera) const
 {
-  if (m_region[0] > 0.f || m_region[2] > 0.f) {
+  const glm::uvec2 size(baseViewport.z, baseViewport.w);
+  const auto tile = m_globalParameters.renderingTile.value_or(Z3DTileDescriptor(size, glm::uvec2(0u), size, 0u));
+  const auto inset = tile.lowerLeftInset(m_axisRegionRatio.get());
+  if (!inset) {
     return glm::uvec4(0u);
   }
 
-  if (std::abs(m_region[1]) < std::numeric_limits<float>::epsilon() ||
-      std::abs(m_region[3]) < std::numeric_limits<float>::epsilon()) {
-    return glm::uvec4(0u);
+  // Project the same axis into each intersecting tile. Only the camera copy
+  // is cropped, so the following tile or full-frame draw starts uncropped.
+  if (inset->validOutputExtent() != inset->fullOutputExtent()) {
+    camera.setTileFrustum(inset->normalizedLeft(),
+                          inset->normalizedRight(),
+                          inset->normalizedBottom(),
+                          inset->normalizedTop());
   }
-
-  const double startX = baseViewport.x + static_cast<double>(baseViewport.z) / m_region[1] * m_region[0];
-  const double startY = baseViewport.y + static_cast<double>(baseViewport.w) / m_region[3] * m_region[2];
-  const uint32_t axisSize =
-    static_cast<uint32_t>(std::max(1.0f, std::min<float>(baseViewport.z, baseViewport.w) * m_axisRegionRatio.get()));
-  const int axisX = static_cast<int>(baseViewport.x) - static_cast<int>(std::floor(startX));
-  const int axisY = static_cast<int>(baseViewport.y) - static_cast<int>(std::floor(startY));
-
-  return glm::uvec4(static_cast<uint32_t>(std::max(axisX, 0)),
-                    static_cast<uint32_t>(std::max(axisY, 0)),
-                    axisSize,
-                    axisSize);
+  return glm::uvec4(glm::uvec2(baseViewport) + tile.validAttachmentOrigin(), inset->validOutputExtent());
 }
 
 void Z3DCompositor::ensureAxisCameraBackend(RenderBackend backend)
@@ -5684,7 +5669,8 @@ void Z3DCompositor::renderAxisVulkan(Z3DEye eye,
 
   const glm::mat4 axisTransform = glm::mat4(m_globalParameters.camera.get().rotateMatrix(eye));
   const glm::uvec4 baseViewport = viewport();
-  const glm::uvec4 axisViewport = axisViewportFor(baseViewport);
+  auto axisCamera = m_axisCamera;
+  const glm::uvec4 axisViewport = axisViewportFor(baseViewport, axisCamera);
   if (axisViewport.z == 0u || axisViewport.w == 0u) {
     return;
   }
@@ -5710,7 +5696,7 @@ void Z3DCompositor::renderAxisVulkan(Z3DEye eye,
   });
 
   params.coordTransform = axisTransform;
-  auto axisViewState = std::make_shared<RendererViewState>(Z3DRendererBase::buildViewStateFromCamera(m_axisCamera));
+  auto axisViewState = std::make_shared<RendererViewState>(Z3DRendererBase::buildViewStateFromCamera(axisCamera));
   m_rendererBase.restoreViewState(*axisViewState);
   m_rendererBase.frameState().updateViewportData(axisViewport);
   m_rendererBase.setShaderHookType(Z3DRendererBase::ShaderHookType::Normal);
@@ -5748,7 +5734,8 @@ void Z3DCompositor::renderAxis(Z3DEye eye)
   {
     const glm::mat4 axisTransform = glm::mat4(m_globalParameters.camera.get().rotateMatrix(eye));
     const glm::uvec4 baseViewport = viewport();
-    const glm::uvec4 axisViewport = axisViewportFor(baseViewport);
+    auto axisCamera = m_axisCamera;
+    const glm::uvec4 axisViewport = axisViewportFor(baseViewport, axisCamera);
     if (axisViewport.z == 0u || axisViewport.w == 0u) {
       return;
     }
@@ -5771,9 +5758,9 @@ void Z3DCompositor::renderAxis(Z3DEye eye)
     glClear(GL_DEPTH_BUFFER_BIT);
 
     if (m_axisMode.get() == "Arrow") {
-      renderWithStateAndCameraAndCoordTransform(eye, m_axisCamera, axisTransform, m_arrowRenderer, m_fontRenderer);
+      renderWithStateAndCameraAndCoordTransform(eye, axisCamera, axisTransform, m_arrowRenderer, m_fontRenderer);
     } else {
-      renderWithStateAndCameraAndCoordTransform(eye, m_axisCamera, axisTransform, m_lineRenderer, m_fontRenderer);
+      renderWithStateAndCameraAndCoordTransform(eye, axisCamera, axisTransform, m_lineRenderer, m_fontRenderer);
     }
 
     glViewport(static_cast<GLint>(baseViewport.x),

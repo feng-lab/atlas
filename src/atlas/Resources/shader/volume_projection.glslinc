@@ -1,0 +1,17 @@
+// Paired with z3dvolumeprojection.h. Eye Z is negative in front of the camera.
+// Perspective depth uses 1/z. Orthographic depth has a negative linear slope.
+float atlasVolumeDepth(float eyeZ, float a, float b)
+{
+  return (a < 0.0 ? a * eyeZ : a / eyeZ) + b;
+}
+
+// Orthographic pixels cover the same world-space width at every depth.
+float atlasPixelFootprint(float eyeZ, float pixelScale)
+{
+  return pixelScale < 0.0 ? eyeZ * pixelScale : pixelScale;
+}
+
+vec2 atlasRayFootprint(float frontZ, float backZ, float pixelScale)
+{
+  return vec2(atlasPixelFootprint(frontZ, pixelScale), atlasPixelFootprint(backZ, pixelScale));
+}

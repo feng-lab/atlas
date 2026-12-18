@@ -1,0 +1,30 @@
+// The volume projection coefficients encode perspective (a > 0) or
+// orthographic (a < 0) window depth. Weights use positive view distance.
+const float kWeightNumerator = 0.03;
+const float kWeightClampMin = 1e-2;
+const float kWeightClampMax = 3e3;
+const float kWeightEpsilon = 1e-5;
+const float kDepthScale = 0.005;
+
+float atlasBlendedWeight(float depth, float a, float b, float scale)
+{
+  // At the far plane the perspective offset can round to 1.
+  if (a > 0.0 && b <= depth) {
+    return kWeightClampMin;
+  }
+  float viewDistance = a < 0.0 ? (b - depth) / a : a / (b - depth);
+  float scaled = viewDistance * kDepthScale * scale;
+  float squared = scaled * scaled;
+  return clamp(kWeightNumerator / (kWeightEpsilon + squared * squared), kWeightClampMin, kWeightClampMax);
+}
+
+// Weight clamping and accumulation across fragments make this an estimate.
+float atlasBlendedDepth(float weight, float a, float b, float scale)
+{
+  float term = kWeightNumerator / clamp(weight, kWeightClampMin, kWeightClampMax) - kWeightEpsilon;
+  if (term <= 0.0) {
+    return 0.0;
+  }
+  float viewDistance = sqrt(sqrt(term)) / (kDepthScale * scale);
+  return clamp(b - (a < 0.0 ? a * viewDistance : a / viewDistance), 0.0, 1.0);
+}

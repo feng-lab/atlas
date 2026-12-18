@@ -1530,17 +1530,31 @@ void Z3DRenderingEngine::abandonVulkanTileExportAfterFailure()
   m_compositor->invalidatePendingVulkanFinalReadbacks();
   m_pendingVulkanTile.reset();
   m_vulkanInteractiveRegion.reset();
-  m_globalParas->camera.setTileFrustum();
-  m_compositor->setRenderingRegion();
+  setRenderingRegion();
   finishMeshFiltersForExport();
+}
+
+void Z3DRenderingEngine::setRenderingRegion(std::optional<Z3DTileDescriptor> tile)
+{
+  m_globalParas->renderingTile = tile;
+  if (tile) {
+    const double left = tile->normalizedLeft();
+    const double right = tile->normalizedRight();
+    const double bottom = tile->normalizedBottom();
+    const double top = tile->normalizedTop();
+    m_globalParas->camera.setTileFrustum(left, right, bottom, top);
+    m_compositor->setRenderingRegion(left, right, bottom, top);
+  } else {
+    m_globalParas->camera.setTileFrustum();
+    m_compositor->setRenderingRegion();
+  }
 }
 
 void Z3DRenderingEngine::clearVulkanTileRegion()
 {
   checkVulkanTileWorkerExecutionContext();
   m_vulkanInteractiveRegion.reset();
-  m_globalParas->camera.setTileFrustum();
-  m_compositor->setRenderingRegion();
+  setRenderingRegion();
 }
 
 void Z3DRenderingEngine::prepareVulkanInteractiveRegion(const Z3DTileDescriptor& region)
@@ -1562,14 +1576,7 @@ void Z3DRenderingEngine::prepareVulkanInteractiveRegion(const Z3DTileDescriptor&
 
   setOutputSize(attachmentExtent);
   m_globalParas->camera.viewportChanged(fullOutputExtent);
-  m_globalParas->camera.setTileFrustum(region.normalizedLeft(),
-                                       region.normalizedRight(),
-                                       region.normalizedBottom(),
-                                       region.normalizedTop());
-  m_compositor->setRenderingRegion(region.normalizedLeft(),
-                                   region.normalizedRight(),
-                                   region.normalizedBottom(),
-                                   region.normalizedTop());
+  setRenderingRegion(region);
   m_vulkanInteractiveRegion = region;
 }
 
@@ -1651,10 +1658,6 @@ uint64_t Z3DRenderingEngine::submitVulkanTile(const Z3DTileDescriptor& tile,
   auto pendingTile = std::make_unique<PendingVulkanTile>(tile, renderStereoPair);
   const glm::uvec2 fullOutputExtent = tile.fullOutputExtent();
   const glm::uvec2 attachmentExtent = tile.attachmentExtent();
-  const double normalizedLeft = tile.normalizedLeft();
-  const double normalizedRight = tile.normalizedRight();
-  const double normalizedBottom = tile.normalizedBottom();
-  const double normalizedTop = tile.normalizedTop();
 
   // The output extent and tile projection remain immutable until final
   // readback publication. On a pre-publication failure there is no pending
@@ -1668,8 +1671,7 @@ uint64_t Z3DRenderingEngine::submitVulkanTile(const Z3DTileDescriptor& tile,
   maybeCancel(cancellationToken);
   setOutputSize(attachmentExtent);
   m_globalParas->camera.viewportChanged(fullOutputExtent);
-  m_globalParas->camera.setTileFrustum(normalizedLeft, normalizedRight, normalizedBottom, normalizedTop);
-  m_compositor->setRenderingRegion(normalizedLeft, normalizedRight, normalizedBottom, normalizedTop);
+  setRenderingRegion(tile);
 
   const FrameProcessResult frameResult = processFrameWithIdentity(renderStereoPair, false, cancellationToken);
   CHECK_GT(frameResult.renderFrameToken, 0u);
@@ -3350,8 +3352,7 @@ void Z3DRenderingEngine::prepareCanonicalEngineForNonRegionalRendering()
   m_vulkanInteractiveRegion.reset();
   if ((hadInteractiveRegion || m_vulkanInteractivePresentationActive) && m_globalParas && m_compositor) {
     clearNewRenderingFlag();
-    m_globalParas->camera.setTileFrustum();
-    m_compositor->setRenderingRegion();
+    setRenderingRegion();
   }
   if (m_canvas) {
     CHECK_GT(m_canvasOutputSize.x, 0u);
@@ -3713,8 +3714,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
     // exceptions via linear-script flush). A stale tile frustum can look like a
     // clean "half viewport" cut that is not reflected in clip plane UI.
     auto tileRegionGuard = folly::makeGuard([this]() {
-      m_globalParas->camera.setTileFrustum();
-      m_compositor->setRenderingRegion();
+      setRenderingRegion();
     });
 
     const bool flipYForSave = !useWorkerPool && shouldFlipYWhenSaving(backend);
@@ -3775,14 +3775,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
 
         // The descriptor defines the tile projection and crop; the engine
         // evaluates the tile through its direct filter pipeline.
-        m_globalParas->camera.setTileFrustum(tile.normalizedLeft(),
-                                             tile.normalizedRight(),
-                                             tile.normalizedBottom(),
-                                             tile.normalizedTop());
-        m_compositor->setRenderingRegion(tile.normalizedLeft(),
-                                         tile.normalizedRight(),
-                                         tile.normalizedBottom(),
-                                         tile.normalizedTop());
+        setRenderingRegion(tile);
 
         processFrame(sst != Z3DScreenShotType::MonoView, false, cancellationToken);
 
@@ -3905,19 +3898,10 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
   setOutputSize(attachmentExtent);
   m_globalParas->camera.viewportChanged(fullOutputExtent);
 
-  // set camera frustum
-  m_globalParas->camera.setTileFrustum(tile.normalizedLeft(),
-                                       tile.normalizedRight(),
-                                       tile.normalizedBottom(),
-                                       tile.normalizedTop());
-  m_compositor->setRenderingRegion(tile.normalizedLeft(),
-                                   tile.normalizedRight(),
-                                   tile.normalizedBottom(),
-                                   tile.normalizedTop());
   auto regionGuard = folly::makeGuard([this]() {
-    m_globalParas->camera.setTileFrustum();
-    m_compositor->setRenderingRegion();
+    setRenderingRegion();
   });
+  setRenderingRegion(tile);
   // Evaluate the filter pipeline for this tile.
   processFrame(sst != Z3DScreenShotType::MonoView, false, cancellationToken);
 

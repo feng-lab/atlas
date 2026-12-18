@@ -147,6 +147,8 @@ std::unique_ptr<Z3DTexture> createChannelTexture(const ZImg& image)
     return nullptr;
   }
 
+  // Raycasting, colormap slices and paged previews share this linear sampler.
+  // Changing a filter on bind would also change subsequent draws using this texture.
   // For 3D resident volumes, prefer an explicit zero border to avoid driver-dependent
   // edge replication differences during linear filtering in the fast raycaster path.
   // Keep 2D textures on edge clamp so we do not change slice/image behavior here.

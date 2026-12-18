@@ -313,7 +313,8 @@ ZVulkanTextureCopyPipelineContext::ensurePipeline(const PipelineKey& key, const 
     instance.pipeline->setDepthWriteEnable(hasDepth);
   }
   if (hasDepth) {
-    instance.pipeline->setDepthCompareOp(vk::CompareOp::eLessOrEqual);
+    // Keep image samples tied with opaque geometry out of the weighted sums.
+    instance.pipeline->setDepthCompareOp(key.waInit || key.wbInit ? vk::CompareOp::eLess : vk::CompareOp::eLessOrEqual);
   }
 
   if (key.waInit) {

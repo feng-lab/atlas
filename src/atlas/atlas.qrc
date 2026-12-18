@@ -151,6 +151,11 @@
         <file>Resources/shader/transform_with_3dtexture_and_eye_coordinate.vert</file>
         <file>Resources/shader/image3d_raycaster.frag</file>
         <file>Resources/shader/paged_image_sample.glslinc</file>
+        <file>Resources/shader/analytic_ray_segment.glslinc</file>
+        <file>Resources/shader/paged_lod_transition.glslinc</file>
+        <file>Resources/shader/slice_depth.glslinc</file>
+        <file>Resources/shader/weighted_blended.glslinc</file>
+        <file>Resources/shader/volume_projection.glslinc</file>
         <file>Resources/shader/paged_probe.vert</file>
         <file>Resources/shader/paged_probe.frag</file>
         <file>Resources/shader/image3d_raycaster_benchmark.frag</file>

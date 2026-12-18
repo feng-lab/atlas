@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#include "volume_projection.glslinc"
 
 layout(location = 0) out vec4 FragData0;
 layout(location = 1) out vec4 FragData1;
@@ -35,6 +36,8 @@ void main()
   float zeFront = entryTexCoordAndZ.w;
   float zeBack  = exitTexCoordAndZ.w;
   int curLevel = 0;
+  vec2 pixelFootprint = atlasRayFootprint(zeFront, zeBack, pg.ze_to_screen_pixel_voxel_size);
+  float nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
 
   vec3 rayVector = exitRayPosition - startRayPosition;
   vec3 numVoxels = abs(rayVector * pg.levels[curLevel].image_dimensions.xyz);
@@ -54,9 +57,12 @@ void main()
 
   for (int loop0=0; !finished && loop0<255; ++loop0) {
     for (int loop1=0; !finished && loop1<255; ++loop1) {
-      float desiredVoxelSize = mix(zeFront, zeBack, currentRayLength) * pg.ze_to_screen_pixel_voxel_size;
-      while (curLevel + 1 < LEVEL_COUNT && pg.levels[curLevel+1].voxel_world_size_pad.x <= desiredVoxelSize) {
+      float desiredVoxelSize = atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), pg.ze_to_screen_pixel_voxel_size);
+      while (curLevel + 1 < LEVEL_COUNT &&
+             (SAMPLE_LOD_TRANSITIONS ? currentRayLength >= nextLevelT
+                                     : pg.levels[curLevel+1].voxel_world_size_pad.x <= desiredVoxelSize)) {
         ++curLevel;
+        nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
         if (pg.levels[curLevel].image_dimensions.x == 0 || pg.levels[curLevel].image_dimensions.y == 0 || pg.levels[curLevel].image_dimensions.z == 0) {
           discard;
         }
@@ -88,13 +94,16 @@ void main()
         pagingFlag = pageTableEntry.w;
         if (pagingFlag != 0u && pagingFlag != 40000u) {
           sampleBlock(pageTableEntry, curLevel, pageTableCoord,
-                      startRayPosition, exitRayPosition, stepSize,
+                      startRayPosition, exitRayPosition, stepSize, nextLevelT,
                       currentRayLength, finished, result, rayDepth, mipValue);
         } else if (pagingFlag == 0u) {
           hitMissedBlock = true;
         } else { // EMPTY block
           do {
             currentRayLength += stepSize;
+            if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
+              break;
+            }
             samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
             voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
           } while (voxelCoord / pg.image_block_size.xyz == pageTableCoord && currentRayLength <= 1.0);
@@ -104,6 +113,9 @@ void main()
       } else { // EMPTY page directory
         do {
           currentRayLength += stepSize;
+          if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
+            break;
+          }
           samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
           voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
         } while (pg.levels[curLevel].page_directory_base.xyz + (voxelCoord / pg.image_block_size.xyz) / pg.page_table_block_size.xyz == pageDirAddress && currentRayLength <= 1.0);
@@ -130,10 +142,10 @@ void main()
   result.rgb *= result.a;
 
   float fragDepth;
-  if (rayDepth >= 0.0) fragDepth = rp.ze_to_zw_a / mix(zeFront, zeBack, rayDepth) + rp.ze_to_zw_b;
+  if (rayDepth >= 0.0) fragDepth = atlasVolumeDepth(mix(zeFront, zeBack, rayDepth), rp.ze_to_zw_a, rp.ze_to_zw_b);
   // No-hit silhouette (RESULT_OPAQUE): use exit depth so it occludes objects behind the
   // volume but does not hide geometry inside the volume footprint.
-  else fragDepth = RESULT_OPAQUE ? (rp.ze_to_zw_a / zeBack + rp.ze_to_zw_b) : 1.0;
+  else fragDepth = RESULT_OPAQUE ? (atlasVolumeDepth(zeBack, rp.ze_to_zw_a, rp.ze_to_zw_b)) : 1.0;
 
   FragData0 = result;
   // Mark fully completed ray (length=1) and export resolved depth (match GL write width)

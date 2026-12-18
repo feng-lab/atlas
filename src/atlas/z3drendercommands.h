@@ -820,6 +820,9 @@ struct ImgSlicePayload
   Z3DImg* image = nullptr;
   const std::vector<const ZColorMap*>* colormaps = nullptr;
   std::span<const ZMesh> slices;
+  std::span<const glm::vec4> depthPlanes;
+  glm::vec4 pixelScaleOffset{1.f, 1.f, 0.f, 0.f};
+  glm::vec2 nearPixelSize{};
   glm::uvec2 outputSize{0u, 0u};
   bool fastPathOnly = true;
   bool maxProjectionMerge = true;

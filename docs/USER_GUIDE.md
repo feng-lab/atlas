@@ -1159,7 +1159,9 @@ shortcut for the common dark-background EM mapping described above.
 #### Slices, cuts, and bounding boxes
 
 - Enable **Show X Slice**, **Show Y Slice**, or **Show Z Slice**, then change the matching **Slice Position** to inspect
-  an orthogonal plane at a specific voxel index. Advanced settings also provide second and oblique slice planes.
+  an orthogonal plane at a specific voxel index. At native resolution, the plane passes through the centers of
+  the selected layer's voxels. Atlas blends neighboring intensities within the plane for a smooth view when you zoom in.
+  Advanced settings also provide second and oblique slice planes.
 - **Slice Channel N Colormap** controls the color mapping used by explicit slice planes independently of the volume
   transfer function. Click its preview to open an editor where you can add, move, recolor, or delete mapping keys.
 - **X Cut**, **Y Cut**, and **Z Cut** restrict the displayed subvolume along each axis. These are per-object cuts;

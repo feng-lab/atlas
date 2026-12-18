@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#include "volume_projection.glslinc"
 
 #include "include/bindless.glslinc"
 
@@ -112,11 +113,11 @@ void main()
   if (rayDepth >= 0.0) {
     float zeFront = entryTexCoordAndZ.w;
     float zeBack  = exitTexCoordAndZ.w;
-    gl_FragDepth = rp.ze_to_zw_a / mix(zeFront, zeBack, rayDepth) + rp.ze_to_zw_b;
+    gl_FragDepth = atlasVolumeDepth(mix(zeFront, zeBack, rayDepth), rp.ze_to_zw_a, rp.ze_to_zw_b);
   } else {
     // No-hit silhouette (RESULT_OPAQUE): use exit depth so it occludes objects behind the
     // volume but does not hide geometry inside the volume footprint.
-    gl_FragDepth = RESULT_OPAQUE ? (rp.ze_to_zw_a / exitTexCoordAndZ.w + rp.ze_to_zw_b) : 1.0;
+    gl_FragDepth = RESULT_OPAQUE ? (atlasVolumeDepth(exitTexCoordAndZ.w, rp.ze_to_zw_a, rp.ze_to_zw_b)) : 1.0;
   }
 
   result.rgb *= result.a;

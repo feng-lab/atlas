@@ -1,3 +1,8 @@
+#include "volume_projection.glslinc"
+#ifdef ATLAS_ANALYTIC_RAY_SETUP
+#include "analytic_ray_segment.glslinc"
+#endif
+
 #if GLSL_VERSION < 130
 uniform vec2 screen_dim_RCP;
 #endif
@@ -152,16 +157,14 @@ void main()
 #endif
 
     if (rayDepth >= 0.0) {
-      //http://www.opengl.org/archives/resources/faq/technical/depthbuffer.htm
-      // zw = a/ze + b;  ze = a/(zw - b);  a = f*n/(f-n);  b = 0.5*(f+n)/(f-n) + 0.5;
       float zeFront = entryTexCoordAndZ.w;
       float zeBack = exitTexCoordAndZ.w;
-      gl_FragDepth = ze_to_zw_a / mix(zeFront, zeBack, rayDepth) + ze_to_zw_b;
+      gl_FragDepth = atlasVolumeDepth(mix(zeFront, zeBack, rayDepth), ze_to_zw_a, ze_to_zw_b);
     } else {
 #ifdef RESULT_OPAQUE
       // No-hit silhouette (RESULT_OPAQUE): use exit depth so it occludes objects behind the
       // volume but does not hide geometry inside the volume footprint.
-      gl_FragDepth = ze_to_zw_a / exitTexCoordAndZ.w + ze_to_zw_b;
+      gl_FragDepth = atlasVolumeDepth(exitTexCoordAndZ.w, ze_to_zw_a, ze_to_zw_b);
 #else
       gl_FragDepth = 1.0;
 #endif

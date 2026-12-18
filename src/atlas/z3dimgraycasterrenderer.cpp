@@ -1,4 +1,5 @@
 #include "z3dimgraycasterrenderer.h"
+#include "z3dvolumeprojection.h"
 #include "zcommandlineflags.h"
 
 #include "z3dtexture.h"
@@ -39,11 +40,16 @@ ABSL_FLAG(uint32_t,
           "to converge. Set to 0 to disable the cap and use all available attachments.");
 
 ABSL_FLAG(bool,
-          atlas_volume_rendering_analytic_ray_setup,
+          atlas_volume_rendering_sample_lod_transitions,
           false,
-          "Use analytic per-pixel volume ray setup instead of the legacy clipped-mesh entry/exit path. "
-          "Disabled by default so the legacy entry/exit workflow remains the baseline until the analytic path is "
-          "fully validated.");
+          "Experimental. Advance paged volume resolution at the first sample that reaches the next level's "
+          "projected voxel size. The default checks for level changes on brick entry.");
+
+ABSL_FLAG(bool,
+          atlas_volume_rendering_analytic_ray_setup,
+          true,
+          "Reconstruct volume rays from full-frame pixel coordinates on OpenGL and Vulkan. "
+          "Set to false to rasterize the clipped mesh into entry and exit textures.");
 
 ABSL_FLAG(bool,
           atlas_enable_benchmark_raw_mip_export,
@@ -113,111 +119,10 @@ uint32_t volumeRoundLimit()
   return absl::GetFlag(FLAGS_atlas_enable_benchmark_screen_space_sufficiency_audit);
 }
 
-void appendAnalyticRaySetupHeader(std::string& header)
+[[nodiscard]] glm::vec2
+rayPixelSize(const Z3DAnalyticRaySetup& setup, const RendererViewState& viewState, glm::uvec2 outputSize)
 {
-  fmt::format_to(std::back_inserter(header),
-                 "#define ATLAS_ANALYTIC_MAX_CLIP_PLANES {}\n",
-                 kZ3DAnalyticRaySetupMaxClipPlanes);
-  header.append(R"(uniform mat4 atlas_ndc_to_tex;
-uniform mat4 atlas_ndc_to_eye;
-uniform vec3 atlas_box_min_tex;
-uniform vec3 atlas_box_max_tex;
-uniform vec2 atlas_ndc_z_range;
-uniform int atlas_clip_plane_count;
-uniform vec4 atlas_clip_planes[ATLAS_ANALYTIC_MAX_CLIP_PLANES];
-
-bool atlasClipSegmentAgainstAxis(float origin,
-                                 float direction,
-                                 float minValue,
-                                 float maxValue,
-                                 inout float tEnter,
-                                 inout float tExit)
-{
-  const float epsilon = 1e-6;
-  if (abs(direction) <= epsilon) {
-    return origin >= minValue && origin <= maxValue;
-  }
-
-  float t0 = (minValue - origin) / direction;
-  float t1 = (maxValue - origin) / direction;
-  if (t0 > t1) {
-    float tmp = t0;
-    t0 = t1;
-    t1 = tmp;
-  }
-
-  tEnter = max(tEnter, t0);
-  tExit = min(tExit, t1);
-  return tEnter <= tExit;
-}
-
-bool atlasClipSegmentAgainstPlane(vec4 plane, vec3 origin, vec3 direction, inout float tEnter, inout float tExit)
-{
-  const float epsilon = 1e-6;
-  float numerator = dot(plane.xyz, origin) + plane.w;
-  float denominator = dot(plane.xyz, direction);
-  if (abs(denominator) <= epsilon) {
-    return numerator >= 0.0;
-  }
-
-  float t = -numerator / denominator;
-  if (denominator > 0.0) {
-    tEnter = max(tEnter, t);
-  } else {
-    tExit = min(tExit, t);
-  }
-  return tEnter <= tExit;
-}
-
-bool atlasComputeAnalyticRaySegment(vec2 fragCoord, out vec4 entryTexCoordAndZ, out vec4 exitTexCoordAndZ)
-{
-  vec4 ndcNear = vec4(fragCoord.xy, atlas_ndc_z_range.x, 1.0);
-  vec4 ndcFar = vec4(fragCoord.xy, atlas_ndc_z_range.y, 1.0);
-
-  vec4 eyeNearH = atlas_ndc_to_eye * ndcNear;
-  vec4 eyeFarH = atlas_ndc_to_eye * ndcFar;
-  vec3 eyeNear = eyeNearH.xyz / max(abs(eyeNearH.w), 1e-6);
-  vec3 eyeFar = eyeFarH.xyz / max(abs(eyeFarH.w), 1e-6);
-
-  vec4 texNearH = atlas_ndc_to_tex * ndcNear;
-  vec4 texFarH = atlas_ndc_to_tex * ndcFar;
-  vec3 texNear = texNearH.xyz / max(abs(texNearH.w), 1e-6);
-  vec3 texFar = texFarH.xyz / max(abs(texFarH.w), 1e-6);
-  vec3 texDirection = texFar - texNear;
-
-  float tEnter = 0.0;
-  float tExit = 1.0;
-  if (!atlasClipSegmentAgainstAxis(texNear.x, texDirection.x, atlas_box_min_tex.x, atlas_box_max_tex.x, tEnter, tExit)) {
-    return false;
-  }
-  if (!atlasClipSegmentAgainstAxis(texNear.y, texDirection.y, atlas_box_min_tex.y, atlas_box_max_tex.y, tEnter, tExit)) {
-    return false;
-  }
-  if (!atlasClipSegmentAgainstAxis(texNear.z, texDirection.z, atlas_box_min_tex.z, atlas_box_max_tex.z, tEnter, tExit)) {
-    return false;
-  }
-
-  int planeCount = min(atlas_clip_plane_count, ATLAS_ANALYTIC_MAX_CLIP_PLANES);
-  for (int i = 0; i < planeCount; ++i) {
-    if (!atlasClipSegmentAgainstPlane(atlas_clip_planes[i], texNear, texDirection, tEnter, tExit)) {
-      return false;
-    }
-  }
-
-  if (!(tEnter < tExit)) {
-    return false;
-  }
-
-  vec3 startRayPosition = mix(texNear, texFar, tEnter);
-  vec3 exitRayPosition = mix(texNear, texFar, tExit);
-  float zeFront = mix(eyeNear.z, eyeFar.z, tEnter);
-  float zeBack = mix(eyeNear.z, eyeFar.z, tExit);
-
-  entryTexCoordAndZ = vec4(startRayPosition, zeFront);
-  exitTexCoordAndZ = vec4(exitRayPosition, zeBack);
-  return true;
-}
-)");
+  return setup.enabled ? setup.nearPixelSize : viewState.eyes[MonoEye].frustumNearPlaneSize / glm::vec2(outputSize);
 }
 
 } // namespace
@@ -1549,9 +1454,15 @@ std::string Z3DImgRaycasterRenderer::prepareShaderHeader()
     header.append("#define MAX_PROJ_MERGE\n");
   }
 
+  if (absl::GetFlag(FLAGS_atlas_volume_rendering_sample_lod_transitions)) {
+    header.append("#define ATLAS_SAMPLE_LOD_TRANSITIONS 1\n");
+  }
+
   if (absl::GetFlag(FLAGS_atlas_volume_rendering_analytic_ray_setup)) {
     header.append("#define ATLAS_ANALYTIC_RAY_SETUP\n");
-    appendAnalyticRaySetupHeader(header);
+    fmt::format_to(std::back_inserter(header),
+                   "#define ATLAS_ANALYTIC_MAX_CLIP_PLANES {}\n",
+                   kZ3DAnalyticRaySetupMaxClipPlanes);
   }
 
   return m_rendererBase.generateHeader() + header;
@@ -1567,14 +1478,17 @@ void Z3DImgRaycasterRenderer::bindAnalyticRaySetupGL(Z3DShaderProgram& shader) c
   }
   CHECK(m_analyticRaySetup.enabled) << "Analytic GL raycaster shader was built without an analytic ray setup";
 
-  shader.setUniform("atlas_ndc_to_tex", m_analyticRaySetup.ndcToTex);
-  shader.setUniform("atlas_ndc_to_eye", m_analyticRaySetup.ndcToEye);
+  shader.setUniform("atlas_pixel_to_near", m_analyticRaySetup.pixelToNear);
+  shader.setUniform("atlas_pixel_to_far", m_analyticRaySetup.pixelToFar);
   shader.setUniform("atlas_box_min_tex", m_analyticRaySetup.boxMinTex);
   shader.setUniform("atlas_box_max_tex", m_analyticRaySetup.boxMaxTex);
-  shader.setUniform("atlas_ndc_z_range", m_analyticRaySetup.ndcZRange);
+  shader.setUniform("atlas_pixel_scale_offset", m_analyticRaySetup.pixelScaleOffset);
   shader.setUniform("atlas_clip_plane_count", static_cast<GLint>(m_analyticRaySetup.clipPlaneCount));
-  for (uint32_t i = 0; i < kZ3DAnalyticRaySetupMaxClipPlanes; ++i) {
-    shader.setUniform(fmt::format("atlas_clip_planes[{}]", i), m_analyticRaySetup.clipPlanes[i]);
+  if (m_analyticRaySetup.clipPlaneCount > 0) {
+    // Z3DShaderProgram caches array uniforms under their base name.
+    shader.setUniformArray("atlas_clip_planes",
+                           m_analyticRaySetup.clipPlanes.data(),
+                           static_cast<int>(m_analyticRaySetup.clipPlaneCount));
   }
   shader.setLogUniformLocationError(prevLogSetting);
 }
@@ -1822,7 +1736,8 @@ Z3DImgRaycasterRenderer::render2DSliceOf3DImage(Z3DEye eye, const std::vector<si
 
   float n = viewState.nearClip;
   glm::vec2 pixelEyeSpaceSize = monoEyeState.frustumNearPlaneSize / glm::vec2(m_outputSize);
-  float ze_to_screen_pixel_voxel_size = -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / n * devicePixelRatio;
+  float ze_to_screen_pixel_voxel_size =
+    volumePixelScale(pixelEyeSpaceSize, n, devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
 
   Z3DScratchResourcePool::RenderTargetLease layerLease;
   if (visibleIdxs.size() > 1) {
@@ -1988,7 +1903,6 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
   // VLOG(1) << "render3DImage";
   const auto& sceneState = m_rendererBase.sceneState();
   const auto& viewState = m_rendererBase.viewState();
-  const auto& monoEyeState = viewState.eyes[MonoEye];
   const uint32_t maxRounds = volumeRoundLimit();
   const bool logPagingFrameStats = absl::GetFlag(FLAGS_atlas_log_3d_paging_frame_stats);
   const bool logPagingRoundStats = logPagingFrameStats && absl::GetFlag(FLAGS_atlas_log_3d_paging_round_stats);
@@ -2039,10 +1953,7 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
 
       float n = viewState.nearClip;
       float f = viewState.farClip;
-      // http://www.opengl.org/archives/resources/faq/technical/depthbuffer.htm
-      //  zw = a/ze + b;  ze = a/(zw - b);  a = f*n/(f-n);  b = 0.5*(f+n)/(f-n) + 0.5;
-      float a = f * n / (f - n);
-      float b = 0.5f * (f + n) / (f - n) + 0.5f;
+      const auto [a, b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
       m_scRaycasterShader->setUniform("ze_to_zw_b", b);
       m_scRaycasterShader->setUniform("ze_to_zw_a", a);
       bindAnalyticRaySetupGL(*m_scRaycasterShader);
@@ -2097,13 +2008,10 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
 
   float n = viewState.nearClip;
   float f = viewState.farClip;
-  glm::vec2 pixelEyeSpaceSize = monoEyeState.frustumNearPlaneSize / glm::vec2(m_outputSize);
-  // http://www.opengl.org/archives/resources/faq/technical/depthbuffer.htm
-  //  zw = a/ze + b;  ze = a/(zw - b);  a = f*n/(f-n);  b = 0.5*(f+n)/(f-n) + 0.5;
-  float ze_to_zw_a = f * n / (f - n);
-  float ze_to_zw_b = 0.5f * (f + n) / (f - n) + 0.5f;
+  glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup, viewState, m_outputSize);
+  const auto [ze_to_zw_a, ze_to_zw_b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   float ze_to_screen_pixel_voxel_size =
-    -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / n * sceneState.devicePixelRatio;
+    volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
   VLOG(1) << n << " " << f << " " << ze_to_screen_pixel_voxel_size << " " << pixelEyeSpaceSize << " " << ze_to_zw_a
           << " " << ze_to_zw_b;
 
@@ -2606,10 +2514,7 @@ void Z3DImgRaycasterRenderer::render3DImageFast(Z3DEye /*eye*/, const std::vecto
   const auto& viewState = m_rendererBase.viewState();
   float n = viewState.nearClip;
   float f = viewState.farClip;
-  // http://www.opengl.org/archives/resources/faq/technical/depthbuffer.htm
-  //  zw = a/ze + b;  ze = a/(zw - b);  a = f*n/(f-n);  b = 0.5*(f+n)/(f-n) + 0.5;
-  float a = f * n / (f - n);
-  float b = 0.5f * (f + n) / (f - n) + 0.5f;
+  const auto [a, b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   m_scRaycasterShader->setUniform("ze_to_zw_b", b);
   m_scRaycasterShader->setUniform("ze_to_zw_a", a);
   bindAnalyticRaySetupGL(*m_scRaycasterShader);
@@ -2700,10 +2605,7 @@ bool Z3DImgRaycasterRenderer::render3DImageFastRawMIP(Z3DEye /*eye*/,
   const auto& viewState = m_rendererBase.viewState();
   const float n = viewState.nearClip;
   const float f = viewState.farClip;
-  // http://www.opengl.org/archives/resources/faq/technical/depthbuffer.htm
-  //  zw = a/ze + b;  ze = a/(zw - b);  a = f*n/(f-n);  b = 0.5*(f+n)/(f-n) + 0.5;
-  const float a = f * n / (f - n);
-  const float b = 0.5f * (f + n) / (f - n) + 0.5f;
+  const auto [a, b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
 
   m_scBenchmarkRawMIPShader->bind();
   m_scBenchmarkRawMIPShader->setUniform("ze_to_zw_b", b);
@@ -2806,12 +2708,10 @@ bool Z3DImgRaycasterRenderer::render3DImageFastScreenSpaceAudit(Z3DEye /*eye*/,
   const auto& viewState = m_rendererBase.viewState();
   const float n = viewState.nearClip;
   const float f = viewState.farClip;
-  const auto& monoEyeState = viewState.eyes[MonoEye];
-  const glm::vec2 pixelEyeSpaceSize = monoEyeState.frustumNearPlaneSize / glm::vec2(m_outputSize);
-  const float a = f * n / (f - n);
-  const float b = 0.5f * (f + n) / (f - n) + 0.5f;
+  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup, viewState, m_outputSize);
+  const auto [a, b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   const float zeToScreenPixelVoxelSize =
-    -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / n * sceneState.devicePixelRatio;
+    volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
 
   m_scBenchmarkScreenSpaceAuditShader->bind();
   m_scBenchmarkScreenSpaceAuditShader->setUniform("ze_to_zw_b", b);
@@ -2883,16 +2783,12 @@ bool Z3DImgRaycasterRenderer::saveRawMIPImage(Z3DEye eye, const QString& path, s
 
   const auto& sceneState = m_rendererBase.sceneState();
   const auto& viewState = m_rendererBase.viewState();
-  const auto& monoEyeState = viewState.eyes[MonoEye];
   const float n = viewState.nearClip;
   const float f = viewState.farClip;
-  const glm::vec2 pixelEyeSpaceSize = monoEyeState.frustumNearPlaneSize / glm::vec2(m_outputSize);
-  // http://www.opengl.org/archives/resources/faq/technical/depthbuffer.htm
-  //  zw = a/ze + b;  ze = a/(zw - b);  a = f*n/(f-n);  b = 0.5*(f+n)/(f-n) + 0.5;
-  const float ze_to_zw_a = f * n / (f - n);
-  const float ze_to_zw_b = 0.5f * (f + n) / (f - n) + 0.5f;
+  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup, viewState, m_outputSize);
+  const auto [ze_to_zw_a, ze_to_zw_b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   const float ze_to_screen_pixel_voxel_size =
-    -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / n * sceneState.devicePixelRatio;
+    volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
 
   ensureRaycastAccumulators(eye);
   const uint32_t maxRounds = volumeRoundLimit();
@@ -2959,14 +2855,12 @@ bool Z3DImgRaycasterRenderer::screenSpaceSufficiencyAudit(Z3DEye eye,
 
   const auto& sceneState = m_rendererBase.sceneState();
   const auto& viewState = m_rendererBase.viewState();
-  const auto& monoEyeState = viewState.eyes[MonoEye];
   const float n = viewState.nearClip;
   const float f = viewState.farClip;
-  const glm::vec2 pixelEyeSpaceSize = monoEyeState.frustumNearPlaneSize / glm::vec2(m_outputSize);
-  const float ze_to_zw_a = f * n / (f - n);
-  const float ze_to_zw_b = 0.5f * (f + n) / (f - n) + 0.5f;
+  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup, viewState, m_outputSize);
+  const auto [ze_to_zw_a, ze_to_zw_b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   const float ze_to_screen_pixel_voxel_size =
-    -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / n * sceneState.devicePixelRatio;
+    volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
 
   ensureRaycastAccumulators(eye);
   const bool lastRound = render3DImageForOneRound(eye,

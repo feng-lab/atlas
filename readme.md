@@ -20,6 +20,10 @@ Clone Atlas, open the repository root and activate your Python environment. Inst
 python -m pip install --upgrade --no-cache-dir aqtinstall requests packaging build twine boto3
 ```
 
+The default test build uses the Vulkan SDK's `glslc` and `spirv-cross` executables. If your system
+packages them separately, install the SPIRV-Cross command-line tool as well. CMake looks for
+`spirv-cross` beside `glslc` and on `PATH`. You can also set `-DATLAS_SPIRV_CROSS=/path/to/spirv-cross`.
+
 ### macOS:
 * Install full Xcode and open it once to finish setup. Select it as the active developer directory
   if `xcode-select -p` points elsewhere.

@@ -335,6 +335,7 @@ set(ATLAS_VK_SHADER_SOURCES
     # 3D slice and transforms
     transform_with_3dtexture.vert
     transform_with_3dtexture_and_eye_coordinate.vert
+    colormap_slice.vert
     image3d_slice_with_colormap.frag
     image3d_slice_with_transfun.frag
     image3d_slice_with_transfun_blockID.frag
@@ -471,6 +472,12 @@ endif ()
 set(ATLAS_VK_SPV_OUTPUTS)
 # Track GLSL include changes to trigger SPIR-V rebuilds
 file(GLOB ATLAS_VK_SHADER_INCLUDES CONFIGURE_DEPENDS ${ATLAS_VULKAN_SHADER_DIR}/include/*.glslinc)
+list(APPEND ATLAS_VK_SHADER_INCLUDES
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/analytic_ray_segment.glslinc
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/paged_lod_transition.glslinc
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/slice_depth.glslinc
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/weighted_blended.glslinc
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/volume_projection.glslinc)
 foreach(SRC ${ATLAS_VK_SHADER_SOURCES})
   set(OUT ${ATLAS_VULKAN_SHADER_OUT}/${SRC}.spv)
   add_custom_command(
@@ -789,6 +796,7 @@ set(SOURCES
     z3dcameracontrolwidget.h z3dcameracontrolwidget.cpp
     z3dtextureandeyecoordinaterenderer.h z3dtextureandeyecoordinaterenderer.cpp
     z3dblockidcollector.h z3dblockidcollector.cpp
+    z3draysetup.h z3draysetup.cpp z3dvolumeprojection.h
     z3dimgraycasterrenderer.h z3dimgraycasterrenderer.cpp
     z3dvolumerefinement.h
     z3dimg.h z3dimg.cpp z3dpagedinterpolation.h z3dpagedshader.h
@@ -888,7 +896,9 @@ set(SOURCES
     zvulkanbindings.h
     zvulkanrenderconversions.h
     zvulkanrenderconversions.cpp
+    zvulkanpushconstants.h
     zvulkanuniforms.h
+    zvulkanuniforms.cpp
     z3dtypes.h
     zvulkanshaderstate.h
     zvulkanlinearscript.h

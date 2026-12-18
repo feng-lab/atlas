@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#include "slice_depth.glslinc"
+#include "volume_projection.glslinc"
 
 #include "include/bindless.glslinc"
 
@@ -39,8 +41,8 @@ layout(std140, set = 2, binding = 2) uniform PageData {
 
 #include "include/paged_image_sample.glslinc"
 
-layout(location = 0) in vec3 texCoord0;
-layout(location = 1) in vec4 eyeCoord;
+layout(location = 0) in vec4 texCoordAndEyeZ;
+
 
 layout(location = 0) out vec4 FragData0;
 
@@ -50,7 +52,7 @@ const uint EMPTY    = 40000u;
 float sliceIntensity(int level)
 {
   if (level + 1 < LEVEL_COUNT) {
-    vec3 position = texCoord0 * pg.levels[level].image_dimensions.xyz;
+    vec3 position = texCoordAndEyeZ.xyz * pg.levels[level].image_dimensions.xyz;
     uvec3 voxelCoord = clamp(uvec3(position), uvec3(0u), pg.levels[level].image_dimensions.xyz - 1u);
     uvec3 pageTableCoord = voxelCoord / pg.image_block_size.xyz;
     uvec4 page = texelFetch(atlas_bindlessUSampler3DNearest(sbubo.page_directory),
@@ -70,12 +72,12 @@ float sliceIntensity(int level)
   }
 
   // The resident preview covers the coarsest level and unavailable pages.
-  return texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.volume), texCoord0).r;
+  return texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.volume), texCoordAndEyeZ.xyz).r;
 }
 
 void main()
 {
-  float desiredVoxelSize = eyeCoord.z * pg.ze_to_screen_pixel_voxel_size;
+  float desiredVoxelSize = atlasPixelFootprint(texCoordAndEyeZ.w, pg.ze_to_screen_pixel_voxel_size);
   int curLevel = 0;
   while (curLevel + 1 < LEVEL_COUNT && pg.levels[curLevel + 1].voxel_world_size_pad.x <= desiredVoxelSize) {
     ++curLevel;
@@ -85,5 +87,5 @@ void main()
   color.rgb *= color.a;
   FragData0 = color;
   // With implicit writes, the next pass can sample zero depth on Intel UHD 630 via MoltenVK.
-  gl_FragDepth = gl_FragCoord.z;
+  gl_FragDepth = atlasSliceDepth();
 }

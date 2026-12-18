@@ -83,6 +83,12 @@ constexpr double kEmPresetOpaqueThreshold = 4.5 / 255.0;
           ZColorMapKey(kPresetDomainMax, glm::col4(channelColor.r, channelColor.g, channelColor.b, 255))};
 }
 
+[[nodiscard]] bool hasCollapsedAxis(const glm::vec3& scale, bool is2D = false)
+{
+  // An animated mirror can pass through zero. Every nonzero scale, including a negative one, is valid.
+  return scale.x == 0.f || scale.y == 0.f || (!is2D && scale.z == 0.f);
+}
+
 [[nodiscard]] glm::mat4 localToTexMatrix(const glm::vec3& coordLuf, const glm::vec3& coordRdb)
 {
   const glm::vec3 extent = coordRdb - coordLuf;
@@ -97,14 +103,6 @@ constexpr double kEmPresetOpaqueThreshold = 4.5 / 255.0;
   transform[2][2] = invExtent.z;
   transform[3] = glm::vec4(-coordLuf * invExtent, 1.0f);
   return transform;
-}
-
-[[nodiscard]] glm::mat4 fragCoordToNdcMatrix(const glm::uvec2& outputSize)
-{
-  CHECK(outputSize.x > 0u && outputSize.y > 0u)
-    << "Analytic ray setup requires a non-zero output size for fragCoord reconstruction";
-  const glm::vec3 scale(2.0f / static_cast<float>(outputSize.x), 2.0f / static_cast<float>(outputSize.y), 1.0f);
-  return glm::translate(glm::mat4(1.0f), glm::vec3(-1.0f, -1.0f, 0.0f)) * glm::scale(glm::mat4(1.0f), scale);
 }
 
 } // namespace
@@ -438,8 +436,11 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
                    packFor3D->rangeMax()));
     }
 
+    // Paging needs nonzero spacing even when attaching an image mid-animation. Initialize the hidden
+    // image with unit spacing until changeCoordTransform() supplies its first non-collapsed scale.
+    const auto scale = m_rendererParameters.coordTransform.scale();
     m_3dImg = std::make_unique<Z3DImg>(*packFor3D,
-                                       m_rendererParameters.coordTransform.scale(),
+                                       hasCollapsedAxis(scale) ? glm::vec3(1.f) : scale,
                                        drs,
                                        pagingCacheBudget(m_rendererBase));
     m_3dImg->setHighPrecisionPagedInterpolation(m_highPrecisionPagedInterpolation.get());
@@ -708,7 +709,8 @@ void Z3DImgFilter::applyEmVisualizationPreset()
 
 bool Z3DImgFilter::isReady(Z3DEye eye) const
 {
-  return Z3DBoundedFilter::isReady(eye) && m_visible.get() && m_3dImg;
+  return Z3DBoundedFilter::isReady(eye) && m_visible.get() && m_3dImg &&
+         !hasCollapsedAxis(m_rendererParameters.coordTransform.scale(), m_3dImg->is2DData());
 }
 
 void Z3DImgFilter::emitPendingPagingWarning() const
@@ -725,9 +727,9 @@ void Z3DImgFilter::emitPendingPagingWarning() const
   }
 }
 
-bool Z3DImgFilter::hasOpaque(Z3DEye) const
+bool Z3DImgFilter::hasOpaque(Z3DEye eye) const
 {
-  return hasSlices();
+  return hasSlices() && m_opaqueValid[eye];
 }
 
 void Z3DImgFilter::renderOpaque(Z3DEye eye)
@@ -984,9 +986,15 @@ void Z3DImgFilter::changeCoordTransform()
 {
   VLOG(1) << "image coord changed";
   if (m_3dImg) {
-    // Without physical spacing this can change the paging depth. Each GL
-    // renderer checks LEVEL_COUNT before discovery with its context current.
-    m_3dImg->setScale(m_rendererParameters.coordTransform.scale());
+    const auto scale = m_rendererParameters.coordTransform.scale();
+    if (hasCollapsedAxis(scale)) {
+      // Keep the last usable paging hierarchy, but never composite or pick its previous frame.
+      markTargetsInvalid();
+    } else {
+      // Without physical spacing this can change the paging depth. Each GL
+      // renderer checks LEVEL_COUNT before discovery with its context current.
+      m_3dImg->setScale(scale);
+    }
   }
 
 #ifdef ATLAS_DEBUG_VERSION
@@ -1436,7 +1444,9 @@ double Z3DImgFilter::process(Z3DEye eye)
       }
       if (runSlicePass) {
         slicePassComplete = !useProgressiveSlices || !m_imgSliceRenderer.renderingStarted(eye);
-        m_opaqueValid[eye] = true;
+        // An oblique plane outside the volume produces no draw or clear.
+        // Its persistent target still contains pixels from the previous view.
+        m_opaqueValid[eye] = !m_imgSliceRenderer.slices().empty();
       }
     };
 
@@ -1493,7 +1503,7 @@ bool Z3DImgFilter::hasSlices() const
          m_showZSlice2.get() || m_showObliqueSlice.get() || m_showObliqueSlice2.get();
 }
 
-void Z3DImgFilter::prepareSliceInputs(Z3DEye /*eye*/, const glm::uvec2& outputSize)
+void Z3DImgFilter::prepareSliceInputs(Z3DEye eye, const glm::uvec2& outputSize)
 {
   CHECK(m_3dImg) << "prepareSliceInputs requires a valid image";
   m_imgSliceRenderer.setOutputSize(outputSize);
@@ -1573,6 +1583,9 @@ void Z3DImgFilter::prepareSliceInputs(Z3DEye /*eye*/, const glm::uvec2& outputSi
     slice.transformVerticesByMatrix(m_rendererParameters.coordTransform.get());
     m_imgSliceRenderer.addSlice(slice);
   }
+  const auto tile =
+    m_globalParameters.renderingTile.value_or(Z3DTileDescriptor(outputSize, glm::uvec2(0u), outputSize, 0u));
+  m_imgSliceRenderer.setSliceProjection(eye, m_globalParameters.camera.get(), tile);
 }
 
 double Z3DImgFilter::renderSlices(Z3DEye eye)
@@ -1610,7 +1623,9 @@ double Z3DImgFilter::renderSlices(Z3DEye eye)
 
 bool Z3DImgFilter::hasImage() const
 {
-  return m_imgRaycasterRenderer.hasVisibleRendering() && m_xCut.upperValue() > m_xCut.minimum() &&
+  // Raw MIP export and the screen-space audit call this without passing through isReady().
+  return m_3dImg && !hasCollapsedAxis(m_rendererParameters.coordTransform.scale(), m_3dImg->is2DData()) &&
+         m_imgRaycasterRenderer.hasVisibleRendering() && m_xCut.upperValue() > m_xCut.minimum() &&
          m_yCut.upperValue() > m_yCut.minimum() && m_zCut.upperValue() > m_zCut.minimum() &&
          m_xCut.lowerValue() < m_xCut.maximum() && m_yCut.lowerValue() < m_yCut.maximum() &&
          m_zCut.lowerValue() < m_zCut.maximum();
@@ -1797,23 +1812,19 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
   m_imgRaycasterRenderer.clearQuads();
 
   if (absl::GetFlag(FLAGS_atlas_volume_rendering_analytic_ray_setup)) {
-    const float coordDeterminant = glm::determinant(glm::mat3(coordTransform));
-    CHECK(std::abs(coordDeterminant) > 1e-8f) << "Analytic ray setup requires an invertible coordTransform";
-
     Z3DAnalyticRaySetup setup;
     setup.enabled = true;
     setup.boxMinTex = glm::min(glm::vec3(xTexCoordStart, yTexCoordStart, zTexCoordStart),
                                glm::vec3(xTexCoordEnd, yTexCoordEnd, zTexCoordEnd));
     setup.boxMaxTex = glm::max(glm::vec3(xTexCoordStart, yTexCoordStart, zTexCoordStart),
                                glm::vec3(xTexCoordEnd, yTexCoordEnd, zTexCoordEnd));
-    setup.ndcZRange =
-      (m_rendererBase.activeBackend() == RenderBackend::Vulkan) ? glm::vec2(0.0f, 1.0f) : glm::vec2(-1.0f, 1.0f);
-
-    const glm::mat4 worldToTex = localToTexMatrix(coordLuf, coordRdb) * glm::inverse(coordTransform);
-    const glm::mat4 fragCoordToNdc = fragCoordToNdcMatrix(outputSize);
-    const auto& eyeState = m_rendererBase.viewState().eyes[eye];
-    setup.ndcToTex = worldToTex * eyeState.inverseViewMatrix * eyeState.inverseProjectionMatrix * fragCoordToNdc;
-    setup.ndcToEye = eyeState.inverseProjectionMatrix * fragCoordToNdc;
+    // Invert in double precision. The determinant of a valid transform can be
+    // tiny when all three axes are expressed in small world units.
+    const auto worldToLocal = glm::inverse(glm::dmat4(coordTransform));
+    const auto worldToTex = localToTexMatrix(coordLuf, coordRdb) * glm::mat4(worldToLocal);
+    const auto tile =
+      m_globalParameters.renderingTile.value_or(Z3DTileDescriptor(outputSize, glm::uvec2(0u), outputSize, 0u));
+    setup.setView(m_globalParameters.camera.get(), eye, worldToTex, outputSize, tile);
 
     std::array<glm::vec4, kZ3DAnalyticRaySetupMaxClipPlanes> worldPlanes{};
     uint32_t worldPlaneCount = 0u;
@@ -1842,12 +1853,15 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
       appendWorldPlane(glm::vec4(0.0f, 0.0f, -1.0f, m_globalParameters.globalZCut.upperValue()));
     }
 
-    const glm::mat4 planeTransform = glm::transpose(glm::inverse(worldToTex));
+    // Map the plane directly with the forward transform and normalize before narrowing to float.
+    const auto texToWorld = glm::scale(glm::translate(glm::dmat4(coordTransform), glm::dvec3(coordLuf)),
+                                       glm::dvec3(coordRdb) - glm::dvec3(coordLuf));
+    const auto planeTransform = glm::transpose(texToWorld);
     for (uint32_t i = 0; i < worldPlaneCount; ++i) {
-      glm::vec4 texPlane = planeTransform * worldPlanes[i];
-      const float normalLength = glm::length(glm::vec3(texPlane));
-      CHECK_GT(normalLength, 1e-6f) << "Analytic ray setup produced a degenerate texture-space clip plane";
-      setup.clipPlanes[setup.clipPlaneCount++] = texPlane / normalLength;
+      const auto texPlane = planeTransform * glm::dvec4(worldPlanes[i]);
+      const double normalLength = glm::length(glm::dvec3(texPlane));
+      CHECK_GT(normalLength, 0.) << "Analytic ray setup produced a degenerate texture-space clip plane";
+      setup.clipPlanes[setup.clipPlaneCount++] = glm::vec4(texPlane / normalLength);
     }
 
     m_imgRaycasterRenderer.releaseEntryExit();
@@ -1859,12 +1873,17 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
 
   // 3d volume raycasting: prepare clipped cube entry geometry (Vulkan uses
   // it directly; GL path also renders entry/exit textures inside prepareEntryExit()).
+  // vtkClipClosedSurface needs outward faces before it constructs the caps.
+  // Cancel a reflection while keeping each corner paired with its texture coordinates.
+  if (glm::determinant(glm::dmat4(coordTransform)) < 0.) {
+    std::swap(xCoordStart, xCoordEnd);
+    std::swap(xTexCoordStart, xTexCoordEnd);
+  }
   ZMesh cube = ZMesh::createCube(glm::vec3(xCoordStart, yCoordStart, zCoordStart),
                                  glm::vec3(xCoordEnd, yCoordEnd, zCoordEnd),
                                  glm::vec3(xTexCoordStart, yTexCoordStart, zTexCoordStart),
                                  glm::vec3(xTexCoordEnd, yTexCoordEnd, zTexCoordEnd));
   cube.transformVerticesByMatrix(coordTransform);
-  const bool flipped = glm::determinant(glm::mat3(coordTransform)) < 0.0f;
 
   std::vector<glm::vec3> planeNormals;
   std::vector<glm::vec3> planeOrigins;
@@ -1898,7 +1917,7 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
   }
 
   ZMesh clipped = ZMesh::clipClosedSurface(cube, planeNormals, planeOrigins);
-  m_imgRaycasterRenderer.prepareEntryExit(clipped, flipped, eye, outputSize);
+  m_imgRaycasterRenderer.prepareEntryExit(clipped, /*flipped=*/false, eye, outputSize);
 }
 
 double Z3DImgFilter::renderImage(Z3DEye eye)
@@ -2011,7 +2030,8 @@ bool Z3DImgFilter::depthPickAtScreenPoint(int x,
                                           int& outTargetHeight,
                                           float& outDepth) const
 {
-  if (!m_imgRaycasterRenderer.hasVisibleRendering() || !m_3dImg) {
+  if (!m_imgRaycasterRenderer.hasVisibleRendering() || !m_3dImg ||
+      hasCollapsedAxis(m_rendererParameters.coordTransform.scale(), m_3dImg->is2DData())) {
     return false;
   }
 

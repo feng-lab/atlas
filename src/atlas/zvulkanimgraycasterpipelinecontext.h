@@ -147,10 +147,11 @@ private:
     uint32_t levelCount = 1u;
     uint32_t attachmentCount = 1u;
     vk::Format colorFormat = vk::Format::eR32G32B32A32Uint;
+    bool sampleLodTransitions = false;
 
     auto tie() const
     {
-      return std::tuple(levelCount, attachmentCount, colorFormat);
+      return std::tuple(levelCount, attachmentCount, colorFormat, sampleLodTransitions);
     }
 
     bool operator<(const BlockIdPipelineKey& rhs) const
@@ -168,6 +169,7 @@ private:
     bool resultOpaque = false;
     uint32_t levelCount = 1u;
     bool hardwareInterpolation = false;
+    bool sampleLodTransitions = false;
 
     auto tie() const
     {
@@ -177,7 +179,8 @@ private:
                         localMip,
                         resultOpaque,
                         levelCount,
-                        hardwareInterpolation);
+                        hardwareInterpolation,
+                        sampleLodTransitions);
     }
 
     bool operator<(const ProgressivePipelineKey& rhs) const

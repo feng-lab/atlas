@@ -1,4 +1,5 @@
 #include "zvulkanimgslicepipelinecontext.h"
+#include "z3dvolumeprojection.h"
 
 #include "z3dimg.h"
 #include "z3dimgslicerenderer.h"
@@ -11,6 +12,7 @@
 #include "zvulkandescriptorset.h"
 #include "zvulkantexture.h"
 #include "zvulkanbuffer.h"
+#include "zvulkanpushconstants.h"
 #include "zvulkanuniforms.h"
 #include "zvulkanlututils.h"
 #include "zvulkanrenderconversions.h"
@@ -48,6 +50,7 @@ namespace nim {
 namespace {
 
 constexpr float kQuadDepth = 0.0f;
+
 constexpr uint32_t kInvalidBlockID = 0u;
 constexpr uint32_t kUnmappedBlockID = 0xFFFFFFFFu;
 constexpr uint32_t kBlockIdCompactionHeaderWords = 1u + 8u; // [count][counts[8]]
@@ -100,94 +103,6 @@ bool blockIdCompactionMethodUsesAppendGpuUnique(VulkanBlockIdCompactionMethod me
   return method == VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique;
 }
 
-inline void appendVec(std::vector<uint8_t>& buffer, const glm::uvec4& value)
-{
-  const size_t offset = buffer.size();
-  buffer.resize(offset + sizeof(glm::uvec4));
-  std::memcpy(buffer.data() + offset, &value, sizeof(glm::uvec4));
-}
-
-inline void appendVec(std::vector<uint8_t>& buffer, const glm::vec4& value)
-{
-  const size_t offset = buffer.size();
-  buffer.resize(offset + sizeof(glm::vec4));
-  std::memcpy(buffer.data() + offset, &value, sizeof(glm::vec4));
-}
-
-inline void appendUvec3(std::vector<uint8_t>& buffer, const glm::uvec3& value)
-{
-  appendVec(buffer, glm::uvec4(value, 0u));
-}
-
-inline void appendScalar(std::vector<uint8_t>& buffer, float value)
-{
-  appendVec(buffer, glm::vec4(value, 0.0f, 0.0f, 0.0f));
-}
-
-std::vector<uint8_t> buildPageDataBuffer(const glm::vec4& sampling,
-                                         const Z3DImg& image,
-                                         size_t channel,
-                                         float zeToScreenPixelVoxelSize,
-                                         uint32_t levelCount)
-{
-  CHECK_LT(channel, image.numChannels());
-  CHECK_GT(levelCount, 0u) << "Image has zero paging levels (incomplete setup)";
-
-  std::vector<uint8_t> data;
-  data.reserve(ImgPageDataUBOStd140::byteSize(levelCount));
-
-  const auto& pageDirectoryBases = image.pageDirectoryBases();
-  const auto& imageDimensions = image.imageDimensionsLevels();
-  const auto& voxelWorldSizes = image.voxelWorldSizesLevels();
-  const auto& posToBlockIDs = image.posToBlockIDsLevels();
-  CHECK_GE(pageDirectoryBases.size(), levelCount)
-    << "Insufficient pageDirectoryBases for requested levels: have=" << pageDirectoryBases.size()
-    << " need=" << levelCount;
-  CHECK_GE(imageDimensions.size(), levelCount)
-    << "Insufficient imageDimensionsLevels for requested levels: have=" << imageDimensions.size()
-    << " need=" << levelCount;
-  CHECK_GE(voxelWorldSizes.size(), levelCount)
-    << "Insufficient voxelWorldSizesLevels for requested levels: have=" << voxelWorldSizes.size()
-    << " need=" << levelCount;
-  CHECK_GE(posToBlockIDs.size(), levelCount)
-    << "Insufficient posToBlockIDsLevels for requested levels: have=" << posToBlockIDs.size() << " need=" << levelCount;
-
-  // Validate invariants before packing
-  const glm::uvec3 ptb = image.pageTableBlockSize();
-  CHECK(ptb.x > 0u && ptb.y > 0u && ptb.z > 0u)
-    << "Invalid pageTableBlockSize: (" << ptb.x << ", " << ptb.y << ", " << ptb.z << ")";
-  const glm::uvec3 ibs = image.imageBlockSize();
-  CHECK(ibs.x > 0u && ibs.y > 0u && ibs.z > 0u)
-    << "Invalid imageBlockSize: (" << ibs.x << ", " << ibs.y << ", " << ibs.z << ")";
-
-  // The third vec4 holds inverse cache extents in xyz and the phase grid in w.
-  appendUvec3(data, ptb);
-  appendUvec3(data, ibs);
-  appendVec(data, sampling);
-  appendScalar(data, zeToScreenPixelVoxelSize);
-
-  // Per-level (grouped): dirBase, dims, posToIDs, voxelWorld
-  for (uint32_t level = 0; level < levelCount; ++level) {
-    const glm::uvec3 dims = imageDimensions[level];
-    CHECK(dims.x > 0u && dims.y > 0u && dims.z > 0u)
-      << "Invalid image dimensions at level " << level << ": (" << dims.x << ", " << dims.y << ", " << dims.z
-      << ") levelCount=" << levelCount;
-    appendUvec3(data, pageDirectoryBases[level]);
-    appendUvec3(data, dims);
-    appendUvec3(data, posToBlockIDs[level]);
-    const float vws = voxelWorldSizes[level];
-    CHECK(std::isfinite(vws) && vws > 0.0f) << "Invalid voxelWorldSize at level " << level << ": " << vws;
-    appendScalar(data, vws);
-  }
-
-  // Sanity: std140 pack size should be 64B header + 64B per level
-  const size_t expectedBytes = ImgPageDataUBOStd140::byteSize(levelCount);
-  CHECK_EQ(data.size(), expectedBytes) << "Unexpected PageData UBO size: got=" << data.size()
-                                       << " expected=" << expectedBytes << " (levels=" << levelCount << ")";
-
-  return data;
-}
-
 struct ChannelInputs
 {
   ZVulkanTexture* volume = nullptr;
@@ -196,46 +111,6 @@ struct ChannelInputs
   ZVulkanTexture* pageTable = nullptr;
   ZVulkanTexture* imageCache = nullptr;
 };
-
-struct SliceSingleChannelBindlessUBOStd140
-{
-  uint32_t volume_1 = 0u;
-  uint32_t colormap_1 = 0u;
-  uint32_t _pad0 = 0u;
-  uint32_t _pad1 = 0u;
-  uint32_t _pad2 = 0u;
-  uint32_t _pad3 = 0u;
-  uint32_t _pad4 = 0u;
-  uint32_t _pad5 = 0u;
-};
-
-static_assert(sizeof(SliceSingleChannelBindlessUBOStd140) == 32u,
-              "Slice bindless indices UBO must match backend-shared imgIndices descriptor range (8 uints / 32B)");
-
-// Paged-slice bindless texture indices (matches shader std140 packing).
-struct SlicePagedBindlessUBOStd140
-{
-  uint32_t page_directory = 0u;
-  uint32_t page_table_cache = 0u;
-  uint32_t image_cache = 0u;
-  uint32_t volume = 0u;
-  uint32_t colormap = 0u;
-  uint32_t _pad0 = 0u;
-  uint32_t _pad1 = 0u;
-  uint32_t _pad2 = 0u;
-};
-
-static_assert(sizeof(SlicePagedBindlessUBOStd140) == 32u,
-              "Slice paged bindless indices UBO must match GLSL std140 packing (5 uints + padding)");
-
-struct Image2DArrayCompositorPushConstants
-{
-  uint32_t color_texture = 0u;
-  uint32_t depth_texture = 0u;
-};
-
-static_assert(sizeof(Image2DArrayCompositorPushConstants) == 8u,
-              "Image2DArrayCompositor push constants must match GLSL packing (2 uints)");
 
 struct ZVulkanSliceDiscovery
 {
@@ -541,12 +416,11 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
   if (usePaging) {
     const auto& viewState = renderer.viewState();
     const auto& sceneState = renderer.sceneState();
-    const auto& monoEyeState = viewState.eyes[static_cast<size_t>(Z3DEye::MonoEye)];
     const float nearClip = std::abs(viewState.nearClip) < 1e-6f ? 1e-6f : viewState.nearClip;
-    const glm::vec2 pixelEyeSpaceSize =
-      monoEyeState.frustumNearPlaneSize / glm::vec2(std::max(1u, outputSize.x), std::max(1u, outputSize.y));
-    zeToScreenPixelVoxelSize =
-      -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / nearClip * sceneState.devicePixelRatio;
+    zeToScreenPixelVoxelSize = volumePixelScale(payload.nearPixelSize,
+                                                nearClip,
+                                                sceneState.devicePixelRatio,
+                                                viewState.eyes[MonoEye].isPerspective);
   }
 
   auto ensureChannelInputs = [&](size_t channelIndex) -> ChannelInputs {
@@ -643,7 +517,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
 
       const auto sampling = payload.image->pagedSamplingParameters();
       const std::vector<uint8_t> pageData =
-        buildPageDataBuffer(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
+        ImgPageDataUBOStd140::pack(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
       const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
       CHECK(pageSlice.mapped != nullptr) << "Slice page-data uniform slice mapping missing";
       std::memcpy(pageSlice.mapped, pageData.data(), pageData.size());
@@ -667,11 +541,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
         << "Slice BlockIdDiscovery indices dynamic offset exceeds uint32 range: " << indicesSlice.offset;
       const uint32_t indicesDynOffset = static_cast<uint32_t>(indicesSlice.offset);
 
-      struct SlicePushConstant
-      {
-        glm::mat4 projectionView;
-        glm::mat4 view;
-      } pc;
+      ImageTransformPushConstants pc;
       {
         const auto& eyeState = renderer.viewState().eyes[static_cast<size_t>(batch.eye)];
         pc.projectionView = eyeState.projectionMatrix * eyeState.viewMatrix;
@@ -823,24 +693,25 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     // the constants. Do not take the address of a block-scoped local and use it
     // after leaving the scope.
     const uint32_t payloadLimitWords = appendGpuUnique ? static_cast<uint32_t>(bitsetWords) : capacityIDs;
-    std::array<uint32_t, 6> pcWords{imgW, imgH, imgW, payloadLimitWords, 0u, 0u};
+    BlockIdCompactionPushConstants compactPush{imgW, imgH, imgW, payloadLimitWords, 0u, 0u};
     if (storageRead) {
       CHECK(blockColor->layout() == vk::ImageLayout::eGeneral)
         << "Slice block-ID storage compaction requires blockColor in VK_IMAGE_LAYOUT_GENERAL";
       if (appendGpuUnique) {
-        pcWords[5] = maxBlockId;
-        compSpec.pushConstantsSize = sizeof(uint32_t) * 6u;
+        compactPush.imageOrMaxId = maxBlockId;
+        compSpec.pushConstantsSize = sizeof(BlockIdCompactionPushConstants);
       } else {
-        compSpec.pushConstantsSize = sizeof(uint32_t) * 5u;
+        compSpec.pushConstantsSize = kStorageAppendPushSize;
       }
     } else {
       CHECK(blockColor->layout() == vk::ImageLayout::eShaderReadOnlyOptimal)
         << "Slice block-ID sampled compaction requires blockColor in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL";
       blockColor->setDescriptorLayout(vk::ImageLayout::eShaderReadOnlyOptimal);
-      pcWords[5] = m_backend.bindlessLookupSampledImageAutoOrCrash(*blockColor, "slice_blockid_compact_input");
-      compSpec.pushConstantsSize = sizeof(uint32_t) * 6u;
+      compactPush.imageOrMaxId =
+        m_backend.bindlessLookupSampledImageAutoOrCrash(*blockColor, "slice_blockid_compact_input");
+      compSpec.pushConstantsSize = sizeof(BlockIdCompactionPushConstants);
     }
-    compSpec.pushConstantsData = pcWords.data();
+    compSpec.pushConstantsData = &compactPush;
     compSpec.pushConstantsStages = vk::ShaderStageFlagBits::eCompute;
 
     recorder.recordComputePass(compSpec);
@@ -886,12 +757,12 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       emitSpec.groupY = 1;
       emitSpec.groupZ = 1;
       CHECK_LE(bitsetWords, static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
-      std::array<uint32_t, 4> emitPcWords{static_cast<uint32_t>(bitsetWords),
-                                          maxBlockId,
-                                          static_cast<uint32_t>(bitsetWords),
-                                          maxBlockId};
-      emitSpec.pushConstantsData = emitPcWords.data();
-      emitSpec.pushConstantsSize = static_cast<uint32_t>(sizeof(uint32_t) * emitPcWords.size());
+      BlockIdEmitPushConstants emitPush{static_cast<uint32_t>(bitsetWords),
+                                        maxBlockId,
+                                        static_cast<uint32_t>(bitsetWords),
+                                        maxBlockId};
+      emitSpec.pushConstantsData = &emitPush;
+      emitSpec.pushConstantsSize = sizeof(emitPush);
       emitSpec.pushConstantsStages = vk::ShaderStageFlagBits::eCompute;
       recorder.recordComputePass(emitSpec);
     }
@@ -1004,16 +875,11 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     sliceKey.colorFormats = formats.colorFormats;
     sliceKey.depthFormat = formats.depthFormat;
 
-    struct SlicePushConstant
-    {
-      glm::mat4 projectionView;
-      glm::mat4 view;
-    } pc;
-    {
-      const auto& eyeState = renderer.viewState().eyes[static_cast<size_t>(batch.eye)];
-      pc.projectionView = eyeState.projectionMatrix * eyeState.viewMatrix;
-      pc.view = eyeState.viewMatrix;
-    }
+    const auto& eyeState = renderer.viewState().eyes[static_cast<size_t>(batch.eye)];
+    SliceColorPushConstant pc{eyeState.projectionMatrix * eyeState.viewMatrix,
+                              glm::transpose(eyeState.viewMatrix)[2],
+                              payload.pixelScaleOffset,
+                              {}};
 
     ZVulkanGraphicsDrawSpec drawSpec{};
     drawSpec.viewports = std::span<const vk::Viewport>(&viewport, 1);
@@ -1024,12 +890,26 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     const std::array<vk::DeviceSize, 1> vertexOffsets{0};
     drawSpec.vertexBuffers = vertexBuffers;
     drawSpec.vertexOffsets = vertexOffsets;
-    drawSpec.vertexCount = static_cast<uint32_t>(m_vertexCount);
     drawSpec.instanceCount = 1;
     drawSpec.pushConstantsData = &pc;
     drawSpec.pushConstantsSize = sizeof(pc);
     drawSpec.pushConstantsStages = vk::ShaderStageFlagBits::eVertex;
     drawSpec.requirePushConstants = true;
+    // The vertex buffer is shared by all views. Keep the per-eye depth
+    // equation in push constants so a camera change never rewrites geometry.
+    CHECK_EQ(payload.depthPlanes.size(), m_sliceDrawRanges.size());
+    const auto drawSlices = [&](auto&&... draw) {
+      for (size_t i = 0; i < m_sliceDrawRanges.size(); ++i) {
+        const auto& range = m_sliceDrawRanges[i];
+        if (range.vertexCount == 0) {
+          continue;
+        }
+        pc.depthPlane = payload.depthPlanes[i];
+        drawSpec.firstVertex = static_cast<uint32_t>(range.vertexOffsetBytes / sizeof(SliceVertex));
+        drawSpec.vertexCount = range.vertexCount;
+        recorder.recordGraphicsDraw(drawSpec, draw...);
+      }
+    };
     if (pagingDraw) {
       CHECK(usePaging);
       CHECK(inputs.pageDirectory && inputs.pageTable && inputs.imageCache)
@@ -1042,7 +922,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
 
       const auto sampling = payload.image->pagedSamplingParameters();
       const std::vector<uint8_t> pageData =
-        buildPageDataBuffer(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
+        ImgPageDataUBOStd140::pack(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
       const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
       CHECK(pageSlice.mapped != nullptr) << "Slice page-data uniform slice mapping missing";
       std::memcpy(pageSlice.mapped, pageData.data(), pageData.size());
@@ -1080,7 +960,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       drawSpec.descriptorSets = descriptorSets;
       drawSpec.dynamicOffsets = dynamicOffsets;
       drawSpec.expectedDescriptorSetCount = 3;
-      recorder.recordGraphicsDraw(drawSpec);
+      drawSlices();
     } else {
       CHECK(inputs.volume && inputs.colormap) << "Slice fast draw missing textures";
 
@@ -1112,7 +992,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
         writes[1].pImageInfo = &colormapInfo;
 
         const vk::PipelineLayout pipelineLayout = pipeline.pipeline->pipelineLayout();
-        recorder.recordGraphicsDraw(drawSpec, [&](vk::raii::CommandBuffer& cb) {
+        drawSlices([&](vk::raii::CommandBuffer& cb) {
           cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, pipelineLayout, 0u, writes);
           cb.draw(drawSpec.vertexCount, drawSpec.instanceCount, drawSpec.firstVertex, drawSpec.firstInstance);
         });
@@ -1136,7 +1016,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
         drawSpec.descriptorSets = descriptorSets;
         drawSpec.dynamicOffsets = dynamicOffsets;
         drawSpec.expectedDescriptorSetCount = 2;
-        recorder.recordGraphicsDraw(drawSpec);
+        drawSlices();
       }
     }
 
@@ -1177,7 +1057,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
   mergeKey.depthFormat = formats.depthFormat;
   auto& mergePipeline = ensureMergePipeline(mergeKey, formats);
 
-  Image2DArrayCompositorPushConstants pc{};
+  ImageCopyPushConstants pc{};
   pc.color_texture = m_backend.bindlessLookupSampledImageAutoOrCrash(*layerColor, "slice_merge_layer_color");
   const bool usePushDepth = m_backend.device().context().supportsPushDescriptors();
   if (!usePushDepth) {
@@ -1665,8 +1545,7 @@ ZVulkanImgSlicePipelineContext::ensureSlicePipeline(const SlicePipelineKey& key,
 
   const bool paged = key.levelCount > 1u;
   const bool useDenseSlicePushDescriptors = !paged && supportsDenseSlicePushDescriptors(device);
-  const QString vertexShader = paged ? QStringLiteral("transform_with_3dtexture_and_eye_coordinate.vert.spv")
-                                     : QStringLiteral("transform_with_3dtexture.vert.spv");
+  const QString vertexShader = QStringLiteral("colormap_slice.vert.spv");
   const QString fragmentShader =
     paged ? QStringLiteral("image3d_slice_with_colormap.frag.spv")
           : (useDenseSlicePushDescriptors ? QStringLiteral("volume_slice_with_colormap_single_channel_push.frag.spv")
@@ -1707,10 +1586,9 @@ ZVulkanImgSlicePipelineContext::ensureSlicePipeline(const SlicePipelineKey& key,
   instance.pipeline->setDepthWriteEnable(hasDepth);
   instance.pipeline->setDepthCompareOp(hasDepth ? vk::CompareOp::eLessOrEqual : vk::CompareOp::eAlways);
 
-  // Slice vertex shaders share a push-constant block for projection/view matrices.
   vk::PushConstantRange vsRange{.stageFlags = vk::ShaderStageFlagBits::eVertex,
                                 .offset = 0,
-                                .size = static_cast<uint32_t>(sizeof(glm::mat4) * 2)};
+                                .size = static_cast<uint32_t>(sizeof(SliceColorPushConstant))};
   // Paged slice shaders read bindless indices from a UBO (set=1) to avoid
   // overlapping push-constant ranges across stages.
   instance.pipeline->setPushConstantRanges({vsRange});
@@ -1807,7 +1685,7 @@ ZVulkanImgSlicePipelineContext::ensureMergePipeline(const MergePipelineKey& key,
 
   vk::PushConstantRange pcRange{.stageFlags = vk::ShaderStageFlagBits::eFragment,
                                 .offset = 0,
-                                .size = static_cast<uint32_t>(sizeof(Image2DArrayCompositorPushConstants))};
+                                .size = static_cast<uint32_t>(sizeof(ImageCopyPushConstants))};
   instance.pipeline->setPushConstantRanges({pcRange});
 
   std::array<vk::SpecializationMapEntry, 2> entries{
@@ -1863,7 +1741,7 @@ ZVulkanImgSlicePipelineContext::ensureBlockIdPipeline(const BlockIdPipelineKey& 
   // Vertex shader uses push constants for transforms
   vk::PushConstantRange vsRange{.stageFlags = vk::ShaderStageFlagBits::eVertex,
                                 .offset = 0,
-                                .size = static_cast<uint32_t>(sizeof(glm::mat4) * 2)};
+                                .size = static_cast<uint32_t>(sizeof(ImageTransformPushConstants))};
   instance.pipeline->setPushConstantRanges({vsRange});
 
   vk::PipelineColorBlendAttachmentState blend{};
@@ -1921,7 +1799,7 @@ void ZVulkanImgSlicePipelineContext::ensureBlockIdCompactionPipeline()
     const std::array<vk::DescriptorSetLayout, 2> setLayouts{bindlessLayout, **m_blockIdCompactSetLayoutStorage};
     vk::PushConstantRange pc{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                              .offset = 0,
-                             .size = sizeof(uint32_t) * 6};
+                             .size = sizeof(BlockIdCompactionPushConstants)};
     if (!m_blockIdCompactPipelineLayoutStorage) {
       m_blockIdCompactPipelineLayoutStorage.emplace(
         device,
@@ -1971,7 +1849,7 @@ void ZVulkanImgSlicePipelineContext::ensureBlockIdCompactionPipeline()
     const std::array<vk::DescriptorSetLayout, 2> setLayouts{bindlessLayout, **m_blockIdCompactSetLayoutStorage};
     vk::PushConstantRange pc{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                              .offset = 0,
-                             .size = sizeof(uint32_t) * 6};
+                             .size = sizeof(BlockIdCompactionPushConstants)};
     if (!m_blockIdCompactPipelineLayoutStorage) {
       m_blockIdCompactPipelineLayoutStorage.emplace(
         device,
@@ -2026,7 +1904,7 @@ void ZVulkanImgSlicePipelineContext::ensureBlockIdCompactionPipeline()
     const std::array<vk::DescriptorSetLayout, 2> setLayouts{bindlessLayout, **m_blockIdCompactSetLayoutSampled};
     vk::PushConstantRange pc{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                              .offset = 0,
-                             .size = sizeof(uint32_t) * 6};
+                             .size = sizeof(BlockIdCompactionPushConstants)};
     if (!m_blockIdCompactPipelineLayoutSampled) {
       m_blockIdCompactPipelineLayoutSampled.emplace(
         device,

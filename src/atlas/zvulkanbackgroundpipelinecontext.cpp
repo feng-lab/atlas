@@ -8,6 +8,7 @@
 #include "zvulkanpipeline.h"
 #include "zvulkanrenderconversions.h"
 #include "zvulkanpipelinecontext_raii.h"
+#include "zvulkanpushconstants.h"
 #include "zvulkanshader.h"
 
 #include <array>
@@ -15,19 +16,6 @@
 #include <utility>
 
 namespace nim {
-
-namespace {
-
-struct BackgroundPushConstants
-{
-  glm::vec2 screen_dim_RCP{0.0f};
-  glm::vec2 pad0{0.0f};
-  glm::vec4 color1{1.0f};
-  glm::vec4 color2{0.0f};
-  glm::vec4 region{0.0f, 1.0f, 0.0f, 1.0f};
-};
-
-} // namespace
 
 ZVulkanBackgroundPipelineContext::ZVulkanBackgroundPipelineContext(Z3DRendererVulkanBackend& backend)
   : m_backend(backend)

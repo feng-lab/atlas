@@ -577,6 +577,7 @@ private:
   [[nodiscard]] bool isVulkanTileReady(uint64_t renderFrameToken);
   [[nodiscard]] Z3DRenderedTile collectVulkanTile(uint64_t renderFrameToken);
   [[nodiscard]] bool pendingVulkanTilePublished() const;
+  void setRenderingRegion(std::optional<Z3DTileDescriptor> tile = std::nullopt);
   void clearVulkanTileRegion();
 
 private:

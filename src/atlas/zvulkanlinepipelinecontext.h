@@ -5,6 +5,7 @@
 #include "z3drenderervulkanbackend.h"
 #include "zvulkanstreamcachecoordinator.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <array>
 #include <memory>
@@ -54,26 +55,6 @@ public:
               vk::raii::CommandBuffer& cmd);
 
 private:
-  // Matches layout(push_constant) DDPPeelPC in Resources/shader/vulkan/dual_peeling_peel_line.frag.
-  struct DDPPeelPushConstants
-  {
-    uint32_t ddpDepthBlender = 0;
-    uint32_t ddpFrontBlender = 0;
-  };
-
-  // Matches layout(push_constant) WideLinePC in Resources/shader/vulkan/include/wideline_common.glslinc.
-  struct WideLinePushConstants
-  {
-    glm::mat4 viewport_matrix{1.0f};
-    glm::mat4 viewport_matrix_inverse{1.0f};
-    float line_width = 1.0f;
-    float size_scale = 1.0f;
-    uint32_t line_texture = 0;
-    uint32_t ddpDepthBlender = 0;
-    uint32_t ddpFrontBlender = 0;
-    uint32_t _pad = 0;
-  };
-
   struct PipelineKey
   {
     bool useSmooth = true;

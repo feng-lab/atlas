@@ -1,4 +1,5 @@
 #include "z3drenderervulkanbackend.h"
+#include "z3dvolumeprojection.h"
 #include "zcommandlineflags.h"
 
 #include "z3drendererbase.h"
@@ -36,6 +37,7 @@
 #include "zvulkanrenderconversions.h"
 #include "zvulkanresourcemetadata.h"
 #include "zvulkanpipelinecontext_raii.h"
+#include "zvulkanpushconstants.h"
 #include "zvulkanuniforms.h"
 #include "z3drenderglobalstate.h"
 #include "z3dscratchresourcepool.h"
@@ -839,12 +841,10 @@ try {
     lighting.fog_density_density_log2e = scene.fog.density * scene.fog.density * kLog2e;
     // Weighted blended OIT global scale shared via lighting UBO
     lighting.weighted_blended_depth_scale = scene.weightedBlendedDepthScale;
-    // Depth conversion constants (zw = a/ze + b) used by WB init shaders
-    const float n = renderer.viewState().nearClip;
-    const float f = renderer.viewState().farClip;
-    const float denom = std::max(f - n, 1e-6f);
-    lighting.ze_to_zw_a = (f * n) / denom;
-    lighting.ze_to_zw_b = 0.5f * (f + n) / denom + 0.5f;
+    const auto& view = renderer.viewState();
+    const auto [a, b] = volumeDepthCoefficients(view.nearClip, view.farClip, view.eyes[MonoEye].isPerspective);
+    lighting.ze_to_zw_a = a;
+    lighting.ze_to_zw_b = b;
 
     for (int i = 0; i < lighting.numLights; ++i) {
       const size_t idx = static_cast<size_t>(i);
@@ -3961,13 +3961,6 @@ struct PPLLParamsStd430
 };
 
 static_assert(sizeof(PPLLParamsStd430) == 32, "PPLL params must match std430 layout (32B)");
-
-struct PPLLScanPushConstants
-{
-  uint32_t baseBlock = 0u;
-};
-
-static_assert(sizeof(PPLLScanPushConstants) == sizeof(uint32_t));
 
 // vec4 + float + a resolve-only uint index; std430 rounds the record to 32 bytes.
 constexpr size_t kPPLLFragmentStrideBytes = 32;

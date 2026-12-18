@@ -2,6 +2,7 @@
 
 #include "z3drendercommands.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <map>
 #include <memory>
@@ -94,25 +95,6 @@ private:
   {
     TextureUpload color;
     TextureUpload depth;
-  };
-
-  struct BlurPushConstants
-  {
-    glm::vec2 screenDimRcp{1.0f};
-    int blurRadius = 0;
-    float blurScale = 1.0f;
-    float blurStrength = 0.5f;
-    uint32_t colorTexture = 0;
-    uint32_t depthTexture = 0;
-  };
-
-  struct GlowPushConstants
-  {
-    glm::vec2 screenDimRcp{1.0f};
-    uint32_t colorTexture = 0;
-    uint32_t depthTexture = 0;
-    uint32_t glowmapColorTexture = 0;
-    uint32_t glowmapDepthTexture = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

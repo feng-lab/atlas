@@ -2,6 +2,7 @@
 
 #include "z3drendercommands.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <map>
 #include <memory>
@@ -59,12 +60,6 @@ private:
   {
     std::unique_ptr<ZVulkanShader> shader;
     std::unique_ptr<ZVulkanPipeline> pipeline;
-  };
-
-  // Used only by the bindless resolve variant in ppll_resolve.frag.
-  struct PPLLResolvePushConstants
-  {
-    uint32_t opaqueDepthTexture = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

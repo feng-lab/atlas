@@ -7,6 +7,7 @@
 #include "zvulkandevice.h"
 #include "zvulkanpipeline.h"
 #include "zvulkanpipelinecontext_raii.h"
+#include "zvulkanpushconstants.h"
 #include "zvulkanshader.h"
 #include "zvulkantexture.h"
 
@@ -30,15 +31,9 @@ constexpr auto kOutputUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::Ima
 constexpr uint32_t kWorkgroupSize = 64; // paged_probe.comp
 constexpr uint32_t kHardwareConstant = 72; // PAGED_HARDWARE_INTERPOLATION in paged_image_sample.glslinc
 
-struct FragmentConstants
-{
-  glm::vec4 scale;
-  uint32_t cacheIndex;
-  uint32_t width;
-  uint32_t count;
-};
-static_assert(offsetof(FragmentConstants, cacheIndex) == 16 && offsetof(FragmentConstants, width) == 20 &&
-              offsetof(FragmentConstants, count) == 24);
+static_assert(offsetof(PagedProbeFragmentPushConstants, cacheIndex) == 16 &&
+              offsetof(PagedProbeFragmentPushConstants, width) == 20 &&
+              offsetof(PagedProbeFragmentPushConstants, count) == 24);
 
 // The standalone probe has no renderer backend to supply a fullscreen quad.
 const std::array kTriangle{glm::vec3(-1.f, -1.f, 0.f), glm::vec3(3.f, -1.f, 0.f), glm::vec3(-1.f, 3.f, 0.f)};
@@ -177,7 +172,7 @@ struct ZVulkanPagedProbe::Impl
     CHECK(pipeline);
     pipeline->setDescriptorSetLayouts({device->bindlessSampledImageDescriptorSetLayout(), *positionsLayout});
     pipeline->setPushConstantRanges({
-      vk::PushConstantRange{kFragment, 0, sizeof(FragmentConstants)}
+      vk::PushConstantRange{kFragment, 0, sizeof(PagedProbeFragmentPushConstants)}
     });
     pipeline->setAttachmentFormats({kPairFormat}, std::nullopt);
     pipeline->setCullMode(vk::CullModeFlagBits::eNone);
@@ -382,10 +377,10 @@ std::vector<glm::vec2> ZVulkanPagedProbe::sampleFragment(glm::uvec3 extent,
     .colorAttachments = {attachment}
   };
   const vk::Viewport viewport{.width = float(width), .height = float(height), .maxDepth = 1.f};
-  const FragmentConstants constants{glm::vec4(1.f / glm::vec3(extent), steps),
-                                    index,
-                                    width,
-                                    static_cast<uint32_t>(count)};
+  const PagedProbeFragmentPushConstants constants{glm::vec4(1.f / glm::vec3(extent), steps),
+                                                  index,
+                                                  width,
+                                                  static_cast<uint32_t>(count)};
   const std::array vertices{m_impl->triangle->buffer()};
   constexpr std::array offsets{vk::DeviceSize{0}};
   const ZVulkanGraphicsDrawSpec draw{

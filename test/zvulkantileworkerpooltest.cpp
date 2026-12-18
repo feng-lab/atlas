@@ -9,6 +9,7 @@
 #include "z3drenderglobalstate.h"
 #include "z3drenderingengine.h"
 #include "z3dtiledescriptor.h"
+#include "z3dtransferfunction.h"
 #include "z3dtransformparameter.h"
 #include "z3dvolumerefinement.h"
 #include "zbenchtimer.h"
@@ -21,6 +22,7 @@
 #include "zimgreadstats.h"
 #include "zjson.h"
 #include "zlog.h"
+#include "zmeshdoc.h"
 #include "zparameter.h"
 #include "zrenderthreadexecutor_tls.h"
 #include "zswc.h"
@@ -44,7 +46,7 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
-#include <QByteArray>
+#include <QEvent>
 #include <QImage>
 #include <QSignalSpy>
 #include <QSurfaceFormat>
@@ -53,6 +55,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -858,6 +861,168 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   EXPECT_NEAR(pixels.pixelColor(210, 210).red(), 100, 1);
 }
 
+void runAnalyticGlobalCutSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ASSERT_TRUE(setCommandLineOption("atlas_log_3d_paging_frame_stats", "true"));
+
+  // Look along +X through three slabs. Both global planes are needed to isolate
+  // the dim middle slab. The image exceeds the 2048-voxel resident texture limit.
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("slabs.tif"));
+  ZImg volume(ZImgInfo(2305, 48, 48));
+  volume.fill(1);
+  for (size_t z = 0; z < volume.depth(); ++z) {
+    for (size_t y = 0; y < volume.height(); ++y) {
+      auto* row = volume.data<uint8_t>(0, y, z);
+      std::fill_n(row + 600, 20, 220);
+      std::fill_n(row + 1100, 20, 80);
+      std::fill_n(row + 1220, 20, 160);
+    }
+  }
+  volume.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const size_t id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  constexpr int size = 321;
+  engine.setOutputSize(glm::uvec2(size));
+  engine.globalParas().setDevicePixelRatio(1.f);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  json::object state;
+  engine.write(id, state);
+  state["Full Resolution Rendering Bool"] = true;
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0.0, 255.0};
+  engine.read(id, state);
+  engine.camera().setCamera({-200.f, 24.f, 24.f}, {1152.f, 24.f, 24.f}, {0.f, 0.f, 1.f});
+  engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 3000.f);
+
+  auto& cut = engine.globalParas().globalXCut;
+  cut.setMode(ZCutSpanParameter::Mode::Normalized);
+  const auto checkPeak = [&](glm::dvec2 range, int expected) {
+    cut.setNormalized(range / static_cast<double>(volume.width()));
+    const QString output = directory.filePath(QStringLiteral("peak.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+    const QImage pixels(output);
+    ASSERT_EQ(pixels.size(), QSize(size, size));
+    EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), expected, 1);
+  };
+
+  // The cold cut fits inside the single brick [1080, 1140). Verify block
+  // discovery independently of the MIP shader, then move and clear the cut.
+  {
+    const ScopedLogCapture singleBrick(" blocks=1 page_directory=", absl::LogSeverity::kInfo);
+    checkPeak({1090., 1130.}, 80);
+    EXPECT_EQ(singleBrick.count(), 1u);
+  }
+  checkPeak({1210., 1250.}, 160);
+  checkPeak({0., static_cast<double>(volume.width())}, 220);
+}
+
+TEST(Z3DImagePagingTest, OpenGLAnalyticGlobalCutClipsBlockDiscoveryAndMip)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the global cut smoke";
+  }
+  runAnalyticGlobalCutSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImagePagingTest, AnalyticGlobalCutClipsBlockDiscoveryAndMip)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the global cut smoke";
+  }
+  runAnalyticGlobalCutSmoke(RenderBackend::Vulkan);
+}
+
+void runAnalyticSilhouetteSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString source = directory.filePath(QStringLiteral("cube.tif"));
+  ZImg cube(ZImgInfo(64, 64, 64));
+  cube.fill(255);
+  *cube.data<uint8_t>(0, 0, 0) = 0;
+  cube.save(source, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const size_t id = doc.imgDoc().loadFile(source, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 0, 0));
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  constexpr int size = 256;
+  engine.setOutputSize(glm::uvec2(size));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
+  engine.read(id, state);
+
+  // Roll the view by 45 degrees. At each PNG pixel (x,x), the two window
+  // coordinates sum to 256, so world X is the same small positive inset.
+  // Combining the offset with one product first can punch holes in this edge.
+  constexpr float inset = 0x1p-20f;
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setFieldOfView(glm::radians(90.f));
+  camera.setCamera({inset, 0.f, -64.f}, {inset, 0.f, 0.f}, {1.f, -1.f, 0.f});
+  engine.camera().set(camera);
+  const QString output = directory.filePath(QStringLiteral("silhouette.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+  const QImage pixels(output);
+  ASSERT_EQ(pixels.size(), QSize(size, size));
+  // Stay away from the corner. The red volume is distinct from the gray
+  // background even where the linear filter samples the zero border.
+  for (int x = 136; x < 160; ++x) {
+    SCOPED_TRACE(x);
+    const auto outside = pixels.pixelColor(x - 1, x);
+    const auto edge = pixels.pixelColor(x, x);
+    const auto inside = pixels.pixelColor(x + 1, x);
+    EXPECT_NEAR(outside.red(), outside.green(), 1);
+    EXPECT_GT(edge.red(), edge.green() + 64);
+    EXPECT_GT(inside.red(), inside.green() + 64);
+  }
+}
+
+TEST(Z3DImageDepthTest, OpenGLAnalyticSilhouetteKeepsDiagonalEdge)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the analytic silhouette smoke";
+  }
+  runAnalyticSilhouetteSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImageDepthTest, AnalyticSilhouetteKeepsDiagonalEdge)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the analytic silhouette smoke";
+  }
+  runAnalyticSilhouetteSmoke(RenderBackend::Vulkan);
+}
+
 void expectVisibleMipAndSlice(const QImage& pixels)
 {
   // View A alternates between the gray MIP and the opaque green slice.
@@ -898,7 +1063,7 @@ void savePagedMipAndSliceFixture(const QString& path)
   volume.save(path, FileFormat::Tiff);
 }
 
-void configurePagedMipAndSlice(json::object& state)
+void configureMipAndSlice(json::object& state, int sliceZ = 32, double samplingRate = 1.0)
 {
   // Color makes a change in visibility detectable even at equal intensities.
   const ZColorMapParameter greenSlice(QStringLiteral("Slice Channel 1 Colormap"),
@@ -908,11 +1073,129 @@ void configurePagedMipAndSlice(json::object& state)
                                       glm::col4(0, 255, 0, 255));
   state["Full Resolution Rendering Bool"] = true;
   state["Compositing StringIntOption"] = "MIP Opaque";
-  state["Sampling Rate Float"] = 1.0;
+  state["Sampling Rate Float"] = samplingRate;
   state["Channel 1 Display Range DoubleSpan"] = json::array{0.0, 255.0};
   state["Show Z Slice Bool"] = true;
-  state["Z Slice Position Int"] = 32;
+  state["Z Slice Position Int"] = sliceZ;
   state["Slice Channel 1 Colormap ColorMap"] = greenSlice.jsonValue();
+}
+
+void copyReadyMonoFrame(const Z3DRenderingEngine& engine, RenderBackend backend, QImage& frame)
+{
+  const auto* buffer = engine.monoReadyLocalBuffer();
+  ASSERT_NE(buffer, nullptr);
+  const glm::uvec2 size = engine.outputSize();
+  ASSERT_EQ(buffer->width, size.x);
+  ASSERT_EQ(buffer->height, size.y);
+  // Match the canvas formats and detach before the next frame reuses the readback slot.
+  if (backend == RenderBackend::Vulkan) {
+    ASSERT_TRUE(buffer->externalStride == 0 || buffer->externalStride == size.x * 4);
+    ASSERT_NE(buffer->external, nullptr);
+    frame = QImage(buffer->external, size.x, size.y, QImage::Format_RGBA8888_Premultiplied).copy();
+  } else {
+    ASSERT_GE(buffer->data.size(), size.x * size.y * 4);
+    frame = QImage(buffer->data.data(), size.x, size.y, QImage::Format_ARGB32_Premultiplied).copy();
+  }
+  ASSERT_FALSE(frame.isNull());
+}
+
+void runAnalyticInteractiveCameraSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
+  ASSERT_TRUE(setCommandLineOption("atlas_log_benchmark_render_timings", "true"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(768u * 1024 * 1024)));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("interactive.tif"));
+  savePagedMipAndSliceFixture(path);
+  ZDoc doc;
+  QString error;
+  const size_t id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  json::object state;
+  engine.write(id, state);
+  configureMipAndSlice(state);
+  engine.read(id, state);
+  engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
+  const auto moveTo = [&](float x) {
+    engine.camera().setCamera({x, 80.f, -768.f}, {x, 80.f, 32.f}, {0.f, -1.f, 0.f});
+  };
+
+  QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+  const auto converge = [&](QImage& frame) {
+    progress.clear();
+    engine.clearNewRenderingFlag();
+    QCoreApplication::removePostedEvents(&engine, QEvent::UpdateRequest);
+    engine.renderFast();
+    // Initial display-range setup can invalidate a cold preview. Deliver
+    // the replacement requested by the engine before checking its output.
+    if (!engine.hasNewRenderingFlag()) {
+      QCoreApplication::sendPostedEvents(&engine, QEvent::UpdateRequest);
+    }
+    ASSERT_TRUE(engine.hasNewRenderingFlag());
+    ASSERT_TRUE(errors.isEmpty());
+    ASSERT_FALSE(progress.isEmpty());
+    ASSERT_LT(progress.last().at(0).toInt(), 100);
+    progress.clear();
+    engine.render();
+    ASSERT_TRUE(errors.isEmpty());
+    // render() also emits a final 100 on cancellation. Require the last
+    // progressive pass itself to have reached completion before that signal.
+    ASSERT_GE(progress.size(), 2);
+    ASSERT_EQ(progress.at(progress.size() - 2).at(0).toInt(), 100);
+    copyReadyMonoFrame(engine, backend, frame);
+  };
+
+  // Invalidate the view and the output extent separately. A screenshot would
+  // bypass the interactive preview and refinement path under test.
+  const glm::uvec2 originalSize(768u, 96u);
+  engine.setOutputSize(originalSize);
+  moveTo(630.f);
+  QImage first, moved, resized, resizedReturn, restored;
+  ASSERT_NO_FATAL_FAILURE(converge(first));
+  expectVisibleMipAndSlice(first);
+  moveTo(1890.f);
+  ASSERT_NO_FATAL_FAILURE(converge(moved));
+  EXPECT_NE(first, moved);
+  engine.setOutputSize(glm::uvec2(640u, 128u));
+  ASSERT_NO_FATAL_FAILURE(converge(resized));
+  EXPECT_EQ(resized.size(), QSize(640, 128));
+  moveTo(630.f);
+  ASSERT_NO_FATAL_FAILURE(converge(resizedReturn));
+  EXPECT_NE(resized, resizedReturn);
+  expectVisibleMipAndSlice(resizedReturn);
+  engine.setOutputSize(originalSize);
+  ASSERT_NO_FATAL_FAILURE(converge(restored));
+  EXPECT_EQ(first, restored);
+}
+
+TEST(Z3DImagePagingTest, OpenGLAnalyticInteractiveCameraMoveAndResize)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the interactive camera smoke";
+  }
+  runAnalyticInteractiveCameraSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImagePagingTest, AnalyticInteractiveCameraMoveAndResize)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the interactive camera smoke";
+  }
+  runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan);
 }
 
 void runPagedCameraReturnSmoke(RenderBackend backend)
@@ -967,7 +1250,7 @@ void runPagedCameraReturnSmoke(RenderBackend backend)
     engine.write(id, state);
     ASSERT_TRUE(state.contains(precisionKey));
     EXPECT_FALSE(state.at(precisionKey).as_bool());
-    configurePagedMipAndSlice(state);
+    configureMipAndSlice(state);
     engine.read(id, order == LoadOrder::SavedHighPrecision ? savedHighPrecision : state);
     engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
 
@@ -1028,23 +1311,8 @@ void runPagedCameraReturnSmoke(RenderBackend backend)
       // A screenshot would switch out of progressive rendering and reset
       // the pending work. Compare the actual interactive buffers instead.
       engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
-      const auto copyFrame = [&](QByteArray& frame) {
-        const auto* buffer = engine.monoReadyLocalBuffer();
-        ASSERT_NE(buffer, nullptr);
-        ASSERT_EQ(buffer->width, width);
-        ASSERT_EQ(buffer->height, height);
-        constexpr int byteCount = width * height * 4;
-        if (backend == RenderBackend::Vulkan) {
-          ASSERT_TRUE(buffer->externalStride == 0 || buffer->externalStride == width * 4);
-          ASSERT_NE(buffer->external, nullptr);
-          frame = QByteArray(reinterpret_cast<const char*>(buffer->external), byteCount);
-        } else {
-          ASSERT_GE(buffer->data.size(), byteCount);
-          frame = QByteArray(reinterpret_cast<const char*>(buffer->data.data()), byteCount);
-        }
-      };
-      QByteArray cold, preview, refined;
-      copyFrame(cold);
+      QImage cold, preview, refined;
+      copyReadyMonoFrame(engine, backend, cold);
       QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
       QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
       precision->setValue(false);
@@ -1052,7 +1320,7 @@ void runPagedCameraReturnSmoke(RenderBackend backend)
       ASSERT_TRUE(errors.isEmpty());
       ASSERT_FALSE(progress.isEmpty());
       ASSERT_LT(progress.last().at(0).toInt(), 100);
-      copyFrame(preview);
+      copyReadyMonoFrame(engine, backend, preview);
       ASSERT_NE(preview, cold);
 
       progress.clear();
@@ -1062,7 +1330,7 @@ void runPagedCameraReturnSmoke(RenderBackend backend)
       ASSERT_FALSE(progress.isEmpty());
       EXPECT_LT(progress.first().at(0).toInt(), 100);
       EXPECT_EQ(progress.last().at(0).toInt(), 100);
-      copyFrame(refined);
+      copyReadyMonoFrame(engine, backend, refined);
       EXPECT_EQ(refined, cold);
 
       // This engine's first planar draw starts in explicit mode.
@@ -1272,7 +1540,7 @@ TEST(Z3DImagePagingTest, OpenGLScaleChangeRefreshesPagedMipAndSliceLevels)
     engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
     json::object state;
     engine.write(id, state);
-    configurePagedMipAndSlice(state);
+    configureMipAndSlice(state);
     engine.read(id, state);
     engine.camera().setCamera({630.f, 80.f, -768.f}, {630.f, 80.f, 32.f}, {0.f, -1.f, 0.f});
     engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
@@ -1313,6 +1581,372 @@ TEST(Z3DImagePagingTest, OpenGLScaleChangeRefreshesPagedMipAndSliceLevels)
     transform->setScale({1.f, 1.f, 1.f});
     EXPECT_EQ(captureBoth(), initial);
   }
+}
+
+void runOrthographicSliceDepthSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString source = directory.filePath(QStringLiteral("orthographic.tif"));
+  ZImg volume(ZImgInfo(128, 96, 96));
+  volume.fill(1);
+  // Looking along +Z, the gray peak precedes the green slice on the left
+  // and lies behind it on the right. Both peaks exceed the slice intensity.
+  for (size_t dz = 0; dz < 3; ++dz) {
+    std::fill_n(volume.data<uint8_t>(0, 0, 47 + dz), 128 * 96, 48);
+    for (size_t y = 0; y < volume.height(); ++y) {
+      std::fill_n(volume.data<uint8_t>(0, y, 44 + dz), 64, 211);
+      std::fill_n(volume.data<uint8_t>(64, y, 51 + dz), 64, 183);
+    }
+  }
+  // A separate plane below both MIP peaks. Black neighbors reveal any
+  // interpolation along Z when sampling the center of this slice.
+  std::fill_n(volume.data<uint8_t>(0, 0, 63), 128 * 96 * 3, 0);
+  for (size_t y = 0; y < volume.height(); ++y) {
+    std::fill_n(volume.data<uint8_t>(0, y, 64), 64, 16);
+    std::fill_n(volume.data<uint8_t>(64, y, 64), 64, 144);
+  }
+  volume.save(source, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const size_t id = doc.imgDoc().loadFile(source, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.setOutputSize(glm::uvec2(320, 240));
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  json::object state;
+  engine.write(id, state);
+  configureMipAndSlice(state, 48, 2.0);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  auto& transform = state.at("Coord Transform 3DTransform").as_object();
+  // Changing the world unit must preserve visibility. Reflecting X must
+  // exchange the two peaks even when the volume is clipped.
+  for (const float xScale : {1.f, 0.001f, -1.f}) {
+    SCOPED_TRACE(xScale);
+    const float scale = std::abs(xScale);
+    transform["Scale Vec3"] = json::array{xScale, scale, scale};
+    engine.read(id, state);
+    if (xScale < 0.f) {
+      auto& cut = engine.globalParas().globalXCut;
+      cut.setMode(ZCutSpanParameter::Mode::Normalized);
+      cut.setNormalized({0.1, 0.9});
+    }
+    auto camera = engine.camera().get();
+    camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+    camera.setFieldOfView(glm::radians(30.f));
+    camera.setCamera({xScale * 64.f, scale * 48.f, -scale * 94.f},
+                     {xScale * 64.f, scale * 48.f, scale * 48.f},
+                     {0.f, -1.f, 0.f});
+    engine.camera().set(camera);
+    ASSERT_TRUE(engine.camera().get().isOrthographicProjection());
+
+    const QString output = directory.filePath(QStringLiteral("orthographic.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+    const QImage pixels(output);
+    ASSERT_EQ(pixels.size(), QSize(320, 240));
+    const auto front = pixels.pixelColor(xScale > 0.f ? 80 : 240, 120);
+    const auto rear = pixels.pixelColor(xScale > 0.f ? 240 : 80, 120);
+    EXPECT_NEAR(front.red(), 211, 2);
+    EXPECT_NEAR(front.green(), 211, 2);
+    EXPECT_NEAR(front.blue(), 211, 2);
+    EXPECT_NEAR(rear.red(), 0, 2);
+    EXPECT_NEAR(rear.green(), 48, 2);
+    EXPECT_NEAR(rear.blue(), 0, 2);
+    // A slice in the previous draw must not leave the volume on nearest
+    // filtering. This pixel straddles the two slabs on the front side.
+    const auto edge = pixels.pixelColor(xScale > 0.f ? 159 : 160, 120);
+    EXPECT_GT(edge.red(), 100);
+    EXPECT_LT(edge.red(), 165);
+
+    if (xScale == 1.f) {
+      // Weighted Blended has already tested both peaks against the slice.
+      // Its estimated depth must not hide the foreground peak on resolve.
+      engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Blended"));
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+      const QImage blended(output);
+      ASSERT_EQ(blended.size(), QSize(320, 240));
+      EXPECT_NEAR(blended.pixelColor(80, 120).red(), 211, 2);
+      EXPECT_NEAR(blended.pixelColor(240, 120).red(), 0, 2);
+      EXPECT_NEAR(blended.pixelColor(240, 120).green(), 48, 2);
+      engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+
+      // The left peak maps to translucent red over the green slice.
+      // Applying alpha twice during accumulation would halve the red value.
+      const Z3DTransferFunctionParameter red(QStringLiteral("Transfer Function 1"),
+                                             0.,
+                                             1.,
+                                             glm::col4(0, 0, 0, 0),
+                                             glm::col4(255, 0, 0, 128),
+                                             256);
+      auto translucent = state;
+      translucent["Compositing StringIntOption"] = "Maximum Intensity Projection";
+      translucent["Transfer Function 1 3DTransferFunction"] = red.jsonValue();
+      engine.read(id, translucent);
+      for (const auto& mode : {QStringLiteral("Weighted Average"), QStringLiteral("Weighted Blended")}) {
+        SCOPED_TRACE(mode.toStdString());
+        engine.globalParas().transparencyMethod.select(mode);
+        ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+        const QImage overlay(output);
+        ASSERT_EQ(overlay.size(), QSize(320, 240));
+        const auto pixel = overlay.pixelColor(80, 120);
+        const float alpha = 211.f / 255.f * (128.f / 255.f);
+        EXPECT_NEAR(pixel.red(), 211.f * alpha, 2);
+        EXPECT_NEAR(pixel.green(), 48.f * (1.f - alpha), 2);
+        EXPECT_NEAR(pixel.blue(), 0, 2);
+      }
+      engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+
+      auto sliceOnly = state;
+      sliceOnly["Show Channel 1 Bool"] = false;
+      sliceOnly["Z Slice Position Int"] = 64;
+      engine.read(id, sliceOnly);
+      engine.setOutputSize(glm::uvec2(320, 240));
+      const float voxelsPerPixel = engine.camera().get().frustumNearPlaneSize().x / 320.f;
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+      const QImage slice(output);
+      ASSERT_EQ(slice.size(), QSize(320, 240));
+      // The view is centered halfway between voxel centers 63.5 and 64.5.
+      // Check both flat regions and the linear ramp across their boundary.
+      for (int x : {156, 158, 159, 160, 161, 163}) {
+        SCOPED_TRACE(x);
+        const float weight = std::clamp(0.5f + (x + 0.5f - 160.f) * voxelsPerPixel, 0.f, 1.f);
+        const auto color = slice.pixelColor(x, 120);
+        EXPECT_NEAR(color.red(), 0, 2);
+        EXPECT_NEAR(color.green(), 16.f + 128.f * weight, 2);
+        EXPECT_NEAR(color.blue(), 0, 2);
+      }
+
+      // The oblique slice crosses the right slab in front of its MIP peak.
+      // Moving it out of the image must reveal the background or the peak,
+      // even if the compositor reuses a target from the previous frame.
+      auto oblique = sliceOnly;
+      oblique["Show Z Slice Bool"] = false;
+      oblique["Show Oblique Slice Bool"] = true;
+      oblique["Oblique Slice Normal Vec3"] = json::array{0.001, 0., 1.};
+      for (const bool showVolume : {false, true}) {
+        SCOPED_TRACE(showVolume);
+        oblique["Show Channel 1 Bool"] = showVolume;
+        for (const double distance : {48.57, -10., 48.57}) {
+          SCOPED_TRACE(distance);
+          oblique["Oblique Slice Distance to Origin Float"] = distance;
+          engine.read(id, oblique);
+          ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+          const QImage result(output);
+          ASSERT_EQ(result.size(), QSize(320, 240));
+          const auto color = result.pixelColor(200, 120);
+          if (distance > 0.) {
+            EXPECT_NEAR(color.green(), 48, 2);
+            EXPECT_NEAR(color.red(), 0, 2);
+          } else if (showVolume) {
+            EXPECT_NEAR(color.red(), 183, 2);
+            EXPECT_NEAR(color.green(), 183, 2);
+          } else {
+            EXPECT_EQ(color.red(), color.green());
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(Z3DImageDepthTest, OpenGLOrthographicSliceOccludesOnlyTheRearPeak)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the orthographic depth smoke";
+  }
+  runOrthographicSliceDepthSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImageDepthTest, OrthographicSliceOccludesOnlyTheRearPeak)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the orthographic depth smoke";
+  }
+  runOrthographicSliceDepthSmoke(RenderBackend::Vulkan);
+}
+
+void setOrthographicTestView(Z3DRenderingEngine& engine, float eyeZ)
+{
+  engine.setOutputSize(glm::uvec2(320, 240));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setFieldOfView(glm::radians(30.f));
+  camera.setCamera({64.f, 48.f, eyeZ}, {64.f, 48.f, 48.f}, {0.f, -1.f, 0.f});
+  engine.camera().set(camera);
+}
+
+void runTwoVolumeTransparencySmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  std::array<size_t, 2> ids{};
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const QString source = directory.filePath(i == 0 ? QStringLiteral("red.tif") : QStringLiteral("blue.tif"));
+    ZImg volume(ZImgInfo(128, 96, 96));
+    volume.fill(0);
+    std::fill_n(volume.data<uint8_t>(0, 0, i == 0 ? 16 : 76), 128 * 96, 255);
+    // Keep an opaque green slice behind both peaks for either viewing direction.
+    for (int z : {10, 85}) {
+      std::fill_n(volume.data<uint8_t>(0, 0, z), 128 * 96, 48);
+    }
+    volume.save(source, FileFormat::Tiff);
+    QString error;
+    ids[i] = doc.imgDoc().loadFile(source, error);
+    ASSERT_NE(ids[i], 0u) << error.toStdString();
+  }
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& parameters = engine.globalParas();
+  ASSERT_EQ(static_cast<RenderBackend>(parameters.renderBackend.associatedData()), backend);
+  const QString output = directory.filePath(QStringLiteral("layers.png"));
+  // Reverse depth without changing object order or transfer functions.
+  for (const bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    for (size_t i = 0; i < ids.size(); ++i) {
+      json::object state;
+      engine.write(ids[i], state);
+      configureMipAndSlice(state, reverse ? 10 : 85, 2.);
+      state["Show Z Slice Bool"] = i == 0;
+      state["Bound Box StringIntOption"] = "No Bound Box";
+      state["Compositing StringIntOption"] = "Maximum Intensity Projection";
+      const Z3DTransferFunctionParameter color(QStringLiteral("Transfer Function 1"),
+                                               0.,
+                                               1.,
+                                               glm::col4(0, 0, 0, 0),
+                                               i == 0 ? glm::col4(255, 0, 0, 128) : glm::col4(0, 0, 255, 128),
+                                               256);
+      state["Transfer Function 1 3DTransferFunction"] = color.jsonValue();
+      engine.read(ids[i], state);
+    }
+    setOrthographicTestView(engine, reverse ? 190.f : -94.f);
+    const auto checkLayers = [&](int nearValue, int farValue) {
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+      const QImage pixels(output);
+      ASSERT_EQ(pixels.size(), QSize(320, 240));
+      const auto color = pixels.pixelColor(160, 120);
+      EXPECT_NEAR(reverse ? color.blue() : color.red(), nearValue, 3);
+      EXPECT_NEAR(reverse ? color.red() : color.blue(), farValue, 3);
+      EXPECT_NEAR(color.green(), 12, 2);
+    };
+    // Two half-transparent layers cover 75% of the green slice.
+    parameters.transparencyMethod.select(QStringLiteral("Weighted Average"));
+    parameters.weightedBlendedDepthScale.set(1.f);
+    checkLayers(96, 96);
+    parameters.transparencyMethod.select(QStringLiteral("Weighted Blended"));
+    // At distances of about 111 and 171 the inverse fourth-power weights
+    // split the foreground roughly 85:15. At scale 4 both reach the minimum.
+    checkLayers(163, 29);
+    parameters.weightedBlendedDepthScale.set(4.f);
+    checkLayers(96, 96);
+  }
+}
+
+TEST(Z3DImageDepthTest, OpenGLTwoVolumesRespectDepthAndBlendScale)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the two-volume smoke";
+  }
+  runTwoVolumeTransparencySmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImageDepthTest, TwoVolumesRespectDepthAndBlendScale)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the two-volume smoke";
+  }
+  runTwoVolumeTransparencySmoke(RenderBackend::Vulkan);
+}
+
+void runSquaredExponentialFogSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  ZMesh plane;
+  plane.setVertices(std::vector<glm::vec3>{
+    {0,   48, 48},
+    {128, 48, 48},
+    {128, 96, 48},
+    {0,   96, 48}
+  });
+  plane.setIndices({2, 1, 0, 3, 2, 0});
+  plane.generateNormals();
+  const size_t id = doc.meshDoc().addMeshFromExternalSource(plane, QStringLiteral("plane"), {}, json::object{});
+  ASSERT_NE(id, 0u);
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& parameters = engine.globalParas();
+  ASSERT_EQ(static_cast<RenderBackend>(parameters.renderBackend.associatedData()), backend);
+  json::object state;
+  engine.write(id, state);
+  state["Color Mode StringIntOption"] = "Single Color";
+  state["Mesh Color Vec4"] = json::array{1., 0., 0., 1.};
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+  setOrthographicTestView(engine, -134.f);
+  parameters.transparencyMethod.select(QStringLiteral("Weighted Average"));
+  parameters.fogMode.select(QStringLiteral("None"));
+  parameters.fogTopColor.set({0.f, 0.f, 1.f});
+  parameters.fogBottomColor.set({0.f, 1.f, 0.f});
+  constexpr float density = 0.006f;
+  parameters.fogDensity.set(density);
+  const QString output = directory.filePath(QStringLiteral("plane.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+  const QImage clear(output);
+  ASSERT_EQ(clear.size(), QSize(320, 240));
+  parameters.fogMode.select(QStringLiteral("Squared Exponential"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+  const QImage fogged(output);
+  ASSERT_EQ(fogged.size(), clear.size());
+
+  // The plane is 182 units from the eye. Use the measured lit color so
+  // the assertion isolates fog attenuation and the vertical color gradient.
+  const float opticalDepth = density * (48.f + 134.f);
+  const float transmission = std::exp(-opticalDepth * opticalDepth);
+  for (int y : {150, 205}) {
+    SCOPED_TRACE(y);
+    const auto before = clear.pixelColor(200, y);
+    ASSERT_GT(before.red(), before.green() + 40);
+    const auto after = fogged.pixelColor(200, y);
+    const float bottom = (y + 0.5f) / clear.height();
+    const float fog = 255.f * (1.f - transmission);
+    EXPECT_NEAR(after.red(), before.red() * transmission, 3);
+    EXPECT_NEAR(after.green(), before.green() * transmission + fog * bottom, 3);
+    EXPECT_NEAR(after.blue(), before.blue() * transmission + fog * (1.f - bottom), 3);
+  }
+}
+
+TEST(Z3DImageDepthTest, OpenGLSquaredExponentialFogGradient)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the fog smoke";
+  }
+  runSquaredExponentialFogSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImageDepthTest, SquaredExponentialFogGradient)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the fog smoke";
+  }
+  runSquaredExponentialFogSmoke(RenderBackend::Vulkan);
 }
 
 TEST(ZVulkanImageDepthTest, OpaqueSliceOccludesOnlyTheVolumeBehindIt)

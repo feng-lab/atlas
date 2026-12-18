@@ -1,0 +1,117 @@
+// A different order of accumulation can turn a grazing miss into a hit, or
+// move a sample across a brick boundary just before a resolution change.
+// The input is (x, y, 0, 1). Accumulate XY before adding the translation.
+vec4 atlasRayPlanePoint(mat4 pixelToPlane, vec2 pixel)
+{
+#if __VERSION__ >= 400
+  precise vec4 point = fma(pixelToPlane[1], vec4(pixel.y), pixelToPlane[0] * pixel.x) + pixelToPlane[3];
+  return point;
+#else
+  // GLSL 3.30 lacks precise and fma.
+  return (pixelToPlane[0] * pixel.x + pixelToPlane[1] * pixel.y) + pixelToPlane[3];
+#endif
+}
+
+bool atlasClipSegmentAgainstAxis(float origin,
+                                 float direction,
+                                 float minValue,
+                                 float maxValue,
+                                 out vec2 faceTimes,
+                                 inout float tEnter,
+                                 inout float tExit)
+{
+  const float epsilon = 1e-6;
+  if (abs(direction) <= epsilon) {
+    // A parallel axis cannot determine either endpoint in [0, 1].
+    faceTimes = vec2(-1.0, 2.0);
+    return origin >= minValue && origin <= maxValue;
+  }
+
+  float t0 = (minValue - origin) / direction;
+  float t1 = (maxValue - origin) / direction;
+  if (t0 > t1) {
+    float tmp = t0;
+    t0 = t1;
+    t1 = tmp;
+  }
+
+  faceTimes = vec2(t0, t1);
+  tEnter = max(tEnter, t0);
+  tExit = min(tExit, t1);
+  return tEnter <= tExit;
+}
+
+bool atlasClipSegmentAgainstPlane(vec4 plane, vec3 origin, vec3 direction, inout float tEnter, inout float tExit)
+{
+  const float epsilon = 1e-6;
+  float numerator = dot(plane.xyz, origin) + plane.w;
+  float denominator = dot(plane.xyz, direction);
+  if (abs(denominator) <= epsilon) {
+    return numerator >= 0.0;
+  }
+
+  float t = -numerator / denominator;
+  if (denominator > 0.0) {
+    tEnter = max(tEnter, t);
+  } else {
+    tExit = min(tExit, t);
+  }
+  return tEnter <= tExit;
+}
+
+bool atlasIntersectVolume(vec4 nearPoint, vec4 farPoint, vec3 boxMin, vec3 boxMax,
+                          int planeCount, vec4 planes[ATLAS_ANALYTIC_MAX_CLIP_PLANES],
+                          out vec4 entryTexCoordAndZ, out vec4 exitTexCoordAndZ)
+{
+  vec3 origin = nearPoint.xyz;
+  vec3 direction = farPoint.xyz - origin;
+  float tEnter = 0.0;
+  float tExit = 1.0;
+  vec2 xTimes, yTimes, zTimes;
+  if (!atlasClipSegmentAgainstAxis(origin.x, direction.x, boxMin.x, boxMax.x, xTimes, tEnter, tExit) ||
+      !atlasClipSegmentAgainstAxis(origin.y, direction.y, boxMin.y, boxMax.y, yTimes, tEnter, tExit) ||
+      !atlasClipSegmentAgainstAxis(origin.z, direction.z, boxMin.z, boxMax.z, zTimes, tEnter, tExit)) {
+    return false;
+  }
+
+  for (int i = 0; i < planeCount; ++i) {
+    if (!atlasClipSegmentAgainstPlane(planes[i], origin, direction, tEnter, tExit)) {
+      return false;
+    }
+  }
+  if (!(tEnter < tExit)) {
+    return false;
+  }
+
+  // Reconstructing the limiting coordinate with mix can miss the face by
+  // several ULPs. Select its exact bound, including ties at edges and corners.
+  // Compare after all cuts so a closer clipping plane keeps its own endpoint.
+  bvec3 backward = lessThan(direction, vec3(0.0));
+  bvec3 atEntry = equal(vec3(tEnter), vec3(xTimes.x, yTimes.x, zTimes.x));
+  bvec3 atExit = equal(vec3(tExit), vec3(xTimes.y, yTimes.y, zTimes.y));
+  vec3 entry = mix(mix(origin, farPoint.xyz, tEnter), mix(boxMin, boxMax, backward), atEntry);
+  vec3 exitPos = mix(mix(origin, farPoint.xyz, tExit), mix(boxMax, boxMin, backward), atExit);
+  entryTexCoordAndZ = vec4(entry, mix(nearPoint.w, farPoint.w, tEnter));
+  exitTexCoordAndZ = vec4(exitPos, mix(nearPoint.w, farPoint.w, tExit));
+  return true;
+}
+
+#ifdef ATLAS_ANALYTIC_RAY_SETUP
+uniform mat4 atlas_pixel_to_near;
+uniform mat4 atlas_pixel_to_far;
+uniform vec3 atlas_box_min_tex;
+uniform vec3 atlas_box_max_tex;
+uniform vec4 atlas_pixel_scale_offset;
+uniform int atlas_clip_plane_count;
+uniform vec4 atlas_clip_planes[ATLAS_ANALYTIC_MAX_CLIP_PLANES];
+
+bool atlasComputeAnalyticRaySegment(vec2 fragCoord, out vec4 entryTexCoordAndZ, out vec4 exitTexCoordAndZ)
+{
+  vec2 pixel = fragCoord * atlas_pixel_scale_offset.xy + atlas_pixel_scale_offset.zw;
+  return atlasIntersectVolume(atlasRayPlanePoint(atlas_pixel_to_near, pixel),
+                              atlasRayPlanePoint(atlas_pixel_to_far, pixel),
+                              atlas_box_min_tex, atlas_box_max_tex,
+                              min(atlas_clip_plane_count, ATLAS_ANALYTIC_MAX_CLIP_PLANES), atlas_clip_planes,
+                              entryTexCoordAndZ, exitTexCoordAndZ);
+}
+#endif

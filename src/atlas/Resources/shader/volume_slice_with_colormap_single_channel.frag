@@ -1,3 +1,4 @@
+#include "slice_depth.glslinc"
 uniform sampler3D volume_1;
 uniform sampler1D colormap_1;
 
@@ -26,6 +27,7 @@ void main()
 #endif
 
   FragData0.rgb *= FragData0.a;
+  gl_FragDepth = atlasSliceDepth();
 #else
   discard;
 #endif

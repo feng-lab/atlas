@@ -1,3 +1,5 @@
+#include "volume_projection.glslinc"
+
 in vec3 texCoord0;
 in vec4 eyeCoord;
 
@@ -15,7 +17,7 @@ layout(location = 0) out uvec4 FragData0;
 void main()
 {
 #if NUM_VOLUMES > 0
-  float desiredVoxelSize = eyeCoord.z * ze_to_screen_pixel_voxel_size;
+  float desiredVoxelSize = atlasPixelFootprint(eyeCoord.z, ze_to_screen_pixel_voxel_size);
   int curLevel = 0;
   while (curLevel+1 < LEVEL_COUNT && voxel_world_sizes[curLevel+1] <= desiredVoxelSize) {
     ++curLevel;

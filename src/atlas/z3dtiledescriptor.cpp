@@ -44,6 +44,20 @@ Z3DTileDescriptor::Z3DTileDescriptor(glm::uvec2 fullOutputExtent,
   checkAttachmentExtent(m_validOutputExtent.y, m_guardPixels);
 }
 
+std::optional<Z3DTileDescriptor> Z3DTileDescriptor::lowerLeftInset(float ratio) const
+{
+  CHECK_GT(ratio, 0.f);
+  CHECK_LE(ratio, 1.f);
+  const auto edge = std::min(m_fullOutputExtent.x, m_fullOutputExtent.y);
+  const uint32_t side = ratio == 1.f ? edge : std::max(1u, static_cast<uint32_t>(edge * ratio));
+  if (m_validOutputOrigin.x >= side || m_validOutputOrigin.y >= side) {
+    return std::nullopt;
+  }
+  const glm::uvec2 square(side);
+  const auto extent = glm::min(m_validOutputExtent, square - m_validOutputOrigin);
+  return Z3DTileDescriptor(square, m_validOutputOrigin, extent, 0u);
+}
+
 std::vector<Z3DTileDescriptor>
 makeZ3DTileDescriptors(glm::uvec2 fullOutputExtent, glm::uvec2 tileExtent, uint32_t guardPixels)
 {

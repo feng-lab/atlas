@@ -3,6 +3,7 @@
 #include "z3drendercommands.h"
 #include "z3drenderervulkanbackend.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <map>
 #include <memory>
@@ -79,21 +80,6 @@ private:
   {
     std::unique_ptr<ZVulkanShader> shader;
     std::unique_ptr<ZVulkanPipeline> pipeline;
-  };
-
-  // Matches layout(push_constant) in Resources/shader/vulkan/almag.vert/frag
-  struct FontPushConstants
-  {
-    glm::mat4 projectionView{1.0f};
-    float alpha = 1.0f;
-    float softedgeScale = 80.0f;
-    glm::vec2 _pad0{0.0f};
-    glm::vec4 outlineColor{1.0f};
-    glm::vec4 shadowColor{0.0f, 0.0f, 0.0f, 1.0f};
-    uint32_t atlasTexture = 0;
-    uint32_t _pad1 = 0;
-    uint32_t _pad2 = 0;
-    uint32_t _pad3 = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

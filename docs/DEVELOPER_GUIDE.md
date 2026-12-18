@@ -69,10 +69,39 @@ Key References
 
 Volume Ray Setup
 
-- Atlas exposes an analytic per-pixel ray-setup path for 3D image raycasting (`--atlas_volume_rendering_analytic_ray_setup=true`), but the legacy entry/exit workflow remains the default until the analytic path is fully validated.
-- The analytic path reconstructs the view ray per fragment, intersects it against the local-cut texture-space box, and then clips that interval against the active global XYZ cut planes transformed into texture space.
-- Both paged and non-paged volume raycasters consume the same analytic `startRayPosition` / `exitRayPosition` contract, which keeps the OpenGL and Vulkan backends aligned.
-- The legacy clipped-mesh entry/exit workflow remains available behind `--atlas_volume_rendering_analytic_ray_setup=false` and is still the default so export parity and cut behavior can be compared before the old path is removed.
+- OpenGL and Vulkan reconstruct volume rays from full-frame pixel coordinates by default on every
+  platform. This keeps the ray for a given pixel independent of how the frame is divided for export.
+  It also avoids two RGBA32F surfaces (253.125 MiB at 3840 × 2160).
+  Use `--atlas_volume_rendering_analytic_ray_setup=false` to compare with rasterized entry and exit textures.
+- `Z3DAnalyticRaySetup::setView()` builds two affine maps from full-frame pixel coordinates to the near and far
+  planes in texture space. It uses the camera's eye depths directly to avoid dividing by a near-zero homogeneous
+  coordinate at the far plane. The shader maps each fragment center through the target scale and signed tile
+  origin before evaluating both maps. Paged rays use the same full-frame pixel footprint for level selection.
+  The shader intersects the ray with the local-cut texture-space box and clips the interval against the active
+  global XYZ cut planes transformed into texture space.
+  OpenGL uploads these planes as one array because `Z3DShaderProgram` caches only the base uniform name.
+  Both paged and non-paged volume raycasters use the resulting segment.
+- Keep the ray arithmetic in `analytic_ray_segment.glslinc` shared across both backends. For GLSL 4.00
+  and later, multiply the X column first, accumulate the Y term with `fma`, then add the translation
+  last. The `precise` qualifier preserves the order near grazing intersections. GLSL 3.30 uses the same
+  grouping without those guarantees. After all cuts, use the exact box coordinate for each face that
+  determines the final entry or exit time, including ties at corners. A closer camera or global cut
+  keeps its own endpoint. Reconstructing a limiting coordinate by interpolation can move a sample
+  across a brick boundary and change the resolution selected for the rest of that brick.
+- Both ray paths use the camera projection for depth and pixel size. Orthographic depth is linear in
+  eye Z and the pixel footprint stays constant. Perspective depth uses reciprocal eye Z and the
+  footprint grows with distance. Keep `z3dvolumeprojection.h` and `volume_projection.glslinc` in sync.
+  Exclude hidden, unselected animation paths from the initial bounds so a camera key behind the near
+  plane cannot change the orthographic field of view.
+- A reflected model needs outward faces before clipping the rasterized cube. A zero scale on a
+  volume axis suspends rendering until the volume has a valid transform again.
+- The independent experiment `--atlas_volume_rendering_sample_lod_transitions=true` changes **when** a
+  paged ray moves to a coarser level. By default Atlas checks the projected pixel footprint at block entry.
+  The experiment computes the next crossing once per level and changes level before the first sample at or
+  beyond it. Discovery, sampling, empty-space skips and resumed rays use the same test. A crossing exactly
+  at the ray end counts if a sample lands there. A flat footprint never crosses a larger threshold.
+  Earlier transitions can change which intensity peak wins and what appears in front of a slice.
+  Leave this flag off to retain fine detail through the current block and when comparing ray setup methods.
 - The legacy clipped-mesh fallback now passes mesh point attributes through `vtkClipClosedSurface` and only falls back to Atlas' geometric rematch if VTK returns incomplete point data. This avoids rebuilding clipped 3D texture coordinates from epsilon-based vertex/triangle searches in the common case.
 
 Tracing (Seeded + Auto)
@@ -407,6 +436,17 @@ Testing (Linking Atlas Code)
     directly.
   - Custom-main tools that include `test/ztest.h`, such as `zbenchmark`, should link `atlas_test_paths` directly.
 - Runtime resources (shaders/assets) remain app-packaged; unit tests around Vulkan/RAII pipeline contracts do not depend on runtime discovery.
+- Run `ctest --test-dir build/Release -R ZVulkanShaderLayoutTest --output-on-failure` after changing a Vulkan
+  uniform block or push constant. This test uses `glslc` and the `spirv-cross` executable from the Vulkan SDK
+  and runs without a GPU or Vulkan driver. Set `ATLAS_SPIRV_CROSS` in CMake if the executable is elsewhere.
+  - The test reads the shader list from the application build. It reflects the optimized SPIR-V files and
+    compiles temporary copies with names retained to detect swaps between members of the same type.
+  - Keep the upload types in `zvulkanuniforms.h` and `zvulkanpushconstants.h`. Register new blocks and any
+    field aliases in `test/zvulkanshaderlayouttest.cpp`. Use the host member types, sizes and offsets.
+    Explicitly describe any shorter prefix consumed by a shader. The test rejects unknown reflected blocks.
+  - The test compares descriptor sets and bindings, member types and offsets, matrix order and stride,
+    array lengths and strides, and nested structures. GPU tests still need to check the values supplied
+    at draw time and the resulting pixels.
 - GPU/UI-heavy tests should be gated/opt-in and prefer offscreen surfaces or SwiftShader where available.
 - `zvulkandevicesupporttest` keeps pure device-selection coverage in normal Release `ctest` discovery. Its Vulkan startup,
   lifetime, and wrong-thread tests are correctness-only and skip unless `ATLAS_ENABLE_VULKAN_SMOKE_TEST=1`; when enabled,
@@ -423,6 +463,13 @@ Testing (Linking Atlas Code)
   Both must be visible so a change of layer is detectable even at equal grayscale intensity. The test checks
   the allocated grid and the two uploads on return to A with eight slots. It also compares A after reversing
   discovery order with a 5 × 3 × 1 grid. Compare images within each grid and device.
+  For depth and fog, enable both smoke variables and run
+  `build/Release/zvulkantileworkerpooltest --gtest_filter='*ImageDepthTest.*'`.
+  The `*AnalyticSilhouetteKeepsDiagonalEdge` cases roll an orthographic view by 45 degrees and
+  check 24 equally inset edge pixels along with their inner and outer neighbors on each backend.
+  The two-volume test reverses the viewing direction while preserving object order, then changes
+  the weight scale. The fog test compares a mesh against its clear rendering at two screen heights
+  using the expected squared exponential attenuation and the configured color gradient.
   The executable is outside CTest and skips all cases when both variables
   are unset. The distinct-device case also skips unless the canonical engine exposes
   at least two planning-compatible physical-device UUIDs. The runtime gate does not remove Atlas's Vulkan SDK and
@@ -529,7 +576,9 @@ Lookup Tables (LUTs)
     frame-ring resize/trim operation.
   - Backend-shared per-frame-slot descriptor sets: Atlas centralizes common descriptor state (lighting UBO, transforms UBOs, OIT SSBOs, and image helper UBO views) in backend-owned descriptor sets allocated from the persistent pool and reused across pipeline contexts. Pipeline contexts should bind these shared sets rather than allocating duplicate “common UBO sets” each submission.
   - Paged volume, planar and slice draws use a dynamic `PageData` uniform at set 2, binding 2. The shader's
-    `LEVEL_COUNT` determines its std140 range of 64 header bytes plus 64 bytes per level. The warmup step
+    `LEVEL_COUNT` determines its std140 range of 64 header bytes plus 64 bytes per level. The raycaster
+    and slice paths share `ImgPageDataUBOStd140::pack`. The shader layout test verifies the header,
+    the level stride and the array length controlled by specialization constant 70. The warmup step
     selects a persistent descriptor for each distinct level count in the frame slot. Before recording, the
     backend primes those descriptors against the slot's current uniform buffer. When the arena grows, Atlas
     creates the new buffer while the old handle is still live so the descriptor cache detects the replacement.
@@ -1547,8 +1596,9 @@ Notes
     2) Iteratively fills a GPU cache of full-res blocks and accumulates a refined image across rounds per channel.
   - Progressive state and cache uploads are cancellation-aware through `Z3DGlobalParameters::cancellationSource`.
 
-- Entry/Exit and Ray Setup
-  - For 3D raycasting, the front/back faces of the clipped volume are rendered with `Z3DTextureAndEyeCoordinateRenderer` into a 2-layer 2D array texture (entry at layer 0, exit at layer 1). This is managed by `Z3DImgRaycasterRenderer::prepareEntryExit()`.
+- Ray setup and optional entry/exit textures
+  - The default fragment shader intersects each ray with the volume as described in **Volume Ray Setup**.
+  - With analytic rays disabled, `Z3DImgRaycasterRenderer::prepareEntryExit()` renders the front and back faces of the clipped volume with `Z3DTextureAndEyeCoordinateRenderer` into a two-layer texture (entry at layer 0, exit at layer 1).
   - That entry/exit texture is sampled by `image3d_raycaster*.frag` to integrate along the ray per pixel.
   - To reduce GL object churn, temporary FBOs/textures are leased from `Z3DScratchResourcePool`.
   - Important: we retain the entry/exit lease until the next `prepareEntryExit()` call; see “Alias correctness” below.
@@ -1709,6 +1759,11 @@ Notes
 
 - Slices Path
   - `Z3DImgSliceRenderer` renders plane geometry with 3D texture coordinates and merges channels; full-res block-ID/voxel cache logic mirrors the raycaster’s but for slice geometry.
+  - OpenGL and Vulkan use linear filtering for resident intensity slices and previews. OpenGL creates the
+    shared channel texture with linear filtering and leaves that state unchanged across draws. Paged
+    slices use the volume's trilinear interpolation policy. At native resolution an orthogonal slice
+    samples the center of the selected voxel layer, so interpolation stays within the plane. Oblique
+    planes and coarser representations can interpolate between layers.
   - A dense, non-paged single-channel Vulkan slice selects its texture binding from logical-device capabilities. When
     `VK_KHR_push_descriptor` is enabled and `maxPushDescriptors >= 2`, the draw pushes the volume and colormap as two
     combined-image-sampler descriptors at set 0, bindings 0 and 1. The push-descriptor layout owns immutable volume and
@@ -1717,9 +1772,16 @@ Notes
     table plus the shared image-indices UBO. Selection contains no vendor check, and neither path introduces a CPU-rendering
     or OpenGL bridge fallback; both use the normal Vulkan texture upload and residency machinery. Paged slices bind their
     page directory, page table, image cache, volume, and colormap through the bindless/indices/page-data layouts.
-  - All three Vulkan slice color shaders explicitly write the rasterized depth (`gl_FragCoord.z`). On Intel UHD 630
-    with MoltenVK the next pass could sample zero after an implicit depth write, hiding volumes in front of a slice.
-    Keep the depth unbiased so a slice and its volume share the same coordinate system.
+  - For each eye, `Z3DSliceProjection` transforms the plane of the largest drawn triangle to full-frame
+    window coordinates in double precision. A clipped oblique mesh can retain unused cube vertices.
+    Use the triangle indices to avoid fitting a plane to those vertices. Rasterization determines
+    coverage and texture coordinates. The shared `slice_depth.glslinc` evaluates window depth at each
+    full-frame pixel center with the raycaster's depth coefficients. A degenerate or edge-on
+    plane falls back to raster depth.
+  - Vulkan passes the equation for each slice through `colormap_slice.vert` using per-draw push constants.
+    This keeps view-dependent data out of the cached vertices. Retain the explicit depth write on all
+    three Vulkan color paths. On Intel UHD 630 with MoltenVK, an implicit write could leave the next
+    pass sampling zero. If no plane intersects the image, discard the previous slice result.
   - Vulkan slice backend uses GPU block-ID compaction (see `block_id_compact_*` shaders) and a raycaster-style progressive schedule:
     - First present records a fast preview (progress=0.5).
     - Missing-block discovery is recorded into the active frame command buffer; CPU parsing + `Z3DImg::updateAndUploadPageDirectoryCaches()` runs via a post-frame fence callback.
@@ -1800,9 +1862,17 @@ Transparency Methods
       Count/store share the output depth only when no separate opaque-depth attachment is supplied. Weighted Blended has
       the same conditional load/clear requirement; Weighted Average and DDP use an `Always` depth comparison for resolve.
   - Weighted Average and Weighted Blended (OIT approximations)
-    - Weighted Blended tests image layers against opaque surfaces using the sampled image depth during accumulation.
-      The fullscreen quad only supplies coverage. Geometry and images use the same weight function in
-      `wblended_weight.glslinc`. It uses positive view distance and maps it back to window depth during resolve.
+    - Weighted Average and Weighted Blended test the sampled image depth against opaque surfaces
+      during accumulation. At equal depth the opaque slice wins. This comparison is independent of
+      the strict MIP intensity comparison along each ray.
+    - OpenGL and Vulkan share `weighted_blended.glslinc`. It computes weights using positive view
+      distance and maps the estimated distance back to window depth during resolve. Use the same
+      projection coefficients for accumulation and resolve, including for orthographic views.
+    - Both image paths receive premultiplied colors. Accumulate the color directly in Weighted Average.
+      Multiplying by opacity again darkens translucent layers.
+    - Keep the Vulkan lighting buffer offsets in sync with `lighting.glslinc`. The two fog density
+      scalars occupy adjacent four-byte slots. Padding between them shifts the screen size, weight
+      scale and depth coefficients even though the overall buffer size stays the same.
     - The resolved depth is approximate because the accumulated weights can saturate or combine multiple fragments.
       In both scene and Stay On Top merges, composite the surviving Weighted Blended color over the opaque layer
       with premultiplied alpha. Comparing that depth estimate with the opaque layer again can hide visible fragments.
@@ -1822,6 +1892,10 @@ Stereo and Screenshots
   output rectangle, and guard width, and derives attachment geometry, normalized frustum bounds, and top-left assembly
   origin. Guard regions may extend outside the full output; assembly copies only the valid rectangle. Descriptors are
   traversed bottom-row-first in serpentine order. Direct export and worker rendering use the same descriptor geometry.
+- `Z3DRenderingEngine::setRenderingRegion()` updates the shared tile descriptor, camera frustum and background
+  together. Clearing the region restores the full frame. The axis square uses the shorter full output edge.
+  Each intersecting tile draws its portion with a cropped copy of the axis camera at the integer guard offset.
+  This also covers an axis that spans multiple tiles or interactive regions.
 - `makeZ3DFixedRegionDescriptors()` creates one stable, left-to-right, full-height physical-pixel region per interactive
   participant. It distributes remainder columns to the first regions and covers the output exactly once. Interactive region
   guards derive from the active supersampling and glow screen-space support and are cropped before presentation. Before a

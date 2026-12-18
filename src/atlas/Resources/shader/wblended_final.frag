@@ -62,11 +62,9 @@ out vec4 FragData0;  // call glBindFragDataLocation before linking
 #define texture texture2D
 #endif
 
-const float kWeightNumerator = 0.03;
-const float kWeightClampMin = 1e-2;
-const float kWeightClampMax = 3e3;
+#include "weighted_blended.glslinc"
+
 const float kAlphaEpsilon = 1e-6;
-const float kWeightEpsilon = 1e-5;
 
 void main(void)
 {
@@ -83,21 +81,8 @@ void main(void)
     discard;
   }
 
-  float accumWeightedAlpha = sumColor.a;
-  float weight = accumWeightedAlpha / resolvedAlpha;
-  weight = clamp(weight, kWeightClampMin, kWeightClampMax);
-
-  float depthTerm = kWeightNumerator / weight - kWeightEpsilon;
-  float fragDepth = 1.0;
-  if (depthTerm > 0.0 && weighted_blended_depth_scale > 0.0) {
-    float viewDepth = pow(depthTerm, 0.25) / (0.005 * weighted_blended_depth_scale);
-    if (viewDepth > 1e-5) {
-      fragDepth = clamp(ze_to_zw_a / viewDepth + ze_to_zw_b, 0.0, 1.0);
-    }
-  }
-
   float denom = clamp(sumColor.a, 1e-4, 5e4);
   vec3 resolvedColor = sumColor.rgb / denom * resolvedAlpha;
   FragData0 = vec4(resolvedColor, resolvedAlpha);
-  gl_FragDepth = fragDepth;
+  gl_FragDepth = atlasBlendedDepth(sumColor.a / resolvedAlpha, ze_to_zw_a, ze_to_zw_b, weighted_blended_depth_scale);
 }

@@ -2,6 +2,7 @@
 
 #include "z3drendercommands.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <map>
 #include <memory>
@@ -58,13 +59,6 @@ private:
   {
     std::unique_ptr<ZVulkanShader> shader;
     std::unique_ptr<ZVulkanPipeline> pipeline;
-  };
-
-  // Matches layout(push_constant) WAvgFinalPC in Resources/shader/vulkan/wavg_final.frag.
-  struct WAvgFinalPushConstants
-  {
-    uint32_t accumTex = 0;
-    uint32_t momentsTex = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

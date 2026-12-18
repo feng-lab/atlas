@@ -27,6 +27,20 @@ layout(std140, set = 2, binding = 2) uniform PageData {
 } pg;
 
 #include "paged_image_sample.glslinc"
+#include "paged_lod_transition.glslinc"
+
+layout(constant_id = 73) const bool SAMPLE_LOD_TRANSITIONS = false;
+
+// Discovery and rendering must advance at the same position, including
+// after resumption and when skipping an empty block or page directory.
+float atlasLevelCrossing(int level, vec2 pixelFootprint)
+{
+  if (!SAMPLE_LOD_TRANSITIONS || level + 1 >= LEVEL_COUNT) {
+    return 2.0;
+  }
+  return atlasLodCrossing(pixelFootprint.x, pixelFootprint.y,
+                          pg.levels[level + 1].voxel_world_size_pad.x);
+}
 
 // Raycaster parameters via push constants
 layout(push_constant) uniform RayParams {
@@ -133,7 +147,7 @@ bool atlasOutsideBlock(uvec3 voxel, uvec3 origin, uvec3 local, uvec3 blockSize)
 }
 
 void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
-                 in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
+                 in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize, in float nextLevelT,
                  inout float currentRayLength, inout bool finished,
                  inout vec4 result, inout float rayDepth,
                  inout float mipValue)
@@ -145,7 +159,11 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
   uvec3 blockSize = pg.image_block_size.xyz;
   uvec3 blockOrigin = pageTableCoord * blockSize;
   uvec3 local = voxelCoord - blockOrigin;
-  bool blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength > 1.0;
+  // Stop before the next level's first sample, with a single loop-exit test.
+  // The ray includes t = 1, so its exclusive bound is the following float.
+  float afterExit = uintBitsToFloat(floatBitsToUint(1.0) + 1u);
+  float endT = min(nextLevelT, afterExit);
+  bool blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength >= endT;
 
   for (int loop0 = 0; !blockFinished && loop0 < 255; ++loop0) {
     float voxel = atlasSamplePagedVoxel(rp.image_cache, pageTableEntry.xyz, voxelCoord, local,
@@ -174,6 +192,6 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
     voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
     local = voxelCoord - blockOrigin;
-    blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength > 1.0;
+    blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength >= endT;
   }
 }

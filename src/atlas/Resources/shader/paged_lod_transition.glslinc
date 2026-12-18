@@ -1,0 +1,27 @@
+// The projected voxel size increases linearly along a ray. A crossing beyond
+// its inclusive endpoint never promotes a sample, including on a flat slope.
+float atlasLodCrossing(float frontSize, float backSize, float nextSize)
+{
+  if (nextSize <= frontSize) {
+    return 0.0;
+  }
+  if (nextSize > backSize) {
+    return 2.0;
+  }
+  // Here frontSize < nextSize <= backSize, so the denominator is positive.
+  return (nextSize - frontSize) / (backSize - frontSize);
+}
+
+#if defined(ATLAS_SAMPLE_LOD_TRANSITIONS) && !defined(VULKAN)
+// Each fragment traces one ray. Cache its next crossing for both the outer
+// level selection and the inner block traversal, including empty-space skips.
+float atlasNextLevelT;
+
+float atlasLevelCrossing(int level, vec2 pixelFootprint)
+{
+  if (level + 1 >= LEVEL_COUNT) {
+    return 2.0;
+  }
+  return atlasLodCrossing(pixelFootprint.x, pixelFootprint.y, voxel_world_sizes[level + 1]);
+}
+#endif

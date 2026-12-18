@@ -2,6 +2,7 @@
 
 #include "z3drendercommands.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <map>
 #include <memory>
@@ -65,15 +66,6 @@ private:
   {
     std::unique_ptr<ZVulkanShader> shader;
     std::unique_ptr<ZVulkanPipeline> pipeline;
-  };
-
-  struct TextureBlendPushConstants
-  {
-    glm::vec2 screenDimRcp{1.0f};
-    uint32_t colorTexture0 = 0;
-    uint32_t depthTexture0 = 0;
-    uint32_t colorTexture1 = 0;
-    uint32_t depthTexture1 = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

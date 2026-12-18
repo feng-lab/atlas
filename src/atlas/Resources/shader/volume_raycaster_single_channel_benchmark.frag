@@ -1,3 +1,8 @@
+#include "volume_projection.glslinc"
+#ifdef ATLAS_ANALYTIC_RAY_SETUP
+#include "analytic_ray_segment.glslinc"
+#endif
+
 #if GLSL_VERSION < 130
 uniform vec2 screen_dim_RCP;
 #endif
@@ -66,7 +71,7 @@ vec4 compositeXRay(in vec4 curResult, in vec4 color, in float currentRayLength, 
 #ifdef SCREEN_SPACE_AUDIT_OUTPUT
 float desiredVoxelSizeAtCurrentRayLength(in float zeFront, in float zeBack, in float currentRayLength)
 {
-  return mix(zeFront, zeBack, currentRayLength) * ze_to_screen_pixel_voxel_size;
+  return atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), ze_to_screen_pixel_voxel_size);
 }
 
 void markAuditContribution(in float selectedVoxelSize,
@@ -236,10 +241,10 @@ void main()
 #endif
 
     if (rayDepth >= 0.0) {
-      gl_FragDepth = ze_to_zw_a / mix(zeFront, zeBack, rayDepth) + ze_to_zw_b;
+      gl_FragDepth = atlasVolumeDepth(mix(zeFront, zeBack, rayDepth), ze_to_zw_a, ze_to_zw_b);
     } else {
 #ifdef RESULT_OPAQUE
-      gl_FragDepth = ze_to_zw_a / exitTexCoordAndZ.w + ze_to_zw_b;
+      gl_FragDepth = atlasVolumeDepth(exitTexCoordAndZ.w, ze_to_zw_a, ze_to_zw_b);
 #else
       gl_FragDepth = 1.0;
 #endif

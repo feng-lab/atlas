@@ -63,6 +63,7 @@ public:
 
   // add slice
   void addSlice(const ZMesh& slice);
+  void setSliceProjection(Z3DEye eye, const Z3DCamera& camera, const Z3DTileDescriptor& tile);
 
   void compile() override;
 
@@ -163,8 +164,6 @@ public:
   }
 
 protected:
-  void bindVolumes(Z3DShaderProgram& shader) const;
-
   void bindVolume(Z3DShaderProgram& shader, size_t idx) const;
 
   [[nodiscard]] std::string prepareShaderHeader();
@@ -176,6 +175,7 @@ private:
   double renderSlice(Z3DEye eye, bool progressive = false);
 
   void renderSliceFast(Z3DEye eye);
+  void drawSlicesGL(Z3DShaderProgram& shader, Z3DEye eye);
 
 protected:
   // Z3DShaderProgram m_volumeSliceShader;
@@ -200,6 +200,13 @@ protected:
 
 private:
   std::vector<ZMesh> m_slices;
+  struct SliceView
+  {
+    glm::vec4 pixelScaleOffset{};
+    glm::vec2 nearPixelSize{};
+    std::vector<glm::vec4> depthPlanes;
+  };
+  std::array<SliceView, 3> m_sliceViews;
   std::unique_ptr<Z3DVertexArrayObject> m_VAO;
 
   std::vector<uint32_t> m_blockIDs;

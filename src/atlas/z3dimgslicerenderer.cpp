@@ -1,4 +1,5 @@
 #include "z3dimgslicerenderer.h"
+#include "z3dvolumeprojection.h"
 #include "zcommandlineflags.h"
 
 #include "z3dtexture.h"
@@ -187,6 +188,9 @@ std::vector<ImgSlicePayload> Z3DImgSliceRenderer::buildVulkanStagePayloads(Z3DEy
   common.image = m_img;
   common.colormaps = &m_colormapsRaw;
   common.slices = std::span<const ZMesh>(m_slices.data(), m_slices.size());
+  common.depthPlanes = m_sliceViews[eye].depthPlanes;
+  common.pixelScaleOffset = m_sliceViews[eye].pixelScaleOffset;
+  common.nearPixelSize = m_sliceViews[eye].nearPixelSize;
   common.slicesSignature = computeSliceMeshesSignature(common.slices);
   common.outputSize = m_outputSize;
   common.fastPathOnly = m_fastRendering || !m_img->isVolumeDownsampled();
@@ -689,21 +693,27 @@ void Z3DImgSliceRenderer::addSlice(const ZMesh& slice)
   m_slices.push_back(slice);
 }
 
-void Z3DImgSliceRenderer::bindVolumes(Z3DShaderProgram& shader) const
+void Z3DImgSliceRenderer::setSliceProjection(Z3DEye eye, const Z3DCamera& camera, const Z3DTileDescriptor& tile)
 {
-  size_t idx = 0;
-  for (size_t i = 0; i < m_img->numChannels(); ++i) {
-    // volumes
-    auto* texture = m_img->channelTexture(i);
-    CHECK(texture != nullptr) << "Missing OpenGL texture for channel " << i;
-    shader.bindTexture(m_volumeUniformNames[idx], texture, GLint(GL_NEAREST), GLint(GL_NEAREST));
+  Z3DSliceProjection projection;
+  projection.setView(camera, eye, m_outputSize, tile);
+  auto& view = m_sliceViews[eye];
+  view.nearPixelSize = projection.nearPixelSize;
+  view.pixelScaleOffset = projection.pixelScaleOffset;
+  view.depthPlanes.clear();
+  for (const auto& slice : m_slices) {
+    view.depthPlanes.push_back(projection.depthPlane(slice));
+  }
+}
 
-    // colormap (GL LUT cache)
-    if (auto* tex = colormapTextureGL((*m_colormaps)[i]->get())) {
-      shader.bindTexture(m_colormapUniformNames[idx++], tex);
-    }
-
-    CHECK_GL_ERROR
+void Z3DImgSliceRenderer::drawSlicesGL(Z3DShaderProgram& shader, Z3DEye eye)
+{
+  const auto& view = m_sliceViews[eye];
+  CHECK_EQ(view.depthPlanes.size(), m_slices.size());
+  shader.setUniform("atlas_pixel_scale_offset", view.pixelScaleOffset);
+  for (size_t i = 0; i < m_slices.size(); ++i) {
+    shader.setUniform("atlas_slice_depth", view.depthPlanes[i]);
+    renderTriangleList(*m_VAO, shader, m_slices[i]);
   }
 }
 
@@ -712,7 +722,7 @@ void Z3DImgSliceRenderer::bindVolume(Z3DShaderProgram& shader, size_t idx) const
   // volumes
   auto* texture = m_img->channelTexture(idx);
   CHECK(texture != nullptr) << "Missing OpenGL texture for channel " << idx;
-  shader.bindTexture(m_volumeUniformNames[0], texture, GLint(GL_NEAREST), GLint(GL_NEAREST));
+  shader.bindTexture(m_volumeUniformNames[0], texture);
 
   // colormap (GL LUT cache)
   if (auto* tex = colormapTextureGL((*m_colormaps)[idx]->get())) {
@@ -846,14 +856,14 @@ double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
   const auto& sceneState = m_rendererBase.sceneState();
   const auto& viewState = m_rendererBase.viewState();
   const auto& eyeState = viewState.eyes[eye];
-  const auto& monoEyeState = viewState.eyes[MonoEye];
   auto cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
   const float devicePixelRatio = sceneState.devicePixelRatio;
   auto& scratchPool = m_rendererBase.scratchPool();
 
   float n = viewState.nearClip;
-  glm::vec2 pixelEyeSpaceSize = monoEyeState.frustumNearPlaneSize / glm::vec2(m_outputSize);
-  float ze_to_screen_pixel_voxel_size = -std::min(pixelEyeSpaceSize.x, pixelEyeSpaceSize.y) / n * devicePixelRatio;
+  glm::vec2 pixelEyeSpaceSize = m_sliceViews[eye].nearPixelSize;
+  float ze_to_screen_pixel_voxel_size =
+    volumePixelScale(pixelEyeSpaceSize, n, devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
 
   Z3DScratchResourcePool::RenderTargetLease layerLease;
   if (m_img->numChannels() > 1) {
@@ -944,9 +954,7 @@ double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
     if (auto* tex = colormapTextureGL((*m_colormaps)[i]->get())) {
       shader.bindTexture("colormap", tex);
     }
-    for (auto& slice : m_slices) {
-      renderTriangleList(*m_VAO, shader, slice);
-    }
+    drawSlicesGL(shader, eye);
     bt.recordEvent("render image3d slice");
   }
 
@@ -974,9 +982,7 @@ void Z3DImgSliceRenderer::renderSliceFast(Z3DEye eye)
   Z3DScratchResourcePool::RenderTargetLease layerLease;
   if (m_img->numChannels() == 1) {
     bindVolume(*m_scVolumeSliceShader, 0);
-    for (auto& slice : m_slices) {
-      renderTriangleList(*m_VAO, *m_scVolumeSliceShader, slice);
-    }
+    drawSlicesGL(*m_scVolumeSliceShader, eye);
   } else {
     layerLease = scratchPool.acquireLayerArrayRenderTarget(m_outputSize, static_cast<uint32_t>(m_img->numChannels()));
     // VLOG(1) << "lease acquired";
@@ -986,9 +992,7 @@ void Z3DImgSliceRenderer::renderSliceFast(Z3DEye eye)
       layerLease.renderTarget->clear();
 
       bindVolume(*m_scVolumeSliceShader, j);
-      for (auto& slice : m_slices) {
-        renderTriangleList(*m_VAO, *m_scVolumeSliceShader, slice);
-      }
+      drawSlicesGL(*m_scVolumeSliceShader, eye);
 
       layerLease.renderTarget->release();
     }

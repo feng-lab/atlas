@@ -63,8 +63,85 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   Keep the strict comparison so an exact tie retains the frontmost peak and a brighter sample always wins.
   Tiling alone changed 12 pixels on AMD and 11 on Intel by more than ten levels, all inside the first tile.
   A diagnostic using the same full-frame rays for both layouts eliminated those large tiling differences on
-  this scene. Revisit full-frame pixel coordinates when validating analytic rays. Hardware texture filtering
-  and the rasterized entry and exit coordinates can still differ across devices.
+  this scene. Hardware texture filtering and the rasterized entry and exit coordinates can still differ across devices.
+- [x] **Separate axis placement from volume sampling in tiled exports.** Derive the axis square from the
+  full image and crop its projection per tile. On the M5 Pro the first three 4K frames matched at all
+  14,381 axis pixels with 1,024- and 2,048-pixel tiles. A separate test split the axes across four tiles
+  on both APIs. Arrow and line colors differed from the direct render by at most one level.
+- [x] **Measure full-frame analytic rays on Apple Silicon.** On the M5 Pro, rasterized entry and exit
+  coordinates moved the first coarse sample from index 390 to 270 at (2902, 1039) when the same 4K view
+  was tiled. Its intensity changed from 143 to 66. Analytic rays kept 143 across all three layouts.
+  Direct and tiled images matched for seven compositing modes and a camera inside the volume on both
+  APIs. A cropped view also exposed missing OpenGL global clip planes. Uploading the array by its base
+  name reduced the cold fill from 404 to the expected 179 bricks. Regression tests move and clear the cut.
+- [x] **Use analytic rays by default on every platform.** OpenGL and Vulkan share the same default and
+  the `--atlas_volume_rendering_analytic_ray_setup=false` fallback. Analytic rays saved 253 MiB in the
+  direct 4K test. On the final M5 Pro build, Vulkan GPU time changed from 505.6 to 507.5 ms
+  (+2.7% in one order and −1.9% in the other). OpenGL render time fell from 526.1 to 520.7 ms.
+  These are means of two run medians, each excluding the first of eight frames. All eight processes
+  uploaded the same 5,726 bricks. The longer 1280 × 960 Vulkan comparison differed by +0.4%.
+  On the 30 GiB volume, median camera-move latency to a ready preview fell 3.7–8.5% on Vulkan and
+  2.3–4.8% on OpenGL across both execution orders. Resizing improved in both orders. Full refinement
+  had no consistent winner. These measurements exclude window presentation.
+- [x] **Check volume depth against opaque slices.** Orthographic views need linear eye depth and a
+  constant pixel footprint. A two-peak test checks which side of a slice wins on both APIs, including
+  tiny and reflected volumes. A boundary pixel checks that a preceding OpenGL slice cannot change
+  volume filtering in the next draw. With a mesh, slice and volume together, repeated 320 × 240
+  frames matched across direct and tiled exports in both projections on OpenGL and Vulkan.
+- [x] **Keep hidden animation paths out of the initial camera bounds.** Including the camera glyph
+  behind the eye shrank a test orthographic view to 0.257 voxels across. Excluding hidden, unselected
+  paths also changes the clipping range of some perspective exports. In the 50-frame Vulkan 4K pan,
+  34,770 of 414,720,000 pixels changed by more than one intensity level versus the previous analytic
+  render. All 50 frames matched between direct and 1,024-pixel tiled exports with the corrected bounds.
+- [x] **Stabilize slice depth across export layouts.** In the 960 × 720 green-slice view at Z = 84,
+  OpenGL depth readback showed an unchanged volume depth and a changed slice depth at every one
+  of the 938 pixels that switched layers with 512-pixel tiles. Of those, 932 retained the same
+  displayed intensity. Evaluate slice depth in full-frame coordinates using the volume's projection
+  coefficients. Keep the strict MIP comparison. The ordinary and transformed views previously had
+  938 and 1 switches on OpenGL and 5 and 105 on Vulkan. Both now have zero on the M5 Pro across
+  384-, 512- and 640-pixel tiles with borders of 0, 16 and 32 respectively. Differences in rasterized
+  texture coordinates still change some output colors by one level.
+- [x] **Align intensity slices and depth comparisons.** OpenGL and Vulkan use linear filtering for
+  resident slices and previews. A native axis-aligned slice samples the selected layer at its center.
+  Moving an oblique slice outside the image drops its previous output. Weighted image accumulation
+  keeps the opaque layer on depth ties. Weighted Blended retains fragments that passed that test
+  even when its approximate resolved depth falls behind the slice. Weighted Average uses the
+  premultiplied image color once. A half-transparent red layer over a green slice now gives red
+  128 on both APIs. Before correcting the Vulkan lighting buffer offsets, Weighted Blended gave
+  near red and far blue equal weights. The two-layer test now gives red 163 and blue 28–29 on both
+  APIs. Swapping the two depths reverses the dominant color.
+- [x] **Check Vulkan host layouts against compiled shaders.** The original lighting block had the right
+  total size but placed the second fog scalar at byte 72 instead of 68. Replaying that declaration
+  triggered five compile-time checks. With those checks disabled, the independent reflection test
+  caught the mismatch in all 33 shaders using the block. The M5 Pro run covered 129 uniform blocks
+  and 61 push-constant blocks across 115 shader modules. Reinstating only the old Vulkan upload in a
+  diagnostic build gave 96 for both layers instead of about 163 and 29. Squared exponential fog left
+  red at 212 instead of the expected 64. Both Vulkan pixel tests failed without a validation error,
+  while both OpenGL controls passed. All four passed with the corrected upload.
+- [x] **Trace the remaining OpenGL and Vulkan differences in the 4K pan.** On the M5 Pro, both backends
+  received identical ray matrices. At frame 38, pixel (2486, 1565), rounding during evaluation made
+  Vulkan accept a grazing ray that missed the volume in a double-precision replay. Accumulating the
+  pixel terms before the translation restored the background on both backends. At frame 39, pixel
+  (1577, 812), reconstructing the box faces put sample 98 on opposite sides of voxel Z = 120.
+  OpenGL entered a new brick one sample early and retained level 4 past the level 5 threshold.
+  Using the exact limiting face coordinates made both backends switch at sample 99 and select
+  sample 134. All 220 samples matched. The brick-entry resolution policy and strict MIP comparison
+  are unchanged. Across 50 frames (414,720,000 pixels), differences above one RGB level fell from
+  10,067 to zero. The maximum fell from 199 to 1. Alpha matched throughout.
+  Direct and 1024-pixel tiled exports matched byte for byte in all 50 frames on each backend.
+  Total reads and uploads stayed the same for each layout. One OpenGL upload moved to the preceding
+  fill in the direct export. The resulting per-fill read and upload counts matched Vulkan.
+  On the stationary first frame, Vulkan GPU time fell from 513.7 to 471.3 ms across two opposite
+  execution orders. OpenGL frame time moved in opposite directions between orders.
+- [x] **Test resolution changes within a brick independently of ray setup.** On 128,275 sampled volume
+  hits, the first L3 index differed from a double-precision per-sample model on 90,581 rasterized rays
+  at 2× sampling. Testing the projected footprint crossing reduced that to 165. Combining the crossing
+  with the Vulkan loop exit reduced the 4K GPU median from 562 to 497 ms, close to the existing 498 ms
+  in the same two-order test. The earlier switch can discard fine detail. It changed the visible layer at
+  21,785 of 1,228,800 pixels in the Vulkan green-slice view, including 428 with unchanged intensity.
+  Keep resolution selection at brick entry on all platforms. The per-sample model measures threshold
+  timing. It does not measure preservation of fine structure or peak depth.
+  Leave `--atlas_volume_rendering_sample_lod_transitions` off outside controlled comparisons.
 - [x] **Preserve the MIP peak across paging rounds.** Saving a filtered peak of 100.25 in one normalized
   16-bit channel rounded it down. On resume, a second equal peak behind a dim slice incorrectly replaced
   the first. Vulkan and OpenGL now store the peak's four bytes in the existing accumulator until the ray
@@ -288,6 +365,10 @@ changes.
   restores respectively. Both modes reproduced all 50 images per device. Partial updates eliminated most
   page-table traffic but left the Intel render time nearly unchanged. Compare smaller export tiles at fixed
   quality and measure the cost of repeated discovery and brick uploads separately.
+  On the M5 Pro, the 50-frame 4K volume-only export with analytic rays matched the direct PNGs at both
+  2,048 and 1,024 pixels with a 64-pixel border. Both tiled runs committed 14,112 bricks in a 32,768-slot
+  cache. With full publication, page-table uploads rose from 13.70 to 36.47 GB as the number of tile
+  renders rose from 200 to 600. Brick uploads stayed at 3.70 GB. Compare under constrained residency too.
 - [ ] Derive one shared block-ID plan for slices and volumes. Include traversal, active shader outputs, scratch
   leases, ID bounds, dispatch and readback. Specialize the two-attachment interactive path as a unit. Reducing
   the lease alone leaves unmatched fragment outputs. At 4K, two RGBA32UI attachments hold 253 MiB and eight hold

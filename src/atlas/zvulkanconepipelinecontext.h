@@ -6,6 +6,7 @@
 #include "z3drenderervulkanbackend.h"
 #include "zvulkanstreamcachecoordinator.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 
 #include <array>
 #include <cstring>
@@ -107,13 +108,6 @@ private:
   {
     std::unique_ptr<ZVulkanShader> shader;
     std::unique_ptr<ZVulkanPipeline> pipeline;
-  };
-
-  // Matches layout(push_constant) DDPPeelPC in Resources/shader/vulkan/dual_peeling_peel_cone.frag.
-  struct DDPPeelPushConstants
-  {
-    uint32_t ddpDepthBlender = 0;
-    uint32_t ddpFrontBlender = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

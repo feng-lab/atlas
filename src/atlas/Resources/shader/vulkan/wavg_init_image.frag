@@ -17,9 +17,8 @@ void main()
   vec4 c; float d;
   fragment_func(c, d);
 
-  float a = c.a;
-  // Sum RGB premultiplied by alpha in .rgb; store sum of alpha in .a
-  FragAccum = vec4(c.rgb * a, a);
+  // The image renderers already supply premultiplied color.
+  FragAccum = c;
   // For images, treat each fragment as one sample (n += 1), and sum depths
   FragMoments = vec2(1.0, d);
   // Write depth so the init pass respects the provided depth attachment. This

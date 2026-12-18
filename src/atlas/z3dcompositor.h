@@ -256,7 +256,7 @@ private:
   void
   renderAxisVulkan(Z3DEye eye, Z3DScratchResourcePool::RenderTargetLease& sceneOutLease, ZVulkanLinearScript& script);
 
-  [[nodiscard]] glm::uvec4 axisViewportFor(const glm::uvec4& baseViewport) const;
+  [[nodiscard]] glm::uvec4 axisViewportFor(const glm::uvec4& baseViewport, Z3DCamera& camera) const;
 
   void ensureAxisCameraBackend(RenderBackend backend);
 
@@ -368,8 +368,6 @@ private:
   std::unique_ptr<Z3DVertexArrayObject> m_screenQuadVAO;
 
   glm::uvec2 m_outputSize{32u, 32u};
-
-  glm::vec4 m_region;
 
   bool m_progressiveRendering = false;
 

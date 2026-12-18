@@ -1,0 +1,18 @@
+// Rasterization still determines coverage. Evaluate depth at the same
+// full-frame pixel center even if the primitive was clipped to another tile.
+#ifdef VULKAN
+layout(location = 1) flat in vec4 atlas_pixel_scale_offset;
+layout(location = 2) flat in vec4 atlas_slice_depth;
+#else
+uniform vec4 atlas_pixel_scale_offset;
+uniform vec4 atlas_slice_depth;
+#endif
+
+float atlasSliceDepth()
+{
+  if (atlas_slice_depth.w == 0.0) {
+    return gl_FragCoord.z;
+  }
+  vec2 pixel = gl_FragCoord.xy * atlas_pixel_scale_offset.xy + atlas_pixel_scale_offset.zw;
+  return clamp(dot(atlas_slice_depth.xyz, vec3(pixel, 1.0)), 0.0, 1.0);
+}

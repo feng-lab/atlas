@@ -6,6 +6,8 @@
 #include "z3drendererstates.h"
 #include "z3dpickingmanager.h"
 #include "z3dtypes.h"
+#include "z3dtiledescriptor.h"
+#include <optional>
 #include "zoptionparameter.h"
 #include "zcutspanparameter.h"
 #include "z3dinteractionhandler.h"
@@ -152,6 +154,8 @@ public:
   ZFloatParameter fogDensity;
 
   Z3DCameraParameter camera;
+  // Empty when drawing the full frame. Shared by overlays and volume ray setup.
+  std::optional<Z3DTileDescriptor> renderingTile;
   Z3DPickingManager pickingManager;
   // must add to network
   Z3DTrackballInteractionHandler interactionHandler;

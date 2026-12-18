@@ -6,6 +6,7 @@
 #include "z3drenderervulkanbackend.h"
 #include "zvulkanmeshstreamcoordinator.h"
 #include "zvulkan.h"
+#include "zvulkanpushconstants.h"
 #include "zglmutils.h"
 
 #include <cstring>
@@ -99,16 +100,6 @@ private:
     size_t payloadMeshIndex = 0;
     bool useFallbackColor = false;
     glm::vec4 fallbackColor{1.0f};
-  };
-
-  // Matches layout(push_constant) MeshBindlessPC in Resources/shader/vulkan/include/mesh_func.glslinc.
-  struct MeshBindlessPushConstants
-  {
-    uint32_t tex1D = 0;
-    uint32_t tex2D = 0;
-    uint32_t tex3D = 0;
-    uint32_t ddpDepthBlender = 0;
-    uint32_t ddpFrontBlender = 0;
   };
 
   Z3DRendererVulkanBackend& m_backend;

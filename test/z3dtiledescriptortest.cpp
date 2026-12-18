@@ -1,16 +1,26 @@
 #include "z3dtiledescriptor.h"
 #include "z3dcamera.h"
+#include "z3draysetup.h"
+#include "z3dvolumeprojection.h"
+#include "zmesh.h"
 #include "z3drenderedframe.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <vector>
 
 namespace nim {
 namespace {
+
+// Compile the shared scalar GLSL function as C++ so the CPU oracle checks the shader's actual crossing.
+using glm::vec2;
+#include "Resources/shader/volume_projection.glslinc"
+#include "Resources/shader/paged_lod_transition.glslinc"
 
 const Z3DTileDescriptor& descriptorAt(const std::vector<Z3DTileDescriptor>& descriptors, glm::uvec2 validOutputOrigin)
 {
@@ -71,6 +81,60 @@ TEST(Z3DTileDescriptorTest, SingleTileRetainsFullGuardOutsideOutput)
   EXPECT_DOUBLE_EQ(tile.normalizedRight(), 10.0 / 7.0);
   EXPECT_DOUBLE_EQ(tile.normalizedBottom(), -3.0 / 5.0);
   EXPECT_DOUBLE_EQ(tile.normalizedTop(), 8.0 / 5.0);
+}
+
+TEST(Z3DTileDescriptorTest, LowerLeftInsetUsesFullFrameSizeRegardlessOfTileAndGuard)
+{
+  for (const auto tileSize : {4096u, 2048u, 1024u}) {
+    for (const auto guard : {0u, 64u}) {
+      const auto tiles = makeZ3DTileDescriptors(glm::uvec2(3840u, 2160u), glm::uvec2(tileSize), guard);
+      for (const auto& tile : tiles) {
+        const auto inset = tile.lowerLeftInset(0.25f);
+        if (tile.validOutputOrigin() == glm::uvec2(0u)) {
+          ASSERT_TRUE(inset);
+          EXPECT_EQ(inset->fullOutputExtent(), glm::uvec2(540u));
+          EXPECT_EQ(inset->validOutputExtent(), glm::uvec2(540u));
+          EXPECT_EQ(tile.validAttachmentOrigin(), glm::uvec2(guard));
+        } else {
+          EXPECT_FALSE(inset);
+        }
+      }
+    }
+  }
+}
+
+TEST(Z3DTileDescriptorTest, LowerLeftInsetProjectsOnlyTheVisiblePartAcrossBothTileBoundaries)
+{
+  const auto tiles = makeZ3DTileDescriptors(glm::uvec2(1200u, 800u), glm::uvec2(256u), 16u);
+  uint32_t coveredArea = 0;
+  for (const auto& tile : tiles) {
+    if (const auto inset = tile.lowerLeftInset(0.5f)) {
+      EXPECT_EQ(inset->fullOutputExtent(), glm::uvec2(400u));
+      EXPECT_EQ(inset->validOutputOrigin(), tile.validOutputOrigin());
+      EXPECT_EQ(inset->guardPixels(), 0u);
+      coveredArea += inset->validOutputExtent().x * inset->validOutputExtent().y;
+    }
+  }
+  EXPECT_EQ(coveredArea, 400u * 400u);
+  const auto upperRight = descriptorAt(tiles, glm::uvec2(256u)).lowerLeftInset(0.5f);
+  ASSERT_TRUE(upperRight);
+  EXPECT_EQ(upperRight->validOutputExtent(), glm::uvec2(144u));
+  EXPECT_DOUBLE_EQ(upperRight->normalizedLeft(), 0.64);
+  EXPECT_DOUBLE_EQ(upperRight->normalizedBottom(), 0.64);
+  EXPECT_DOUBLE_EQ(upperRight->normalizedRight(), 1.);
+  EXPECT_DOUBLE_EQ(upperRight->normalizedTop(), 1.);
+}
+
+TEST(Z3DTileDescriptorTest, LowerLeftInsetExcludesGuardOnlyIntersectionsAndKeepsOnePixelMinimum)
+{
+  const auto strips = makeZ3DFixedRegionDescriptors(glm::uvec2(11u, 7u), 3u, 2u);
+  const auto left = strips.front().lowerLeftInset(0.6f);
+  ASSERT_TRUE(left);
+  EXPECT_EQ(left->fullOutputExtent(), glm::uvec2(4u));
+  EXPECT_FALSE(descriptorAt(strips, glm::uvec2(4u, 0u)).lowerLeftInset(0.6f));
+  const auto tiny = strips.front().lowerLeftInset(0.1f);
+  ASSERT_TRUE(tiny);
+  EXPECT_EQ(tiny->validOutputExtent(), glm::uvec2(1u));
 }
 
 TEST(Z3DTileDescriptorTest, OddExtentCoverageIsExactAndNonOverlapping)
@@ -244,6 +308,211 @@ TEST(Z3DTileDescriptorTest, OrthographicTileProjectionMatchesFullCamera)
 {
   expectTileProjectionMatchesFullCamera(RenderBackend::OpenGL, Z3DCamera::ProjectionType::Orthographic);
   expectTileProjectionMatchesFullCamera(RenderBackend::Vulkan, Z3DCamera::ProjectionType::Orthographic);
+}
+
+TEST(Z3DTileDescriptorTest, AnalyticRaysUseTheSameFullPixelAndFootprintForEveryEye)
+{
+  const glm::uvec2 size(701u, 503u);
+  const auto worldToTex = glm::scale(glm::mat4(1.f), glm::vec3(0.25f, 0.5f, 2.f)) *
+                          glm::translate(glm::mat4(1.f), glm::vec3(1.f, -2.f, 0.5f));
+  const Z3DTileDescriptor direct(size, glm::uvec2(0u), size, 0u);
+  const auto tiles = makeZ3DTileDescriptors(size, glm::uvec2(300u, 200u), 20u);
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    for (const auto projection : {Z3DCamera::ProjectionType::Perspective, Z3DCamera::ProjectionType::Orthographic}) {
+      Z3DCamera camera(backend);
+      camera.setCamera(glm::vec3(1.f, 2.f, 5.f), glm::vec3(0.f), glm::vec3(0.f, 1.f, 0.f));
+      camera.setFrustum(glm::radians(45.f), 1.f, 0.1f, 50.f);
+      camera.setWindowAspectRatio(static_cast<float>(size.x) / size.y);
+      camera.setProjectionType(projection);
+      for (const auto eye : {MonoEye, LeftEye, RightEye}) {
+        Z3DAnalyticRaySetup full;
+        full.setView(camera, eye, worldToTex, size, direct);
+        for (const auto& tile : tiles) {
+          auto cropped = camera;
+          cropped.setTileFrustum(tile.normalizedLeft(),
+                                 tile.normalizedRight(),
+                                 tile.normalizedBottom(),
+                                 tile.normalizedTop());
+          Z3DAnalyticRaySetup part;
+          part.setView(cropped, eye, worldToTex, tile.attachmentExtent(), tile);
+          EXPECT_EQ(part.pixelToNear, full.pixelToNear);
+          EXPECT_EQ(part.pixelToFar, full.pixelToFar);
+          EXPECT_EQ(part.nearPixelSize, full.nearPixelSize);
+          const glm::vec2 pixel = (glm::vec2(tile.validAttachmentOrigin()) + 0.5f) * glm::vec2(part.pixelScaleOffset) +
+                                  glm::vec2(part.pixelScaleOffset.z, part.pixelScaleOffset.w);
+          EXPECT_EQ(pixel, glm::vec2(tile.validOutputOrigin()) + 0.5f);
+          // Compare positions with a double-precision unprojection at the
+          // camera's actual clipping depths. Reprojecting a rounded position
+          // to the screen would amplify error by the inverse near distance.
+          const glm::dmat4 proj(camera.projectionMatrix(eye));
+          const auto clipToTex =
+            glm::dmat4(worldToTex) * glm::inverse(glm::dmat4(camera.viewMatrix(eye))) * glm::inverse(proj);
+          const auto ndc = glm::dvec2(pixel) * 2.0 / glm::dvec2(size) - 1.0;
+          const auto checkPlane = [&](const glm::mat4& plane, float depth) {
+            const auto point = plane * glm::vec4(pixel, 0.f, 1.f);
+            const auto center = proj * glm::dvec4(0., 0., -depth, 1.);
+            const auto reference = clipToTex * glm::dvec4(ndc * center.w, center.z, center.w);
+            const auto expected = glm::dvec3(reference) / reference.w;
+            const auto tolerance = 8.0 * std::numeric_limits<float>::epsilon() * std::max(1.0, glm::length(expected));
+            EXPECT_FLOAT_EQ(point.w, -depth);
+            EXPECT_LE(glm::distance(glm::dvec3(point), expected), tolerance);
+          };
+          checkPlane(part.pixelToNear, camera.nearDist());
+          checkPlane(part.pixelToFar, camera.farDist());
+        }
+      }
+    }
+  }
+}
+
+TEST(Z3DTileDescriptorTest, AnalyticRayKeepsCameraDepthRangeAndMapsScaledGuardedTargets)
+{
+  Z3DCamera camera(RenderBackend::Vulkan);
+  camera.setFrustum(glm::radians(45.f), 1.f, 0.1f, 2000000.f);
+  const Z3DTileDescriptor tile(glm::uvec2(800u), glm::uvec2(0u, 400u), glm::uvec2(400u), 16u);
+  Z3DAnalyticRaySetup setup;
+  setup.setView(camera, MonoEye, glm::mat4(1.f), tile.attachmentExtent() * 2u, tile);
+  EXPECT_EQ(setup.pixelScaleOffset, glm::vec4(0.5f, 0.5f, -16.f, 384.f));
+  EXPECT_EQ(setup.nearPixelSize, camera.frustumNearPlaneSize() / 1600.f);
+  EXPECT_FLOAT_EQ(setup.pixelToNear[3].w, -camera.nearDist());
+  EXPECT_FLOAT_EQ(setup.pixelToFar[3].w, -camera.farDist());
+}
+
+TEST(Z3DTileDescriptorTest, SliceDepthUsesTheSameProjectedPlaneForEveryTile)
+{
+  // Vertex zero is outside the slice, as in a clipped oblique mesh.
+  ZMesh slice;
+  slice.setVertices(std::vector<glm::vec3>{
+    {32.f,   10.f,   40.f  },
+    {-0.25f, -0.25f, 0.f   },
+    {0.f,    -0.25f, 0.125f},
+    {0.25f,  -0.25f, 0.25f },
+    {0.25f,  0.25f,  0.f   },
+    {-0.25f, 0.25f,  -0.25f}
+  });
+  slice.setIndices({1, 2, 3, 1, 3, 4, 1, 4, 5});
+  auto degenerate = slice;
+  degenerate.setIndices({1, 2, 3});
+  const glm::uvec2 size(701u, 503u);
+  const Z3DTileDescriptor direct(size, glm::uvec2(0u), size, 0u);
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    for (const auto projection : {Z3DCamera::ProjectionType::Perspective, Z3DCamera::ProjectionType::Orthographic}) {
+      Z3DCamera camera(backend);
+      camera.setCamera({1.f, 2.f, 5.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+      camera.setFrustum(glm::radians(45.f), 1.f, 1.f, 30.f);
+      camera.setWindowAspectRatio(static_cast<float>(size.x) / size.y);
+      camera.setProjectionType(projection);
+      for (const auto eye : {MonoEye, LeftEye, RightEye}) {
+        Z3DSliceProjection full;
+        full.setView(camera, eye, size, direct);
+        const auto plane = full.depthPlane(slice);
+        ASSERT_EQ(plane.w, 1.f);
+        EXPECT_EQ(full.depthPlane(degenerate), glm::vec4(0.f));
+        const auto worldToClip = glm::dmat4(camera.projectionMatrix(eye)) * glm::dmat4(camera.viewMatrix(eye));
+        for (const auto idx : slice.indices()) {
+          const auto clip = worldToClip * glm::dvec4(slice.vertices()[idx], 1.);
+          const auto ndc = glm::dvec3(clip) / clip.w;
+          const auto pixel = (glm::dvec2(ndc) + 1.) * 0.5 * glm::dvec2(size);
+          const double depth = backend == RenderBackend::Vulkan ? ndc.z : 0.5 * (ndc.z + 1.);
+          EXPECT_NEAR(glm::dot(glm::vec3(plane), glm::vec3(glm::vec2(pixel), 1.f)), depth, 2e-7);
+        }
+        for (const auto& tile : makeZ3DTileDescriptors(size, glm::uvec2(300u, 200u), 20u)) {
+          auto cropped = camera;
+          cropped.setTileFrustum(tile.normalizedLeft(),
+                                 tile.normalizedRight(),
+                                 tile.normalizedBottom(),
+                                 tile.normalizedTop());
+          Z3DSliceProjection part;
+          part.setView(cropped, eye, tile.attachmentExtent() * 2u, tile);
+          EXPECT_EQ(part.depthPlane(slice), plane);
+          const auto offset = glm::vec2(tile.validOutputOrigin()) - glm::vec2(tile.validAttachmentOrigin());
+          EXPECT_EQ(part.pixelScaleOffset, glm::vec4(0.5f, 0.5f, offset));
+          EXPECT_EQ(part.nearPixelSize, full.nearPixelSize * 0.5f);
+        }
+      }
+    }
+  }
+}
+
+TEST(Z3DTileDescriptorTest, VolumeDepthAndPixelFootprintFollowTheCameraProjection)
+{
+  for (const bool perspective : {false, true}) {
+    const auto [a, b] = volumeDepthCoefficients(1.f, 101.f, perspective);
+    EXPECT_NEAR(atlasVolumeDepth(-1.f, a, b), 0.f, 1e-6f);
+    EXPECT_NEAR(atlasVolumeDepth(-101.f, a, b), 1.f, 1e-6f);
+    EXPECT_NEAR(atlasVolumeDepth(-51.f, a, b), perspective ? 101.f / 102.f : 0.5f, 1e-6f);
+    const float pixelScale = volumePixelScale({0.25f, 0.5f}, 1.f, 2.f, perspective);
+    const glm::vec2 footprint = atlasRayFootprint(-2.f, -20.f, pixelScale);
+    EXPECT_FLOAT_EQ(footprint.x, perspective ? 1.f : 0.5f);
+    EXPECT_FLOAT_EQ(footprint.y, perspective ? 10.f : 0.5f);
+  }
+}
+
+TEST(Z3DTileDescriptorTest, AnalyticLodIncludesExactEndpointsAndHandlesConstantFootprints)
+{
+  EXPECT_EQ(atlasLodCrossing(4.f, 4.f, 2.f), 0.f);
+  EXPECT_EQ(atlasLodCrossing(4.f, 4.f, 4.f), 0.f);
+  EXPECT_GT(atlasLodCrossing(4.f, 4.f, 8.f), 1.f);
+  EXPECT_EQ(atlasLodCrossing(std::nextafter(8.f, 0.f), 8.f, 8.f), 1.f);
+  EXPECT_GT(atlasLodCrossing(4.f, 8.f, 16.f), 1.f);
+}
+
+TEST(Z3DTileDescriptorTest, AnalyticLodChangesAtTheFirstQualifyingSampleInsideABlock)
+{
+  // 3840 x 2160, pixel (2902, 1039) from the top left. The old L2 block entrances were
+  // samples 270 and 390. Replay both measured rays on their original float sample grids.
+  const auto checkRay = [](float frontZ, float step, int firstCoarseSample) {
+    constexpr float backZ = -13800.8310546875f;
+    constexpr float scale = -0.0007670621271245182f;
+    constexpr float level3Size = 8.f;
+    const float crossing = atlasLodCrossing(frontZ * scale, backZ * scale, level3Size);
+    float t = 0.f;
+    for (int i = 0; i <= 390; ++i, t += step) {
+      const double footprint = (frontZ * (1.0 - t) + backZ * static_cast<double>(t)) * scale;
+      ASSERT_EQ(t >= crossing, footprint >= level3Size) << "sample " << i;
+      ASSERT_EQ(t >= crossing, i >= firstCoarseSample) << "sample " << i;
+    }
+  };
+  checkRay(-9613.2861328125f, 0.0007218191749416292f, 271); // direct
+  checkRay(-9613.2880859375f, 0.0007218202226795256f, 270); // tiled
+}
+
+TEST(Z3DTileDescriptorTest, AnalyticLodInterruptsPageSkipsAndResumesAtTheSavedSample)
+{
+  constexpr std::array voxelSizes{1.f, 2.f, 4.f, 8.f};
+  constexpr std::array steps{0.125f, 0.25f, 0.5f, 1.f};
+  const auto walk = [&](float backSize, float t, size_t level) {
+    const auto crossing = [&]() {
+      return level + 1 < voxelSizes.size() ? atlasLodCrossing(1.f, backSize, voxelSizes[level + 1]) : 2.f;
+    };
+    std::vector<float> samples;
+    float next = crossing();
+    while (t <= 1.f) {
+      while (level + 1 < voxelSizes.size() && t >= next) {
+        ++level;
+        next = crossing();
+      }
+      // One page covers the remaining ray. Empty pages and missing-page lookahead may
+      // skip fetches, but must return to level selection before passing the crossing.
+      do {
+        const double footprint = 1.0 + (backSize - 1.0) * t;
+        const auto upper = std::upper_bound(voxelSizes.begin(), voxelSizes.end(), footprint);
+        EXPECT_EQ(level, static_cast<size_t>(upper - voxelSizes.begin() - 1)) << "t = " << t;
+        samples.push_back(t);
+        t += steps[level];
+      } while (t <= 1.f && t < next);
+    }
+    return samples;
+  };
+
+  EXPECT_EQ(walk(5.f, 0.f, 0u), (std::vector<float>{0.f, 0.125f, 0.25f, 0.5f, 0.75f}));
+  const auto full = walk(9.f, 0.f, 0u);
+  ASSERT_EQ(full, (std::vector<float>{0.f, 0.125f, 0.375f, 0.875f}));
+  // Missing L2 data stops shading before sampling. A new draw starts at L0 at the saved t.
+  EXPECT_EQ(walk(9.f, full[2], 0u), std::vector<float>(full.begin() + 2, full.end()));
+  EXPECT_EQ(walk(9.f, full[2], 0u), walk(9.f, full[2], 2u));
+  // A single fine step passes two thresholds. The next increment must already use the L2 step.
+  EXPECT_EQ(walk(33.f, 0.f, 0u), (std::vector<float>{0.f, 0.125f, 0.625f}));
 }
 
 TEST(Z3DTileDescriptorTest, TopLeftAssemblyOriginConvertsBottomLeftOutputCoordinates)
