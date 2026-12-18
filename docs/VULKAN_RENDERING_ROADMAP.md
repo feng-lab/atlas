@@ -279,6 +279,10 @@ changes.
   interval by 3.6% in normal mode and increased it by 2.4% in high precision, averaged over four
   processes per mode. The corresponding render-time changes were −1.1% and +0.3%. Treat those as
   fixture results. In 22 of 128 warm frames the reported GPU time exceeded the enclosing host interval.
+- [x] Prevent repeated selection of the two ends of a large volume request list. In the M5 Pro 4K test,
+  a 1,680 MiB budget gave 1,024 image slots. A 2,048-pixel tile repeatedly requested 3,322 IDs and missed
+  the middle 1,274 until the 100-round limit. Rotating through the requests restored the affected tile in six
+  rounds. Compare PNGs against the same tile geometry with sufficient memory.
 - [ ] Profile repeated brick replacement before tuning metadata further. A 50-frame 4K camera sequence
   needed 14,200 brick uploads on the Radeon and 210,977 on the UHD 630, including 849 and 197,626 host
   restores respectively. Both modes reproduced all 50 images per device. Partial updates eliminated most

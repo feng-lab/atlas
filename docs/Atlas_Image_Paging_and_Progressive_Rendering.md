@@ -364,6 +364,14 @@ Raycaster Progressive Accumulation (3D)
     - Transfer function for that channel
   - Swap accumulators and advance round/channel via `finalizeProgressiveRound()`
   - Files: src/atlas/z3dimgraycasterrenderer.cpp:1352, 1416
+- Scheduling under cache pressure
+  - A ray pauses at the first unavailable brick, although discovery can report several more bricks along that ray.
+    Choosing only the smallest and largest IDs can leave the blocking brick out of every fill.
+  - For `N` distinct requests and `C` physical slots with `N > 2C`, OpenGL and Vulkan start round `r` at
+    index `(r * C) % N` of the ascending list. Round zero starts at the first ID. For a stable request set,
+    every ID has a turn in the first `C` positions within `ceil(N / C)` rounds.
+  - Requests awaiting a page table keep their places in each rotated window. The original request count still
+    determines completion. Changing demand, page-table eviction and read failures can require additional work.
 - Completion
   - The fast preview and the discovery pass consume no raycast rounds. Count each full-resolution draw against
     the current visible channel of the current eye. A blocking capture uses the exact output grid for discovery.

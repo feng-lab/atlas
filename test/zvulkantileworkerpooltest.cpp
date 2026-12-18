@@ -10,6 +10,7 @@
 #include "z3drenderingengine.h"
 #include "z3dtiledescriptor.h"
 #include "z3dtransformparameter.h"
+#include "z3dvolumerefinement.h"
 #include "zbenchtimer.h"
 #include "zcancellation.h"
 #include "zcolormap.h"
@@ -554,7 +555,9 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
       *source.data<uint8_t>(x * interior + marker.x, marker.y, marker.z) = static_cast<uint8_t>(17 + x);
     }
   }
-  *source.data<uint8_t>(tableEdge * interior + marker.x, marker.y, marker.z) = 17 + tableEdge;
+  for (uint32_t x = tableEdge; x < tableEdge + order.size(); ++x) {
+    *source.data<uint8_t>(x * interior + marker.x, marker.y, marker.z) = static_cast<uint8_t>(17 + x);
+  }
   source.save(path, FileFormat::Tiff);
   ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
   constexpr Z3DPagingCacheBudget budget{order.size() * brickBytes, 2 * tableBlockBytes};
@@ -774,6 +777,21 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   EXPECT_TRUE(replace.evictedPageTable);
   EXPECT_EQ(table[empty], glm::uvec4(0u));
   EXPECT_EQ(perf.immediateStats().since(beforeReplace).uploadBytes, directoryBytes + tableBlockBytes);
+  verifyMetadata();
+
+  // The first table is now unmapped. Its requests must retain their turn
+  // even though the six later IDs from the second table could fill the cache.
+  std::vector<uint32_t> demand{base, base + 1, base + 3, base + 4, base + 5, base + 6, base + 7};
+  for (uint32_t x = 0; x < order.size(); ++x) {
+    demand.push_back(base + tableEdge + x);
+  }
+  const auto round = static_cast<uint32_t>(demand.size()); // Wrap to the first window.
+  std::ranges::reverse(demand);
+  volume_refinement::prioritizeBlockIds(demand, image.numCachedImages(0), round);
+  const auto partial = image.updateAndUploadPageDirectoryCaches(demand, 0, {}, timer, round);
+  EXPECT_FALSE(partial.filled);
+  EXPECT_EQ(partial.failedBlockCount, 0u);
+  EXPECT_EQ(image.pageDirectoryView(0).front().w, order.size() + 1u);
   verifyMetadata();
 }
 

@@ -8,6 +8,7 @@
 #include "z3dperfcollector.h"
 #include "z3drenderglobalstate.h"
 #include "z3dtexture.h"
+#include "z3dvolumerefinement.h"
 #include "zvulkanimageblockuploader.h"
 #include "zbenchtimer.h"
 #include "zcancellation.h"
@@ -991,7 +992,13 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
   m_usedPageTableEntry.clear();
 #endif
 
+  // IDs whose page table is absent are processed in the second pass. Give
+  // them their place in the window before later mapped tables can fill it.
+  const bool rotating = volume_refinement::needsRotatingWindow(missingBlockIDs.size(), numBlocksToRead, roundIndex);
   for (auto blockID : missingBlockIDs) {
+    if (rotating && alreadyMapped + pendingTasks.size() + pendingBlocks.size() >= numBlocksToRead) {
+      break;
+    }
     size_t level = 0;
     while (level + 1 < m_numLevels && blockID >= m_posToBlockIDs[level + 1].x) {
       ++level;

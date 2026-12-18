@@ -3383,7 +3383,8 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
 
       // A cache-size estimate cannot establish that upload succeeded. Page
       // table capacity and read failures can also leave requested pages absent.
-      const auto& missingBlocks = productionIt->blockIds;
+      auto& missingBlocks = productionIt->blockIds;
+      volume_refinement::prioritizeBlockIds(missingBlocks, image.numCachedImages(channelIndex), roundIndex);
       maybeCancel(cancellationToken);
       Z3DImg::PageFillResult result{.filled = true};
       if (!missingBlocks.empty()) {

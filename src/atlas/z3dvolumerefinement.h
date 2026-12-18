@@ -5,13 +5,38 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 
 namespace nim::volume_refinement {
 
 // Reaching the limit is successful. Only CLI exports warn when it ends refinement early.
 [[nodiscard]] bool finishChannelAfterDraw(bool pagingComplete, bool atRoundLimit);
+
+inline bool needsRotatingWindow(size_t count, size_t capacity, uint32_t round)
+{
+  CHECK_GT(capacity, 0u);
+  return round != 0 && count > capacity && count - capacity > capacity;
+}
+
+// The collectors alternate sorted ends under pressure. Once demand spans more
+// than two fills, neither end reaches the middle. Walk a cache-sized window
+// through the ascending IDs instead. Keep the full list for completion checks.
+inline void prioritizeBlockIds(std::span<uint32_t> ids, size_t capacity, uint32_t round)
+{
+  if (!needsRotatingWindow(ids.size(), capacity, round)) {
+    return;
+  }
+
+  if (ids.front() > ids.back()) {
+    std::ranges::reverse(ids);
+  }
+  // Both round and capacity fit in 32 bits here (distinct uint32_t IDs).
+  const auto offset = (static_cast<uint64_t>(round) * capacity) % ids.size();
+  std::ranges::rotate(ids, ids.begin() + static_cast<std::ptrdiff_t>(offset));
+}
 
 // The progressive command payload stores the current round as a signed index.
 inline uint32_t checkedRoundLimit(uint32_t limit)

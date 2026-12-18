@@ -2482,7 +2482,7 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
     if (shouldBenchmarkZ3DBlockIdCollectors()) {
       blockIdCollector.benchmarkCollectors(fmt::format("GL raycaster channel {} round {}", c, round), blockIdOrder);
     }
-    // VLOG(1) << missingBlockIDs.size() << " " << usedBlockIDs.size();
+    volume_refinement::prioritizeBlockIds(missingBlockIDs, m_img->numCachedImages(c), round);
     bt.recordEvent("collect blockids");
 
     maybeCancelFirstProgressiveRound();

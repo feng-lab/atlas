@@ -3,7 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
+#include <numeric>
+#include <vector>
 
 namespace nim::volume_refinement {
 namespace {
@@ -31,6 +34,59 @@ TEST(Z3DVolumeRefinementTest, GuardedBrickOffsetsMatchDivisionAtBrickFaces)
         }
       }
     }
+  }
+}
+
+TEST(Z3DVolumeRefinementTest, LookaheadCannotStarveTheMiddleBrick)
+{
+  // Two rays need [2, 1] and [2, 3]. With one slot, alternating ends
+  // repeatedly uploads 1 and 3 while neither ray can get past 2.
+  std::vector<uint32_t> ids{3, 2, 1};
+  prioritizeBlockIds(ids, 1, 1);
+  EXPECT_EQ(ids, (std::vector<uint32_t>{2, 3, 1}));
+}
+
+TEST(Z3DVolumeRefinementTest, StableDemandCoversEveryBrickWithinOneSweep)
+{
+  // A 4K export stalled with 3,322 IDs and 1,024 slots starting at round 24.
+  const auto checkSweep = [](uint32_t count, uint32_t capacity, uint32_t firstRound) {
+    std::vector<uint32_t> sorted(count);
+    std::iota(sorted.begin(), sorted.end(), 1u);
+    std::vector<bool> seen(count);
+    const uint32_t fills = (count + capacity - 1) / capacity;
+    for (uint32_t i = 0; i < fills; ++i) {
+      const auto round = firstRound + i;
+      auto ids = sorted;
+      if (round % 2 != 0) {
+        std::ranges::reverse(ids);
+      }
+      prioritizeBlockIds(ids, capacity, round);
+      for (uint32_t j = 0; j < capacity; ++j) {
+        seen.at(ids.at(j) - 1) = true;
+      }
+      std::ranges::sort(ids);
+      EXPECT_EQ(ids, sorted);
+    }
+    EXPECT_TRUE(std::ranges::all_of(seen, [](bool served) {
+      return served;
+    }));
+  };
+  checkSweep(3322, 1024, 24);
+  checkSweep(7, 3, 1);
+  checkSweep(12, 4, std::numeric_limits<int32_t>::max() - 3u);
+}
+
+TEST(Z3DVolumeRefinementTest, PreservesFirstRoundAndRequestsCoveredByBothEnds)
+{
+  const std::vector<uint32_t> ascending{2, 4, 6, 8, 10};
+  auto ids = ascending;
+  prioritizeBlockIds(ids, 2, 0);
+  EXPECT_EQ(ids, ascending);
+  for (const size_t count : {0u, 1u, 2u, 3u, 4u}) {
+    std::vector<uint32_t> descending(ascending.rbegin(), ascending.rbegin() + count);
+    auto unchanged = descending;
+    prioritizeBlockIds(unchanged, 2, 1);
+    EXPECT_EQ(unchanged, descending);
   }
 }
 

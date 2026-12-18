@@ -1558,6 +1558,11 @@ Notes
     - Renders a “block-id” pass (`image3d_raycaster_blockID.frag`) to discover which cache blocks are needed along the rays for the current view.
     - Downloads per-pixel block IDs to CPU, compacts/deduplicates them, and asks `Z3DImg::updateAndUploadPageDirectoryCaches()` to read/upload those blocks.
     - Then renders per channel into a layer-array target; raycaster and slice layer-array results use the shared image-array compositor algorithm and select its bindless or hybrid depth-push wrapper from the logical device's capabilities.
+  - Both volume collectors call `volume_refinement::prioritizeBlockIds` after comparing the sorted discovery results.
+    When the request count exceeds twice the number of image slots, alternating between the two ends can leave
+    a paused ray waiting forever for a middle ID. Subsequent rounds start one cache capacity farther through the
+    ascending IDs, wrapping at the end. The fill reserves space for requests awaiting page-table allocation and
+    checks completion against the full request count. Round zero, planar rendering and slices keep their original order.
   - A local cut whose lower and upper bounds are equal is a planar slice, not a volume raycast. OpenGL handles that case through `render2DSliceOf3DImage()`: fast preview first, then a slice-shaped block-ID pass and a paged transfer-function slice draw. Vulkan mirrors that behavior with explicit planar progressive stages; the volumetric progressive raycaster stages remain volume-only and should continue to `CHECK` if planar geometry reaches them.
   - `Z3DImg` owns:
     - Page directory and page table cache textures (3D integer textures) per channel.
