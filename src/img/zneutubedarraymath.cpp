@@ -1,5 +1,7 @@
 #include "zneutubedarraymath.h"
 
+#include "zlog.h"
+
 #include <cmath>
 
 namespace nim {
@@ -18,6 +20,19 @@ double darrayMaxLegacyLike(std::span<const double> data, size_t* idx)
   }
 
   return data[maxIdx];
+}
+
+// Match the separate legacy darray_dot call. Inlining a self-dot can change
+// floating-point contraction and perturb the optimizer on arm64.
+double darrayDotLegacyLike(std::span<const double> a, std::span<const double> b)
+{
+  CHECK(a.size() == b.size());
+
+  double d = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    d += a[i] * b[i];
+  }
+  return d;
 }
 
 double darrayDotNLegacyLike(std::span<const double> a, std::span<const double> b)

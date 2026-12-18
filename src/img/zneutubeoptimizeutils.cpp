@@ -1,5 +1,6 @@
 #include "zneutubeoptimizeutils.h"
 
+#include "zneutubedarraymath.h"
 #include "zlog.h"
 
 #include <algorithm>
@@ -11,17 +12,6 @@ namespace nim {
 namespace {
 
 constexpr double StopGradientLegacyLike = 1e-1;
-
-[[nodiscard]] double dotLegacyLike(std::span<const double> a, std::span<const double> b)
-{
-  CHECK(a.size() == b.size());
-
-  double d = 0.0;
-  for (size_t i = 0; i < a.size(); ++i) {
-    d += a[i] * b[i];
-  }
-  return d;
-}
 
 [[nodiscard]] double sqsumLegacyLike(std::span<const double> a)
 {
@@ -82,7 +72,7 @@ bool lineSearchVarBacktrackLegacyLike(VariableSet& vs,
     const double startScore = lsw.score;
     double alpha = lsw.alpha / directionLength;
 
-    const double gdDot = dotLegacyLike(lsw.startGrad, direction);
+    const double gdDot = darrayDotLegacyLike(lsw.startGrad, direction);
     const double gdDotC1 = gdDot * lsw.c1;
 
     double wolfe1 = 0.0;
@@ -129,7 +119,7 @@ void conjugateUpdateDirectionLegacyLike(std::span<const double> grad,
     dgScratch[i] = grad[i] - prevGrad[i];
   }
 
-  double beta = dotLegacyLike(grad, dgScratch) / dotLegacyLike(prevGrad, prevGrad);
+  double beta = darrayDotLegacyLike(grad, dgScratch) / darrayDotLegacyLike(prevGrad, prevGrad);
   if (beta < 0.0) {
     beta = 0.0;
   }

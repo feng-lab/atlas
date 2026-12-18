@@ -5,6 +5,7 @@
 #include <QString>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <cstring>
@@ -75,6 +76,7 @@ extern "C" {
 #include "zneutubeneighborhood.h"
 #include "zneutubeneuroseg.h"
 #include "zneutubeobjlabel.h"
+#include "zneutubeoptimizeutils.h"
 #include "zneutubeperceptor.h"
 #include "zneutubetraceworkspace.h"
 #include "zneutubetracerecord.h"
@@ -2354,6 +2356,22 @@ TEST(NeutubeLegacyGeo3dScalarField, SamplingAndScoreMatchLegacy)
 
   Kill_Stack(stackC);
   Kill_Stack(maskC);
+}
+
+TEST(NeutubeLegacyOptimizer, FourVariableConjugateDirectionMatchesLegacy)
+{
+  // Four active parameters match the local-neuroseg fit. The previous gradient
+  // makes the squared norm sensitive to multiply-add contraction. Cancellation
+  // in the last component exposes one rounding step without assuming a CPU mode.
+  const std::array<double, 4> grad{0.0, 0.0, 0.0, 1.0};
+  const std::array<double, 4> prevGrad{0x1.4p-27, 0x1.0000002p0, 0.0, 0.0};
+  std::array<double, 4> legacy{0.0, 0.0, 0.0, -0x1.0000004p0};
+  auto ported = legacy;
+  ::Conjugate_Update_Direction(static_cast<int>(grad.size()), grad.data(), prevGrad.data(), legacy.data());
+  nim::conjugateUpdateDirectionLegacyLike(grad, prevGrad, ported);
+  for (size_t i = 0; i < grad.size(); ++i) {
+    EXPECT_DOUBLE_EQ(ported[i], legacy[i]) << "component " << i;
+  }
 }
 
 TEST(NeutubeLegacyOptimizer, FitPerceptorMatchesLegacy)

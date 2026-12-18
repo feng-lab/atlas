@@ -13,6 +13,7 @@ namespace nim {
 // `darrayMeanNLegacyLike`).
 // - For pairwise operations, spans must be the same size (legacy callers guarantee this).
 [[nodiscard]] double darrayMaxLegacyLike(std::span<const double> data, /*nullable*/ size_t* idx);
+[[nodiscard]] double darrayDotLegacyLike(std::span<const double> a, std::span<const double> b);
 [[nodiscard]] double darrayDotNLegacyLike(std::span<const double> a, std::span<const double> b);
 [[nodiscard]] double darrayDotNWLegacyLike(std::span<const double> a, std::span<const double> b);
 [[nodiscard]] double darraySumNLegacyLike(std::span<const double> a);
