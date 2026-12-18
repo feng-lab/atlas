@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler3D image_cache;
+layout(std430, set = 0, binding = 1) readonly buffer Positions { vec4 records[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Results { vec2 pairs[]; };
+layout(push_constant) uniform Probe { vec4 scale; } probe;
+
+// Supply the production helper with a single texture and the same CPU scale
+// as a paged draw, without a page directory or a bindless table.
+#define atlas_bindlessSampler3DLinearBorderZero(index) image_cache
+struct Page {
+  vec4 image_address_to_normalized_texture_coord;
+  uvec4 image_block_size;
+};
+Page pg;
+#include "include/paged_image_sample.glslinc"
+
+void main()
+{
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= uint(records.length()) / 2u) return;
+
+  vec4 a = records[2u * i];
+  uvec3 slot = uvec3(records[2u * i + 1u].xyz);
+  uvec3 voxel = min(uvec3(a.xyz), uvec3(a.w));
+  pg.image_address_to_normalized_texture_coord = probe.scale;
+  pg.image_block_size = uvec4(uint(a.w) + 1u);
+  pairs[i] = vec2(atlasSamplePagedVoxel(0u, uvec3(0u), voxel, voxel, a.xyz),
+                  atlasSamplePagedVoxel(0u, slot, voxel, voxel, a.xyz));
+}

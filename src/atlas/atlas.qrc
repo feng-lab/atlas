@@ -151,6 +151,8 @@
         <file>Resources/shader/transform_with_3dtexture_and_eye_coordinate.vert</file>
         <file>Resources/shader/image3d_raycaster.frag</file>
         <file>Resources/shader/paged_image_sample.glslinc</file>
+        <file>Resources/shader/paged_probe.vert</file>
+        <file>Resources/shader/paged_probe.frag</file>
         <file>Resources/shader/image3d_raycaster_benchmark.frag</file>
         <file>Resources/shader/image2d_array_compositor.frag</file>
         <file>Resources/shader/image2d_with_transfun_single_channel.frag</file>

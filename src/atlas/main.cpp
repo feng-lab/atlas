@@ -16,22 +16,31 @@
 
 #include "zrunexport3danimation.h"
 #include "zrunexport3dscene.h"
+#include "zrunpagedsamplingprobe.h"
 #include "zrunneutucommand2.h"
 #include "zrundumpanimation3dschema.h"
 #include "zwindowsheader.h"
 
 #include <QSurfaceFormat>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
 #include <cstring>
+#include <mutex>
+#include <optional>
+#include <string_view>
+
+ABSL_FLAG(std::string, atlas_diagnostic_log, "", "Run a CLI diagnostic with a new log file and no saved flagfile");
 
 ABSL_DECLARE_FLAG(bool, run_export_3d_animation);
 ABSL_DECLARE_FLAG(bool, run_export_3d_scene);
 ABSL_DECLARE_FLAG(bool, run_dump_animation3d_schema);
+ABSL_DECLARE_FLAG(bool, atlas_run_paged_sampling_probe);
+ABSL_DECLARE_FLAG(std::string, atlas_paged_sampling_report);
 // Linux EGL headless switch for OpenGL context
 #if defined(__linux__)
 ABSL_DECLARE_FLAG(bool, __use_EGL);
@@ -95,6 +104,54 @@ QString getExecutablePath()
 }
 
 namespace {
+
+// Detect diagnostic runs before loading per-user flags. Changing HOME alone
+// cannot redirect Qt's known folders on Windows.
+bool hasExplicitArgument(int argc, char* argv[], std::string_view name)
+{
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--") {
+      break;
+    }
+    if (arg.substr(0, arg.find('=')) == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// An independent log for GUI-subsystem executables with no console. Use NewOnly
+// so a mistyped path cannot truncate an existing file (including an input).
+class DiagnosticLog final : public absl::LogSink
+{
+public:
+  bool open(const QString& path)
+  {
+    m_file.setFileName(path);
+    return m_file.open(QIODevice::WriteOnly | QIODevice::NewOnly);
+  }
+
+  void Send(const absl::LogEntry& entry) override
+  {
+    const auto line = entry.text_message_with_prefix_and_newline();
+    std::scoped_lock lock(m_mutex);
+    m_file.write(line.data(), qint64(line.size()));
+    if (entry.log_severity() >= absl::LogSeverity::kWarning) {
+      m_file.flush();
+    }
+  }
+
+  void Flush() override
+  {
+    std::scoped_lock lock(m_mutex);
+    m_file.flush();
+  }
+
+private:
+  QFile m_file;
+  std::mutex m_mutex;
+};
 
 QStringList explicitQpaPlatformArguments(int argc, char* argv[])
 {
@@ -200,8 +257,13 @@ int main(int argc, char* argv[])
 
   ZApplication app(argc, argv);
 
+  const bool requestedLog = hasExplicitArgument(argc, argv, "--atlas_diagnostic_log");
+  const bool requestedProbe = hasExplicitArgument(argc, argv, "--atlas_run_paged_sampling_probe");
+  const bool requestedReport = hasExplicitArgument(argc, argv, "--atlas_paged_sampling_report");
+  const bool isolated = requestedLog || requestedProbe || requestedReport;
   std::string defaultFlagfilePath;
-  if (QString setting_filename = "user_settings_flagfile.txt"; ZSystemInfo::configDir().exists(setting_filename)) {
+  if (QString setting_filename = "user_settings_flagfile.txt";
+      !isolated && ZSystemInfo::configDir().exists(setting_filename)) {
     defaultFlagfilePath = QFile::encodeName(ZSystemInfo::configDir().absoluteFilePath(setting_filename)).constData();
   }
   std::string usage("Atlas is a brain mapping platform.  Usage:\n");
@@ -209,13 +271,44 @@ int main(int argc, char* argv[])
   setCommandLineUsageMessage(usage);
   parseCommandLine(argc, argv, defaultFlagfilePath);
 
-  bool isGUIMode = !(absl::GetFlag(FLAGS_run_export_3d_animation) || absl::GetFlag(FLAGS_run_export_3d_scene) ||
-                     absl::GetFlag(FLAGS_run_dump_animation3d_schema));
+  const bool exporting = absl::GetFlag(FLAGS_run_export_3d_animation) || absl::GetFlag(FLAGS_run_export_3d_scene);
+  const bool probe = absl::GetFlag(FLAGS_atlas_run_paged_sampling_probe);
+  const bool dumpSchema = absl::GetFlag(FLAGS_run_dump_animation3d_schema);
+  const bool isGUIMode = !(exporting || dumpSchema || probe);
 
-  // init the logging mechanism
-  QDir logDir = ZSystemInfo::logDir();
-  ZSystemInfo::removeOldLogs();
-  ZLogInit::instance(argv[0], logDir.filePath("atlas"));
+  // Keep repeated test launches from rotating a user's regular Atlas logs.
+  QString logPrefix;
+  if (!isolated) {
+    logPrefix = ZSystemInfo::logDir().filePath("atlas");
+    ZSystemInfo::removeOldLogs();
+  }
+  ZLogInit::instance(argv[0], logPrefix);
+  // Only an explicit invocation may create diagnostic files. Never start a
+  // probe from a saved setting or allow it to share the exporter's context.
+  if (probe && (!requestedProbe || exporting || dumpSchema)) {
+    LOG(ERROR) << "Run --atlas_run_paged_sampling_probe explicitly and separately from other commands";
+    return 1;
+  }
+  if (!probe && (requestedReport || !absl::GetFlag(FLAGS_atlas_paged_sampling_report).empty())) {
+    LOG(ERROR) << "--atlas_paged_sampling_report requires --atlas_run_paged_sampling_probe";
+    return 1;
+  }
+  std::optional<DiagnosticLog> diagnosticLog;
+  const auto logPath = absl::GetFlag(FLAGS_atlas_diagnostic_log);
+  if (requestedLog || !logPath.empty()) {
+    if (!requestedLog || isGUIMode || logPath.empty() ||
+        !diagnosticLog.emplace().open(QString::fromStdString(logPath))) {
+      LOG(ERROR) << "--atlas_diagnostic_log requires a CLI command and a new writable file";
+      return 1;
+    }
+    addLogSink(&*diagnosticLog);
+  }
+  auto removeDiagnosticLog = folly::makeGuard([&]() {
+    if (diagnosticLog) {
+      removeLogSink(&*diagnosticLog);
+      diagnosticLog->Flush();
+    }
+  });
   bool guiLogCacheSinkAdded = false;
   auto removeGuiLogCacheSink = folly::makeGuard([&guiLogCacheSinkAdded]() {
     if (guiLogCacheSinkAdded) {
@@ -229,7 +322,11 @@ int main(int argc, char* argv[])
 
   try {
     LOG(INFO) << "Version: " << GIT_VERSION;
-    LOG(INFO) << "log location: " << logDir.absolutePath();
+    if (diagnosticLog) {
+      LOG(INFO) << "log location: " << logPath;
+    } else if (!isolated) {
+      LOG(INFO) << "log location: " << ZSystemInfo::logDir().absolutePath();
+    }
 
     ZSystemInfo::instance().logOSInfo();
 #ifdef _WIN32
@@ -244,6 +341,10 @@ int main(int argc, char* argv[])
     }
     logIgnoredCommandLineFlags();
     LOG(INFO) << "current settings: \n" << commandLineFlagsToString();
+
+    if (probe) {
+      return runPagedSamplingProbe(GIT_VERSION);
+    }
 
     ZImgInit::instance(ZSystemInfo::resourcesDirPath(),
                        ZCpuInfo::instance().isX86_64 ? ZSystemInfo::jreDirPath() : ZSystemInfo::jreArmDirPath(),

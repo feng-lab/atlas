@@ -1436,8 +1436,8 @@ For automation or cluster rendering:
      process atomically writes one JSON file containing its requested and actual adapter identity, frame range, and phase
      timings. Use a separate directory for each export; rerendering the same range on the same requested device in one
      directory replaces that report. An empty value disables the reports.
-   - An explicit Qt `-platform <plugin>` option is passed unchanged to rendering and compression child processes. Every
-     child also loads the standard Atlas user settings flagfile. On a displayless Linux host, launch Atlas with
+   - An explicit Qt `-platform <plugin>` option is passed unchanged to rendering and compression child processes.
+     Child processes normally load the standard Atlas user settings flagfile. On a displayless Linux host, launch Atlas with
      `-platform offscreen` or `QT_QPA_PLATFORM=offscreen`. Linux OpenGL device selection uses a separate surfaceless EGL
      context and does not otherwise require Qt's `offscreen` plugin.
 4. Monitor CLI logs for progress updates and errors while the export is running.
@@ -1466,6 +1466,10 @@ axis when all three cache dimensions are powers of two and 256 steps per axis ot
 rule applies on every GPU. If any cache dimension exceeds 2,048 texels, Atlas already blends the
 eight neighbors directly, so turning on high precision has no additional effect. Neither setting
 changes the source data, memory budget or number of samples along the ray.
+
+If a paged image changes when you return to the same view, run the optional
+[GPU driver check](PAGED_SAMPLING_TEST.md). It creates its own image, checks OpenGL and Vulkan
+and saves a local report. It leaves your settings unchanged.
 
 If the limit stops refinement before Atlas can confirm completion, a command-line export logs a warning
 and still succeeds. Finishing naturally on the last round produces no warning. Each export process logs
@@ -1831,6 +1835,9 @@ Use **Help → Shortcuts** in either the 2D or 3D window to open this section di
 | Flag | Description |
 | --- | --- |
 | `--atlas_block_scene_3d_apply` | Block scene loading until 3D view settings finish applying. |
+| `--atlas_run_paged_sampling_probe` | Run the [numerical probe](PAGED_SAMPLING_TEST.md#isolate-the-numerical-probe) for the selected rendering backend and exit. Skips the saved settings flagfile. |
+| `--atlas_paged_sampling_report` | Required path to a new JSON file for the probe results. |
+| `--atlas_diagnostic_log` | Write a probe, export or schema dump log to a new file. Skips the saved settings flagfile for this invocation. |
 | `--run_export_3d_animation` | Enter headless animation export mode; requires accompanying export flags and returns non-zero on export failure. |
 | `--run_export_3d_scene` | Enter headless single-frame scene export mode; reuses the shared export filename/size flags and returns non-zero on export failure. |
 | `--atlas_http_backend` | Select remote-dataset HTTP transport: `proxygen` or `curl`. |

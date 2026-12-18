@@ -186,6 +186,7 @@ add_executable(
   ${CMAKE_CURRENT_LIST_DIR}/z3dpickingmanagertest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/z3dperfcollectortest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/z3dblockidcollectortest.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/z3dpagedprobetest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/z3dpagingcachebudgettest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/z3dvolumerefinementtest.cpp
   ${CMAKE_CURRENT_LIST_DIR}/zroimaskrastertest.cpp

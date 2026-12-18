@@ -1424,7 +1424,9 @@ Renderer Base surface logs (vlog(1))
 
 Runtime Flags and Config Flagfile
 
-- Atlas supports runtime configuration via an Abseil flagfile. At startup, if present in the user config directory, Atlas reads `user_settings_flagfile.txt` and applies the flags for that session.
+- Atlas normally reads `user_settings_flagfile.txt` in the user config directory at startup.
+  An explicit `--atlas_run_paged_sampling_probe` or `--atlas_diagnostic_log` skips this saved flagfile
+  so local settings cannot change the diagnostic run. Supply these flags on the command line.
 - Atlas now generates and edits that file through the UI instead of shipping a static template:
   - Edit → Settings... opens the structured editor for the curated user-facing flag subset.
     On macOS, the action uses Qt's preferences role and may be moved into the standard application menu.
@@ -1661,6 +1663,11 @@ Notes
     - Multi-device export workers share the image setting and apply the rule to their own caches.
       High precision selects explicit interpolation on every worker. Floating-point results can
       still vary across devices.
+    - Use the [paged sampling check](PAGED_SAMPLING_TEST.md) to investigate a new driver.
+      `util/benchmark/qualify_paged_sampling.py` runs the full relocation sweep, revision 2
+      shader checks and application exports for each selected backend. `runPagedSamplingProbe`
+      writes the numerical results to a new JSON file. Keep this diagnostic independent of
+      renderer startup, shader selection and saved settings.
     - Check sampling accuracy separately from repeatability. Linear filtering can round interpolation
       weights enough to change which of two close peaks wins, even when both camera visits agree.
       For a numerical check, interpolate the eight cached texels at the actual logical sample position

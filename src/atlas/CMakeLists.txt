@@ -448,6 +448,10 @@ set(ATLAS_VK_SHADER_SOURCES
 
     # DDP helpers
     ddp_count.comp
+
+    # Standalone paged sampling checks
+    paged_probe.comp
+    paged_probe.frag
 )
 
 set(_GLSLC_EXE "")
@@ -847,6 +851,9 @@ set(SOURCES
     zapprestartcontroller.cpp zapprestartcontroller.h
     zrunexport3danimation.cpp zrunexport3danimation.h
     zrunexport3dscene.cpp zrunexport3dscene.h
+    zrunpagedsamplingprobe.cpp zrunpagedsamplingprobe.h
+    z3dpagedprobe.cpp z3dpagedprobe.h z3dpagedprobe_p.h
+    zvulkanpagedprobe.cpp zvulkanpagedprobe.h
     zrundumpanimation3dschema.cpp zrundumpanimation3dschema.h
     zprocess.cpp zprocess.h
     zvulkan.h

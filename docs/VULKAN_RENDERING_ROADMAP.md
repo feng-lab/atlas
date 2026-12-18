@@ -267,6 +267,10 @@ changes.
   rules could still expose placement errors. Before adding an exception, reproduce the difference
   with identical texels and logical coordinates in different slots, compare with explicit interpolation
   and narrow the change to the affected configurations.
+- [x] Provide an optional [driver check](PAGED_SAMPLING_TEST.md) in the application and repository.
+  Each run combines the original sweep with revision 2 fragment checks, a Vulkan compute comparison
+  and ten application exports per backend. The five-GPU count above covers the original sweep.
+  Track the newer checks separately when collecting evidence for another driver.
 - [x] Verify sampling specialization on the Radeon Pro 5600M and UHD 630 after the M5 Pro run. Both
   backends matched the earlier images and paging records, including switches back to cached variants.
   Specialization recovered the UHD Vulkan overhead on the 15-slot fixture. GPU batch time fell
