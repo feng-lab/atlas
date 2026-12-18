@@ -1,6 +1,7 @@
 #pragma once
 
 #include "z3dprimitiverenderer.h"
+#include "z3dpagedshader.h"
 #include "z3dshaderprogram.h"
 #include "zcolormap.h"
 #include "zmesh.h"
@@ -27,6 +28,14 @@ public:
   explicit Z3DImgSliceRenderer(Z3DRendererBase& rendererBase);
 
   void setData(Z3DImg& img, const std::vector<std::unique_ptr<ZColorMapParameter>>& colormaps);
+
+  void detachImage()
+  {
+    m_img = nullptr;
+    m_colormaps = nullptr;
+    m_colormapsRaw.clear();
+    clearSlices();
+  }
 
   void setFastRendering(bool v)
   {
@@ -158,7 +167,7 @@ protected:
 
   void bindVolume(Z3DShaderProgram& shader, size_t idx) const;
 
-  [[nodiscard]] std::string generateHeader();
+  [[nodiscard]] std::string prepareShaderHeader();
 
   void render(Z3DEye eye) override;
 
@@ -178,8 +187,10 @@ protected:
   // Internal targets are obtained from the scratch pool
   std::unique_ptr<Z3DShaderProgram> m_mergeChannelShader;
   std::unique_ptr<Z3DShaderProgram> m_image3DSliceWithColorMapBlockIDsShader;
-  std::unique_ptr<Z3DShaderProgram> m_image3DSliceWithColorMapShader;
+  std::unique_ptr<Z3DPagedShader> m_image3DSliceWithColorMapShader;
 
+  // LEVEL_COUNT used by this renderer's current GL discovery and sampling programs.
+  size_t m_shaderLevelCount = 1;
   Z3DImg* m_img = nullptr;
   const std::vector<std::unique_ptr<ZColorMapParameter>>* m_colormaps = nullptr;
   // Cached direct ZColorMap pointers for Vulkan payloads

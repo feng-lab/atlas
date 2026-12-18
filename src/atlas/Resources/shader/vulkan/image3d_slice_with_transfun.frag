@@ -61,8 +61,7 @@ float sliceIntensity(int level)
       return 0.0;
     }
     if (page.w != UNMAPPED) {
-      return atlasSamplePagedBrick(sbubo.image_cache, page.xyz, voxelCoord, position,
-                                   atlasHasExactCacheScale(sbubo.image_cache));
+      return atlasSamplePagedBrick(sbubo.image_cache, page.xyz, voxelCoord, position);
     }
   }
 

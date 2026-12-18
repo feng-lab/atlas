@@ -117,9 +117,20 @@ int main(int argc, char* argv[])
   const QStringList childQpaPlatformArguments = explicitQpaPlatformArguments(argc, argv);
 
 #ifdef _WIN32
-  if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-    std::ignore = freopen("CONOUT$", "w", stdout);
-    std::ignore = freopen("CONOUT$", "w", stderr);
+  // Keep redirected CLI diagnostics available to the calling process.
+  const auto redirected = [](DWORD handle) {
+    const auto type = GetFileType(GetStdHandle(handle));
+    return type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK;
+  };
+  const bool redirectOut = redirected(STD_OUTPUT_HANDLE);
+  const bool redirectErr = redirected(STD_ERROR_HANDLE);
+  if ((!redirectOut || !redirectErr) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+    if (!redirectOut) {
+      std::ignore = freopen("CONOUT$", "w", stdout);
+    }
+    if (!redirectErr) {
+      std::ignore = freopen("CONOUT$", "w", stderr);
+    }
   }
 #endif
 

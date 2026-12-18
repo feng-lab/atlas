@@ -167,10 +167,17 @@ private:
     bool localMip = false;
     bool resultOpaque = false;
     uint32_t levelCount = 1u;
+    bool hardwareInterpolation = false;
 
     auto tie() const
     {
-      return std::tuple(colorFormat, accumulatorFormat, mode, localMip, resultOpaque, levelCount);
+      return std::tuple(colorFormat,
+                        accumulatorFormat,
+                        mode,
+                        localMip,
+                        resultOpaque,
+                        levelCount,
+                        hardwareInterpolation);
     }
 
     bool operator<(const ProgressivePipelineKey& rhs) const
@@ -199,12 +206,13 @@ private:
   {
     uint32_t levelCount = 1u;
     bool resultOpaque = false;
+    bool hardwareInterpolation = false;
     std::vector<vk::Format> colorFormats;
     std::optional<vk::Format> depthFormat;
 
     auto tie() const
     {
-      return std::tuple(levelCount, resultOpaque, colorFormats, depthFormat);
+      return std::tuple(levelCount, resultOpaque, hardwareInterpolation, colorFormats, depthFormat);
     }
 
     bool operator<(const PlanarPagedPipelineKey& rhs) const
@@ -371,6 +379,7 @@ private:
     uint32_t levelCount = 1u;
     uint32_t raySetupDynOffset = 0u;
     uint32_t pageDataDynOffset = 0u;
+    bool hardwareInterpolation = false;
     ZVulkanTexture* entryTexture = nullptr;
     ZVulkanTexture* lastColor = nullptr;
     ZVulkanTexture* lastDepth = nullptr;
@@ -493,6 +502,7 @@ private:
     uint32_t levelCount = 1u;
     uint32_t bindlessDynOffset = 0u;
     uint32_t pageDataDynOffset = 0u;
+    bool hardwareInterpolation = false;
     ZVulkanTexture* pageDirectory = nullptr;
     ZVulkanTexture* pageTable = nullptr;
     ZVulkanTexture* imageCache = nullptr;

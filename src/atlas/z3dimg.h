@@ -26,6 +26,7 @@
 
 namespace nim {
 
+class Z3DPagedShader;
 class Z3DShaderProgram;
 
 class ZBenchTimer;
@@ -232,14 +233,17 @@ public:
 
   [[nodiscard]] uint32_t maxPagedBlockID() const;
 
-  [[nodiscard]] glm::vec3 imageAddressToNormalizedTextureCoord(size_t channel) const
+  void setHighPrecisionPagedInterpolation(bool enabled)
   {
-    (void)channel;
-    const glm::uvec3 dimension = imageCacheSize();
-    CHECK(dimension.x > 0u && dimension.y > 0u && dimension.z > 0u)
-      << "dimension=(" << dimension.x << "," << dimension.y << "," << dimension.z << ")";
-    return 1.f / glm::vec3(dimension);
+    m_highPrecisionPagedInterpolation = enabled;
   }
+
+  [[nodiscard]] bool highPrecisionPagedInterpolation() const
+  {
+    return m_highPrecisionPagedInterpolation;
+  }
+
+  [[nodiscard]] glm::vec4 pagedSamplingParameters() const;
 
   [[nodiscard]] std::span<const glm::uvec4> pageDirectoryView(size_t c) const
   {
@@ -292,7 +296,9 @@ public:
 
   void bindFullResBlockIDsShader(Z3DShaderProgram& shader, size_t c) const;
 
-  void bindFullResRenderShader(Z3DShaderProgram& shader, size_t c) const;
+  [[nodiscard]] Z3DShaderProgram& bindFullResRenderShader(Z3DPagedShader& variants, size_t c);
+
+  void bindFullResRenderTextures(Z3DShaderProgram& shader, size_t c) const;
 
   struct PageFillResult
   {
@@ -402,6 +408,7 @@ protected:
   glm::uvec3 m_imageBlockSize;
   const glm::uvec3 m_imageBlockSizePad = glm::uvec3(4, 4, 4);
   // glm::ivec3 m_imageBlockReadSize;
+  bool m_highPrecisionPagedInterpolation = false;
   glm::uvec3 m_imageCacheNumBlocks;
   // const uint32_t m_unmappedFlag = 0;
   const uint32_t m_emptyFlag = 40000;

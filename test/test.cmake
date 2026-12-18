@@ -132,8 +132,11 @@ add_gtest_executable(ztupleliketest)
 add_atlas_gtest_executable(zcurlruntimetest)
 add_atlas_gtest_executable(z3drenderglobalstatetest)
 add_atlas_gtest_executable(z3dtiledescriptortest)
+# The shared camera-return smoke loads the same OpenGL shaders as the application.
 add_executable(zvulkantileworkerpooltest
-               ${CMAKE_CURRENT_LIST_DIR}/zvulkantileworkerpooltest.cpp)
+               ${CMAKE_CURRENT_LIST_DIR}/zvulkantileworkerpooltest.cpp
+               ${CMAKE_CURRENT_LIST_DIR}/../src/atlas/atlas.qrc)
+set_property(TARGET zvulkantileworkerpooltest PROPERTY AUTORCC ON)
 target_link_libraries(zvulkantileworkerpooltest
                       PRIVATE atlas_test_main atlas_lib)
 if (APPLE)

@@ -414,11 +414,17 @@ Testing (Linking Atlas Code)
   or CPU software ICD. The tests verify context, logical-device, VMA startup, and device-owned bindless slot/retirement
   lifetimes. Keep this local smoke test focused on correctness. Do not add performance assertions.
 - `zvulkantileworkerpooltest` covers block-ID compaction, linear-script cancellation and tile workers on the canonical
-  adapter or two distinct devices. Every case checks for `ATLAS_ENABLE_VULKAN_SMOKE_TEST=1` before constructing
+  adapter or two distinct devices. Vulkan cases check for `ATLAS_ENABLE_VULKAN_SMOKE_TEST=1` before constructing
   `QApplication`, a rendering engine or a `ZVulkanContext`. `CancelledPreFrameFlushDiscardsPendingWorkWithoutWarning` verifies that expected pre-frame
   cancellation releases deferred CPU work without opening a Vulkan frame or emitting the unexpected-abandonment warning.
-  The executable is built but is not registered with CTest. With the variable unset, an explicit run requires no Vulkan ICD
-  or physical device and all cases report skipped. The distinct-device case also skips unless the canonical engine exposes
+  The same executable embeds the OpenGL shaders for the shared camera-return test. Run
+  `ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 build/Release/zvulkantileworkerpooltest --gtest_filter='Z3DImagePagingTest.*'`
+  on a GL-capable Qt platform. The OpenGL and Vulkan cases use the same gray MIP and opaque green slice.
+  Both must be visible so a change of layer is detectable even at equal grayscale intensity. The test checks
+  the allocated grid and the two uploads on return to A with eight slots. It also compares A after reversing
+  discovery order with a 5 × 3 × 1 grid. Compare images within each grid and device.
+  The executable is outside CTest and skips all cases when both variables
+  are unset. The distinct-device case also skips unless the canonical engine exposes
   at least two planning-compatible physical-device UUIDs. The runtime gate does not remove Atlas's Vulkan SDK and
   shader-compiler build prerequisites.
 - `z3drenderglobalstatetest` is CPU-only. It verifies independent thread-local frame-token sequences, render/performance
@@ -1523,6 +1529,9 @@ Notes
     - `Z3DImgSliceRenderer` for explicit plane slices with colormaps.
   - The filter outputs multiple renderings (`Image`, `OpaqueImage`, stereo variants) consumed by the compositor.
   - Internally, the compositor consumes image filters via engine-managed `Z3DImgFilter*` lists.
+  - When `Z3DImgFilter::setData()` detaches an image, disconnect the previous pack's two subregion
+    signals and context menu connection by their exact handles. The pack can outlive this attachment
+    and other subscriptions must survive. Qt can still deliver calls queued before disconnection.
   - Vulkan orchestration: `Z3DImgFilter::process()` builds a per-eye `ZVulkanLinearScript`, then delegates node population to the image renderers (`Z3DImgRaycasterRenderer::recordVulkanStagesToScript`, `Z3DImgSliceRenderer::recordVulkanStagesToScript`) with the filter optionally inserting a bound-box overlay node. Each `script.raster(...)` node captures one logical pass / attachment set, so the backend can optimize/coalesce submissions later without touching filter call sites. When the same filter renders both raycaster/overlay and slice outputs, keep a submission safe point between those independent outputs so the residency broker can swap cold scratch/cache resources before preparing the next output.
 
 - Fast vs Full-Resolution
@@ -1603,16 +1612,60 @@ Notes
     for both the bounds check and the cache address. Check the lower face separately because unsigned
     subtraction can wrap. Keep the fractional coordinate, two-voxel halo and filtering identical
     between these shaders so raw MIP and screen-space audits sample the same data as the viewport.
-  - Vulkan raycasting and both paged slice shaders share `paged_image_sample.glslinc`. Compute the
-    fractional position relative to the clamped logical voxel before adding the physical cache slot.
+  - Paged raycasting and both slice paths use `paged_image_sample.glslinc` in each backend. OpenGL also
+    uses it for the benchmark raycaster. `Z3DShaderManager` expands direct, quoted includes from the Qt
+    shader resources before compiling the shader with its generated header. Keep the OpenGL helper in
+    `Resources/shader` and its Vulkan bindless counterpart in `Resources/shader/vulkan/include` in sync.
+    Compute the fractional position relative to the clamped logical voxel before adding the physical cache slot.
     Moving a brick can otherwise change a filtered R8 sample just enough to move the winning MIP peak
     from one side of a slice to the other. Preserve strict peak comparison and the frontmost exact tie.
-    - For power-of-two cache extents, round the fraction to 13 bits before translation and use one linear
-      lookup at LOD zero. The 2048-texel edge limit in `Z3DPagingCacheBudget::imageGrid` leaves 13 of
-      binary32's 24 significant bits for the fraction. Revisit this bound if the maximum grows.
-    - Other extents introduce rounding during normalization. Interpolate the eight integer texel reads
-      with weights computed in logical space. The two-voxel halo supplies neighbors across brick faces.
-      Expect repeatable samples within a given layout. Different layouts or GPUs can round differently.
+    - Each `Z3DImgFilter` owns the saved `High-precision paged interpolation Bool` parameter, off by
+      default. Apply it to `Z3DImg` on attachment and before parameter invalidation. Restart ray and
+      slice accumulation for all eyes on a change. The resident R8 bricks remain valid. Preview,
+      non-paged data and page discovery keep their existing behavior.
+    - `Z3DImg::pagedSamplingParameters` packs inverse physical extents in xyz and the number of
+      phase steps per voxel in w. Resolve the method from `w > 0` once per draw, after cache
+      allocation. The raycaster, benchmark and both slice paths use the same policy.
+      Keep the method choice outside the inner sampling loop.
+    - OpenGL links a `Z3DPagedShader` program on first use of each method for a renderer header.
+      Hardware programs define `ATLAS_PAGED_HARDWARE` and receive the sampling vec4. Explicit
+      programs omit the scale uniform. Changing the header drops both linked programs. A precision
+      toggle alone reuses them. Keep page textures bound after the target layer is selected.
+    - Each OpenGL image renderer tracks the `LEVEL_COUNT` used to prepare its current shader header.
+      Check it against `Z3DImg::numLevels()` before block discovery for volumes, transfer-function
+      planes and colormap slices. The volume entry also serves raw MIP and screen-space audits.
+      Without physical spacing a scale edit can change the hierarchy depth. Replacing an image
+      can do so even with the same channel count. Rebuild discovery and sampling headers together
+      on the rendering thread with a current GL context. Transform callbacks need no GL work.
+      The scale regression compares the intermediate scaled image with a constant-depth control.
+      Checking only the return image misses a stale shader that mistakes a paged level for preview.
+    - Both Vulkan PageData writers retain the vec4 at byte 32, preserving the 64-byte header and
+      level offsets. Include the hardware flag in the progressive, planar and colormap pipeline
+      keys and specialize fragment constant 72 from the same vec4. Both hardware grids share one
+      variant. Block discovery, dense and preview pipelines remain independent of this choice.
+      With `--v=1`, check `Paged interpolation` for the selected grid and `GL paged interpolation
+      program` or `VK paged interpolation pipeline` for creation of a new variant.
+    - `Z3DPagedInterpolation::stepsPerVoxel` uses the same rule for all drivers. High precision or
+      any physical cache edge above 2048 texels selects zero steps. The shader then interpolates
+      eight integer texel reads with logical weights. The two-voxel halo supplies neighbors across
+      brick faces.
+    - Otherwise, use 8192 steps per voxel along each axis when all three extents are powers of two
+      and 256 steps along each axis for every other shape. Round the logical phase once with
+      `roundEven` before adding the physical slot, then make one linear lookup at LOD zero.
+      Neither grid changes the cache size, ray step or R8 storage.
+    - Binary32 retains 13 fractional bits through the last slot at the 2048-texel limit.
+      Power-of-two normalization preserves the finer grid. Other reciprocals can introduce a
+      slot-dependent error near interpolation weight midpoints. The 256-step grid avoids those
+      midpoints for samplers that round weights to the nearest 1/256. Other rounding rules could
+      behave differently. See the [relocation results](VULKAN_RENDERING_ROADMAP.md#3-bound-memory-and-feedback-bandwidth).
+    - Multi-device export workers share the image setting and apply the rule to their own caches.
+      High precision selects explicit interpolation on every worker. Floating-point results can
+      still vary across devices.
+    - Check sampling accuracy separately from repeatability. Linear filtering can round interpolation
+      weights enough to change which of two close peaks wins, even when both camera visits agree.
+      For a numerical check, interpolate the eight cached texels at the actual logical sample position
+      relative to texel centers. Compare the winning step and its position relative to the slice as well
+      as intensity. Verify that diagnostic outputs preserve the ordinary image before interpreting a trace.
   - `Z3DImgRaycasterRenderer` tracks the current channel and completed draws per eye. Each draw swaps
     `m_lastRaycastAccum` and `m_currentRaycastAccum`. Progress is a display estimate. The renderer advances a
     channel when paging finishes or it reaches the configured limit (default 100 draws). On that last draw,
@@ -1693,6 +1746,10 @@ Scratch Resource Pool (`Z3DScratchResourcePool`)
 
 - Purpose: reuse heavy render targets (block-id FBOs with multiple integer attachments, entry/exit 2D arrays, layer arrays, temp 2D FBOs) across passes and filters.
 - Leases: move-only RAII (`RenderTargetLease`) that marks a slot in-use until released or destroyed; each lease records the producing `ScratchImageDescriptor` plus the backend (`RenderBackend`) so renderers can branch between `glRenderTarget()` and `vulkanScratchImage()` as the façade evolves.
+- `Z3DRendererBase` borrows the addresses of persistent leases to release targets during a backend
+  switch. Keep their storage stable through the final switch. During teardown, each lease returns its
+  slot through RAII. The base destructor must never access leases owned by derived filter members
+  that have already been destroyed. The engine's scratch pool outlives the leases.
 - Growth: OpenGL slots grow to match requested size/attachments and shrink only when `trim()` removes free slots. Vulkan acquisition must reuse exact/compatible free slots first, and if the only compatible slot is still pending deferred release, it waits for that release before allocating another slot.
 - Vulkan residency: Vulkan scratch slots own stable logical `ZVulkanTexture` objects whose backing `VkImage` allocations are demand-resident. Free-slot trimming can release backing without host backup. Cold leased-slot pressure eviction must run only after a submission safe point; it preserves attachment contents in host memory before releasing backing, then restores them when a later pass declares that contents are required. When a slot is reused, the same texture object is made resident again or retargeted in place, so bindless descriptor entries are rewritten at their existing indices instead of being consumed by residency changes.
 - Debugging/memory: `describeMemoryUsage(detailed)` returns a breakdown; Vulkan entries report resident backing memory only. `describeReuseStats(detailed)` reports GL/Vulkan scratch acquisition counts, reuse classes, peak slot/texture counts, residency recreates, and pressure recovery events. Counters `creationCounter()`, `changeCounter()`, and `reuseStatsCounter()` help detect slot churn, resize, residency changes, and reuse activity.

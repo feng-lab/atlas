@@ -90,7 +90,7 @@ void main()
           break;
         }
         vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-        uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+        uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
 
         uvec3 pageTableCoord = voxelCoord / image_block_size;
         uvec3 curPageDirAddress = page_directory_bases[curLevel] + pageTableCoord / page_table_block_size;
@@ -114,7 +114,7 @@ void main()
           do {
             currentRayLength += stepSize;
             samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
           } while (voxelCoord / image_block_size == pageTableCoord && currentRayLength <= 1.0);
         } else if (pagingFlag == UNMAPPED) { // unmapped page directory
           // save missed blockid
@@ -128,13 +128,13 @@ void main()
           do {
             currentRayLength += stepSize;
             samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
           } while (voxelCoord / image_block_size == pageTableCoord && currentRayLength <= 1.0);
         } else { // empty page directory
           do { // skip empty space page directory entry
             currentRayLength += stepSize;
             samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1);
+            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
           } while (page_directory_bases[curLevel] + voxelCoord / image_block_size / page_table_block_size == pageDirAddress && currentRayLength <= 1.0);
         }
 

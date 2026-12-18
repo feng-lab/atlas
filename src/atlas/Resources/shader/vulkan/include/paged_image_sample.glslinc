@@ -1,13 +1,9 @@
-// Check once per block, outside the ray's inner sampling loop. A power-of-two
-// extent lets the sampler normalize an address with an exact exponent shift.
-bool atlasHasExactCacheScale(uint cacheIndex)
-{
-  ivec3 extent = textureSize(atlas_bindlessSampler3DLinearBorderZero(cacheIndex), 0);
-  return all(equal(extent & (extent - 1), ivec3(0)));
-}
+// Specialize the method so the driver can omit the other path from the ray loop.
+// Both hardware grids share a pipeline. The default uses explicit interpolation.
+layout(constant_id = 72) const bool PAGED_HARDWARE_INTERPOLATION = false;
 
 float atlasSamplePagedVoxel(uint cacheIndex, uvec3 slot, uvec3 voxel, uvec3 local,
-                            vec3 position, bool exactScale)
+                            vec3 position)
 {
   // Keep the interpolation phase independent of the physical slot. Subtract
   // the clamped voxel so the upper image face retains a phase of one.
@@ -15,18 +11,15 @@ float atlasSamplePagedVoxel(uint cacheIndex, uvec3 slot, uvec3 voxel, uvec3 loca
   const uint halo = 2u;
   uvec3 base = slot + local + halo;
 
-  if (exactScale) {
-    // Z3DPagingCacheBudget limits each cache edge to 2048. Binary32 has 24
-    // significant bits, leaving 13 fractional bits even in the farthest slot.
-    // Round once, before translation, so moving a brick cannot change a MIP tie.
-    const float stepsPerVoxel = 8192.0;
+  if (PAGED_HARDWARE_INTERPOLATION) {
+    // Snap once in logical space using the grid selected for this device and cache.
+    float stepsPerVoxel = pg.image_address_to_normalized_texture_coord.w;
     precise vec3 snapped = roundEven(phase * stepsPerVoxel) / stepsPerVoxel;
     precise vec3 address = (vec3(base) + snapped) * pg.image_address_to_normalized_texture_coord.xyz;
     return textureLod(atlas_bindlessSampler3DLinearBorderZero(cacheIndex), address, 0.0).r;
   }
 
-  // Other extents can lose precision during normalization itself. Only integer
-  // fetch coordinates depend on the slot. The halo covers all eight neighbors.
+  // Only integer fetch coordinates depend on the slot. The halo covers all eight neighbors.
   vec3 delta = phase - 0.5;
   ivec3 origin = ivec3(base) + ivec3(floor(delta));
   vec3 w = fract(delta);
@@ -42,7 +35,7 @@ float atlasSamplePagedVoxel(uint cacheIndex, uvec3 slot, uvec3 voxel, uvec3 loca
 }
 
 // Single slice samples do not have a ray's current block origin.
-float atlasSamplePagedBrick(uint cacheIndex, uvec3 slot, uvec3 voxel, vec3 position, bool exactScale)
+float atlasSamplePagedBrick(uint cacheIndex, uvec3 slot, uvec3 voxel, vec3 position)
 {
-  return atlasSamplePagedVoxel(cacheIndex, slot, voxel, voxel % pg.image_block_size.xyz, position, exactScale);
+  return atlasSamplePagedVoxel(cacheIndex, slot, voxel, voxel % pg.image_block_size.xyz, position);
 }

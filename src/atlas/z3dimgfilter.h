@@ -13,6 +13,7 @@
 #include "zimgpack.h"
 #include "z3dscratchresourcepool.h"
 
+#include <QMetaObject>
 #include <QPointer>
 #include <array>
 #include <optional>
@@ -236,6 +237,7 @@ private:
   // (e.g. Neuroglancer uint64 segmentation shown as an RGB volume for visualization).
   // Must outlive m_3dImg since Z3DImg holds a reference to its ZImgPack.
   std::unique_ptr<ZImgPack> m_imgPackOverride;
+  std::array<QMetaObject::Connection, 3> m_imgPackConnections;
   // Tracks whether we auto-initialized coordTransform.scale() from voxel-size aspect ratios.
   // If the user later changes the scale, we stop overriding it on subsequent dataset loads.
   bool m_hasAutoVoxelAspectScale = false;
@@ -243,6 +245,7 @@ private:
   std::unique_ptr<Z3DImg> m_3dImg;
   ZBoolParameter m_stayOnTop;
   ZBoolParameter m_fullResolutionRendering;
+  ZBoolParameter m_highPrecisionPagedInterpolation;
   ZStringIntOptionParameter m_raycasterCompositingMode;
   ZFloatParameter m_raycasterSamplingRate;
   ZFloatParameter m_raycasterIsoValue;

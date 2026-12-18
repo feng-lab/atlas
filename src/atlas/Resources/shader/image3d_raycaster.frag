@@ -2,11 +2,11 @@ uniform usampler3D page_directory;
 uniform uvec3 page_directory_bases[LEVEL_COUNT];
 uniform usampler3D page_table_cache;
 uniform uvec3 page_table_block_size;
-uniform sampler3D image_cache;
 uniform uvec3 image_dimensions[LEVEL_COUNT];
 uniform float voxel_world_sizes[LEVEL_COUNT];
 uniform uvec3 image_block_size;
-uniform vec3 image_address_to_normalized_texture_coord;
+
+#include "paged_image_sample.glslinc"
 
 uniform float sampling_rate;
 uniform bool final_round;
@@ -137,9 +137,8 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
         any(greaterThanEqual(localVoxel, image_block_size))) {
       break;
     }
-    vec3 fFracVoxelCoord = samplePos * image_dimensions[curLevel] - vec3(voxelCoord);
-    vec3 voxelAddress = pageTableEntry.xyz + localVoxel + fFracVoxelCoord + 2.0;
-    float voxel = texture(image_cache, voxelAddress * image_address_to_normalized_texture_coord).r;
+    float voxel = atlasSamplePagedVoxel(pageTableEntry.xyz, voxelCoord, localVoxel,
+                                        samplePos * image_dimensions[curLevel]);
 
 #ifdef MIP
 #ifdef LOCAL_MIP

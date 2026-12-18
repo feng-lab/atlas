@@ -19,7 +19,7 @@ layout(std140, set = 2, binding = 2) uniform PageData {
   // Fixed-size fields
   uvec4 page_table_block_size;
   uvec4 image_block_size;
-  vec4  image_address_to_normalized_texture_coord; // .xyz used
+  vec4  image_address_to_normalized_texture_coord; // xyz scale, w phase steps (0 for explicit)
   float ze_to_screen_pixel_voxel_size;             // scalar; CPU writes 16B, std140 pads.
 
   // Per-level data packed to avoid multiple arrays
@@ -145,12 +145,11 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
   uvec3 blockSize = pg.image_block_size.xyz;
   uvec3 blockOrigin = pageTableCoord * blockSize;
   uvec3 local = voxelCoord - blockOrigin;
-  bool exactScale = atlasHasExactCacheScale(rp.image_cache);
   bool blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength > 1.0;
 
   for (int loop0 = 0; !blockFinished && loop0 < 255; ++loop0) {
     float voxel = atlasSamplePagedVoxel(rp.image_cache, pageTableEntry.xyz, voxelCoord, local,
-                                         samplePos * pg.levels[curLevel].image_dimensions.xyz, exactScale);
+                                         samplePos * pg.levels[curLevel].image_dimensions.xyz);
 
     if (RAY_MODE == 1) {
       if (LOCAL_MIP) {

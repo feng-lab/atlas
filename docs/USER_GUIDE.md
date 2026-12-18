@@ -1441,6 +1441,7 @@ For automation or cluster rendering:
      `-platform offscreen` or `QT_QPA_PLATFORM=offscreen`. Linux OpenGL device selection uses a separate surfaceless EGL
      context and does not otherwise require Qt's `offscreen` plugin.
 4. Monitor CLI logs for progress updates and errors while the export is running.
+   On Windows, Atlas preserves redirection of standard output and standard error to files or pipes.
 5. Atlas exits non-zero if the export reports an error. For a multi-process animation export, any worker error fails the
    export after every launched rendering worker has stopped; video compression does not start after a worker failure.
 
@@ -1448,6 +1449,23 @@ With **Full Resolution Rendering** enabled, Atlas refines each visible volume ch
 `--atlas_volume_rendering_maximum_round` rounds (default 100). At the limit Atlas displays or saves the
 samples collected so far. Lower the limit for a quicker result or raise it if you need more detail.
 The time per round depends on the data and the connection.
+
+For a paged 3D image, open **Object View Setting**, enable **Full Resolution Rendering** and turn on
+**High-precision paged interpolation** when the depth of a maximum intensity projection matters.
+For example, two nearly equal peaks can lie on opposite sides of a slice. Hardware filtering can
+round them to a tie, in which case Atlas shows the nearer peak. The high-precision option blends
+eight neighboring voxels in the shader and can distinguish closer peaks. It can slow rendering.
+
+This option defaults to **off**. Atlas saves the choice with each image's view settings and uses it
+for full-resolution volumes and slices, including exports. Changing it restarts refinement. Preview
+images and images that fit without paging are unaffected.
+
+In normal mode, Atlas rounds sample positions to a grid within each voxel before the GPU blends
+neighboring values. For caches up to 2,048 texels along each axis, the grid has 8,192 steps per
+axis when all three cache dimensions are powers of two and 256 steps per axis otherwise. The same
+rule applies on every GPU. If any cache dimension exceeds 2,048 texels, Atlas already blends the
+eight neighbors directly, so turning on high precision has no additional effect. Neither setting
+changes the source data, memory budget or number of samples along the ray.
 
 If the limit stops refinement before Atlas can confirm completion, a command-line export logs a warning
 and still succeeds. Finishing naturally on the last round produces no warning. Each export process logs
@@ -2039,6 +2057,8 @@ This inventory is complete for the generated categories from the current build. 
 - **Puncta** – Point-based annotations (e.g., synapses).
 - **SWC** – Skeleton file format for neuronal structures.
 - **Full Resolution Rendering** – Streaming high-resolution image blocks to the GPU for detailed volume rendering.
+- **High-precision paged interpolation** – Blend eight neighboring voxels in the shader to better distinguish
+  peaks at different depths. Available for paged 3D images with full-resolution rendering enabled.
 - **Tiled Rendering** – Splitting the renderable region into tiles to overcome GPU limits.
 
 ---

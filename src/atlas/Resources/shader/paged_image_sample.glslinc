@@ -1,0 +1,45 @@
+// Match the Vulkan paged sampler. Moving a logical brick between physical
+// slots must not change the interpolated value or the depth of a MIP peak.
+uniform sampler3D image_cache;
+#ifdef ATLAS_PAGED_HARDWARE
+uniform vec4 image_address_to_normalized_texture_coord;
+#endif
+
+// GLSL 3.30 has roundEven but does not yet support the precise qualifier.
+#if __VERSION__ >= 400
+#define ATLAS_PRECISE precise
+#else
+#define ATLAS_PRECISE
+#endif
+
+float atlasSamplePagedVoxel(uvec3 slot, uvec3 voxel, uvec3 localVoxel, vec3 position)
+{
+  // Subtract the clamped voxel, preserving phase one at the upper image face.
+  ATLAS_PRECISE vec3 phase = position - vec3(voxel);
+  const uint halo = 2u;
+  uvec3 base = slot + localVoxel + halo;
+
+#ifdef ATLAS_PAGED_HARDWARE
+  // The host binds a positive phase grid only for this program.
+  float stepsPerVoxel = image_address_to_normalized_texture_coord.w;
+  ATLAS_PRECISE vec3 snapped = roundEven(phase * stepsPerVoxel) / stepsPerVoxel;
+  ATLAS_PRECISE vec3 address = (vec3(base) + snapped) * image_address_to_normalized_texture_coord.xyz;
+  return textureLod(image_cache, address, 0.0).r;
+#else
+  // Only the integer fetches depend on the slot. The halo covers all neighbors.
+  vec3 delta = phase - 0.5;
+  ivec3 origin = ivec3(base) + ivec3(floor(delta));
+  vec3 w = fract(delta);
+  vec4 lo, hi;
+  for (int i = 0; i < 4; ++i) {
+    ivec3 p = origin + ivec3(i & 1, i >> 1, 0);
+    lo[i] = texelFetch(image_cache, p, 0).r;
+    hi[i] = texelFetch(image_cache, p + ivec3(0, 0, 1), 0).r;
+  }
+  vec4 xy = mix(lo, hi, w.z);
+  vec2 x = mix(xy.xy, xy.zw, w.y);
+  return mix(x.x, x.y, w.x);
+#endif
+}
+
+#undef ATLAS_PRECISE

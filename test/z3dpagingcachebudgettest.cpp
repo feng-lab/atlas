@@ -1,8 +1,10 @@
+#include "z3dpagedinterpolation.h"
 #include "z3dpagingcachebudget.h"
 #include "zexception.h"
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -13,6 +15,29 @@ namespace {
 constexpr uint64_t kMiB = 1024u * 1024u;
 constexpr uint64_t kUnlimited = std::numeric_limits<uint64_t>::max();
 constexpr size_t kExcessBlocks = 32u * 32u * 32u + 1u; // More than a 2048³ texture of 64³ bricks can hold.
+
+TEST(Z3DPagedInterpolationTest, ChoosesTheGridFromEveryPhysicalCacheAxis)
+{
+  using Sampling = Z3DPagedInterpolation;
+  const glm::uvec3 regular(2048u, 1024u, 64u);
+  EXPECT_EQ(Sampling::stepsPerVoxel(regular, false), 8192.f);
+  EXPECT_EQ(Sampling::stepsPerVoxel(regular, true), 0.f);
+  EXPECT_EQ(Sampling::stepsPerVoxel({1280, 768, 256}, false), 256.f);
+
+  for (int axis = 0; axis < 3; ++axis) {
+    auto extent = regular;
+    // Cover each aligned cache edge in the relocation sweep, including 1984.
+    for (uint32_t blocks = 1; blocks <= 32; ++blocks) {
+      extent[axis] = blocks * 64;
+      EXPECT_EQ(Sampling::stepsPerVoxel(extent, false), std::has_single_bit(blocks) ? 8192.f : 256.f);
+      EXPECT_EQ(Sampling::stepsPerVoxel(extent, true), 0.f);
+    }
+    for (uint32_t edge : {2049u, 4096u}) {
+      extent[axis] = edge;
+      EXPECT_EQ(Sampling::stepsPerVoxel(extent, false), 0.f);
+    }
+  }
+}
 
 TEST(Z3DPagingCacheBudgetTest, BrokerBudgetLimitsBothGridsOnSharedMemory)
 {

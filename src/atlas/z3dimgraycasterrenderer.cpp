@@ -248,6 +248,9 @@ Z3DImgRaycasterRenderer::Z3DImgRaycasterRenderer(Z3DRendererBase& rendererBase)
 
 void Z3DImgRaycasterRenderer::setData(Z3DImg& img)
 {
+  // The cache keys refer to parameters owned by the previous image.
+  m_transferCache.textures.clear();
+  m_transferCache.meta.clear();
   m_img = &img;
 
   if (m_img->numChannels() != m_volumeUniformNames.size()) {
@@ -1407,34 +1410,31 @@ void Z3DImgRaycasterRenderer::compile()
     DCHECK(m_scBenchmarkScreenSpaceAuditShader != nullptr);
     DCHECK(m_image3DBenchmarkScreenSpaceAuditShader != nullptr);
   }
-  //  m_raycasterShader.setHeaderAndRebuild(m_rendererBase.generateHeader() + generateHeader());
-  //  m_2dImageShader.setHeaderAndRebuild(m_rendererBase.generateHeader() + generateHeader());
-  //  m_volumeSliceWithTransferfunShader.setHeaderAndRebuild(m_rendererBase.generateHeader() + generateHeader());
-
-  const std::string headerSource = m_rendererBase.generateHeader() + generateHeader();
+  const std::string headerSource = prepareShaderHeader();
   const std::string rawMIPHeaderSource = headerSource + "#define RAW_MIP_OUTPUT\n";
   const std::string screenSpaceAuditHeaderSource = headerSource + "#define SCREEN_SPACE_AUDIT_OUTPUT\n";
   m_scRaycasterShader->setHeaderAndRebuild(headerSource);
   m_sc2dImageShader->setHeaderAndRebuild(headerSource);
   m_scVolumeSliceWithTransferfunShader->setHeaderAndRebuild(headerSource);
   m_image3DSliceWithTransferfunBlockIDsShader->setHeaderAndRebuild(headerSource);
-  m_image3DSliceWithTransferfunShader->setHeaderAndRebuild(headerSource);
+  m_image3DSliceWithTransferfunShader->setHeader(headerSource);
   m_image3DRaycasterBlockIDsShader->setHeaderAndRebuild(headerSource);
-  m_image3DRaycasterShader->setHeaderAndRebuild(headerSource);
+  m_image3DRaycasterShader->setHeader(headerSource);
   m_mergeChannelShader->setHeaderAndRebuild(headerSource);
   m_copyTextureShader->setHeaderAndRebuild(headerSource);
   if (benchmarkRawMIPExportEnabled()) {
     CHECK(m_scBenchmarkRawMIPShader != nullptr);
     CHECK(m_image3DBenchmarkRawMIPShader != nullptr);
     m_scBenchmarkRawMIPShader->setHeaderAndRebuild(rawMIPHeaderSource);
-    m_image3DBenchmarkRawMIPShader->setHeaderAndRebuild(rawMIPHeaderSource);
+    m_image3DBenchmarkRawMIPShader->setHeader(rawMIPHeaderSource);
   }
   if (benchmarkScreenSpaceAuditEnabled()) {
     CHECK(m_scBenchmarkScreenSpaceAuditShader != nullptr);
     CHECK(m_image3DBenchmarkScreenSpaceAuditShader != nullptr);
     m_scBenchmarkScreenSpaceAuditShader->setHeaderAndRebuild(screenSpaceAuditHeaderSource);
-    m_image3DBenchmarkScreenSpaceAuditShader->setHeaderAndRebuild(screenSpaceAuditHeaderSource);
+    m_image3DBenchmarkScreenSpaceAuditShader->setHeader(screenSpaceAuditHeaderSource);
   }
+  m_shaderLevelCount = m_img ? m_img->numLevels() : 1;
 }
 
 void Z3DImgRaycasterRenderer::prepareEntryExit(const ZMesh& clipped, bool flipped, Z3DEye eye, const glm::uvec2& size)
@@ -1488,7 +1488,7 @@ void Z3DImgRaycasterRenderer::prepareEntryExit(const ZMesh& clipped, bool flippe
   glDisable(GL_CULL_FACE);
 }
 
-std::string Z3DImgRaycasterRenderer::generateHeader()
+std::string Z3DImgRaycasterRenderer::prepareShaderHeader()
 {
   std::string header;
   header.reserve(512);
@@ -1554,7 +1554,7 @@ std::string Z3DImgRaycasterRenderer::generateHeader()
     appendAnalyticRaySetupHeader(header);
   }
 
-  return header;
+  return m_rendererBase.generateHeader() + header;
 }
 
 void Z3DImgRaycasterRenderer::bindAnalyticRaySetupGL(Z3DShaderProgram& shader) const
@@ -1803,6 +1803,9 @@ void Z3DImgRaycasterRenderer::render2DImage(Z3DEye eye, const std::vector<size_t
 double
 Z3DImgRaycasterRenderer::render2DSliceOf3DImage(Z3DEye eye, const std::vector<size_t>& visibleIdxs, bool progressive)
 {
+  if (m_shaderLevelCount != m_img->numLevels()) {
+    compile();
+  }
   if (progressive && m_channelIdx[eye] < 0) {
     render2DSliceOf3DImageFast(eye, visibleIdxs);
     m_channelIdx[eye] = 0;
@@ -1893,41 +1896,30 @@ Z3DImgRaycasterRenderer::render2DSliceOf3DImage(Z3DEye eye, const std::vector<si
     }
 
     // render channels one by one
-    m_image3DSliceWithTransferfunShader->bind();
+    auto& shader = m_img->bindFullResRenderShader(*m_image3DSliceWithTransferfunShader, c);
+    shader.setUniform("ze_to_screen_pixel_voxel_size", ze_to_screen_pixel_voxel_size);
+    shader.setProjectionViewMatrixUniform(eyeState.projectionViewMatrix);
+    shader.setViewMatrixUniform(eyeState.viewMatrix);
 
-    m_image3DSliceWithTransferfunShader->setUniform("ze_to_screen_pixel_voxel_size", ze_to_screen_pixel_voxel_size);
-    m_image3DSliceWithTransferfunShader->setProjectionViewMatrixUniform(eyeState.projectionViewMatrix);
-    m_image3DSliceWithTransferfunShader->setViewMatrixUniform(eyeState.viewMatrix);
-
-    if (visibleIdxs.size() == 1) {
-      m_img->bindFullResRenderShader(*m_image3DSliceWithTransferfunShader, c);
-      CHECK(c < m_transferFunctions.size());
-      CHECK(m_transferFunctions[c] != nullptr);
-      if (auto* tex = transferTextureGL(*m_transferFunctions[c])) {
-        m_image3DSliceWithTransferfunShader->bindTexture("transfer_function", tex);
-      }
-      for (auto& quad : m_quads) {
-        renderTriangleList(*m_VAO, *m_image3DSliceWithTransferfunShader, quad);
-      }
-    } else {
+    const bool layered = visibleIdxs.size() > 1;
+    if (layered) {
       layerLease.renderTarget->attachSlice(idx++);
       layerLease.renderTarget->bind();
       layerLease.renderTarget->clear();
-
-      m_img->bindFullResRenderShader(*m_image3DSliceWithTransferfunShader, c);
-      CHECK(c < m_transferFunctions.size());
-      CHECK(m_transferFunctions[c] != nullptr);
-      if (auto* tex = transferTextureGL(*m_transferFunctions[c])) {
-        m_image3DSliceWithTransferfunShader->bindTexture("transfer_function", tex);
-      }
-      for (auto& quad : m_quads) {
-        renderTriangleList(*m_VAO, *m_image3DSliceWithTransferfunShader, quad);
-      }
-
+    }
+    m_img->bindFullResRenderTextures(shader, c);
+    CHECK(c < m_transferFunctions.size());
+    CHECK(m_transferFunctions[c] != nullptr);
+    if (auto* tex = transferTextureGL(*m_transferFunctions[c])) {
+      shader.bindTexture("transfer_function", tex);
+    }
+    for (auto& quad : m_quads) {
+      renderTriangleList(*m_VAO, shader, quad);
+    }
+    if (layered) {
       layerLease.renderTarget->release();
     }
-
-    m_image3DSliceWithTransferfunShader->release();
+    shader.release();
     // glFinish();
     bt.recordEvent("render image3d slice");
     STOP_AND_VLOG(bt)
@@ -2323,9 +2315,13 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
                                                        float ze_to_zw_b,
                                                        float ze_to_screen_pixel_voxel_size,
                                                        size_t totalChannels,
-                                                       Z3DShaderProgram& raycasterShader,
+                                                       Z3DPagedShader& raycasterVariants,
                                                        RaycastExportMode exportMode)
 {
+  // Raw MIP and screen-space audit also enter here. Refresh before block discovery.
+  if (m_shaderLevelCount != m_img->numLevels()) {
+    compile();
+  }
   auto cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
   auto& scratchPool = m_rendererBase.scratchPool();
   const bool firstProgressiveRound = progressive && round == 0 && c == 0;
@@ -2505,7 +2501,7 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   }
 
   // render channels one by one
-  raycasterShader.bind();
+  auto& raycasterShader = m_img->bindFullResRenderShader(raycasterVariants, c);
 
   raycasterShader.setUniform("ze_to_zw_b", ze_to_zw_b);
   raycasterShader.setUniform("ze_to_zw_a", ze_to_zw_a);
@@ -2542,7 +2538,7 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   glDrawBuffers(2, drawBuffers);
   currentTarget->clear();
 
-  m_img->bindFullResRenderShader(raycasterShader, c);
+  m_img->bindFullResRenderTextures(raycasterShader, c);
   if (exportMode != RaycastExportMode::RawMIP) {
     CHECK(c < m_transferFunctions.size());
     CHECK(m_transferFunctions[c] != nullptr);
@@ -3007,20 +3003,16 @@ void Z3DImgRaycasterRenderer::createResources(RenderBackend backend)
   m_sc2dImageShader = std::make_unique<Z3DShaderProgram>();
   m_scVolumeSliceWithTransferfunShader = std::make_unique<Z3DShaderProgram>();
   m_image3DSliceWithTransferfunBlockIDsShader = std::make_unique<Z3DShaderProgram>();
-  m_image3DSliceWithTransferfunShader = std::make_unique<Z3DShaderProgram>();
   m_image3DRaycasterBlockIDsShader = std::make_unique<Z3DShaderProgram>();
-  m_image3DRaycasterShader = std::make_unique<Z3DShaderProgram>();
   m_mergeChannelShader = std::make_unique<Z3DShaderProgram>();
   m_copyTextureShader = std::make_unique<Z3DShaderProgram>();
   if (benchmarkRawMIPExportEnabled()) {
     m_scBenchmarkRawMIPShader = std::make_unique<Z3DShaderProgram>();
-    m_image3DBenchmarkRawMIPShader = std::make_unique<Z3DShaderProgram>();
   }
   if (benchmarkScreenSpaceAuditEnabled()) {
     m_scBenchmarkScreenSpaceAuditShader = std::make_unique<Z3DShaderProgram>();
-    m_image3DBenchmarkScreenSpaceAuditShader = std::make_unique<Z3DShaderProgram>();
   }
-  const std::string headerSource = m_rendererBase.generateHeader() + generateHeader();
+  const std::string headerSource = prepareShaderHeader();
   m_scRaycasterShader->loadFromSourceFile("pass.vert", "volume_raycaster_single_channel.frag", headerSource);
   m_sc2dImageShader->loadFromSourceFile("transform_with_2dtexture.vert",
                                         "image2d_with_transfun_single_channel.frag",
@@ -3031,35 +3023,36 @@ void Z3DImgRaycasterRenderer::createResources(RenderBackend backend)
   m_image3DSliceWithTransferfunBlockIDsShader->loadFromSourceFile("transform_with_3dtexture_and_eye_coordinate.vert",
                                                                   "image3d_slice_with_transfun_blockID.frag",
                                                                   headerSource);
-  m_image3DSliceWithTransferfunShader->loadFromSourceFile("transform_with_3dtexture_and_eye_coordinate.vert",
-                                                          "image3d_slice_with_transfun.frag",
-                                                          headerSource);
+  m_image3DSliceWithTransferfunShader =
+    std::make_unique<Z3DPagedShader>("transform_with_3dtexture_and_eye_coordinate.vert",
+                                     "image3d_slice_with_transfun.frag",
+                                     headerSource);
   m_image3DRaycasterBlockIDsShader->loadFromSourceFile("pass.vert", "image3d_raycaster_blockID.frag", headerSource);
-  m_image3DRaycasterShader->loadFromSourceFile("pass.vert", "image3d_raycaster.frag", headerSource);
+  m_image3DRaycasterShader = std::make_unique<Z3DPagedShader>("pass.vert", "image3d_raycaster.frag", headerSource);
   m_mergeChannelShader->loadFromSourceFile("pass.vert", "image2d_array_compositor.frag", headerSource);
   m_copyTextureShader->loadFromSourceFile("pass.vert", "copy_raycaster_image.frag", headerSource);
   if (benchmarkRawMIPExportEnabled()) {
     CHECK(m_scBenchmarkRawMIPShader != nullptr);
-    CHECK(m_image3DBenchmarkRawMIPShader != nullptr);
     m_scBenchmarkRawMIPShader->loadFromSourceFile("pass.vert",
                                                   "volume_raycaster_single_channel_benchmark.frag",
                                                   headerSource + "#define RAW_MIP_OUTPUT\n");
-    m_image3DBenchmarkRawMIPShader->loadFromSourceFile("pass.vert",
-                                                       "image3d_raycaster_benchmark.frag",
-                                                       headerSource + "#define RAW_MIP_OUTPUT\n");
+    m_image3DBenchmarkRawMIPShader = std::make_unique<Z3DPagedShader>("pass.vert",
+                                                                      "image3d_raycaster_benchmark.frag",
+                                                                      headerSource + "#define RAW_MIP_OUTPUT\n");
   }
   if (benchmarkScreenSpaceAuditEnabled()) {
     CHECK(m_scBenchmarkScreenSpaceAuditShader != nullptr);
-    CHECK(m_image3DBenchmarkScreenSpaceAuditShader != nullptr);
     m_scBenchmarkScreenSpaceAuditShader->loadFromSourceFile("pass.vert",
                                                             "volume_raycaster_single_channel_benchmark.frag",
                                                             headerSource + "#define SCREEN_SPACE_AUDIT_OUTPUT\n");
-    m_image3DBenchmarkScreenSpaceAuditShader->loadFromSourceFile("pass.vert",
-                                                                 "image3d_raycaster_benchmark.frag",
-                                                                 headerSource + "#define SCREEN_SPACE_AUDIT_OUTPUT\n");
+    m_image3DBenchmarkScreenSpaceAuditShader =
+      std::make_unique<Z3DPagedShader>("pass.vert",
+                                       "image3d_raycaster_benchmark.frag",
+                                       headerSource + "#define SCREEN_SPACE_AUDIT_OUTPUT\n");
   }
   m_VAO = std::make_unique<Z3DVertexArrayObject>(1);
   CHECK_GL_ERROR
+  m_shaderLevelCount = m_img ? m_img->numLevels() : 1;
 }
 
 void Z3DImgRaycasterRenderer::destroyResources()

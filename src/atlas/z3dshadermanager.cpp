@@ -31,11 +31,28 @@ Z3DShader& Z3DShaderManager::shader(const QString& fn, const std::string& header
         fmt::format("Not supported file extension: {}. Use .vert, .geom or .frag as shader extension", filename));
     }
 
-    auto fileSource = readFileIntoQByteArray(filename);
+    const auto fileSource = readFileIntoQByteArray(filename);
     std::string src;
     src.reserve(header.size() + fileSource.size());
     src.append(header);
-    src.append(fileSource.constData(), fileSource.size());
+    // Expand direct, quoted includes from the same Qt resource tree. Keeping
+    // one translation unit avoids duplicating functions in the generated header.
+    const auto includePrefix = QByteArrayLiteral("#include \"");
+    if (fileSource.contains(includePrefix)) {
+      for (const auto& line : fileSource.split('\n')) {
+        const auto directive = line.trimmed();
+        if (directive.startsWith(includePrefix) && directive.size() > includePrefix.size() && directive.endsWith('"')) {
+          const auto name = directive.sliced(includePrefix.size(), directive.size() - includePrefix.size() - 1);
+          const auto contents = readFileIntoQByteArray(ZSystemInfo::instance().shaderPath(QString::fromUtf8(name)));
+          src.append(contents.constData(), contents.size());
+        } else {
+          src.append(line.constData(), line.size());
+        }
+        src.push_back('\n');
+      }
+    } else {
+      src.append(fileSource.constData(), fileSource.size());
+    }
 
     CHECK(context == Z3DContextGroup());
     auto shdr = std::make_unique<Z3DShader>(type);

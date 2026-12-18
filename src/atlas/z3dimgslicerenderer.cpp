@@ -126,6 +126,9 @@ void Z3DImgSliceRenderer::setData(Z3DImg& img, const std::vector<std::unique_ptr
 {
   CHECK(colormaps.size() >= img.numChannels() && img.is3DData());
 
+  // The cache keys refer to parameters owned by the previous image.
+  m_colormapCache.textures.clear();
+  m_colormapCache.meta.clear();
   m_img = &img;
   m_colormaps = &colormaps;
   // Build raw ZColorMap pointer cache for Vulkan payloads
@@ -135,8 +138,9 @@ void Z3DImgSliceRenderer::setData(Z3DImg& img, const std::vector<std::unique_ptr
     m_colormapsRaw.push_back(&(p->get()));
   }
 
+  // A new attachment can have a different hierarchy at the same channel count.
+  compile();
   if (m_img->numChannels() != m_volumeUniformNames.size()) {
-    compile();
     m_volumeUniformNames.resize(m_img->numChannels());
     m_colormapUniformNames.resize(m_img->numChannels());
     for (size_t i = 0; i < m_img->numChannels(); ++i) {
@@ -749,16 +753,15 @@ void Z3DImgSliceRenderer::compile()
   DCHECK(m_mergeChannelShader != nullptr);
   DCHECK(m_image3DSliceWithColorMapBlockIDsShader != nullptr);
   DCHECK(m_image3DSliceWithColorMapShader != nullptr);
-  // m_volumeSliceShader.setHeaderAndRebuild(m_rendererBase.generateHeader() + generateHeader());
-
-  m_scVolumeSliceShader->setHeaderAndRebuild(m_rendererBase.generateHeader() + generateHeader());
-  m_mergeChannelShader->setHeaderAndRebuild(m_rendererBase.generateHeader() + generateHeader());
-
-  m_image3DSliceWithColorMapBlockIDsShader->setHeaderAndRebuild(m_rendererBase.generateHeader() + generateHeader());
-  m_image3DSliceWithColorMapShader->setHeaderAndRebuild(m_rendererBase.generateHeader() + generateHeader());
+  const std::string header = prepareShaderHeader();
+  m_scVolumeSliceShader->setHeaderAndRebuild(header);
+  m_mergeChannelShader->setHeaderAndRebuild(header);
+  m_image3DSliceWithColorMapBlockIDsShader->setHeaderAndRebuild(header);
+  m_image3DSliceWithColorMapShader->setHeader(header);
+  m_shaderLevelCount = m_img ? m_img->numLevels() : 1;
 }
 
-std::string Z3DImgSliceRenderer::generateHeader()
+std::string Z3DImgSliceRenderer::prepareShaderHeader()
 {
   std::string header;
   header.reserve(192);
@@ -773,7 +776,7 @@ std::string Z3DImgSliceRenderer::generateHeader()
   }
 
   header.append("#define MAX_PROJ_MERGE\n");
-  return header;
+  return m_rendererBase.generateHeader() + header;
 }
 
 double Z3DImgSliceRenderer::renderProgressively(Z3DEye eye)
@@ -831,6 +834,9 @@ void Z3DImgSliceRenderer::render(Z3DEye eye)
 
 double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
 {
+  if (m_shaderLevelCount != m_img->numLevels()) {
+    compile();
+  }
   if (progressive && m_progress[eye] == 0) {
     renderSliceFast(eye);
     m_progress[eye] = 0.5;
@@ -913,8 +919,7 @@ double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
     maybeCancel(cancellationToken);
 
     fillSlicePages(*m_img, i, missingBlockIDs, cancellationToken, bt);
-    auto& shader = *m_image3DSliceWithColorMapShader;
-    shader.bind();
+    auto& shader = m_img->bindFullResRenderShader(*m_image3DSliceWithColorMapShader, i);
     auto shaderGuard = folly::makeGuard([&shader]() {
       shader.release();
     });
@@ -935,7 +940,7 @@ double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
     });
 
     // On macOS the page bindings must be applied after selecting the target layer.
-    m_img->bindFullResRenderShader(shader, i);
+    m_img->bindFullResRenderTextures(shader, i);
     if (auto* tex = colormapTextureGL((*m_colormaps)[i]->get())) {
       shader.bindTexture("colormap", tex);
     }
@@ -1010,9 +1015,8 @@ void Z3DImgSliceRenderer::createResources(RenderBackend backend)
   m_scVolumeSliceShader = std::make_unique<Z3DShaderProgram>();
   m_mergeChannelShader = std::make_unique<Z3DShaderProgram>();
   m_image3DSliceWithColorMapBlockIDsShader = std::make_unique<Z3DShaderProgram>();
-  m_image3DSliceWithColorMapShader = std::make_unique<Z3DShaderProgram>();
 
-  const std::string header = m_rendererBase.generateHeader() + generateHeader();
+  const std::string header = prepareShaderHeader();
   m_scVolumeSliceShader->loadFromSourceFile("transform_with_3dtexture.vert",
                                             "volume_slice_with_colormap_single_channel.frag",
                                             header);
@@ -1020,12 +1024,14 @@ void Z3DImgSliceRenderer::createResources(RenderBackend backend)
   m_image3DSliceWithColorMapBlockIDsShader->loadFromSourceFile("transform_with_3dtexture_and_eye_coordinate.vert",
                                                                "image3d_slice_with_transfun_blockID.frag",
                                                                header);
-  m_image3DSliceWithColorMapShader->loadFromSourceFile("transform_with_3dtexture_and_eye_coordinate.vert",
-                                                       "image3d_slice_with_colormap.frag",
-                                                       header);
+  m_image3DSliceWithColorMapShader =
+    std::make_unique<Z3DPagedShader>("transform_with_3dtexture_and_eye_coordinate.vert",
+                                     "image3d_slice_with_colormap.frag",
+                                     header);
   CHECK_GL_ERROR;
 
   m_VAO = std::make_unique<Z3DVertexArrayObject>(1);
+  m_shaderLevelCount = m_img ? m_img->numLevels() : 1;
 }
 
 void Z3DImgSliceRenderer::destroyResources()

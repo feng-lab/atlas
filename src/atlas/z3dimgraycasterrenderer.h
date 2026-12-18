@@ -4,6 +4,7 @@
 #include "z3draysetup.h"
 #include "z3dtransferfunction.h"
 #include "zmesh.h"
+#include "z3dpagedshader.h"
 #include "z3dshaderprogram.h"
 #include "z3dtexture.h"
 #include "z3dtextureandeyecoordinaterenderer.h"
@@ -84,6 +85,12 @@ public:
   explicit Z3DImgRaycasterRenderer(Z3DRendererBase& rendererBase);
 
   void setData(Z3DImg& img);
+
+  void detachImage()
+  {
+    m_img = nullptr;
+    setChannelCount(0);
+  }
   // Targets are owned internally; no external override needed
 
   // Vulkan-only helper: build a sequence of stage-specific payloads that
@@ -304,7 +311,7 @@ protected:
 
   void bindVolumeAndTransferFunc(Z3DShaderProgram& shader, size_t idx) const;
 
-  [[nodiscard]] std::string generateHeader();
+  [[nodiscard]] std::string prepareShaderHeader();
 
   void render(Z3DEye eye) override;
 
@@ -335,7 +342,7 @@ private:
                                 float ze_to_zw_b,
                                 float ze_to_screen_pixel_voxel_size,
                                 size_t totalChannels,
-                                Z3DShaderProgram& raycasterShader,
+                                Z3DPagedShader& raycasterVariants,
                                 RaycastExportMode exportMode = RaycastExportMode::Display);
 
   void render3DImageFast(Z3DEye eye, const std::vector<size_t>& visibleIdxs);
@@ -369,11 +376,11 @@ protected:
   std::unique_ptr<Z3DShaderProgram> m_sc2dImageShader;
   std::unique_ptr<Z3DShaderProgram> m_scVolumeSliceWithTransferfunShader;
   std::unique_ptr<Z3DShaderProgram> m_image3DSliceWithTransferfunBlockIDsShader;
-  std::unique_ptr<Z3DShaderProgram> m_image3DSliceWithTransferfunShader;
+  std::unique_ptr<Z3DPagedShader> m_image3DSliceWithTransferfunShader;
   std::unique_ptr<Z3DShaderProgram> m_image3DRaycasterBlockIDsShader;
-  std::unique_ptr<Z3DShaderProgram> m_image3DRaycasterShader;
-  std::unique_ptr<Z3DShaderProgram> m_image3DBenchmarkRawMIPShader;
-  std::unique_ptr<Z3DShaderProgram> m_image3DBenchmarkScreenSpaceAuditShader;
+  std::unique_ptr<Z3DPagedShader> m_image3DRaycasterShader;
+  std::unique_ptr<Z3DPagedShader> m_image3DBenchmarkRawMIPShader;
+  std::unique_ptr<Z3DPagedShader> m_image3DBenchmarkScreenSpaceAuditShader;
   std::unique_ptr<Z3DShaderProgram> m_mergeChannelShader;
   std::unique_ptr<Z3DShaderProgram> m_copyTextureShader;
 
@@ -391,6 +398,8 @@ protected:
 
   ImgCompositingMode m_compositingModeValue = ImgCompositingMode::DirectVolumeRendering;
 
+  // LEVEL_COUNT used by this renderer's current GL discovery and sampling programs.
+  size_t m_shaderLevelCount = 1;
   Z3DImg* m_img = nullptr;
   std::vector<std::string> m_volumeUniformNames;
   std::vector<std::string> m_volumeDimensionNames;

@@ -83,6 +83,10 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   equal-peak MIP test uses 320 bytes and checks for `VUID-vkCmdBindDescriptorSets-pDescriptorSets-01979`
   alongside its pixel assertion. With validation enabled on M5 Pro, the reported count fell from six to zero.
   See `VulkanImgPageDataTest` for the case where a smaller allocation ends exactly at the arena boundary.
+- [x] **Respect scratch lease and image pack lifetimes.** During backend switches, `Z3DRendererBase`
+  can release scratch targets through borrowed lease addresses. At teardown, each lease returns its
+  own slot on destruction. When replacing an image, `Z3DImgFilter::setData()` disconnects its three
+  connections to the old pack and preserves unrelated subscriptions.
 - [ ] **Retest the integer-attachment diagnostic after updating MoltenVK.** Atlas disables blending on both
   block-ID pipelines. The [SDK 1.4.363.1 driver](https://github.com/KhronosGroup/MoltenVK/blob/db66022459ffb663aa2b50f6b018bc2e124f5edf/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1835-L1836)
   warns for non-blendable formats even with blending disabled. [Upstream](https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1807-L1808)
@@ -229,11 +233,48 @@ changes.
     M5 Pro. On Radeon and Intel the corrected shaders reproduced A byte for byte under automatic,
     constrained and over-capacity budgets with both upload modes. Preview fallback still applies when
     the slice exceeds capacity.
-- [ ] Repeat the corrected camera-return and reversed-load tests on Apple Silicon. Check the cost of
-  non-power-of-two layouts. In two opposite-order pairs the UHD 630 warm raycasting batch went from
-  14.0–14.2 ms to 23.7–23.8 ms on a synthetic 1280 × 768 × 256 cache. The large volume used a power-of-two
-  cache and stayed near 89 ms. Evaluate fixed slots indexed by logical brick ID when the entire hierarchy
-  fits. Preserve existing memory bounds, eviction semantics and deterministic samples after cache resets.
+- [x] Verify the Vulkan sampling correction on Apple Silicon. The M5 Pro reproduced the initial view after
+  eviction and reversed discovery. Reusing the logical brick origin reduced the corrected MoltenVK draw
+  batch from 8.139 to 4.504 ms on the 30 GiB volume with unchanged images.
+- [x] Verify OpenGL camera return and reversed discovery on the Radeon Pro 5600M, UHD 630 and M5 Pro.
+  On the M5 Pro, increasing the synthetic cache from 15 to 16 slots reduced median draw time from
+  23.93 to 6.12 ms but changed the visible layer on 151 of 73,728 rays. Forcing explicit interpolation
+  on the larger grid reproduced the smaller grid's images.
+- [x] Check sampling accuracy independently of camera return. At recorded OpenGL sample positions,
+  explicit interpolation agreed with the reference layer on all 73,728 rays per GPU. Filtered lookups
+  disagreed on 139 Radeon, 149 Intel and 151 M5 rays. Readback changed some Intel pixels, so these
+  counts describe the traced rays. Independent depth readback without shader edits confirmed 149 layer
+  changes between the ordinary Intel layouts. Isolated Vulkan and OpenGL samplers agreed at identical
+  inputs on both Intel Mac GPUs, including halo and upper-face cases.
+  - On the 30 GiB pressure scene, the hardware path and the reference picked opposite sides of the
+    slice on 2 Radeon and 10 Intel rays in a targeted set of 112. Changing only the OpenGL raycaster
+    to explicit interpolation reproduced all 12 predicted switches without tracing. This set includes
+    known close peaks and cannot estimate an image-wide error rate.
+- [x] Evaluate direct 8-bit phase rounding for irregular R8 caches. Isolated OpenGL and MoltenVK
+  samplers passed 11,010,048 relocation comparisons across Radeon Pro 5600M, UHD 630 and M5 Pro.
+  In the M5 OpenGL pressure view, explicit interpolation agreed with the numerical reference at
+  1,950 of the 1,952 disputed pixels. Hardware filtering tied the peaks at 1,780 of those pixels.
+  These figures apply to the disputed pixels in this view. Keep the frontmost tie rule.
+- [x] Verify integrated normal and high-precision sampling on OpenGL and MoltenVK on the three Mac GPUs,
+  including fresh and resumed frames, camera returns, saved scenes and paired timings. Keep the flexible
+  allocator.
+- [x] Compare physical slot relocation across Radeon Pro 5600M, Intel UHD 630 and Apple M5 Pro on macOS,
+  GeForce RTX 3060 Laptop on Windows and GeForce RTX 3090 on Linux. Across OpenGL and Vulkan, all
+  29,983,680 pairs at 256 steps matched, counting one run per GPU and API. Matching results on both
+  APIs on one GPU can reflect a shared filtering implementation.
+- [x] Use 256 steps on irregular R8 caches across drivers and 8192 when every edge is a power of two.
+  High precision or any edge above 2048 texels selects explicit interpolation. Other sampler rounding
+  rules could still expose placement errors. Before adding an exception, reproduce the difference
+  with identical texels and logical coordinates in different slots, compare with explicit interpolation
+  and narrow the change to the affected configurations.
+- [x] Verify sampling specialization on the Radeon Pro 5600M and UHD 630 after the M5 Pro run. Both
+  backends matched the earlier images and paging records, including switches back to cached variants.
+  Specialization recovered the UHD Vulkan overhead on the 15-slot fixture. GPU batch time fell
+  12.2% on matched transfer-free frames. Radeon Vulkan timestamps varied across launches.
+  On Radeon, alternating variants in the same process reduced the median submission-to-fence
+  interval by 3.6% in normal mode and increased it by 2.4% in high precision, averaged over four
+  processes per mode. The corresponding render-time changes were −1.1% and +0.3%. Treat those as
+  fixture results. In 22 of 128 warm frames the reported GPU time exceeded the enclosing host interval.
 - [ ] Profile repeated brick replacement before tuning metadata further. A 50-frame 4K camera sequence
   needed 14,200 brick uploads on the Radeon and 210,977 on the UHD 630, including 849 and 197,626 host
   restores respectively. Both modes reproduced all 50 images per device. Partial updates eliminated most

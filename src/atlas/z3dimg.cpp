@@ -1,4 +1,6 @@
 #include "z3dimg.h"
+#include "z3dpagedinterpolation.h"
+#include "z3dpagedshader.h"
 #include "zcommandlineflags.h"
 
 #include "z3dshaderprogram.h"
@@ -811,9 +813,24 @@ uint32_t Z3DImg::maxPagedBlockID() const
   return m_maxPagedBlockID;
 }
 
-void Z3DImg::bindFullResRenderShader(Z3DShaderProgram& shader, size_t c) const
+glm::vec4 Z3DImg::pagedSamplingParameters() const
 {
-  const_cast<Z3DImg*>(this)->ensureGLPagingTexturesForChannel(c);
+  const glm::uvec3 extent = imageCacheSize();
+  CHECK(glm::all(glm::greaterThan(extent, glm::uvec3(0u)))) << "Invalid image cache size " << extent;
+  const float steps = Z3DPagedInterpolation::stepsPerVoxel(extent, m_highPrecisionPagedInterpolation);
+  VLOG(1) << "Paged interpolation: cache=" << extent << " highPrecision=" << m_highPrecisionPagedInterpolation
+          << " stepsPerVoxel=" << steps;
+  return glm::vec4(1.f / glm::vec3(extent), steps);
+}
+
+Z3DShaderProgram& Z3DImg::bindFullResRenderShader(Z3DPagedShader& variants, size_t c)
+{
+  ensureGLPagingTexturesForChannel(c);
+  return variants.bind(pagedSamplingParameters());
+}
+
+void Z3DImg::bindFullResRenderTextures(Z3DShaderProgram& shader, size_t c) const
+{
   CHECK(m_channelPageDirectoryTextures[c] != nullptr);
   CHECK(m_channelPageTableCacheTextures[c] != nullptr);
   CHECK(m_channelImageCacheTextures[c] != nullptr);
@@ -823,8 +840,7 @@ void Z3DImg::bindFullResRenderShader(Z3DShaderProgram& shader, size_t c) const
   shader.setUniformArray("image_dimensions", m_imageDimensions.data(), m_numLevels);
   shader.setUniformArray("voxel_world_sizes", m_voxelWorldSizes.data(), m_numLevels);
   shader.setUniform("image_block_size", m_imageBlockSize);
-  shader.setUniform("image_address_to_normalized_texture_coord",
-                    1.f / glm::vec3(m_channelImageCacheTextures[c]->dimension()));
+  CHECK(m_channelImageCacheTextures[c]->dimension() == imageCacheSize());
 
   shader.bindTexture("page_directory", m_channelPageDirectoryTextures[c].get());
   shader.bindTexture("page_table_cache", m_channelPageTableCacheTextures[c].get());

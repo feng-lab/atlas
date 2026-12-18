@@ -119,20 +119,18 @@ inline void appendUvec3(std::vector<uint8_t>& buffer, const glm::uvec3& value)
   appendVec(buffer, glm::uvec4(value, 0u));
 }
 
-inline void appendVec3(std::vector<uint8_t>& buffer, const glm::vec3& value)
-{
-  appendVec(buffer, glm::vec4(value, 0.0f));
-}
-
 inline void appendScalar(std::vector<uint8_t>& buffer, float value)
 {
   appendVec(buffer, glm::vec4(value, 0.0f, 0.0f, 0.0f));
 }
 
-std::vector<uint8_t>
-buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVoxelSize, uint32_t levelCount)
+std::vector<uint8_t> buildPageDataBuffer(const glm::vec4& sampling,
+                                         const Z3DImg& image,
+                                         size_t channel,
+                                         float zeToScreenPixelVoxelSize,
+                                         uint32_t levelCount)
 {
-  (void)channel; // channel not needed for addrNorm when using imageCacheSize
+  CHECK_LT(channel, image.numChannels());
   CHECK_GT(levelCount, 0u) << "Image has zero paging levels (incomplete setup)";
 
   std::vector<uint8_t> data;
@@ -162,14 +160,10 @@ buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVo
   CHECK(ibs.x > 0u && ibs.y > 0u && ibs.z > 0u)
     << "Invalid imageBlockSize: (" << ibs.x << ", " << ibs.y << ", " << ibs.z << ")";
 
-  // Fixed header in std140: ptb, imageBlock, addrNorm, ze2px (each aligned to 16B)
+  // The third vec4 holds inverse cache extents in xyz and the phase grid in w.
   appendUvec3(data, ptb);
   appendUvec3(data, ibs);
-  const glm::uvec3 cacheSize = image.imageCacheSize();
-  CHECK(cacheSize.x > 0u && cacheSize.y > 0u && cacheSize.z > 0u)
-    << "Invalid image cache size: " << cacheSize.x << ", " << cacheSize.y << ", " << cacheSize.z;
-  const glm::vec3 addrNorm = 1.0f / glm::vec3(cacheSize);
-  appendVec3(data, addrNorm);
+  appendVec(data, sampling);
   appendScalar(data, zeToScreenPixelVoxelSize);
 
   // Per-level (grouped): dirBase, dims, posToIDs, voxelWorld
@@ -647,8 +641,9 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
       resources.levelCount = levelCount;
 
+      const auto sampling = payload.image->pagedSamplingParameters();
       const std::vector<uint8_t> pageData =
-        buildPageDataBuffer(*payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
+        buildPageDataBuffer(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
       const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
       CHECK(pageSlice.mapped != nullptr) << "Slice page-data uniform slice mapping missing";
       std::memcpy(pageSlice.mapped, pageData.data(), pageData.size());
@@ -1045,8 +1040,9 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
       resources.levelCount = levelCount;
 
+      const auto sampling = payload.image->pagedSamplingParameters();
       const std::vector<uint8_t> pageData =
-        buildPageDataBuffer(*payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
+        buildPageDataBuffer(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
       const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
       CHECK(pageSlice.mapped != nullptr) << "Slice page-data uniform slice mapping missing";
       std::memcpy(pageSlice.mapped, pageData.data(), pageData.size());
@@ -1056,6 +1052,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       const vk::DescriptorSet dsPageData = m_backend.sharedImgPageDataDescriptorSet(levelCount, pageDynOffset);
 
       sliceKey.levelCount = levelCount;
+      sliceKey.hardwareInterpolation = sampling.w > 0.f;
       PipelineInstance& pipeline = ensureSlicePipeline(sliceKey, formats);
       drawSpec.pipelineHandle = pipeline.pipeline->pipelineHandle();
       drawSpec.pipelineLayoutHandle = pipeline.pipeline->pipelineLayoutHandle();
@@ -1731,18 +1728,23 @@ ZVulkanImgSlicePipelineContext::ensureSlicePipeline(const SlicePipelineKey& key,
   instance.pipeline->setColorBlendAttachment(blend);
 
   if (paged) {
-    std::array<vk::SpecializationMapEntry, 1> entries{
-      vk::SpecializationMapEntry{.constantID = 70, .offset = 0, .size = sizeof(uint32_t)}
+    std::array<vk::SpecializationMapEntry, 2> entries{
+      vk::SpecializationMapEntry{.constantID = 70, .offset = 0,                .size = sizeof(uint32_t)},
+      vk::SpecializationMapEntry{.constantID = 72, .offset = sizeof(uint32_t), .size = sizeof(uint32_t)}
     };
-    uint32_t levelCount = std::max(1u, key.levelCount);
-    std::vector<uint8_t> data(sizeof(uint32_t));
-    std::memcpy(data.data(), &levelCount, sizeof(uint32_t));
+    std::array<uint32_t, 2> values{key.levelCount, key.hardwareInterpolation ? 1u : 0u};
+    std::vector<uint8_t> data(sizeof(values));
+    std::memcpy(data.data(), values.data(), sizeof(values));
     instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment,
                                                 std::vector(entries.begin(), entries.end()),
                                                 data);
   }
 
   instance.pipeline->create();
+  if (paged) {
+    VLOG(1) << "VK paged interpolation pipeline: stage=colormap method="
+            << (key.hardwareInterpolation ? "hardware" : "explicit");
+  }
 
   auto [inserted, _] = m_slicePipelines.emplace(key, std::move(instance));
   return inserted->second;

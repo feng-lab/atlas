@@ -5,11 +5,11 @@ uniform usampler3D page_directory;
 uniform uvec3 page_directory_bases[LEVEL_COUNT];
 uniform usampler3D page_table_cache;
 uniform uvec3 page_table_block_size;
-uniform sampler3D image_cache;
 uniform uvec3 image_dimensions[LEVEL_COUNT];
 uniform float voxel_world_sizes[LEVEL_COUNT];
 uniform uvec3 image_block_size;
-uniform vec3 image_address_to_normalized_texture_coord;
+
+#include "paged_image_sample.glslinc"
 
 uniform float ze_to_screen_pixel_voxel_size;
 
@@ -26,7 +26,7 @@ float sliceIntensity(int level)
 {
   if (level + 1 < LEVEL_COUNT) {
     vec3 position = texCoord0 * image_dimensions[level];
-    uvec3 voxelCoord = clamp(uvec3(position), uvec3(0), image_dimensions[level] - 1);
+    uvec3 voxelCoord = clamp(uvec3(position), uvec3(0), image_dimensions[level] - 1u);
     uvec3 pageTableCoord = voxelCoord / image_block_size;
     uvec4 page = texelFetch(page_directory, ivec3(page_directory_bases[level] + pageTableCoord / page_table_block_size), 0);
     if (page.w != UNMAPPED && page.w != EMPTY) {
@@ -36,9 +36,8 @@ float sliceIntensity(int level)
       return 0.0;
     }
     if (page.w != UNMAPPED) {
-      vec3 fraction = position - vec3(voxelCoord);
-      vec3 address = page.xyz + voxelCoord % image_block_size + fraction + 2.0;
-      return texture(image_cache, address * image_address_to_normalized_texture_coord).r;
+      return atlasSamplePagedVoxel(page.xyz, voxelCoord, voxelCoord % image_block_size,
+                                   position);
     }
   }
 

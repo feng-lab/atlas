@@ -498,7 +498,16 @@ Full‑Resolution Progressive Raycaster (paged bricks)
     - Compute `voxelCoord` and `pageTableCoord = voxelCoord / image_block_size`.
     - Fetch page directory at `page_directory_bases[level] + pageTableCoord / page_table_block_size`.
     - If mapped: fetch page table entry; if mapped and not empty, sample within that brick until leaving the block:
-      - Atlas address = `entry.xyz + (voxelCoord % image_block_size) + frac + 2.0` (padding) → `image_cache` sample.
+      - Subtract the logical brick origin from the clamped voxel. Check both bounds before using the unsigned local offset.
+      - `paged_image_sample.glslinc` computes the fractional position before adding the physical slot and two-voxel halo.
+        At the upper image face the fraction can equal one. `Z3DPagedInterpolation` applies the same rule
+        to volumes and slices on every driver. With **High-precision paged interpolation** enabled or any
+        physical cache edge above 2048 texels, interpolate eight texel reads using logical weights.
+        Otherwise, snap the fraction to 1/8192 of a voxel if all three cache edges are powers of two,
+        or to 1/256 for any other shape. Both grids use one linear lookup at LOD zero.
+        OpenGL selects a cached program and Vulkan specializes its fragment stage for hardware or explicit
+        interpolation. Both hardware grids use the same program or pipeline with a uniform grid size.
+        Changing the per-image setting restarts refinement while retaining the physical cache and page mappings.
       - Composite (DVR/ISO/XRAY/MIP) with alpha scaled by 1/sampling_rate; advance `currentRayLength` by step.
     - If UNMAPPED: set `hitMissedBlock = true` to end the pass for CPU upload.
     - If EMPTY: skip ahead to the next block boundary.
@@ -520,6 +529,8 @@ Block‑ID Discovery (raycaster path)
 
 Slice From 3D (paged)
 
+- Both mapped slice paths use the same paged sampler as the raycaster. Empty bricks contribute zero intensity,
+  while missing bricks retain the resident preview.
 - Transfer‑function slice: page lookup per pixel → sample cache → TF.
   - src/atlas/Resources/shader/image3d_slice_with_transfun.frag:1
 - Colormap slice: same page lookup, then Nx1 2D colormap.

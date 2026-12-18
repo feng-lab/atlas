@@ -1,14 +1,18 @@
 #include "z3dcompositor.h"
 #include "z3dgpuinfo.h"
 #include "z3dimg.h"
+#include "z3dimgfilter.h"
 #include "z3dperfcollector.h"
+#include "z3drendererbackend.h"
 #include "z3drendererbase.h"
 #include "z3drenderervulkanbackend.h"
 #include "z3drenderglobalstate.h"
 #include "z3drenderingengine.h"
 #include "z3dtiledescriptor.h"
+#include "z3dtransformparameter.h"
 #include "zbenchtimer.h"
 #include "zcancellation.h"
+#include "zcolormap.h"
 #include "zcommandlineflags.h"
 #include "zdoc.h"
 #include "zimgdoc.h"
@@ -16,6 +20,7 @@
 #include "zimgreadstats.h"
 #include "zjson.h"
 #include "zlog.h"
+#include "zparameter.h"
 #include "zrenderthreadexecutor_tls.h"
 #include "zswc.h"
 #include "zswcdoc.h"
@@ -38,8 +43,10 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QByteArray>
 #include <QImage>
 #include <QSignalSpy>
+#include <QSurfaceFormat>
 #include <QTemporaryDir>
 
 #include <algorithm>
@@ -66,44 +73,59 @@ bool vulkanSmokeEnabled()
   return enabled != nullptr && std::string_view(enabled) == "1";
 }
 
-std::unique_ptr<QApplication> makeSmokeTestApplicationIfNeeded()
+std::unique_ptr<QApplication> makeSmokeTestApplicationIfNeeded(RenderBackend backend = RenderBackend::Vulkan)
 {
   if (QApplication::instance() != nullptr) {
     return {};
   }
 
-#if defined(__linux__)
-  static int argc = 3;
-  static char arg0[] = "zvulkantileworkerpooltest";
-  static char arg1[] = "-platform";
-  static char arg2[] = "offscreen";
-  static char* argv[] = {arg0, arg1, arg2, nullptr};
-#else
-  static int argc = 1;
-  static char arg0[] = "zvulkantileworkerpooltest";
-  static char* argv[] = {arg0, nullptr};
+  if (backend == RenderBackend::OpenGL) {
+    QCoreApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
+#if defined(__APPLE__) && defined(ATLAS_USE_CORE_PROFILE)
+    // Match the application's core context before creating the first offscreen surface.
+    QSurfaceFormat format;
+    format.setVersion(3, 3);
+    format.setProfile(QSurfaceFormat::CoreProfile);
+    QSurfaceFormat::setDefaultFormat(format);
 #endif
-  return std::make_unique<QApplication>(argc, argv);
+  }
+
+  static char arg0[] = "zvulkantileworkerpooltest";
+  // Qt removes its platform arguments. Recreate the list for each new application.
+  static int argc;
+  static std::array<char*, 4> argv;
+  argc = 1;
+  argv = {arg0, nullptr};
+#if defined(__linux__)
+  // Let OpenGL use the system's GL-capable Qt platform plugin.
+  if (backend == RenderBackend::Vulkan) {
+    static char arg1[] = "-platform";
+    static char arg2[] = "offscreen";
+    argc = 3;
+    argv = {arg0, arg1, arg2, nullptr};
+  }
+#endif
+  return std::make_unique<QApplication>(argc, argv.data());
 }
 
-class ScopedWarningCapture final : public absl::LogSink
+class ScopedLogCapture final : public absl::LogSink
 {
 public:
-  explicit ScopedWarningCapture(std::string_view message)
+  explicit ScopedLogCapture(std::string_view message, absl::LogSeverity minimumSeverity = absl::LogSeverity::kWarning)
     : m_message(message)
+    , m_minimumSeverity(minimumSeverity)
   {
     addLogSink(this);
   }
 
-  ~ScopedWarningCapture() override
+  ~ScopedLogCapture() override
   {
     removeLogSink(this);
   }
 
   void Send(const absl::LogEntry& entry) override
   {
-    if (entry.log_severity() >= absl::LogSeverity::kWarning &&
-        entry.text_message().find(m_message) != std::string_view::npos) {
+    if (entry.log_severity() >= m_minimumSeverity && entry.text_message().find(m_message) != std::string_view::npos) {
       m_count.fetch_add(1u, std::memory_order_relaxed);
     }
   }
@@ -115,6 +137,7 @@ public:
 
 private:
   const std::string m_message;
+  const absl::LogSeverity m_minimumSeverity;
   std::atomic<size_t> m_count = 0u;
 };
 
@@ -188,7 +211,7 @@ TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWa
   bool commandRan = false;
   std::weak_ptr<int> keepAliveSentinel;
   bool keepAliveReleasedBeforeUnwind = false;
-  ScopedWarningCapture warningCapture("ZVulkanLinearScript dropping unflushed nodes during exception unwinding");
+  ScopedLogCapture warningCapture("ZVulkanLinearScript dropping unflushed nodes during exception unwinding");
 
   EXPECT_THROW(runCancelledLinearScriptFlush(renderer,
                                              *backend,
@@ -768,7 +791,7 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   // A full-arena PageData range can violate the dynamic binding bounds even
   // when the shader reads the correct pixels from its much smaller slice.
   ASSERT_TRUE(setCommandLineOption("atlas_debug_vulkan", "true"));
-  ScopedWarningCapture invalidRange("VUID-vkCmdBindDescriptorSets-pDescriptorSets-01979");
+  ScopedLogCapture invalidRange("VUID-vkCmdBindDescriptorSets-pDescriptorSets-01979");
 
   // A 60-voxel interior gives this ray 39 blocks, more than the 32 IDs a single
   // discovery pass can request. An opaque slice separates the two equal peaks.
@@ -817,21 +840,25 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   EXPECT_NEAR(pixels.pixelColor(210, 210).red(), 100, 1);
 }
 
-TEST(ZVulkanImagePagingTest, CameraReturnPreservesPagedMipAndSliceAfterSlotReuse)
+void expectVisibleMipAndSlice(const QImage& pixels)
 {
-  if (!vulkanSmokeEnabled()) {
-    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the camera-return smoke";
+  // View A alternates between the gray MIP and the opaque green slice.
+  // Check both in the interior of one row, away from the bounding box.
+  bool grayMip = false;
+  bool greenSlice = false;
+  const int y = pixels.height() / 2;
+  for (int x = pixels.width() / 4; x < 3 * pixels.width() / 4; ++x) {
+    const QRgb pixel = pixels.pixel(x, y);
+    grayMip |= qRed(pixel) > 0 && qRed(pixel) == qGreen(pixel) && qRed(pixel) == qBlue(pixel);
+    greenSlice |= qGreen(pixel) > 0 && qRed(pixel) == 0 && qBlue(pixel) == 0;
   }
-  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
-  absl::FlagSaver flagSaver;
-  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
-  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
-  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+  EXPECT_TRUE(grayMip);
+  EXPECT_TRUE(greenSlice);
+}
 
+void savePagedMipAndSliceFixture(const QString& path)
+{
   // Two disjoint views each span five 252-voxel brick interiors along X.
-  QTemporaryDir directory;
-  ASSERT_TRUE(directory.isValid());
-  const QString path = directory.filePath(QStringLiteral("pan.tif"));
   ZImg volume(ZImgInfo(2520, 160, 64));
   volume.fill(1);
   for (size_t y = 0; y < volume.height(); ++y) {
@@ -851,19 +878,60 @@ TEST(ZVulkanImagePagingTest, CameraReturnPreservesPagedMipAndSliceAfterSlotReuse
     }
   }
   volume.save(path, FileFormat::Tiff);
+}
+
+void configurePagedMipAndSlice(json::object& state)
+{
+  // Color makes a change in visibility detectable even at equal intensities.
+  const ZColorMapParameter greenSlice(QStringLiteral("Slice Channel 1 Colormap"),
+                                      0.0,
+                                      1.0,
+                                      glm::col4(0, 0, 0, 255),
+                                      glm::col4(0, 255, 0, 255));
+  state["Full Resolution Rendering Bool"] = true;
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Sampling Rate Float"] = 1.0;
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0.0, 255.0};
+  state["Show Z Slice Bool"] = true;
+  state["Z Slice Position Int"] = 32;
+  state["Slice Channel 1 Colormap ColorMap"] = greenSlice.jsonValue();
+}
+
+void runPagedCameraReturnSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+  ASSERT_TRUE(setCommandLineOption("atlas_log_3d_paging_frame_stats", "true"));
+
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("pan.tif"));
+  savePagedMipAndSliceFixture(path);
 
   enum class LoadOrder
   {
     EvictAndRestore,
     AFirst,
-    BFirst
+    BFirst,
+    SavedHighPrecision
   };
+  constexpr auto precisionKey = "High-precision paged interpolation Bool";
   QImage reference;
-  for (const auto order : {LoadOrder::EvictAndRestore, LoadOrder::AFirst, LoadOrder::BFirst}) {
+  QImage highPrecisionReference;
+  QImage highPrecisionPlanarReference;
+  json::object savedHighPrecision;
+  for (const auto order :
+       {LoadOrder::EvictAndRestore, LoadOrder::AFirst, LoadOrder::BFirst, LoadOrder::SavedHighPrecision}) {
     const bool evict = order == LoadOrder::EvictAndRestore;
     const uint32_t budgetMiB = evict ? 768 : 1680;
     ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(budgetMiB * 1024 * 1024)));
     ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", evict ? "512" : "1024"));
+    // Verify the grid the renderer actually allocates under this device's budget.
+    const ScopedLogCapture grid(evict ? "imageCacheNumBlocks: (8, 1, 1)" : "imageCacheNumBlocks: (5, 3, 1)",
+                                absl::LogSeverity::kInfo);
     ZDoc doc;
     QString error;
     const size_t id = doc.imgDoc().loadFile(path, error);
@@ -872,52 +940,360 @@ TEST(ZVulkanImagePagingTest, CameraReturnPreservesPagedMipAndSliceAfterSlotReuse
 
     Z3DRenderingEngine engine(doc);
     engine.init();
+    ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
     constexpr int width = 768;
     constexpr int height = 96;
     engine.setOutputSize(glm::uvec2(width, height));
     engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
     json::object state;
     engine.write(id, state);
-    state["Full Resolution Rendering Bool"] = true;
-    state["Compositing StringIntOption"] = "MIP Opaque";
-    state["Sampling Rate Float"] = 1.0;
-    state["Channel 1 Display Range DoubleSpan"] = json::array{0.0, 255.0};
-    state["Show Z Slice Bool"] = true;
-    state["Z Slice Position Int"] = 32;
-    engine.read(id, state);
+    ASSERT_TRUE(state.contains(precisionKey));
+    EXPECT_FALSE(state.at(precisionKey).as_bool());
+    configurePagedMipAndSlice(state);
+    engine.read(id, order == LoadOrder::SavedHighPrecision ? savedHighPrecision : state);
     engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
 
-    const auto capture = [&](float x, const QString& name) {
-      engine.camera().setCamera({x, 80.f, -768.f}, {x, 80.f, 32.f}, {0.f, -1.f, 0.f});
+    // Change just the live parameter, without reapplying other scene settings.
+    ZBoolParameter* precision = nullptr;
+    for (auto* parameter : engine.parametersOfViewSetting(id)) {
+      if (parameter->jsonKey() == QLatin1String(precisionKey)) {
+        precision = dynamic_cast<ZBoolParameter*>(parameter);
+        break;
+      }
+    }
+    ASSERT_NE(precision, nullptr);
+    EXPECT_TRUE(precision->isVisible());
+    EXPECT_TRUE(precision->isEnabled());
+
+    const auto captureCurrent = [&](const QString& name) {
       const QString output = directory.filePath(name);
       EXPECT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+      EXPECT_GT(grid.count(), 0u);
       const QImage pixels(output);
       EXPECT_EQ(pixels.size(), QSize(width, height));
       return pixels;
     };
+    const auto capture = [&](float x, const QString& name) {
+      engine.camera().setCamera({x, 80.f, -768.f}, {x, 80.f, 32.f}, {0.f, -1.f, 0.f});
+      return captureCurrent(name);
+    };
+    // Equal cuts use the paged transfer-function shader. Isolate the
+    // front checkerboard from both the volume raycast and the green slice.
+    const auto capturePlanar = [&](const QString& name) {
+      json::object planar;
+      engine.write(id, planar);
+      planar["Show Z Slice Bool"] = false;
+      planar["Z Cut FloatSpan"] = json::array{12.5, 12.5};
+      engine.read(id, planar);
+      return captureCurrent(name);
+    };
+    // The activity summary is suppressed on a completely resident frame.
+    // Check that the render still ran and found all five bricks mapped.
+    const auto switchPrecision = [&](bool enabled, const QString& name) {
+      const ScopedLogCapture warm("filled 5 blocks (5 already mapped", absl::LogSeverity::kInfo);
+      const ScopedLogCapture uploads("  GPU uploads:", absl::LogSeverity::kInfo);
+      precision->setValue(enabled);
+      const QImage pixels = captureCurrent(name);
+      EXPECT_GT(warm.count(), 0u);
+      EXPECT_EQ(uploads.count(), 0u);
+      return pixels;
+    };
+
+    // Explicit interpolation must also match a cold render on a different
+    // cache layout, even if the driver's normal mode already uses it.
+    if (order == LoadOrder::SavedHighPrecision) {
+      json::object restored;
+      engine.write(id, restored);
+      EXPECT_TRUE(restored.at(precisionKey).as_bool());
+      EXPECT_EQ(capture(630.f, QStringLiteral("coldPrecise.png")), highPrecisionReference);
+
+      // A screenshot would switch out of progressive rendering and reset
+      // the pending work. Compare the actual interactive buffers instead.
+      engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+      const auto copyFrame = [&](QByteArray& frame) {
+        const auto* buffer = engine.monoReadyLocalBuffer();
+        ASSERT_NE(buffer, nullptr);
+        ASSERT_EQ(buffer->width, width);
+        ASSERT_EQ(buffer->height, height);
+        constexpr int byteCount = width * height * 4;
+        if (backend == RenderBackend::Vulkan) {
+          ASSERT_TRUE(buffer->externalStride == 0 || buffer->externalStride == width * 4);
+          ASSERT_NE(buffer->external, nullptr);
+          frame = QByteArray(reinterpret_cast<const char*>(buffer->external), byteCount);
+        } else {
+          ASSERT_GE(buffer->data.size(), byteCount);
+          frame = QByteArray(reinterpret_cast<const char*>(buffer->data.data()), byteCount);
+        }
+      };
+      QByteArray cold, preview, refined;
+      copyFrame(cold);
+      QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
+      QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+      precision->setValue(false);
+      engine.renderFast();
+      ASSERT_TRUE(errors.isEmpty());
+      ASSERT_FALSE(progress.isEmpty());
+      ASSERT_LT(progress.last().at(0).toInt(), 100);
+      copyFrame(preview);
+      ASSERT_NE(preview, cold);
+
+      progress.clear();
+      precision->setValue(true);
+      engine.render();
+      ASSERT_TRUE(errors.isEmpty());
+      ASSERT_FALSE(progress.isEmpty());
+      EXPECT_LT(progress.first().at(0).toInt(), 100);
+      EXPECT_EQ(progress.last().at(0).toInt(), 100);
+      copyFrame(refined);
+      EXPECT_EQ(refined, cold);
+
+      // This engine's first planar draw starts in explicit mode.
+      EXPECT_EQ(capturePlanar(QStringLiteral("firstPlanarPrecise.png")), highPrecisionPlanarReference);
+      continue;
+    }
 
     // A fresh 5 x 3 x 1 cache has room for both views. Load in opposite
     // orders to put A in different slots without any eviction.
     if (order == LoadOrder::AFirst) {
       reference = capture(630.f, QStringLiteral("first.png"));
+      expectVisibleMipAndSlice(reference);
       continue;
     }
     if (order == LoadOrder::BFirst) {
       const QImage b = capture(1890.f, QStringLiteral("firstB.png"));
       ASSERT_NE(b, reference);
       EXPECT_EQ(capture(630.f, QStringLiteral("afterB.png")), reference);
+      EXPECT_EQ(switchPrecision(true, QStringLiteral("afterBPrecise.png")), highPrecisionReference);
+      EXPECT_EQ(switchPrecision(false, QStringLiteral("afterBNormal.png")), reference);
       continue;
     }
 
-    // An 8 x 1 x 1 cache forces two displaced A bricks to return from host memory.
+    // An 8 x 1 x 1 cache forces two displaced A bricks to be uploaded again.
     const QImage a = capture(630.f, QStringLiteral("a.png"));
+    expectVisibleMipAndSlice(a);
     const QImage b = capture(1890.f, QStringLiteral("b.png"));
     ASSERT_NE(a, b);
     auto& perf = Z3DPerfCollector::instance();
     const auto beforeReturn = perf.immediateStats();
+    // Both backends report completed image uploads in the frame summary,
+    // regardless of where the CPU obtained the displaced bricks.
+    const ScopedLogCapture twoUploads(" blocks=2 page_directory=", absl::LogSeverity::kInfo);
     const QImage again = capture(630.f, QStringLiteral("again.png"));
-    EXPECT_EQ(perf.immediateStats().since(beforeReturn).hostRestores, 2u);
+    EXPECT_EQ(twoUploads.count(), 1u);
+    // Only the Vulkan uploader tracks restores from its host shadows.
+    if (backend == RenderBackend::Vulkan) {
+      EXPECT_EQ(perf.immediateStats().since(beforeReturn).hostRestores, 2u);
+    }
     EXPECT_EQ(a, again);
+    highPrecisionReference = switchPrecision(true, QStringLiteral("evictedPrecise.png"));
+    expectVisibleMipAndSlice(highPrecisionReference);
+    engine.write(id, savedHighPrecision);
+    ASSERT_TRUE(savedHighPrecision.at(precisionKey).as_bool());
+    EXPECT_EQ(switchPrecision(false, QStringLiteral("evictedNormal.png")), a);
+
+    // Exercise both planar programs on the power-of-two grid. The two
+    // interpolation modes can produce identical pixels on some devices.
+    const QImage planar = capturePlanar(QStringLiteral("planar.png"));
+    EXPECT_NE(planar, a);
+    highPrecisionPlanarReference = switchPrecision(true, QStringLiteral("planarPrecise.png"));
+    EXPECT_EQ(switchPrecision(false, QStringLiteral("planarNormal.png")), planar);
+  }
+}
+
+TEST(ZVulkanImagePagingTest, CameraReturnPreservesPagedMipAndSliceAfterSlotReuse)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the camera-return smoke";
+  }
+  runPagedCameraReturnSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DImagePagingTest, OpenGLCameraReturnPreservesPagedMipAndSliceAfterSlotReuse)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the camera-return smoke";
+  }
+  runPagedCameraReturnSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DImagePagingTest, OpenGLImageReplacementDisconnectsPreviousPack)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the replacement smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(RenderBackend::OpenGL);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::OpenGL);
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "128"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("replacement.tif"));
+  // The fixture exceeds the native 3D texture limit and exposes the full-resolution control.
+  savePagedMipAndSliceFixture(path);
+
+  // Both packs outlive the filter. Signal delivery is synchronous on the engine thread.
+  ZImgPack original(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+  ZImgPack replacement(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  int otherListenerCalls = 0;
+  Z3DImgFilter filter(engine.globalParas());
+  QSignalSpy errors(&filter, &Z3DImgFilter::renderingError);
+  filter.setData(original);
+  ASSERT_TRUE(errors.isEmpty());
+  auto* fullResolution = dynamic_cast<ZBoolParameter*>(filter.parameter(QStringLiteral("Full Resolution Rendering")));
+  ASSERT_NE(fullResolution, nullptr);
+  ASSERT_TRUE(fullResolution->isEnabled());
+  Q_EMIT original.enterSubregionView(128.f, 80.f, 8.f);
+  ASSERT_TRUE(fullResolution->get());
+  Q_EMIT original.exitSubregionView();
+  ASSERT_FALSE(fullResolution->get());
+
+  QObject::connect(&original, &ZImgPack::enterSubregionView, &filter, [&otherListenerCalls]() {
+    ++otherListenerCalls;
+  });
+  filter.setData(replacement);
+  ASSERT_TRUE(errors.isEmpty());
+  ASSERT_FALSE(fullResolution->get());
+  Q_EMIT original.enterSubregionView(128.f, 80.f, 8.f);
+  EXPECT_EQ(otherListenerCalls, 1);
+  EXPECT_FALSE(fullResolution->get());
+
+  Q_EMIT replacement.enterSubregionView(128.f, 80.f, 8.f);
+  ASSERT_TRUE(fullResolution->get());
+  Q_EMIT original.exitSubregionView();
+  EXPECT_TRUE(fullResolution->get());
+  Q_EMIT replacement.exitSubregionView();
+  EXPECT_FALSE(fullResolution->get());
+  EXPECT_TRUE(errors.isEmpty());
+
+  // Inspect both menu connections at teardown without opening a modal menu.
+  EXPECT_FALSE(
+    QObject::disconnect(&filter, &Z3DImgFilter::showImgContextMenu, &original, &ZImgPack::show3DImgContextMenu));
+  EXPECT_TRUE(
+    QObject::disconnect(&filter, &Z3DImgFilter::showImgContextMenu, &replacement, &ZImgPack::show3DImgContextMenu));
+}
+
+TEST(Z3DImagePagingTest, OpenGLPersistentLeasesBelongToTheirOwners)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the lease lifetime smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(RenderBackend::OpenGL);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::OpenGL);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+
+  // The engine's pool outlives both lease owners and the filter's renderer.
+  using Lease = Z3DScratchResourcePool::RenderTargetLease;
+  Lease retained;
+  const glm::uvec2 size(32u, 32u);
+  {
+    Z3DImgFilter filter(engine.globalParas());
+    auto& renderer = filter.rendererBase();
+    renderer.acquirePersistentTempRenderTarget2D(retained, size);
+    ASSERT_TRUE(retained);
+    // A backend switch can still return all registered slots while the owners are live.
+    renderer.releasePersistentLeases();
+    ASSERT_FALSE(retained);
+    renderer.acquirePersistentTempRenderTarget2D(retained, size);
+    ASSERT_TRUE(retained);
+
+    // Model a derived filter member that dies before its base. A separate allocation
+    // makes a second visit from the base destructor detectable under AddressSanitizer.
+    auto early = std::make_unique<Lease>();
+    renderer.acquirePersistentTempRenderTarget2D(*early, size);
+    ASSERT_TRUE(*early);
+    auto* target = early->renderTarget;
+    early.reset();
+    auto reused = renderer.scratchPool().acquireTempRenderTarget2D(size);
+    EXPECT_EQ(reused.renderTarget, target);
+  }
+  // Teardown must leave an owner that outlives the renderer in control of its slot.
+  EXPECT_TRUE(retained);
+}
+
+TEST(Z3DImagePagingTest, OpenGLScaleChangeRefreshesPagedMipAndSliceLevels)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the scale smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(RenderBackend::OpenGL);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::OpenGL);
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(1680u * 1024 * 1024)));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("scale.tif"));
+  savePagedMipAndSliceFixture(path);
+
+  // Without physical spacing, changing Z scale from 1 to 4 takes the 2048 preview
+  // from two levels to four. The 512 preview always has four, so it supplies a
+  // same-device reference that never needs a LEVEL_COUNT change.
+  std::array<QImage, 2> scaledReference;
+  for (const bool changeDepth : {false, true}) {
+    SCOPED_TRACE(changeDepth ? "two to four levels" : "four-level control");
+    ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", changeDepth ? "2048" : "512"));
+    ZDoc doc;
+    QString error;
+    const size_t id = doc.imgDoc().loadFile(path, error);
+    ASSERT_NE(id, 0u) << error.toStdString();
+    doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+    Z3DRenderingEngine engine(doc);
+    engine.init();
+    ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), RenderBackend::OpenGL);
+    // At this resolution the scaled view needs level 1 (2 x 2 x 1), which a
+    // stale two-level shader would mistake for the resident preview.
+    constexpr int width = 448;
+    constexpr int height = 56;
+    engine.setOutputSize(glm::uvec2(width, height));
+    engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+    json::object state;
+    engine.write(id, state);
+    configurePagedMipAndSlice(state);
+    engine.read(id, state);
+    engine.camera().setCamera({630.f, 80.f, -768.f}, {630.f, 80.f, 32.f}, {0.f, -1.f, 0.f});
+    engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
+    Z3DTransformParameter* transform = nullptr;
+    ZBoolParameter* precision = nullptr;
+    for (auto* parameter : engine.parametersOfViewSetting(id)) {
+      if (parameter->jsonKey() == QStringLiteral("Coord Transform 3DTransform")) {
+        transform = dynamic_cast<Z3DTransformParameter*>(parameter);
+      } else if (parameter->jsonKey() == QStringLiteral("High-precision paged interpolation Bool")) {
+        precision = dynamic_cast<ZBoolParameter*>(parameter);
+      }
+    }
+    ASSERT_NE(transform, nullptr);
+    ASSERT_NE(precision, nullptr);
+    const auto captureBoth = [&]() {
+      std::array<QImage, 2> pixels;
+      for (size_t mode = 0; mode < pixels.size(); ++mode) {
+        precision->setValue(mode != 0);
+        const QString output = directory.filePath(QStringLiteral("frame.png"));
+        EXPECT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+        pixels[mode] = QImage(output);
+        EXPECT_EQ(pixels[mode].size(), QSize(width, height));
+      }
+      return pixels;
+    };
+    // Prime both programs. A return-only comparison can pass even if the
+    // scaled frame was rendered entirely from the wrong preview.
+    const auto initial = captureBoth();
+    const ScopedLogCapture levelOne("levelScale: (2, 2, 1)", absl::LogSeverity::kInfo);
+    transform->setScale({1.f, 1.f, 4.f});
+    const auto scaled = captureBoth();
+    EXPECT_GT(levelOne.count(), 0u);
+    if (changeDepth) {
+      EXPECT_EQ(scaled, scaledReference);
+    } else {
+      scaledReference = scaled;
+    }
+    transform->setScale({1.f, 1.f, 1.f});
+    EXPECT_EQ(captureBoth(), initial);
   }
 }
 

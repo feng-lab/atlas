@@ -221,22 +221,22 @@ void Z3DRendererBase::submitBatches()
   m_cpuState.uniformBytesEstimate = 0;
 }
 
-Z3DRendererBase::~Z3DRendererBase()
-{
-  releasePersistentLeases();
-}
+// Registered leases are borrowed. Derived filter members can already be gone
+// when their renderer base is destroyed. Each lease releases its own slot.
+Z3DRendererBase::~Z3DRendererBase() = default;
 
 void Z3DRendererBase::releasePersistentLeases()
 {
   for (auto* lease : m_persistentLeases) {
-    if (lease != nullptr) {
-      lease->release();
-    }
+    CHECK(lease);
+    lease->release();
   }
 }
 
 void Z3DRendererBase::registerPersistentLease(Z3DScratchResourcePool::RenderTargetLease& lease)
 {
+  // Backend switches visit these addresses while the owners are live.
+  // Register only storage that stays in place through the last switch.
   auto* ptr = &lease;
   if (std::find(m_persistentLeases.begin(), m_persistentLeases.end(), ptr) == m_persistentLeases.end()) {
     m_persistentLeases.push_back(ptr);

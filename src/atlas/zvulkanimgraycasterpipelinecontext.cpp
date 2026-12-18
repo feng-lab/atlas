@@ -374,18 +374,16 @@ inline void appendUvec3(std::vector<uint8_t>& data, const glm::uvec3& value)
   appendStd140Uvec4(data, glm::uvec4(value, 0u));
 }
 
-inline void appendVec3(std::vector<uint8_t>& data, const glm::vec3& value)
-{
-  appendStd140Vec4(data, glm::vec4(value, 0.0f));
-}
-
 inline void appendScalar(std::vector<uint8_t>& data, float value)
 {
   appendStd140Vec4(data, glm::vec4(value, 0.0f, 0.0f, 0.0f));
 }
 
-std::vector<uint8_t>
-buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVoxelSize, uint32_t levelCount)
+std::vector<uint8_t> buildPageDataBuffer(const glm::vec4& sampling,
+                                         const Z3DImg& image,
+                                         size_t channel,
+                                         float zeToScreenPixelVoxelSize,
+                                         uint32_t levelCount)
 {
   // Caller supplies clamped levelCount; only validate here.
   CHECK_GT(levelCount, 0u) << "Image has zero paging levels (incomplete setup)";
@@ -431,19 +429,7 @@ buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVo
     VLOG(2) << "buildPageDataBuffer: append imageBlockSize";
   }
   appendUvec3(data, ibs);
-
-  // Compute address->normalized coordinate scale without relying on GL textures.
-  if (VLOG_IS_ON(2)) {
-    VLOG(2) << "buildPageDataBuffer: compute addr->norm from imageCacheSize";
-  }
-  const glm::uvec3 cacheSize = image.imageCacheSize();
-  CHECK(cacheSize.x > 0u && cacheSize.y > 0u && cacheSize.z > 0u)
-    << "Invalid image cache size: " << cacheSize.x << ", " << cacheSize.y << ", " << cacheSize.z;
-  const glm::vec3 addrNorm = 1.0f / glm::vec3(cacheSize);
-  if (VLOG_IS_ON(2)) {
-    VLOG(2) << fmt::format("buildPageDataBuffer: addrNorm=({}, {}, {})", addrNorm.x, addrNorm.y, addrNorm.z);
-  }
-  appendVec3(data, addrNorm);
+  appendStd140Vec4(data, sampling);
   appendScalar(data, zeToScreenPixelVoxelSize);
 
   // Levels packed group-by-level: dirBase, dims, posToBlockIDs, voxelWorldSize
@@ -490,21 +476,23 @@ buildPageDataBuffer(const Z3DImg& image, size_t channel, float zeToScreenPixelVo
     VLOG(2) << fmt::format("buildPageDataBuffer: end size={} bytes", data.size());
   }
   if (absl::GetFlag(FLAGS_atlas_vk_debug_raycaster_dump)) {
-    VLOG(2) << fmt::format(
-      "Page UBO summary: pageTableBlockSize=({}, {}, {}) imageBlockSize=({}, {}, {}) cacheSize=({}, {}, {}) addrNorm=({}, {}, {}) ze2px={:.6f}",
-      ptb.x,
-      ptb.y,
-      ptb.z,
-      ibs.x,
-      ibs.y,
-      ibs.z,
-      cacheSize.x,
-      cacheSize.y,
-      cacheSize.z,
-      (1.0f / glm::vec3(cacheSize)).x,
-      (1.0f / glm::vec3(cacheSize)).y,
-      (1.0f / glm::vec3(cacheSize)).z,
-      zeToScreenPixelVoxelSize);
+    const auto cacheSize = image.imageCacheSize();
+    VLOG(2) << fmt::format("Page UBO summary: pageTableBlockSize=({}, {}, {}) imageBlockSize=({}, {}, {}) "
+                           "cacheSize=({}, {}, {}) addrNorm=({}, {}, {}) stepsPerVoxel={} ze2px={:.6f}",
+                           ptb.x,
+                           ptb.y,
+                           ptb.z,
+                           ibs.x,
+                           ibs.y,
+                           ibs.z,
+                           cacheSize.x,
+                           cacheSize.y,
+                           cacheSize.z,
+                           sampling.x,
+                           sampling.y,
+                           sampling.z,
+                           sampling.w,
+                           zeToScreenPixelVoxelSize);
   }
   return data;
 }
@@ -862,8 +850,11 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
   prep.levelCount = levelCount;
   resources.levelCount = levelCount;
 
+  // Keep the pipeline choice with the same PageData used for every stage of this round.
+  const auto sampling = payload.image->pagedSamplingParameters();
+  prep.hardwareInterpolation = sampling.w > 0.f;
   const std::vector<uint8_t> pageData =
-    buildPageDataBuffer(*payload.image, prep.channelIndex, prep.zeToScreenPixelVoxelSize, levelCount);
+    buildPageDataBuffer(sampling, *payload.image, prep.channelIndex, prep.zeToScreenPixelVoxelSize, levelCount);
   const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
   CHECK(pageSlice.mapped != nullptr) << "Raycaster page-data uniform slice mapping missing";
   std::memcpy(pageSlice.mapped, pageData.data(), pageData.size());
@@ -928,8 +919,10 @@ ZVulkanImgRaycasterPipelineContext::preparePlanarPagedInputs(Z3DRendererBase& re
   inputs.levelCount = levelCount;
   resources.levelCount = levelCount;
 
+  const auto sampling = payload.image->pagedSamplingParameters();
+  inputs.hardwareInterpolation = sampling.w > 0.f;
   const std::vector<uint8_t> pageData =
-    buildPageDataBuffer(*payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
+    buildPageDataBuffer(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
   const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
   CHECK(pageSlice.mapped != nullptr) << "Planar paged page-data uniform slice mapping missing";
   std::memcpy(pageSlice.mapped, pageData.data(), pageData.size());
@@ -1088,6 +1081,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarDrawLayer(Z
   CHECK(!formats.colorFormats.empty()) << "ProgressivePlanarDrawLayer requires color attachment formats";
   PlanarPagedPipelineKey pipelineKey{inputs.levelCount,
                                      composite.resultOpaque,
+                                     inputs.hardwareInterpolation,
                                      formats.colorFormats,
                                      formats.depthFormat};
   PipelineInstance& pipeline = ensurePlanarPagedPipeline(pipelineKey, formats);
@@ -1868,8 +1862,6 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRender
   }
   const auto& prep = *prepOpt;
 
-  ChannelResources& resources = ensureChannelResources(prep.channelIndex);
-
   // Segment-managed progressive raycast: the backend owns dynamic rendering and attachment transitions.
   // This stage records draw commands only.
   const vulkan::AttachmentFormats formats = vulkan::extractAttachmentFormats(batch);
@@ -1879,8 +1871,9 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRender
                                         formats.colorFormats[1],
                                         composite.mode,
                                         composite.localMip,
-                                        composite.resultOpaque};
-  progressiveKey.levelCount = resources.levelCount;
+                                        composite.resultOpaque,
+                                        prep.levelCount,
+                                        prep.hardwareInterpolation};
   auto& progressivePipeline = ensureProgressivePipeline(progressiveKey, formats);
 
   RaycasterProgressivePushConstants pc{};
@@ -3659,16 +3652,18 @@ ZVulkanImgRaycasterPipelineContext::ensureProgressivePipeline(const ProgressiveP
                                 .size = static_cast<uint32_t>(sizeof(RaycasterProgressivePushConstants))};
   instance.pipeline->setPushConstantRanges({pcRange});
 
-  std::array<vk::SpecializationMapEntry, 4> entries{
+  std::array<vk::SpecializationMapEntry, 5> entries{
     vk::SpecializationMapEntry{.constantID = 80, .offset = 0 * sizeof(uint32_t), .size = sizeof(uint32_t)},
     vk::SpecializationMapEntry{.constantID = 81, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)},
     vk::SpecializationMapEntry{.constantID = 51, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-    vk::SpecializationMapEntry{.constantID = 70, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)}
+    vk::SpecializationMapEntry{.constantID = 70, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)},
+    vk::SpecializationMapEntry{.constantID = 72, .offset = 4 * sizeof(uint32_t), .size = sizeof(uint32_t)}
   };
-  std::array<uint32_t, 4> values{rayModeConstant(key.mode),
+  std::array<uint32_t, 5> values{rayModeConstant(key.mode),
                                  key.localMip ? 1u : 0u,
                                  key.resultOpaque ? 1u : 0u,
-                                 key.levelCount};
+                                 key.levelCount,
+                                 key.hardwareInterpolation ? 1u : 0u};
   std::vector<uint8_t> data(sizeof(values));
   std::memcpy(data.data(), values.data(), sizeof(values));
   instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment,
@@ -3677,6 +3672,8 @@ ZVulkanImgRaycasterPipelineContext::ensureProgressivePipeline(const ProgressiveP
 
   instance.pipeline->create();
 
+  VLOG(1) << "VK paged interpolation pipeline: stage=raycaster method="
+          << (key.hardwareInterpolation ? "hardware" : "explicit");
   if (absl::GetFlag(FLAGS_atlas_vk_debug_raycaster_dump)) {
     VLOG(2) << fmt::format("Raycaster specializations: mode={} localMip={} opaque={} levels={}",
                            static_cast<int>(key.mode),
@@ -3838,11 +3835,14 @@ ZVulkanImgRaycasterPipelineContext::ensurePlanarPagedPipeline(const PlanarPagedP
                                 .size = static_cast<uint32_t>(sizeof(glm::mat4) * 2)};
   instance.pipeline->setPushConstantRanges({vsRange});
 
-  std::array<vk::SpecializationMapEntry, 2> entries{
+  std::array<vk::SpecializationMapEntry, 3> entries{
     vk::SpecializationMapEntry{.constantID = 70, .offset = 0 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-    vk::SpecializationMapEntry{.constantID = 71, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)}
+    vk::SpecializationMapEntry{.constantID = 71, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)},
+    vk::SpecializationMapEntry{.constantID = 72, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)}
   };
-  std::array<uint32_t, 2> values{std::max(1u, key.levelCount), key.resultOpaque ? 1u : 0u};
+  std::array<uint32_t, 3> values{std::max(1u, key.levelCount),
+                                 key.resultOpaque ? 1u : 0u,
+                                 key.hardwareInterpolation ? 1u : 0u};
   std::vector<uint8_t> data(sizeof(values));
   std::memcpy(data.data(), values.data(), sizeof(values));
   instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment,
@@ -3850,6 +3850,8 @@ ZVulkanImgRaycasterPipelineContext::ensurePlanarPagedPipeline(const PlanarPagedP
                                               data);
 
   instance.pipeline->create();
+  VLOG(1) << "VK paged interpolation pipeline: stage=planar method="
+          << (key.hardwareInterpolation ? "hardware" : "explicit");
 
   auto [inserted, _] = m_planarPagedPipelines.emplace(key, std::move(instance));
   return inserted->second;

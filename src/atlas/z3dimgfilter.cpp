@@ -116,6 +116,7 @@ Z3DImgFilter::Z3DImgFilter(Z3DGlobalParameters& globalParas, QObject* parent)
   , m_textureCopyRenderer(m_rendererBase)
   , m_stayOnTop("Stay On Top", false)
   , m_fullResolutionRendering("Full Resolution Rendering", false)
+  , m_highPrecisionPagedInterpolation("High-precision paged interpolation", false)
   , m_raycasterCompositingMode("Compositing")
   , m_raycasterSamplingRate("Sampling Rate", 2.f, 0.01f, 20.f)
   , m_raycasterIsoValue("ISO Value", 0.5f, 0.0f, 1.0f)
@@ -188,6 +189,17 @@ Z3DImgFilter::Z3DImgFilter(Z3DGlobalParameters& globalParas, QObject* parent)
   addParameter(m_fullResolutionRendering);
   m_fullResolutionRendering.setDescription(
     QStringLiteral("Render at full resolution instead of adaptive downsampling (higher quality, slower)."));
+  m_highPrecisionPagedInterpolation.setDescription(
+    QStringLiteral("Interpolate eight neighboring voxels explicitly. This improves selection between nearly equal "
+                   "peaks at different depths and can slow rendering."));
+  // Update the shared image before addParameter invalidates progressive ray and slice results for every eye.
+  connect(&m_highPrecisionPagedInterpolation, &ZBoolParameter::valueChanged, this, [this]() {
+    // The filter can hold settings before an image is loaded. setData also applies the current choice.
+    if (m_3dImg) {
+      m_3dImg->setHighPrecisionPagedInterpolation(m_highPrecisionPagedInterpolation.get());
+    }
+  });
+  addParameter(m_highPrecisionPagedInterpolation);
   connect(this, &Z3DBoundedFilter::rendererCoordTransformChanged, this, &Z3DImgFilter::changeCoordTransform);
   //  connect(&m_globalParameters.interactionHandler,
   //          &Z3DTrackballInteractionHandler::enterInteractionMode,
@@ -291,8 +303,7 @@ Z3DImgFilter::Z3DImgFilter(Z3DGlobalParameters& globalParas, QObject* parent)
   m_raycasterSamplingRate.setDescription(
     QStringLiteral("Raymarching step size multiplier. Smaller values improve quality and cost more."));
 
-  m_imgRaycasterRenderer.setFastRendering(!m_fullResolutionRendering.get());
-  m_imgSliceRenderer.setFastRendering(!m_fullResolutionRendering.get());
+  fullResolutionRenderingToggled();
   connect(&m_fullResolutionRendering,
           &ZBoolParameter::valueChanged,
           this,
@@ -337,9 +348,6 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
     for (const auto& para : m_transferFuncParas) {
       m_widgetsGroup->removeChild(*para);
     }
-    //    for (const auto& para : m_imgRaycasterRenderer.texFilterModeParas()) {
-    //      m_widgetsGroup->removeChild(*para);
-    //    }
     for (const auto& cm : m_sliceColormaps) {
       m_widgetsGroup->removeChild(*cm);
     }
@@ -348,17 +356,30 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
     removeParameter(*m_parameters[m_numParas]);
   }
 
-  try {
+  // Header generation can run before a replacement is attached. A 2D
+  // replacement has no slice attachment at all.
+  const auto detachImage = [this]() {
+    // The source pack can outlive this attachment and still serve other views.
+    for (auto& connection : m_imgPackConnections) {
+      QObject::disconnect(connection);
+      connection = {};
+    }
+    m_imgRaycasterRenderer.detachImage();
+    m_imgSliceRenderer.detachImage();
+    m_3dImg.reset();
+    m_imgPackOverride.reset();
     m_channelVisibleParas.clear();
     m_transferFuncParas.clear();
-
+    m_sliceColormaps.clear();
+    m_doubleChannelRangeParas.clear();
+  };
+  try {
     // Z3DImg holds a reference to the provided ZImgPack, so any adapter pack
     // must live as long as m_3dImg.
     // For Vulkan, ensure any in-flight submissions have released their residency pins
     // before destroying the previous Z3DImg (owner-release triggers residency cleanup).
     m_rendererBase.flushVulkanWorkForTeardown("Z3DImgFilter::setData");
-    m_3dImg.reset();
-    m_imgPackOverride.reset();
+    detachImage();
     const ZImgPack* packFor3D = &imgPack;
     if (imgPack.isNeuroglancerPrecomputed()) {
       auto vol = imgPack.neuroglancerVolumeShared();
@@ -421,15 +442,15 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
                                        m_rendererParameters.coordTransform.scale(),
                                        drs,
                                        pagingCacheBudget(m_rendererBase));
+    m_3dImg->setHighPrecisionPagedInterpolation(m_highPrecisionPagedInterpolation.get());
     updateBlockIDTarget();
 
     // Layer target channel depth managed inside renderers now
     m_fullResolutionRendering.set(!m_3dImg->isVolumeDownsampled());
     m_fullResolutionRendering.setEnabled(m_3dImg->isVolumeDownsampled());
+    m_highPrecisionPagedInterpolation.setVisible(m_3dImg->isVolumeDownsampled() && m_3dImg->is3DData());
     // m_smoothInteraction.setVisible(m_3dImg->isVolumeDownsampled());
 
-    m_sliceColormaps.clear();
-    m_doubleChannelRangeParas.clear();
     for (size_t c = 0; c < m_3dImg->numChannels(); ++c) {
       m_sliceColormaps.emplace_back(
         std::make_unique<ZColorMapParameter>(QString("Slice Channel %1 Colormap").arg(c + 1)));
@@ -545,7 +566,21 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
     }
 
     updateBoundBox();
+  }
+  catch (const ZException& e) {
+    detachImage();
+    LOG(ERROR) << e.what();
+    Q_EMIT renderingError(QString("import 3d img error: %1").arg(e.what()));
+  }
+  catch (const std::exception& e) {
+    detachImage();
+    LOG(ERROR) << e.what();
+    Q_EMIT renderingError(QString("import 3d img error: %1").arg(e.what()));
+  }
 
+  // Publish controls only after both renderers have accepted the image.
+  // A failed attachment cannot service channel visibility changes.
+  if (m_3dImg) {
     for (const auto& para : m_channelVisibleParas) {
       addParameter(*para);
     }
@@ -575,19 +610,14 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
       m_widgetsGroup->emitWidgetsGroupChangedSignal();
     }
 
-    connect(this, &Z3DImgFilter::showImgContextMenu, &imgPack, &ZImgPack::show3DImgContextMenu);
-    connect(&imgPack, &ZImgPack::enterSubregionView, this, &Z3DImgFilter::enterSubregionView);
-    connect(&imgPack, &ZImgPack::exitSubregionView, this, &Z3DImgFilter::exitSubregionView);
-  }
-  catch (const ZException& e) {
-    m_3dImg.reset();
-    LOG(ERROR) << e.what();
-    Q_EMIT renderingError(QString("import 3d img error: %1").arg(e.what()));
-  }
-  catch (const std::exception& e) {
-    m_3dImg.reset();
-    LOG(ERROR) << e.what();
-    Q_EMIT renderingError(QString("import 3d img error: %1").arg(e.what()));
+    m_imgPackConnections = {connect(this, &Z3DImgFilter::showImgContextMenu, &imgPack, &ZImgPack::show3DImgContextMenu),
+                            connect(&imgPack, &ZImgPack::enterSubregionView, this, &Z3DImgFilter::enterSubregionView),
+                            connect(&imgPack, &ZImgPack::exitSubregionView, this, &Z3DImgFilter::exitSubregionView)};
+    for (const auto& connection : m_imgPackConnections) {
+      CHECK(connection);
+    }
+  } else if (m_widgetsGroup) {
+    m_widgetsGroup->emitWidgetsGroupChangedSignal();
   }
 
 #ifdef NO // ATLAS_DEBUG_VERSION
@@ -612,6 +642,7 @@ std::shared_ptr<ZWidgetsGroup> Z3DImgFilter::widgetsGroup()
     m_widgetsGroup->addChild(m_visible, 1);
     m_widgetsGroup->addChild(m_stayOnTop, 1);
     m_widgetsGroup->addChild(m_fullResolutionRendering, 1);
+    m_widgetsGroup->addChild(m_highPrecisionPagedInterpolation, 1);
     // m_widgetsGroup->addChild(m_smoothInteraction, 1);
 
     for (const auto& para : m_channelVisibleParas) {
@@ -952,17 +983,11 @@ void Z3DImgFilter::updateSize(const glm::uvec2& targetSize)
 void Z3DImgFilter::changeCoordTransform()
 {
   VLOG(1) << "image coord changed";
-  // invalidateAllFRVolumeSlices();
   if (m_3dImg) {
+    // Without physical spacing this can change the paging depth. Each GL
+    // renderer checks LEVEL_COUNT before discovery with its context current.
     m_3dImg->setScale(m_rendererParameters.coordTransform.scale());
   }
-  // Coord transform changes do not affect shader headers for either the
-  // raycaster or slice renderers (their macro headers depend on channel
-  // visibility/count, compositing mode, and clip-plane presence/count).
-  //
-  // Rebuilding and relinking GLSL programs here is extremely expensive and can
-  // dominate initial timeline application (e.g. setCurrentTime(0) during 3D
-  // animation export), so keep this path side-effect-free.
 
 #ifdef ATLAS_DEBUG_VERSION
   // World AABB changed; invalidate cached effective cuts
@@ -988,6 +1013,7 @@ void Z3DImgFilter::fullResolutionRenderingToggled()
 {
   m_imgRaycasterRenderer.setFastRendering(!m_fullResolutionRendering.get());
   m_imgSliceRenderer.setFastRendering(!m_fullResolutionRendering.get());
+  m_highPrecisionPagedInterpolation.setEnabled(m_fullResolutionRendering.get());
   // m_smoothInteraction.setVisible(m_3dImg && m_3dImg->isVolumeDownsampled() && m_fullResolutionRendering.get());
 }
 

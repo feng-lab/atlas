@@ -94,12 +94,13 @@ private:
   {
     bool validInput = true;
     uint32_t levelCount = 1;
+    bool hardwareInterpolation = false;
     std::vector<vk::Format> colorFormats;
     std::optional<vk::Format> depthFormat;
 
     auto tie() const
     {
-      return std::tuple(validInput, levelCount, colorFormats, depthFormat);
+      return std::tuple(validInput, levelCount, hardwareInterpolation, colorFormats, depthFormat);
     }
 
     bool operator<(const SlicePipelineKey& rhs) const
