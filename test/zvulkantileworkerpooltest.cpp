@@ -605,6 +605,143 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
   EXPECT_EQ(anisotropic, readBrick(reference, 0, 1));
 }
 
+TEST(ZVulkanImagePagingTest, AllocateChannelMetadataAtAttachAndRestoreIndependently)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the image paging smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_region_cache_memory_proportion", "0.3"));
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  ZVulkanPagedImageBlockUploader uploader(*device);
+
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("channels.nim"));
+  ZImg source(ZImgInfo(Z3DGpuInfo::instance().max3DTextureSize() + 1u, 32, 8, 2));
+  source.fill(0);
+  constexpr std::array<uint8_t, 2> markers{61, 197};
+  for (size_t c = 0; c < markers.size(); ++c) {
+    *source.data<uint8_t>(10, 3, 2, c) = markers[c];
+  }
+  source.save(path, FileFormat::HDF5Img);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::HDF5Img));
+  constexpr size_t edge = 64;
+  constexpr size_t brickBytes = edge * edge * edge;
+  constexpr Z3DPagingCacheBudget budget{brickBytes, 32u * 32 * 32 * sizeof(glm::uvec4)};
+  const std::vector<glm::dvec2> ranges{
+    {0., 255.},
+    {0., 255.}
+  };
+  Z3DImg image(pack, glm::vec3(1.f), ranges, budget);
+  ASSERT_TRUE(image.isVolumeDownsampled());
+  ASSERT_EQ(image.numChannels(), markers.size());
+  image.attachVulkanImageBlockUploader(&uploader);
+  image.setChannelDisplayRanges(ranges);
+
+  using Manager = ZVulkanResidencyManager;
+  auto& residency = device->residencyManager();
+  const auto metadataCount = [&] {
+    size_t count = 0;
+    for (const auto& report : residency.memoryReports()) {
+      if (report.resourceClass == Manager::ResourceClass::PagedImageMetadataTexture) {
+        count += report.residentObjects;
+      }
+    }
+    return count;
+  };
+  const auto channelStats = [&](uint32_t c) {
+    return residency.pagingMemoryStats(Manager::TextureKey{&image, Manager::TextureKind::PagedImageCacheR8, c});
+  };
+  const auto verify = [&](Z3DImg& owner, ZVulkanPagedImageBlockUploader& target, uint32_t c, size_t expectedRestores) {
+    SCOPED_TRACE(c);
+    auto& perf = Z3DPerfCollector::instance();
+    ZBenchTimer timer;
+    const auto before = perf.immediateStats();
+    const auto fill = owner.updateAndUploadPageDirectoryCaches({owner.posToBlockIDsLevels().front().x}, c, {}, timer);
+    ASSERT_TRUE(fill.filled);
+    ASSERT_EQ(fill.failedBlockCount, 0u);
+    EXPECT_EQ(perf.immediateStats().since(before).hostRestores, expectedRestores);
+    std::vector<uint8_t> bytes(brickBytes);
+    target.imageCacheTexture(owner, c)->downloadData(bytes.data(), bytes.size());
+    // The two-texel halo shifts the marker into the single physical slot.
+    EXPECT_EQ(bytes[((2u + 2) * edge + 3u + 2) * edge + 10u + 2], markers[c]);
+  };
+
+  constexpr size_t metadataPerImage = 2u * markers.size();
+  EXPECT_EQ(metadataCount(), metadataPerImage);
+  EXPECT_EQ(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
+  ASSERT_NO_FATAL_FAILURE(verify(image, uploader, 0, 0));
+  EXPECT_EQ(metadataCount(), metadataPerImage);
+  EXPECT_EQ(channelStats(0).channelShadowBytes, brickBytes);
+  EXPECT_EQ(channelStats(1).channelShadowBytes, 0u);
+  {
+    // Attaching another image leaves room for both metadata sets only
+    // after the broker reclaims channel 0 and invalidates its mappings.
+    Z3DImg second(pack, glm::vec3(1.f), ranges, budget);
+    absl::FlagSaver budgetFlags;
+    const auto stats = residency.pagingMemoryStats();
+    ASSERT_GT(stats.gpuImageCacheBytes, 0u);
+    const auto cap = stats.gpuResidentBytes - stats.gpuImageCacheBytes + stats.gpuMetadataBytes;
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(cap)));
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_ratio", "1"));
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_reserve_bytes", "0"));
+    second.attachVulkanImageBlockUploader(&uploader);
+    EXPECT_EQ(metadataCount(), 2u * metadataPerImage);
+    EXPECT_EQ(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
+    EXPECT_EQ(channelStats(0).channelShadowBytes, brickBytes);
+  }
+  EXPECT_EQ(metadataCount(), metadataPerImage);
+  ASSERT_NO_FATAL_FAILURE(verify(image, uploader, 0, 1));
+  ASSERT_NO_FATAL_FAILURE(verify(image, uploader, 1, 0));
+  EXPECT_EQ(metadataCount(), metadataPerImage);
+  EXPECT_EQ(channelStats(0).shadowBytes, 2 * brickBytes);
+  // A second context has independent Vulkan residency, even on a machine
+  // with a single physical GPU. Use a distinct adapter when available.
+  auto selection = context.selectedDeviceSelection();
+  for (size_t i = 0; i < context.deviceCount(); ++i) {
+    if (context.deviceSupport(i).compatible() &&
+        context.deviceSelection(i).expectedDeviceUuid != selection.expectedDeviceUuid) {
+      selection = context.deviceSelection(i);
+      break;
+    }
+  }
+  RecordProperty("distinct_adapters",
+                 selection.expectedDeviceUuid != context.selectedDeviceSelection().expectedDeviceUuid);
+  ZVulkanContext peerContext(selection);
+  auto peerDevice = peerContext.createDevice();
+  ZVulkanPagedImageBlockUploader peerUploader(*peerDevice);
+  Z3DImg peer(pack, glm::vec3(1.f), ranges, budget);
+  peer.attachVulkanImageBlockUploader(&peerUploader);
+  peer.setChannelDisplayRanges(ranges);
+  auto& peerResidency = peerDevice->residencyManager();
+  ASSERT_NO_FATAL_FAILURE(verify(peer, peerUploader, 1, 0));
+  EXPECT_EQ(peerResidency.pagingMemoryStats().shadowBytes, brickBytes);
+  const auto first = residency.findPagedImageCacheBlockShadow(image, 1, glm::uvec4(0), image.imageBlockExtent());
+  ASSERT_TRUE(first);
+  EXPECT_EQ(peerResidency.findPagedImageCacheBlockShadow(peer, 1, glm::uvec4(0), peer.imageBlockExtent()), first);
+  EXPECT_EQ(channelStats(1).channelSharedBytes, brickBytes);
+  const auto peerBytes = peerResidency.pagingMemoryStats().gpuImageCacheBytes;
+  ASSERT_GT(peerBytes, 0u);
+
+  const auto reclaimed = residency.reclaimMemory({.requestClass = Manager::ResourceClass::PagedImageCacheR8,
+                                                  .force = true,
+                                                  .reason = "channel_restore_test",
+                                                  .scope = Manager::ReclaimScope::RequestedClassOnly});
+  ASSERT_EQ(reclaimed.resourcesReleased, 2u);
+  EXPECT_EQ(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
+  EXPECT_EQ(peerResidency.pagingMemoryStats().gpuImageCacheBytes, peerBytes);
+  ASSERT_NO_FATAL_FAILURE(verify(image, uploader, 1, 1));
+  ASSERT_NO_FATAL_FAILURE(verify(image, uploader, 0, 1));
+  EXPECT_EQ(metadataCount(), metadataPerImage);
+}
+
 TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEviction)
 {
   if (!vulkanSmokeEnabled()) {

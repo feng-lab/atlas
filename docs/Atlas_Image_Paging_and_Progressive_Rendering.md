@@ -193,6 +193,9 @@ Image Management
     covers the hierarchy when possible. Otherwise, the largest fitting grid holds a working set and
     subsequent rounds can load the remaining blocks. The logical page directory and block-ID range
     always cover the complete hierarchy.
+  - Vulkan allocates each channel's page directory and page table at attachment. Its R8 brick
+    cache is acquired on demand. Allocation runs outside the uploader lock because the memory
+    manager can reclaim another image's backing and synchronously invalidate its mappings.
   - Each rebuild resets channel slot managers, clears page data and advances the metadata generation.
     Grid dimensions stay fixed across draws and scale changes that preserve the level structure.
   - Level metadata (`m_levelScales`, `m_imageDimensions`, `m_pageTableDimensions`, `m_pageDirectoryDimensions`, `m_pageDirectoryBases`, `m_posToBlockIDs`) is computed in `setScale(...)`.

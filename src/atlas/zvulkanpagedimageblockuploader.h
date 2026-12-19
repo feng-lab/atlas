@@ -70,7 +70,7 @@ private:
     std::vector<ChannelResources> channels;
   };
 
-  void ensureChannelResourcesLocked(Z3DImg& image, size_t channel, ChannelResources& resources);
+  ChannelResources& ensureChannelResourcesLocked(Z3DImg& image, size_t channel, std::unique_lock<std::mutex>& lock);
   void ensurePageDirectoryResident(Z3DImg& image, size_t channel, ZVulkanTexture& texture);
   void ensurePageTableResident(Z3DImg& image, size_t channel, ZVulkanTexture& texture);
   void pinMetadataTextureForActiveSubmission(Z3DImg& image, size_t channel, bool pageTable, ZVulkanTexture& texture);

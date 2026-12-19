@@ -148,11 +148,11 @@ ZVulkanPagedImageBlockUploader::~ZVulkanPagedImageBlockUploader()
 
 void ZVulkanPagedImageBlockUploader::ensureImageResources(Z3DImg& image)
 {
-  std::scoped_lock lock(m_mutex);
-  auto& resources = ensureImageResourcesLocked(image);
-  resources.channels.resize(image.numChannels());
-  for (size_t idx = 0; idx < resources.channels.size(); ++idx) {
-    ensureChannelResourcesLocked(image, idx, resources.channels[idx]);
+  // Prepare every channel at attach and after structural scale changes.
+  // The residency manager still acquires each R8 brick cache on demand.
+  std::unique_lock lock(m_mutex);
+  for (size_t channel = 0; channel < image.numChannels(); ++channel) {
+    ensureChannelResourcesLocked(image, channel, lock);
   }
 }
 
@@ -187,8 +187,6 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
     return 0;
   }
 
-  // Ensure the paging resources (page directory/table) exist for this image.
-  // The image-cache residency itself is handled by the device-owned residency manager.
   ensureImageResources(image);
 
   CHECK(channel <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) << "Channel index too large";
@@ -423,13 +421,10 @@ void ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image,
   const uint64_t pageCacheGeneration = image.pageCacheGeneration(channel);
 
   {
-    std::scoped_lock lock(m_mutex);
-    auto& resources = ensureImageResourcesLocked(image);
-    resources.channels.resize(image.numChannels());
-    CHECK_LT(channel, resources.channels.size());
-    ensureChannelResourcesLocked(image, channel, resources.channels[channel]);
-    pageDirectory = resources.channels[channel].pageDirectory.get();
-    pageTableCache = resources.channels[channel].pageTableCache.get();
+    std::unique_lock lock(m_mutex);
+    auto& resources = ensureChannelResourcesLocked(image, channel, lock);
+    pageDirectory = resources.pageDirectory.get();
+    pageTableCache = resources.pageTableCache.get();
   }
 
   VLOG(2) << "Uploading page directory and page table cache textures";
@@ -589,12 +584,10 @@ ZVulkanTexture* ZVulkanPagedImageBlockUploader::pageDirectoryTexture(Z3DImg& ima
 {
   ZVulkanTexture* texture = nullptr;
   {
-    std::scoped_lock lock(m_mutex);
-    auto& resources = ensureImageResourcesLocked(image);
-    CHECK_LT(channel, resources.channels.size());
-    ensureChannelResourcesLocked(image, channel, resources.channels[channel]);
-    resources.channels[channel].pageDirectoryLastUsedTick = m_usageTick++;
-    texture = resources.channels[channel].pageDirectory.get();
+    std::unique_lock lock(m_mutex);
+    auto& resources = ensureChannelResourcesLocked(image, channel, lock);
+    resources.pageDirectoryLastUsedTick = m_usageTick++;
+    texture = resources.pageDirectory.get();
   }
   if (texture != nullptr) {
     ensurePageDirectoryResident(image, channel, *texture);
@@ -607,12 +600,10 @@ ZVulkanTexture* ZVulkanPagedImageBlockUploader::pageTableTexture(Z3DImg& image, 
 {
   ZVulkanTexture* texture = nullptr;
   {
-    std::scoped_lock lock(m_mutex);
-    auto& resources = ensureImageResourcesLocked(image);
-    CHECK_LT(channel, resources.channels.size());
-    ensureChannelResourcesLocked(image, channel, resources.channels[channel]);
-    resources.channels[channel].pageTableCacheLastUsedTick = m_usageTick++;
-    texture = resources.channels[channel].pageTableCache.get();
+    std::unique_lock lock(m_mutex);
+    auto& resources = ensureChannelResourcesLocked(image, channel, lock);
+    resources.pageTableCacheLastUsedTick = m_usageTick++;
+    texture = resources.pageTableCache.get();
   }
   if (texture != nullptr) {
     ensurePageTableResident(image, channel, *texture);
@@ -625,10 +616,8 @@ ZVulkanTexture* ZVulkanPagedImageBlockUploader::imageCacheTexture(Z3DImg& image,
 {
   // Ensure per-image resources exist (page directory/table) and register owner cleanup.
   {
-    std::scoped_lock lock(m_mutex);
-    auto& resources = ensureImageResourcesLocked(image);
-    CHECK_LT(channel, resources.channels.size());
-    ensureChannelResourcesLocked(image, channel, resources.channels[channel]);
+    std::unique_lock lock(m_mutex);
+    ensureChannelResourcesLocked(image, channel, lock);
   }
 
   CHECK(channel <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) << "Channel index too large";
@@ -768,28 +757,54 @@ void ZVulkanPagedImageBlockUploader::unpinMetadataTexture(const Z3DImg* image, s
   --pinCount;
 }
 
-void ZVulkanPagedImageBlockUploader::ensureChannelResourcesLocked(Z3DImg& image,
-                                                                  size_t channel,
-                                                                  ChannelResources& resources)
+ZVulkanPagedImageBlockUploader::ChannelResources&
+ZVulkanPagedImageBlockUploader::ensureChannelResourcesLocked(Z3DImg& image,
+                                                             size_t channel,
+                                                             std::unique_lock<std::mutex>& lock)
 {
-  (void)channel;
-  const glm::uvec3 pdSize = image.pageDirectorySize();
-  if (resources.pageDirectorySize != pdSize) {
-    resources.pageDirectory = createUint3DTexture(m_device, pdSize, m_allowMetadataReadback);
-    resources.pageDirectorySize = pdSize;
-    resources.pageDirectoryUploaded = false;
-    resources.pageDirectoryUploadedGeneration = 0u;
-    resources.pageDirectoryLastUsedTick = m_usageTick++;
+  const auto current = [&]() -> ChannelResources& {
+    auto& resources = ensureImageResourcesLocked(image);
+    CHECK_LT(channel, resources.channels.size());
+    return resources.channels[channel];
+  };
+  // Allocation can synchronously reclaim another image's R8 cache and
+  // call invalidatePageCaches(). Release the lock for each allocation so
+  // the broker can also account for the directory when sizing the table.
+  const auto pdSize = image.pageDirectorySize();
+  const auto ptSize = image.pageTableCacheSize();
+  if (auto& existing = current(); existing.pageDirectorySize == pdSize && existing.pageTableCacheSize == ptSize) {
+    return existing;
+  }
+  if (current().pageDirectorySize != pdSize) {
+    lock.unlock();
+    auto directory = createUint3DTexture(m_device, pdSize, m_allowMetadataReadback);
+    lock.lock();
+    auto& resources = current();
+    if (resources.pageDirectorySize != pdSize) {
+      CHECK_EQ(resources.pageDirectoryPinCount, 0u);
+      resources.pageDirectory = std::move(directory);
+      resources.pageDirectorySize = pdSize;
+      resources.pageDirectoryUploaded = false;
+      resources.pageDirectoryUploadedGeneration = 0u;
+      resources.pageDirectoryLastUsedTick = m_usageTick++;
+    }
   }
 
-  const glm::uvec3 ptSize = image.pageTableCacheSize();
-  if (resources.pageTableCacheSize != ptSize) {
-    resources.pageTableCache = createUint3DTexture(m_device, ptSize, m_allowMetadataReadback);
-    resources.pageTableCacheSize = ptSize;
-    resources.pageTableCacheUploaded = false;
-    resources.pageTableCacheUploadedGeneration = 0u;
-    resources.pageTableCacheLastUsedTick = m_usageTick++;
+  if (current().pageTableCacheSize != ptSize) {
+    lock.unlock();
+    auto table = createUint3DTexture(m_device, ptSize, m_allowMetadataReadback);
+    lock.lock();
+    auto& resources = current();
+    if (resources.pageTableCacheSize != ptSize) {
+      CHECK_EQ(resources.pageTableCachePinCount, 0u);
+      resources.pageTableCache = std::move(table);
+      resources.pageTableCacheSize = ptSize;
+      resources.pageTableCacheUploaded = false;
+      resources.pageTableCacheUploadedGeneration = 0u;
+      resources.pageTableCacheLastUsedTick = m_usageTick++;
+    }
   }
+  return current();
 }
 
 std::vector<ZVulkanResidencyManager::EvictionCandidate>
