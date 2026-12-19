@@ -17,7 +17,8 @@ void main()
 {
   vec2 rayLengthAndDepth = texelFetch(depth_texture, ivec2(gl_FragCoord.xy), 0).xy;
 
-  if (rayLengthAndDepth.x < 1.0)
+  // A ray paused at the inclusive endpoint still needs its last sample.
+  if (rayLengthAndDepth.x <= 1.0)
     discard;
 
   vec4 fragColor = texelFetch(color_texture, ivec2(gl_FragCoord.xy), 0);

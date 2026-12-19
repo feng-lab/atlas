@@ -1,6 +1,7 @@
 #pragma once
 
 #include "zexception.h"
+#include "zglmutils.h"
 #include "zlog.h"
 
 #include <algorithm>
@@ -11,6 +12,16 @@
 #include <span>
 
 namespace nim::volume_refinement {
+
+// A normalized ray spans at most the largest source dimension at any level.
+// Below this bound the step exceeds one full FP32 spacing at t = 1, leaving
+// headroom for rounding the endpoints and reciprocal. Decide once per draw.
+inline bool needsRayProgressGuard(glm::uvec3 dimensions, float samplingRate)
+{
+  constexpr double sampleBound = 1.0 / std::numeric_limits<float>::epsilon();
+  const auto longestAxis = std::max({dimensions.x, dimensions.y, dimensions.z});
+  return static_cast<double>(longestAxis) * samplingRate >= sampleBound;
+}
 
 // Reaching the limit is successful. Only CLI exports warn when it ends refinement early.
 [[nodiscard]] bool finishChannelAfterDraw(bool pagingComplete, bool atRoundLimit);

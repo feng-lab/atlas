@@ -1086,6 +1086,164 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   EXPECT_NEAR(pixels.pixelColor(210, 210).red(), 100, 1);
 }
 
+void runPagedEndpointSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "128"));
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_maximum_round", "100"));
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ASSERT_TRUE(setCommandLineOption("atlas_log_3d_paging_frame_stats", "true"));
+
+  // The first 32 bricks fill the discovery pass. Only the sample at t = 1
+  // enters the 33rd brick, where the only bright plane is waiting.
+  constexpr int width = 32 * (128 - 4) + 1;
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("endpoint.tif"));
+  ZImg volume(ZImgInfo(width, 32, 32));
+  volume.fill(1);
+  for (size_t z = 0; z < volume.depth(); ++z) {
+    for (size_t y = 0; y < volume.height(); ++y) {
+      *volume.data<uint8_t>(width - 1, y, z) = 240;
+    }
+  }
+  volume.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const size_t id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  constexpr int size = 65;
+  engine.setOutputSize(glm::uvec2(size));
+  engine.globalParas().setDevicePixelRatio(1.f);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Full Resolution Rendering Bool"] = true;
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Sampling Rate Float"] = 2048.f / width;
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
+  engine.read(id, state);
+
+  // Reverse the camera after the cold render so the same face is sampled
+  // first. The image face lies halfway between intensity 240 and the zero halo.
+  for (const bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    auto camera = engine.camera().get();
+    camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+    camera.setCamera({reverse ? width + 200.f : -200.f, 16.f, 16.f},
+                     {reverse ? width - 16.f : 16.f, 16.f, 16.f},
+                     {0.f, 0.f, 1.f});
+    camera.setFrustum(glm::radians(5.f), 1.f, 1.f, 5000.f);
+    engine.camera().set(camera);
+    const QString output = directory.filePath(reverse ? QStringLiteral("first.png") : QStringLiteral("last.png"));
+    const ScopedLogCapture allBricks(" blocks=33 page_directory=", absl::LogSeverity::kInfo);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+    if (!reverse) {
+      EXPECT_EQ(allBricks.count(), 1u);
+    }
+    const QImage pixels(output);
+    ASSERT_EQ(pixels.size(), QSize(size, size));
+    EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), 120, 1);
+  }
+}
+
+TEST(Z3DImagePagingTest, OpenGLResumesAtLastRaySample)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test paged ray endpoints";
+  }
+  runPagedEndpointSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImagePagingTest, ResumesAtLastRaySample)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test paged ray endpoints";
+  }
+  runPagedEndpointSmoke(RenderBackend::Vulkan);
+}
+
+void runRayProgressSpecializationSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(768u * 1024 * 1024)));
+
+  // The long X axis makes the guard necessary at high sampling rates. Look
+  // along Z so both shader variants run on short rays in the same hierarchy.
+  constexpr int width = 1 << 19;
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("thin.tif"));
+  ZImg volume(ZImgInfo(width, 4, 4));
+  volume.fill(0);
+  std::fill_n(volume.data<uint8_t>(0, 0, 1), width * 4, 200);
+  volume.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const size_t id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  constexpr int size = 65;
+  engine.setOutputSize(glm::uvec2(size));
+  engine.globalParas().setDevicePixelRatio(1.f);
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Full Resolution Rendering Bool"] = true;
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setCamera({20.f, 2.f, -10.f}, {20.f, 2.f, 2.f}, {0.f, 1.f, 0.f});
+  camera.setFrustum(glm::radians(5.f), 1.f, 1.f, 100.f);
+  engine.camera().set(camera);
+
+  // One sample per voxel lands on the two faces of the bright plane.
+  // Twenty samples per voxel also reach its center.
+  for (const float rate : {1.f, 20.f, 1.f}) {
+    SCOPED_TRACE(rate);
+    state["Sampling Rate Float"] = rate;
+    engine.read(id, state);
+    const QString output = directory.filePath(QStringLiteral("thin.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+    const QImage pixels(output);
+    ASSERT_EQ(pixels.size(), QSize(size, size));
+    EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), rate == 1.f ? 100 : 200, 1);
+  }
+}
+
+TEST(Z3DImagePagingTest, OpenGLRayProgressSpecializationFollowsSamplingRate)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test ray progress specialization";
+  }
+  runRayProgressSpecializationSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImagePagingTest, RayProgressSpecializationFollowsSamplingRate)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test ray progress specialization";
+  }
+  runRayProgressSpecializationSmoke(RenderBackend::Vulkan);
+}
+
 void runAnalyticGlobalCutSmoke(RenderBackend backend)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);

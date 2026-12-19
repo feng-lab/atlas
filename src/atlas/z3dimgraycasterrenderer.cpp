@@ -1318,7 +1318,8 @@ void Z3DImgRaycasterRenderer::compile()
     DCHECK(m_scBenchmarkScreenSpaceAuditShader != nullptr);
     DCHECK(m_image3DBenchmarkScreenSpaceAuditShader != nullptr);
   }
-  const std::string headerSource = prepareShaderHeader();
+  const auto key = pagedShaderKey();
+  const std::string headerSource = prepareShaderHeader(key);
   const std::string rawMIPHeaderSource = headerSource + "#define RAW_MIP_OUTPUT\n";
   const std::string screenSpaceAuditHeaderSource = headerSource + "#define SCREEN_SPACE_AUDIT_OUTPUT\n";
   m_scRaycasterShader->setHeaderAndRebuild(headerSource);
@@ -1342,7 +1343,7 @@ void Z3DImgRaycasterRenderer::compile()
     m_scBenchmarkScreenSpaceAuditShader->setHeaderAndRebuild(screenSpaceAuditHeaderSource);
     m_image3DBenchmarkScreenSpaceAuditShader->setHeader(screenSpaceAuditHeaderSource);
   }
-  m_shaderLevelCount = m_img ? m_img->numLevels() : 1;
+  m_pagedShaderKey = key;
 }
 
 void Z3DImgRaycasterRenderer::prepareEntryExit(const ZMesh& clipped, bool flipped, Z3DEye eye, const glm::uvec2& size)
@@ -1396,23 +1397,33 @@ void Z3DImgRaycasterRenderer::prepareEntryExit(const ZMesh& clipped, bool flippe
   glDisable(GL_CULL_FACE);
 }
 
-std::string Z3DImgRaycasterRenderer::prepareShaderHeader()
+Z3DImgRaycasterRenderer::PagedShaderKey Z3DImgRaycasterRenderer::pagedShaderKey() const
+{
+  if (!m_img) {
+    return {};
+  }
+  return {m_img->numLevels(), volume_refinement::needsRayProgressGuard(m_img->dimensions(), m_samplingRateValue)};
+}
+
+std::string Z3DImgRaycasterRenderer::prepareShaderHeader(const PagedShaderKey& key)
 {
   std::string header;
   header.reserve(512);
 
   size_t numVisibleChannels = 0;
-  size_t numLevels = 1;
   if (m_img) {
     for (size_t i = 0; i < m_img->numChannels(); ++i) {
       if (m_channelVisibilities[i]) {
         ++numVisibleChannels;
       }
     }
-    numLevels = m_img->numLevels();
   }
 
-  fmt::format_to(std::back_inserter(header), "#define LEVEL_COUNT {}\n", numLevels);
+  fmt::format_to(std::back_inserter(header), "#define LEVEL_COUNT {}\n", key.levelCount);
+  if (key.guardRayProgress) {
+    header += "#define ATLAS_GUARD_RAY_PROGRESS\n";
+  }
+  VLOG(1) << "GL paged traversal: levels=" << key.levelCount << " guard_ray_progress=" << key.guardRayProgress;
 
   if (numVisibleChannels > 0) {
     fmt::format_to(std::back_inserter(header), "#define NUM_VOLUMES {}\n", numVisibleChannels);
@@ -1720,7 +1731,7 @@ void Z3DImgRaycasterRenderer::render2DImage(Z3DEye eye, const std::vector<size_t
 double
 Z3DImgRaycasterRenderer::render2DSliceOf3DImage(Z3DEye eye, const std::vector<size_t>& visibleIdxs, bool progressive)
 {
-  if (m_shaderLevelCount != m_img->numLevels()) {
+  if (m_pagedShaderKey.levelCount != m_img->numLevels()) {
     compile();
   }
   if (progressive && m_channelIdx[eye] < 0) {
@@ -2230,7 +2241,7 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
                                                        RaycastExportMode exportMode)
 {
   // Raw MIP and screen-space audit also enter here. Refresh before block discovery.
-  if (m_shaderLevelCount != m_img->numLevels()) {
+  if (m_pagedShaderKey != pagedShaderKey()) {
     compile();
   }
   auto cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
@@ -2909,7 +2920,8 @@ void Z3DImgRaycasterRenderer::createResources(RenderBackend backend)
   if (benchmarkScreenSpaceAuditEnabled()) {
     m_scBenchmarkScreenSpaceAuditShader = std::make_unique<Z3DShaderProgram>();
   }
-  const std::string headerSource = prepareShaderHeader();
+  const auto key = pagedShaderKey();
+  const std::string headerSource = prepareShaderHeader(key);
   m_scRaycasterShader->loadFromSourceFile("pass.vert", "volume_raycaster_single_channel.frag", headerSource);
   m_sc2dImageShader->loadFromSourceFile("transform_with_2dtexture.vert",
                                         "image2d_with_transfun_single_channel.frag",
@@ -2949,7 +2961,7 @@ void Z3DImgRaycasterRenderer::createResources(RenderBackend backend)
   }
   m_VAO = std::make_unique<Z3DVertexArrayObject>(1);
   CHECK_GL_ERROR
-  m_shaderLevelCount = m_img ? m_img->numLevels() : 1;
+  m_pagedShaderKey = key;
 }
 
 void Z3DImgRaycasterRenderer::destroyResources()

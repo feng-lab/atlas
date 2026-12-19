@@ -468,7 +468,8 @@ Conventions
 - Transfer functions/colormaps are sampled by scalar voxel intensity in [0,1]. On OpenGL they are 1D textures; on Vulkan they are 2D Nx1 textures for MoltenVK/Metal portability.
 - Vulkan dense single-channel slices select a capability-supported direct binding or the bindless fallback. Paged slices
   use their page-directory, page-table, cache, volume, and colormap bindings; see the Developer Guide's Slices Path.
-- Progressive raycasting uses a color target and a ray‑state target (ray length and resolved depth). Completed rays mark length=1.
+- Progressive raycasting uses a color target and a ray-state target. The next sample can be anywhere
+  in `[0, 1]`, including the exit face. A value above one marks a completed ray.
 - Full‑res paging uses a page directory and page table cache (RGBA32UI) to address into an image cache atlas (R8/R16/R32F).
 
 Entry/Exit Generation (ray endpoints)
@@ -499,14 +500,23 @@ Full‑Resolution Progressive Raycaster (paged bricks)
   - src/atlas/Resources/shader/image3d_raycaster.frag:1
 - Inputs
   - Entry/exit: `ray_entry_exit_tex_coord` (layer 0/1).
-  - Accumulators from last round: `last_color` (premultiplied) and `last_ray_depth` (current length, resolved depth or <0).
+  - The previous round supplies `last_color` (partial color or packed peak) and `last_ray_depth`
+    (next sample position and hit position, or the completion marker and resolved depth).
   - Paging: `page_directory`, `page_table_cache`, `page_directory_bases[level]`, `page_table_block_size`, `image_dimensions[level]`, `image_block_size`, `image_cache`, `image_address_to_normalized_texture_coord`.
   - LOD: `voxel_world_sizes[level]`, `ze_to_screen_pixel_voxel_size` to choose a level matching the pixel footprint.
   - TF: `transfer_function` for the active channel, `sampling_rate`, optional `iso_value` and `local_MIP_threshold`.
 - Algorithm
   - Initialize from previous pass; if first pass, `rayDepth = -1` (unresolved).
   - Choose pyramid level via desired voxel size along the ray.
-  - Step size = 1/(sampling_rate*max(|Δ|)*dims[level]).
+  - Divide one by the sampling rate times the largest component of `abs(rayVector * dimensions)`.
+    Discovery, empty-space traversal and sampling share `atlasNextRaySample`. When the longest
+    source axis times the sampling rate is below 2²³, the shader uses plain addition. This leaves
+    a full FP32 spacing at the exit. Otherwise, if addition stalls, advance to the next larger
+    float. Preserve every sum that already advances.
+  - Keep the nested 255 × 255 traversal limit. A resident brick can yield to level selection
+    after 255 samples without ending the ray. Empty-space stepping stops at a boundary, a level
+    transition or the ray exit. Progress at each step does not guarantee completion within the
+    traversal budget.
   - For non‑terminal levels: per‑block traversal
     - Compute `voxelCoord` and `pageTableCoord = voxelCoord / image_block_size`.
     - Fetch page directory at `page_directory_bases[level] + pageTableCoord / page_table_block_size`.
@@ -530,7 +540,8 @@ Full‑Resolution Progressive Raycaster (paged bricks)
       For MIP and Local MIP, `FragData0` stores the four bytes of the peak intensity's float representation,
       one per normalized channel. Other modes save partial color. The next pass reads this state with `texelFetch`.
     - On the final allowed round, treat a missing page as the end of the ray.
-    - Completed: premultiplied color to `FragData0`, and `FragData1=(1.0, resolvedDepth, 0, 1)`.
+    - Completed rays write premultiplied color to `FragData0` and
+      `(atlasCompletedRay, resolvedDepth, 0, 1)` to `FragData1`.
 - Binding & rounds: src/atlas/z3dimgraycasterrenderer.cpp:1337, 1352, 1371, 1381, 1392, 1416
 
 Block‑ID Discovery (raycaster path)
@@ -575,7 +586,8 @@ Two‑Input Compositor (mix two streams)
 
 Copy Completed Rays (progressive finalize)
 
-- Copies only pixels whose rays completed (ray length==1), writing the resolved depth to gl_FragDepth.
+- Copy only completed pixels and write their resolved depth to `gl_FragDepth`. A ray waiting for
+  the brick at the exit face must stay hidden until it resumes or reaches the round limit.
   - src/atlas/Resources/shader/copy_raycaster_image.frag:1
 
 Paging Data Structures (GL)

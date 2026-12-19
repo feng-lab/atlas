@@ -138,6 +138,11 @@ namespace nim {
 
 namespace {
 
+QString rayTraversalShaderPath(const QString& module, bool guardRayProgress)
+{
+  return ZVulkanShader::spirvResourcePath(guardRayProgress ? QStringLiteral("guarded_") + module : module);
+}
+
 constexpr uint32_t kMergeDepthPushDescriptorSet = 1u;
 constexpr uint32_t kMergeDepthPushDescriptorBinding = 0u;
 
@@ -691,6 +696,7 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
   // Keep the pipeline choice with the same PageData used for every stage of this round.
   const auto sampling = payload.image->pagedSamplingParameters();
   prep.hardwareInterpolation = sampling.w > 0.f;
+  prep.guardRayProgress = volume_refinement::needsRayProgressGuard(payload.image->dimensions(), payload.samplingRate);
   const std::vector<uint8_t> pageData =
     buildPageDataBuffer(sampling, *payload.image, prep.channelIndex, prep.zeToScreenPixelVoxelSize, levelCount);
   const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
@@ -1543,7 +1549,8 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveBlockId(Z3DRender
   BlockIdPipelineKey blockKey{resources.levelCount,
                               blockAttachmentCount,
                               blockFormat,
-                              absl::GetFlag(FLAGS_atlas_volume_rendering_sample_lod_transitions)};
+                              absl::GetFlag(FLAGS_atlas_volume_rendering_sample_lod_transitions),
+                              prep.guardRayProgress};
   auto& blockPipeline = ensureBlockIdPipeline(blockKey, blockFormat);
 
   RaycasterProgressivePushConstants pc{};
@@ -1695,7 +1702,8 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRender
                                         composite.resultOpaque,
                                         prep.levelCount,
                                         prep.hardwareInterpolation,
-                                        absl::GetFlag(FLAGS_atlas_volume_rendering_sample_lod_transitions)};
+                                        absl::GetFlag(FLAGS_atlas_volume_rendering_sample_lod_transitions),
+                                        prep.guardRayProgress};
   auto& progressivePipeline = ensureProgressivePipeline(progressiveKey, formats);
 
   RaycasterProgressivePushConstants pc{};
@@ -3283,14 +3291,13 @@ ZVulkanImgRaycasterPipelineContext::ensureBlockIdPipeline(const BlockIdPipelineK
 
   auto& device = m_backend.device();
   PipelineInstance instance;
-  instance.shader = std::make_unique<ZVulkanShader>(
-    device,
-    ZVulkanShader::spirvResourcePath(QStringLiteral("pass.vert.spv")),
-    ZVulkanShader::spirvResourcePath(
-      key.attachmentCount == ZVulkanBlockIdPlan::maxAttachments
-        ? QStringLiteral("image3d_raycaster_blockID.frag.spv")
-        : QStringLiteral("image3d_raycaster_blockID_%1.frag.spv").arg(key.attachmentCount)),
-    std::nullopt);
+  const auto module = key.attachmentCount == ZVulkanBlockIdPlan::maxAttachments
+                        ? QStringLiteral("image3d_raycaster_blockID.frag.spv")
+                        : QStringLiteral("image3d_raycaster_blockID_%1.frag.spv").arg(key.attachmentCount);
+  instance.shader = std::make_unique<ZVulkanShader>(device,
+                                                    ZVulkanShader::spirvResourcePath(QStringLiteral("pass.vert.spv")),
+                                                    rayTraversalShaderPath(module, key.guardRayProgress),
+                                                    std::nullopt);
 
   vk::VertexInputBindingDescription binding{.binding = 0,
                                             .stride = sizeof(glm::vec3),
@@ -3335,7 +3342,8 @@ ZVulkanImgRaycasterPipelineContext::ensureBlockIdPipeline(const BlockIdPipelineK
                                               std::vector(entries.begin(), entries.end()),
                                               data);
   if (VLOG_IS_ON(1)) {
-    VLOG(1) << fmt::format("ensureBlockIdPipeline: LEVEL_COUNT specialization = {}", levelCount);
+    VLOG(1) << "ensureBlockIdPipeline: LEVEL_COUNT specialization = " << levelCount
+            << " guard_ray_progress=" << key.guardRayProgress;
   }
 
   // Push constants for ray params + bindless texture indices.
@@ -3373,11 +3381,11 @@ ZVulkanImgRaycasterPipelineContext::ensureProgressivePipeline(const ProgressiveP
 
   auto& device = m_backend.device();
   PipelineInstance instance;
-  instance.shader =
-    std::make_unique<ZVulkanShader>(device,
-                                    ZVulkanShader::spirvResourcePath(QStringLiteral("pass.vert.spv")),
-                                    ZVulkanShader::spirvResourcePath(QStringLiteral("image3d_raycaster.frag.spv")),
-                                    std::nullopt);
+  instance.shader = std::make_unique<ZVulkanShader>(
+    device,
+    ZVulkanShader::spirvResourcePath(QStringLiteral("pass.vert.spv")),
+    rayTraversalShaderPath(QStringLiteral("image3d_raycaster.frag.spv"), key.guardRayProgress),
+    std::nullopt);
 
   vk::VertexInputBindingDescription binding{.binding = 0,
                                             .stride = sizeof(glm::vec3),
@@ -3444,7 +3452,7 @@ ZVulkanImgRaycasterPipelineContext::ensureProgressivePipeline(const ProgressiveP
   instance.pipeline->create();
 
   VLOG(1) << "VK paged interpolation pipeline: stage=raycaster method="
-          << (key.hardwareInterpolation ? "hardware" : "explicit");
+          << (key.hardwareInterpolation ? "hardware" : "explicit") << " guard_ray_progress=" << key.guardRayProgress;
   if (absl::GetFlag(FLAGS_atlas_vk_debug_raycaster_dump)) {
     VLOG(2) << fmt::format("Raycaster specializations: mode={} localMip={} opaque={} levels={}",
                            static_cast<int>(key.mode),

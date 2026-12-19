@@ -149,10 +149,11 @@ private:
     uint32_t attachmentCount = 1u;
     vk::Format colorFormat = vk::Format::eR32G32B32A32Uint;
     bool sampleLodTransitions = false;
+    bool guardRayProgress = false;
 
     auto tie() const
     {
-      return std::tuple(levelCount, attachmentCount, colorFormat, sampleLodTransitions);
+      return std::tuple(levelCount, attachmentCount, colorFormat, sampleLodTransitions, guardRayProgress);
     }
 
     bool operator<(const BlockIdPipelineKey& rhs) const
@@ -171,6 +172,7 @@ private:
     uint32_t levelCount = 1u;
     bool hardwareInterpolation = false;
     bool sampleLodTransitions = false;
+    bool guardRayProgress = false;
 
     auto tie() const
     {
@@ -181,7 +183,8 @@ private:
                         resultOpaque,
                         levelCount,
                         hardwareInterpolation,
-                        sampleLodTransitions);
+                        sampleLodTransitions,
+                        guardRayProgress);
     }
 
     bool operator<(const ProgressivePipelineKey& rhs) const
@@ -384,6 +387,7 @@ private:
     uint32_t raySetupDynOffset = 0u;
     uint32_t pageDataDynOffset = 0u;
     bool hardwareInterpolation = false;
+    bool guardRayProgress = false;
     ZVulkanTexture* entryTexture = nullptr;
     ZVulkanTexture* lastColor = nullptr;
     ZVulkanTexture* lastDepth = nullptr;

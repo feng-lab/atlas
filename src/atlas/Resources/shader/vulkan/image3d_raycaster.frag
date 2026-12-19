@@ -22,7 +22,7 @@ void main()
     texelFetch(atlas_bindlessSampler2DNearest(rp.last_color_tex), ivec2(gl_FragCoord.xy), 0);
   float currentRayLength = last.x;
   float rayDepth = last.y;
-  if (currentRayLength >= 1.0) { FragData0 = result; FragData1.xy = last; return; }
+  if (currentRayLength > 1.0) { FragData0 = result; FragData1.xy = last; return; }
   if (currentRayLength == 0.0) { rayDepth = -1.0; }
 
   vec4 entryTexCoordAndZ;
@@ -80,7 +80,8 @@ void main()
       uvec3 voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
 
       uvec3 pageTableCoord = voxelCoord / pg.image_block_size.xyz;
-      uvec3 curPageDirAddress = pg.levels[curLevel].page_directory_base.xyz + pageTableCoord / pg.page_table_block_size.xyz;
+      uvec3 directoryCoord = pageTableCoord / pg.page_table_block_size.xyz;
+      uvec3 curPageDirAddress = pg.levels[curLevel].page_directory_base.xyz + directoryCoord;
       if (curPageDirAddress != pageDirAddress) {
         pageDirAddress = curPageDirAddress;
         pageDirEntry = texelFetch(atlas_bindlessUSampler3DNearest(rp.page_directory), ivec3(pageDirAddress), 0);
@@ -93,39 +94,31 @@ void main()
                      0);
         pagingFlag = pageTableEntry.w;
         if (pagingFlag != 0u && pagingFlag != 40000u) {
-          sampleBlock(pageTableEntry, curLevel, pageTableCoord,
+          sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
                       startRayPosition, exitRayPosition, stepSize, nextLevelT,
                       currentRayLength, finished, result, rayDepth, mipValue);
         } else if (pagingFlag == 0u) {
           hitMissedBlock = true;
         } else { // EMPTY block
-          do {
-            currentRayLength += stepSize;
-            if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
-              break;
-            }
-            samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-            voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
-          } while (voxelCoord / pg.image_block_size.xyz == pageTableCoord && currentRayLength <= 1.0);
+          currentRayLength = atlasAdvancePastBlock(
+            pageTableCoord, pg.image_block_size.xyz,
+            pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
+            stepSize, nextLevelT, currentRayLength);
         }
       } else if (pagingFlag == 0u) {
         hitMissedBlock = true;
       } else { // EMPTY page directory
-        do {
-          currentRayLength += stepSize;
-          if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
-            break;
-          }
-          samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-          voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
-        } while (pg.levels[curLevel].page_directory_base.xyz + (voxelCoord / pg.image_block_size.xyz) / pg.page_table_block_size.xyz == pageDirAddress && currentRayLength <= 1.0);
+        currentRayLength = atlasAdvancePastBlock(
+          directoryCoord, pg.page_table_block_size.xyz * pg.image_block_size.xyz,
+          pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
+          stepSize, nextLevelT, currentRayLength);
       }
       finished = finished || hitMissedBlock || (currentRayLength > 1.0);
     }
   }
 
   // On the last allowed round, a missing page ends the ray with the samples collected so far.
-  if (hitMissedBlock && currentRayLength < 1.0 && rp.final_round == 0u) {
+  if (hitMissedBlock && rp.final_round == 0u) {
     if (RAY_MODE == 1) FragData0 = unpackUnorm4x8(floatBitsToUint(mipValue));
     else FragData0 = result;
     // Write full vec4 to mirror GL and avoid undefined components
@@ -148,6 +141,5 @@ void main()
   else fragDepth = RESULT_OPAQUE ? (atlasVolumeDepth(zeBack, rp.ze_to_zw_a, rp.ze_to_zw_b)) : 1.0;
 
   FragData0 = result;
-  // Mark fully completed ray (length=1) and export resolved depth (match GL write width)
-  FragData1 = vec4(1.0, fragDepth, 0.0, 1.0);
+  FragData1 = vec4(atlasCompletedRay, fragDepth, 0.0, 1.0);
 }

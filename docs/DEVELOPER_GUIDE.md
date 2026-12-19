@@ -1700,6 +1700,13 @@ Notes
     See the [paging experiments](VULKAN_RENDERING_ROADMAP.md#3-bound-memory-and-feedback-bandwidth).
 
 - Progressive accumulation
+  - OpenGL and Vulkan share `paged_ray_traversal.glslinc` for discovery, empty-space traversal
+    and sampling. Reuse the bounds of the current brick or empty directory. Jumping straight to
+    a face can shift subsequent samples or cross a resolution change. Discovery must still report
+    resident bricks to keep them in the working set. Preserve the inclusive exit sample across
+    pauses and follow the [ray-state conventions](Atlas_Image_Paging_and_Progressive_Rendering.md).
+    Use `needsRayProgressGuard` for both discovery and sampling. Changing the sampling rate
+    can change the OpenGL shader header and both Vulkan pipeline keys even at a fixed level count.
   - In the OpenGL production and benchmark raycasters, `sampleBlock()` reuses the logical brick
     selected by the outer loop. Subtract its origin from the clamped voxel to get the local offset
     for both the bounds check and the cache address. Check the lower face separately because unsigned

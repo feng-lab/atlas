@@ -1,9 +1,11 @@
 #include "z3dvolumerefinement.h"
 #include "z3dimg.h"
+#include "zglmutils.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -11,26 +13,125 @@
 namespace nim::volume_refinement {
 namespace {
 
-TEST(Z3DVolumeRefinementTest, GuardedBrickOffsetsMatchDivisionAtBrickFaces)
+// Exercise the exact GLSL used by both renderers against the division-based traversal.
+using glm::floatBitsToUint;
+using glm::max;
+using glm::uintBitsToFloat;
+using glm::uvec3;
+using glm::vec3;
+#define ATLAS_GUARD_RAY_PROGRESS
+#include "Resources/shader/paged_ray_traversal.glslinc"
+#undef ATLAS_GUARD_RAY_PROGRESS
+
+TEST(Z3DVolumeRefinementTest, RayProgressGuardDependsOnLongestAxisAndSamplingRate)
 {
-  // Numerical contract for sampleBlock() in the paged raycasters, one axis at a time.
-  // Include the last partial brick, where subtracting the origin from zero can wrap
-  // to an offset smaller than the brick width.
+  EXPECT_FALSE(needsRayProgressGuard(uvec3(8192u), 20.f));
+  constexpr uint32_t extent = 1u << 19;
+  for (const auto dimensions : {uvec3(extent, 4u, 4u), uvec3(4u, extent, 4u), uvec3(4u, 4u, extent)}) {
+    EXPECT_FALSE(needsRayProgressGuard(dimensions, 2.f));
+    EXPECT_FALSE(needsRayProgressGuard(dimensions, std::nextafter(16.f, 0.f)));
+    EXPECT_TRUE(needsRayProgressGuard(dimensions, 16.f));
+    EXPECT_TRUE(needsRayProgressGuard(dimensions, 20.f));
+  }
+  // At exactly half the FP32 spacing, the inclusive exit can round back to itself.
+  EXPECT_TRUE(needsRayProgressGuard(uvec3(1u << 20), 16.f));
+  EXPECT_TRUE(needsRayProgressGuard(uvec3(std::numeric_limits<uint32_t>::max()), 0.01f));
+}
+
+TEST(Z3DVolumeRefinementTest, RayAdvancesOnlyAsFarAsNecessaryWhenAdditionStalls)
+{
+  constexpr float longRayStep = 1.f / (2'097'152.f * 20.f);
+  ASSERT_EQ(0.5f + longRayStep, 0.5f);
+  for (const float boundary : {0.25f, 0.5f, 1.f}) {
+    const float successor = std::nextafter(boundary, 2.f);
+    const float halfUlp = (successor - boundary) * 0.5f;
+    for (const float t : {std::nextafter(boundary, 0.f), boundary, successor}) {
+      for (const float step : {longRayStep, halfUlp, 1.f / 3913.f}) {
+        const float sum = t + step;
+        const float next = atlasNextRaySample(t, step);
+        ASSERT_GT(next, t);
+        EXPECT_EQ(next, sum > t ? sum : std::nextafter(t, 2.f));
+      }
+    }
+  }
+}
+
+TEST(Z3DVolumeRefinementTest, ResumedLongRayStopsAtLevelAndBrickBoundaries)
+{
+  const uvec3 dimensions(2'097'152u, 1u, 1u);
+  const uvec3 brick(60u);
+  const vec3 start(0.f);
+  const vec3 end(1.f, 0.f, 0.f);
+  const float step = 1.f / (static_cast<float>(dimensions.x) * 20.f);
+  const auto advance = [&](float t, float crossing) {
+    const auto voxel = glm::min(uvec3(glm::mix(start, end, t) * vec3(dimensions)), dimensions - 1u);
+    return atlasAdvancePastBlock(voxel / brick, brick, dimensions, start, end, step, crossing, t);
+  };
+  const float crossing = std::nextafter(0.5f, 1.f);
+  ASSERT_EQ(atlasNextRaySample(0.5f, step), crossing);
+  EXPECT_EQ(advance(0.5f, crossing), crossing);
+  // At t=0.5 the first voxel is 1,048,576. Its brick ends just before voxel 1,048,620.
+  EXPECT_EQ(advance(crossing, 2.f), 1'048'620.f / static_cast<float>(dimensions.x));
+  ASSERT_GT(atlasNextRaySample(1.f, step), 1.f);
+  EXPECT_EQ(advance(1.f, 2.f), std::nextafter(1.f, 2.f));
+}
+
+TEST(Z3DVolumeRefinementTest, GuardedOffsetsMatchDivisionAtBrickAndDirectoryFaces)
+{
+  // A ray skips one brick or a whole empty directory (32 bricks per axis).
+  // In the last partial region, subtracting the origin from zero can wrap to a small offset.
   constexpr uint32_t lastVoxel = std::numeric_limits<uint32_t>::max() - 1u;
   constexpr uint32_t halo = 2u;
   for (const uint32_t paddedWidth : {64u, 128u, 256u, 512u}) {
     const uint32_t width = paddedWidth - 2u * halo;
-    const uint32_t lastBlock = lastVoxel / width;
-    const uint32_t lastOrigin = lastBlock * width;
-    for (const uint32_t block : {0u, 1u, lastBlock}) {
-      const uint32_t origin = block * width;
-      for (const uint32_t voxel :
-           {0u, width - 1u, width, 2u * width - 1u, 2u * width, lastOrigin - 1u, lastOrigin, lastVoxel}) {
-        const uint32_t local = voxel - origin;
-        const bool inside = voxel >= origin && local < width;
-        EXPECT_EQ(inside, voxel / width == block);
-        if (inside) {
-          EXPECT_EQ(local, voxel % width);
+    for (const uint32_t bricksPerRegion : {1u, 32u}) {
+      const uint32_t span = width * bricksPerRegion;
+      const uint32_t lastOrigin = (lastVoxel / span) * span;
+      const auto voxels =
+        {0u, width - 1u, width, span - 1u, span, 2u * span - 1u, 2u * span, lastOrigin - 1u, lastOrigin, lastVoxel};
+      for (const uint32_t start : voxels) {
+        const uint32_t region = start / width / bricksPerRegion;
+        const uint32_t origin = region * span;
+        for (const uint32_t voxel : voxels) {
+          SCOPED_TRACE(::testing::Message()
+                       << "width " << width << ", span " << span << ", start " << start << ", voxel " << voxel);
+          const uint32_t local = voxel - origin;
+          const bool inside = !atlasOutsideBlock(uvec3(voxel), uvec3(origin), uvec3(local), uvec3(span));
+          EXPECT_EQ(inside, voxel / width / bricksPerRegion == region);
+          if (inside) {
+            EXPECT_EQ(local, voxel % span);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(Z3DVolumeRefinementTest, BlockTraversalPreservesSamplePhaseAndLevelCrossings)
+{
+  const uvec3 dimensions(3913, 2365, 117);
+  const uvec3 brick(60);
+  for (const auto span : {brick, brick * 32u}) {
+    for (const auto start : {vec3(0.f), vec3(1.f, 0.f, 1.f), vec3(1.f)}) {
+      const vec3 end = vec3(1.f) - start;
+      const auto region = [&](float t) {
+        const auto voxel = glm::min(uvec3(glm::mix(start, end, t) * vec3(dimensions)), dimensions - 1u);
+        return voxel / span;
+      };
+      // Include a ray that lands on t=1 and another with non-exact step accumulation.
+      for (const auto step : {1.f / 256.f, 1.f / 3913.f}) {
+        for (const auto crossing : {0.375f, 1.f, 2.f}) {
+          float t = 0.f;
+          while (t <= 1.f && t < crossing) {
+            const auto current = region(t);
+            float expected = t;
+            do {
+              expected += step;
+            } while (expected <= 1.f && expected < crossing && region(expected) == current);
+            const auto next = atlasAdvancePastBlock(current, span, dimensions, start, end, step, crossing, t);
+            ASSERT_EQ(next, expected);
+            t = next;
+          }
         }
       }
     }

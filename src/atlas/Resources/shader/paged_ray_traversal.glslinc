@@ -1,0 +1,48 @@
+// An unresolved ray stores its next sample in [0, 1], including the exit
+// face. Only completed rays store a value above 1 for copy_raycaster_image.
+const float atlasCompletedRay = 2.0;
+
+// Preserve the nested 255 x 255 traversal budget and the existing cadence
+// for returning to level selection inside a large resident brick.
+const int atlasSamplesPerBlockPass = 255;
+
+// A positive step can round back to t on long rays. Nonnegative IEEE floats
+// have the same order as their unsigned bits. Preserve every advancing sum
+// and use the next representable position only when addition stalls.
+float atlasNextRaySample(float t, float stepSize)
+{
+#ifdef ATLAS_GUARD_RAY_PROGRESS
+  return max(t + stepSize, uintBitsToFloat(floatBitsToUint(t) + 1u));
+#else
+  return t + stepSize;
+#endif
+}
+
+bool atlasOutsideBlock(uvec3 voxel, uvec3 origin, uvec3 local, uvec3 blockSize)
+{
+  // The final partial block can extend past UINT_MAX. Test the lower bound
+  // explicitly and compare the offset to the size without adding an upper bound.
+  return any(lessThan(voxel, origin)) || any(greaterThanEqual(local, blockSize));
+}
+
+// Discovery and empty-space traversal must stop at the same sample as the
+// raycaster. Reuse the selected brick or directory bounds, keeping the original
+// sequence of floating-point additions, including the inclusive ray endpoint.
+float atlasAdvancePastBlock(uvec3 blockCoord, uvec3 blockSize, uvec3 dimensions,
+                            vec3 startRayPosition, vec3 exitRayPosition,
+                            float stepSize, float nextLevelT, float currentRayLength)
+{
+  uvec3 origin = blockCoord * blockSize;
+  for (;;) {
+    currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
+    if (currentRayLength > 1.0 || currentRayLength >= nextLevelT) {
+      break;
+    }
+    vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
+    uvec3 voxel = clamp(uvec3(samplePos * vec3(dimensions)), uvec3(0u), dimensions - 1u);
+    if (atlasOutsideBlock(voxel, origin, voxel - origin, blockSize)) {
+      break;
+    }
+  }
+  return currentRayLength;
+}

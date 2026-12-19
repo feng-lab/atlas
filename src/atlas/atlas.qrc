@@ -153,6 +153,7 @@
         <file>Resources/shader/paged_image_sample.glslinc</file>
         <file>Resources/shader/analytic_ray_segment.glslinc</file>
         <file>Resources/shader/paged_lod_transition.glslinc</file>
+        <file>Resources/shader/paged_ray_traversal.glslinc</file>
         <file>Resources/shader/slice_depth.glslinc</file>
         <file>Resources/shader/weighted_blended.glslinc</file>
         <file>Resources/shader/volume_projection.glslinc</file>

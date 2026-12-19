@@ -27,7 +27,10 @@ uniform float ze_to_screen_pixel_voxel_size;
 
 #ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
 #include "paged_lod_transition.glslinc"
+#else
+const float atlasNextLevelT = 2.0;
 #endif
+#include "paged_ray_traversal.glslinc"
 
 #ifndef ATLAS_ANALYTIC_RAY_SETUP
 uniform sampler2DArray ray_entry_exit_tex_coord;
@@ -118,7 +121,7 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
       }
 #endif // MIP
 
-      currentRayLength += stepSize;
+      currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
       finished = finished || (currentRayLength > 1.0);
     }
   }
@@ -126,24 +129,23 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
 
 #ifdef MIP
 void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
+  in vec3 samplePos, in uvec3 voxelCoord,
   in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
   inout float currentRayLength, inout bool finished, inout float ch1V, inout float rayDepth)
 #else
 void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
+  in vec3 samplePos, in uvec3 voxelCoord,
   in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
   inout float currentRayLength, inout bool finished, inout vec4 result, inout float rayDepth)
 #endif
 {
-  vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-  uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
   // The outer loop already selected this brick. Reuse its origin for bounds and addressing.
   uvec3 blockOrigin = pageTableCoord * image_block_size;
 
-  for (int loop0=0; loop0<255; loop0++) {
+  for (int sampleIndex = 0; sampleIndex < atlasSamplesPerBlockPass; ++sampleIndex) {
     uvec3 localVoxel = voxelCoord - blockOrigin;
-    // Check the lower bound explicitly: unsigned subtraction can wrap on a backward step.
-    if (finished || currentRayLength > 1.0 || any(lessThan(voxelCoord, blockOrigin)) ||
-        any(greaterThanEqual(localVoxel, image_block_size))) {
+    if (finished || currentRayLength > 1.0 ||
+        atlasOutsideBlock(voxelCoord, blockOrigin, localVoxel, image_block_size)) {
       break;
     }
     float voxel = atlasSamplePagedVoxel(pageTableEntry.xyz, voxelCoord, localVoxel,
@@ -176,7 +178,7 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
       }
     }
 #endif // MIP
-    currentRayLength += stepSize;
+    currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
 #ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
     if (currentRayLength >= atlasNextLevelT) {
       break;
@@ -214,7 +216,7 @@ void main()
   vec4 result = texelFetch(last_color, ivec2(gl_FragCoord.xy), 0);
   float currentRayLength = lastRayDepth.x;
   float rayDepth = lastRayDepth.y;
-  if (currentRayLength >= 1.0) {
+  if (currentRayLength > 1.0) {
     FragData0 = result;
     FragData1.xy = lastRayDepth;
     return;
@@ -254,7 +256,6 @@ void main()
     vec3 numVoxels = abs(rayVector * image_dimensions[curLevel]);
     float stepSize = 1.0 / (sampling_rate * max(max(numVoxels.x, numVoxels.y), numVoxels.z));
 
-    // float currentRayLength = 0.0;
     // float rayDepth = -1.0;
 
     uvec3 pageDirAddress = uvec3(UINTMAX,UINTMAX,UINTMAX);
@@ -286,7 +287,6 @@ void main()
           sampleVolume(startRayPosition, exitRayPosition, stepSize,
                        currentRayLength, finished, result, rayDepth);
 #endif
-          // finished = true;  // should be true
           break;
         }
 
@@ -294,7 +294,8 @@ void main()
         uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
 
         uvec3 pageTableCoord = voxelCoord / image_block_size;
-        uvec3 curPageDirAddress = page_directory_bases[curLevel] + pageTableCoord / page_table_block_size;
+        uvec3 directoryCoord = pageTableCoord / page_table_block_size;
+        uvec3 curPageDirAddress = page_directory_bases[curLevel] + directoryCoord;
         if (curPageDirAddress != pageDirAddress) {
           pageDirAddress = curPageDirAddress;
           pageDirEntry = texelFetch(page_directory, ivec3(pageDirAddress), 0);
@@ -305,50 +306,37 @@ void main()
           pagingFlag = pageTableEntry.w;
           if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
 #ifdef MIP
-            sampleBlock(pageTableEntry, curLevel, pageTableCoord,
+            sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
               startRayPosition, exitRayPosition, stepSize,
               currentRayLength, finished, ch1V, rayDepth);
 #else
-            sampleBlock(pageTableEntry, curLevel, pageTableCoord,
+            sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
               startRayPosition, exitRayPosition, stepSize,
               currentRayLength, finished, result, rayDepth);
 #endif
           } else if (pagingFlag == UNMAPPED) { // unmapped block
             hitMissedBlock = true;
           } else { // empty block
-            // goto next block
-            do {
-              currentRayLength += stepSize;
-#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
-              if (currentRayLength >= atlasNextLevelT) {
-                break;
-              }
-#endif
-              samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-              voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
-            } while (voxelCoord / image_block_size == pageTableCoord && currentRayLength <= 1.0);
+            currentRayLength = atlasAdvancePastBlock(
+              pageTableCoord, image_block_size,
+              image_dimensions[curLevel], startRayPosition, exitRayPosition,
+              stepSize, atlasNextLevelT, currentRayLength);
           }
         } else if (pagingFlag == UNMAPPED) { // unmapped page directory
           hitMissedBlock = true;
         } else { // empty page directory
-          do { // skip empty space page directory entry
-            currentRayLength += stepSize;
-#ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
-            if (currentRayLength >= atlasNextLevelT) {
-              break;
-            }
-#endif
-            samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-            voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
-          } while (page_directory_bases[curLevel] + voxelCoord / image_block_size / page_table_block_size == pageDirAddress && currentRayLength <= 1.0);
+          currentRayLength = atlasAdvancePastBlock(
+            directoryCoord, page_table_block_size * image_block_size,
+            image_dimensions[curLevel], startRayPosition, exitRayPosition,
+            stepSize, atlasNextLevelT, currentRayLength);
         }
 
         finished = finished || hitMissedBlock || (currentRayLength > 1.0);
-      } // for
+      }
     }
 
     // On the last allowed round, a missing page ends the ray with the samples collected so far.
-    if (hitMissedBlock && currentRayLength < 1.0 && !final_round) {
+    if (hitMissedBlock && !final_round) {
 #ifdef MIP
       FragData0 = encodeMipPeak(ch1V);
 #else
@@ -382,7 +370,6 @@ void main()
 
     result.rgb *= result.a;
     FragData0 = result;
-    // Mark fully completed ray (length=1) and export resolved depth
-    FragData1 = vec4(1.0, fragDepth, 0.0, 1.0);
+    FragData1 = vec4(atlasCompletedRay, fragDepth, 0.0, 1.0);
   }
 }

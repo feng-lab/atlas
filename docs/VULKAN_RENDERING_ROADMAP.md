@@ -681,6 +681,32 @@ changes.
   domain and reserve at most one unique ID per active input lane. Raw append methods can repeat IDs
   across workgroups and attachments. Reserve all of their lanes and check device limits before
   allocation. The collision regression fills 2,176 raw entries from 1,024 distinct IDs.
+- [x] **Reuse brick bounds during discovery and empty-space traversal.** On the M5 Pro, two
+  50-frame 4K exports per build in opposite orders reduced the Vulkan discovery, compaction
+  and bounding-box batch from 6.02 to 2.44 seconds on average. Total timed GPU work fell from
+  13.74 to 9.94 seconds. Rendering fell from 21.81 to 18.34 seconds with automatic residency,
+  from 32.96 to 30.65 seconds at 1,680 MiB and from 22.88 to 18.80 seconds on OpenGL.
+  Each run reproduced its backend's PNGs and all non-timing paging records.
+- [x] **Prevent stalled FP32 steps and preserve the exit sample.** Both M5 Pro backends
+  matched the CPU reference on 8,192 ordinary and 8,192 long-ray traversal probes. Plain
+  addition would stall at 6,129 of the deliberately difficult starting positions. Compile
+  the guard separately. On MoltenVK a disabled specialization constant still increased
+  block discovery time from 2.45 to 2.72 seconds over 50 frames. The endpoint regression
+  puts the only bright plane in the 33rd brick. Both APIs load it and match the reversed view.
+- [ ] **Evaluate rays that exhaust the traversal budget.** Keep the nested 255 × 255 loops.
+  They bound traversal work and may also protect older drivers. The original driver issue
+  is unconfirmed. A ray can still exhaust the budget before reaching the exit. First measure
+  how often that happens and put a known peak beyond the cutoff. Compare the current behavior
+  with saving progress and resuming in another bounded pass. Check output, runtime, cancellation
+  and driver compatibility on both APIs before changing the limits. Require forward progress
+  and an overall work limit so a pathological ray cannot keep scheduling passes indefinitely.
+- [ ] **Verify tile boundaries for volumes and geometry.** With 1,080-pixel
+  tiles, a 16-pixel border reproduced the 50 reference PNGs under both Vulkan budgets.
+  At 1,680 MiB, host restores fell from 42,347 to 11,746. With automatic residency, transferred
+  bytes increased from 34.96 to 35.60 GB. Keep the current border until tiled output agrees
+  with single-tile references on both APIs. Test lines, meshes, annotations and transparent
+  geometry crossing edges and corners, including antialiasing, animated glow and depth
+  compositing with volumes.
 
 ## 4. Reduce interaction latency and clarify ownership
 

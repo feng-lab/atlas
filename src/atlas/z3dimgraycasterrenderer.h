@@ -311,13 +311,21 @@ protected:
 
   void bindVolumeAndTransferFunc(Z3DShaderProgram& shader, size_t idx) const;
 
-  [[nodiscard]] std::string prepareShaderHeader();
-
   void render(Z3DEye eye) override;
 
   void renderPicking(Z3DEye) override;
 
 private:
+  struct PagedShaderKey
+  {
+    size_t levelCount = 1;
+    bool guardRayProgress = false;
+    bool operator==(const PagedShaderKey&) const = default;
+  };
+
+  [[nodiscard]] PagedShaderKey pagedShaderKey() const;
+  [[nodiscard]] std::string prepareShaderHeader(const PagedShaderKey& key);
+
   enum class RaycastExportMode : uint8_t
   {
     Display,
@@ -398,8 +406,8 @@ protected:
 
   ImgCompositingMode m_compositingModeValue = ImgCompositingMode::DirectVolumeRendering;
 
-  // LEVEL_COUNT used by this renderer's current GL discovery and sampling programs.
-  size_t m_shaderLevelCount = 1;
+  // Keep OpenGL discovery and sampling programs on the same traversal settings.
+  PagedShaderKey m_pagedShaderKey;
   Z3DImg* m_img = nullptr;
   std::vector<std::string> m_volumeUniformNames;
   std::vector<std::string> m_volumeDimensionNames;

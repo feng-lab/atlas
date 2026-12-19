@@ -50,7 +50,7 @@ void main()
   // Parity with GL: initialize currentRayLength from last ray depth and discard if already complete
   float currentRayLength =
     texelFetch(atlas_bindlessSampler2DNearest(rp.last_ray_depth_tex), ivec2(gl_FragCoord.xy), 0).x;
-  if (currentRayLength >= 1.0) { discard; }
+  if (currentRayLength > 1.0) { discard; }
 
   vec4 entryTexCoordAndZ;
   vec4 exitTexCoordAndZ;
@@ -87,7 +87,6 @@ void main()
   uvec3 pageDirAddress = uvec3(0xFFFFFFFFu);
   uvec4 pageDirEntry   = uvec4(0xFFFFFFFFu);
 
-  // currentRayLength initialized from last_ray_depth_tex above
   bool finished = false;
   for (int loop0=0; !finished && loop0<255; ++loop0) {
     for (int loop1=0; !finished && loop1<255; ++loop1) {
@@ -109,67 +108,37 @@ void main()
       vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
       uvec3 voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
       uvec3 pageTableCoord = voxelCoord / pg.image_block_size.xyz;
-      uvec3 curPageDirAddress = pg.levels[curLevel].page_directory_base.xyz + pageTableCoord / pg.page_table_block_size.xyz;
+      uvec3 directoryCoord = pageTableCoord / pg.page_table_block_size.xyz;
+      uvec3 curPageDirAddress = pg.levels[curLevel].page_directory_base.xyz + directoryCoord;
       if (curPageDirAddress != pageDirAddress) {
         pageDirAddress = curPageDirAddress;
         pageDirEntry =
           texelFetch(atlas_bindlessUSampler3DNearest(rp.page_directory), ivec3(pageDirAddress), 0);
       }
-      uint pagingFlag = pageDirEntry.w;
-      if (pagingFlag != 0u && pagingFlag != 40000u) {
-        uvec4 pageTableEntry =
-          texelFetch(atlas_bindlessUSampler3DNearest(rp.page_table_cache),
-                     ivec3(pageDirEntry.xyz + (pageTableCoord % pg.page_table_block_size.xyz)),
-                     0);
-        if (pageTableEntry.w != 40000u) {
-          // record block id
-          if (missBlockIDsIndex < IDS_PER_RAY) {
-            uint blockID = pg.levels[curLevel].pos_to_block_ids.x + pageTableCoord.x
-                         + pg.levels[curLevel].pos_to_block_ids.y * pageTableCoord.y
-                         + pg.levels[curLevel].pos_to_block_ids.z * pageTableCoord.z;
-            missBlockIDs[missBlockIDsIndex++] = blockID;
-            if (missBlockIDsIndex == IDS_PER_RAY) { finished = true; }
-          }
-        }
-        // advance to next block
-        do {
-          currentRayLength += stepSize;
-          if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
-            break;
-          }
-          samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-          voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
-        } while (voxelCoord / pg.image_block_size.xyz == pageTableCoord && currentRayLength <= 1.0);
-      } else if (pagingFlag == 0u) {
-        // unmapped page directory: record block id
-        if (missBlockIDsIndex < IDS_PER_RAY) {
-          uint blockID = pg.levels[curLevel].pos_to_block_ids.x + pageTableCoord.x
-                       + pg.levels[curLevel].pos_to_block_ids.y * pageTableCoord.y
-                       + pg.levels[curLevel].pos_to_block_ids.z * pageTableCoord.z;
-          missBlockIDs[missBlockIDsIndex++] = blockID;
-          if (missBlockIDsIndex == IDS_PER_RAY) { finished = true; }
-        }
-        // advance to next block
-        do {
-          currentRayLength += stepSize;
-          if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
-            break;
-          }
-          samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-          voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
-        } while (voxelCoord / pg.image_block_size.xyz == pageTableCoord && currentRayLength <= 1.0);
-      } else { // EMPTY page directory
-        do {
-          currentRayLength += stepSize;
-          if (SAMPLE_LOD_TRANSITIONS && currentRayLength >= nextLevelT) {
-            break;
-          }
-          samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-          voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
-        } while (pg.levels[curLevel].page_directory_base.xyz + (voxelCoord / pg.image_block_size.xyz) / pg.page_table_block_size.xyz == pageDirAddress && currentRayLength <= 1.0);
+      // Mapped bricks still participate in working-set selection. Only
+      // confirmed empty entries can be omitted from the request list.
+      bool emptyDirectory = pageDirEntry.w == 40000u;
+      bool requestBlock = pageDirEntry.w == 0u;
+      if (!emptyDirectory && !requestBlock) {
+        uvec3 address = pageDirEntry.xyz + pageTableCoord % pg.page_table_block_size.xyz;
+        requestBlock = texelFetch(atlas_bindlessUSampler3DNearest(rp.page_table_cache), ivec3(address), 0).w != 40000u;
       }
-      // Match GL: terminate when the ray marches past 1.0
-      finished = finished || (currentRayLength > 1.0);
+      if (requestBlock) {
+        uvec3 ids = pg.levels[curLevel].pos_to_block_ids.xyz;
+        uint blockID = ids.x + pageTableCoord.x + ids.y * pageTableCoord.y + ids.z * pageTableCoord.z;
+        missBlockIDs[missBlockIDsIndex++] = blockID;
+        if (missBlockIDsIndex == IDS_PER_RAY) {
+          finished = true;
+          break;
+        }
+      }
+
+      currentRayLength = atlasAdvancePastBlock(
+        emptyDirectory ? directoryCoord : pageTableCoord,
+        emptyDirectory ? pg.page_table_block_size.xyz * pg.image_block_size.xyz : pg.image_block_size.xyz,
+        pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
+        stepSize, nextLevelT, currentRayLength);
+      finished = currentRayLength > 1.0;
     }
   }
 

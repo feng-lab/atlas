@@ -678,7 +678,11 @@ TEST(ZVulkanShaderLayoutTest, CompiledUniformsAndPushConstantsMatchHost)
     const QString source = root + "/" + shader;
     const auto release = reflect(root + "/spv/" + shader + ".spv");
     runTool(ATLAS_GLSLC, {"-O", "-g", "--target-env=vulkan1.3", "-I", root + "/..", "-o", debugFile, source});
-    checkModule(reflect(debugFile), release, shader.toStdString());
+    const auto named = reflect(debugFile);
+    checkModule(named, release, shader.toStdString());
+    if (shader == "image3d_raycaster.frag" || shader == "image3d_raycaster_blockID.frag") {
+      checkModule(named, reflect(root + "/spv/guarded_" + shader + ".spv"), shader.toStdString());
+    }
     uniformCount += release["ubos"].toArray().size();
     pushCount += release["push_constants"].toArray().size();
   }
@@ -700,17 +704,20 @@ TEST(ZVulkanShaderLayoutTest, BlockIdOutputsMatchAttachmentCount)
     SCOPED_TRACE(count);
     const auto module = count == 8 ? source : QStringLiteral("image3d_raycaster_blockID_%1.frag").arg(count);
     const auto release = reflect(root + "/spv/" + module + ".spv");
-    const auto outputs = release["outputs"].toArray();
-    ASSERT_EQ(outputs.size(), count);
-    std::vector<int> locations;
-    for (const QJsonValue output : outputs) {
-      EXPECT_EQ(output["type"].toString().toStdString(), "uvec4");
-      EXPECT_TRUE(output["array"].toArray().isEmpty());
-      locations.push_back(output["location"].toInt(-1));
-    }
-    std::ranges::sort(locations);
-    for (int index = 0; index < count; ++index) {
-      EXPECT_EQ(locations[index], index);
+    const auto guarded = reflect(root + "/spv/guarded_" + module + ".spv");
+    for (const auto& compiled : {release, guarded}) {
+      const auto outputs = compiled["outputs"].toArray();
+      ASSERT_EQ(outputs.size(), count);
+      std::vector<int> locations;
+      for (const QJsonValue output : outputs) {
+        EXPECT_EQ(output["type"].toString().toStdString(), "uvec4");
+        EXPECT_TRUE(output["array"].toArray().isEmpty());
+        locations.push_back(output["location"].toInt(-1));
+      }
+      std::ranges::sort(locations);
+      for (int index = 0; index < count; ++index) {
+        EXPECT_EQ(locations[index], index);
+      }
     }
 
     // The source manifest covers the default eight-output module. Verify
@@ -726,7 +733,9 @@ TEST(ZVulkanShaderLayoutTest, BlockIdOutputsMatchAttachmentCount)
                "-o",
                debugFile,
                root + "/" + source});
-      checkModule(reflect(debugFile), release, source.toStdString());
+      const auto named = reflect(debugFile);
+      checkModule(named, release, source.toStdString());
+      checkModule(named, guarded, source.toStdString());
     }
   }
 }
