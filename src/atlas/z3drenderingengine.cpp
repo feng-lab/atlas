@@ -16,6 +16,7 @@
 #include "zskeletondoc.h"
 #include "z3dskeletonview.h"
 #include "z3danimationdoc.h"
+#include "z3danimationtile.h"
 #include "z3danimationview.h"
 #include "z3dregionannotationview.h"
 #include "zimgformat.h"
@@ -409,9 +410,9 @@ std::pair<QString, QString> animationTilePaths(const QDir& directory,
   const auto origin = tile.validOutputOrigin();
   const auto path = directory.filePath(QString("%1_%2_%3").arg(frameIndex).arg(origin.x).arg(origin.y));
   if (screenshotType == Z3DScreenShotType::MonoView) {
-    return {path + ".png", {}};
+    return {path + ".tile", {}};
   }
-  return {path + "_left.png", path + "_right.png"};
+  return {path + "_left.tile", path + "_right.tile"};
 }
 
 folly::coro::Task<void> composeAnimationFrameAsync(QDir tileDirectory,
@@ -448,9 +449,9 @@ folly::coro::Task<void> composeAnimationFrameAsync(QDir tileDirectory,
     const auto pasteOrigin = saveAssemblyOrigin(tile, flipYForSave);
     const ZVoxelCoordinate pasteCoordinate(pasteOrigin.x, pasteOrigin.y);
     const auto [filepath, rightFilepath] = animationTilePaths(tileDirectory, frameIndex, tile, screenshotType);
-    auto pasteTile = [&pasteCoordinate](ZImg& target, const QString& path) {
+    auto pasteTile = [&pasteCoordinate, &tile](ZImg& target, const QString& path) {
       // A missing or unreadable tile must fail the frame before it is saved.
-      target.pasteImg(ZImg::readImgPixelsOnly(path), pasteCoordinate);
+      target.pasteImg(Z3DAnimationTile::read(path, tile.validOutputExtent()), pasteCoordinate);
       if (!QFile::remove(path)) {
         LOG(WARNING) << "Failed to remove composed tile file: " << path;
       }
@@ -3894,7 +3895,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
     finishMeshFiltersForExport();
   });
 
-  const ZImgRegion validRegion = validAttachmentRegion(tile);
   setOutputSize(attachmentExtent);
   m_globalParas->camera.viewportChanged(fullOutputExtent);
 
@@ -3907,8 +3907,16 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
 
   maybeCancel(cancellationToken);
 
+  const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
+  auto saveTile = [this, backend, &tile](const Z3DLocalColorBuffer& buffer, const QString& path) {
+    // As in still capture, convert just the valid Vulkan pixels. Assembly handles the final Y flip.
+    auto pixels = backend == RenderBackend::Vulkan
+                    ? vulkanColorBufferToValidRGBAImg(buffer, tile, /*flipY=*/false)
+                    : localColorBufferToRGBAImg(buffer).crop(validAttachmentRegion(tile));
+    Z3DAnimationTile::write(path, std::move(pixels));
+  };
   if (sst == Z3DScreenShotType::MonoView) {
-    localColorBufferToRGBAImg(*m_compositor->monoReadyLocalBuffer()).crop(validRegion).save(filename);
+    saveTile(*m_compositor->monoReadyLocalBuffer(), filename);
     LOG(INFO) << fmt::format("Saved tiled rendering (total: {} x {}, tile: X {}, Y {}, valid: {} x {}, border {}) "
                              "to file: {}",
                              fullOutputExtent.x,
@@ -3920,7 +3928,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
                              tile.guardPixels(),
                              filename);
   } else {
-    localColorBufferToRGBAImg(*m_compositor->leftReadyLocalBuffer()).crop(validRegion).save(filename);
+    saveTile(*m_compositor->leftReadyLocalBuffer(), filename);
     LOG(INFO) << fmt::format(
       "Saved left tiled rendering (total: {} x {}, tile: X {}, Y {}, valid: {} x {}, border {}) to file: {}",
       fullOutputExtent.x,
@@ -3931,7 +3939,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
       validOutputExtent.y,
       tile.guardPixels(),
       filename);
-    localColorBufferToRGBAImg(*m_compositor->rightReadyLocalBuffer()).crop(validRegion).save(rightFilename);
+    saveTile(*m_compositor->rightReadyLocalBuffer(), rightFilename);
     LOG(INFO) << fmt::format(
       "Saved right tiled rendering (total: {} x {}, tile: X {}, Y {}, valid: {} x {}, border {}) to file: {}",
       fullOutputExtent.x,
@@ -3944,7 +3952,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
       rightFilename);
   }
 
-  const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
   if (backend == RenderBackend::Vulkan) {
     // This helper is used by animation export's per-tile path, where each call
     // writes one tile to disk. Release fence-completed Vulkan scratch now so a

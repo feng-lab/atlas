@@ -649,6 +649,7 @@ set(SOURCES
     zcameraparameteranimation.h zcameraparameteranimation.cpp
     z3danimation.h z3danimation.cpp
     z3danimationdoc.h z3danimationdoc.cpp
+    z3danimationtile.h z3danimationtile.cpp
     zsaveobjsdialog.h zsaveobjsdialog.cpp
     zanimationwidget.h zanimationwidget.cpp
     zobjeditwidget.h zobjeditwidget.cpp

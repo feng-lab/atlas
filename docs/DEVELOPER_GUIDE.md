@@ -1782,7 +1782,9 @@ Notes
   - Blocking captures request one discovery sample per output pixel. Slices use the preview for individual
     pixels that cannot fit in the cache. A failed preview or block read stops capture before the affected
     frame is saved. Interactive views retain available data and send a queued status-bar warning.
-    The engine isolates temporary tiles per export and delays video replacement until rendering succeeds.
+    The engine isolates temporary tiles per export. During assembly, `Z3DAnimationTile` checks each
+    tile's dimensions and checksum before pasting its pixels. A failed tile stops the affected frame
+    from being saved and leaves any existing video in place.
   - See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the completion protocol and
     [the Vulkan roadmap](VULKAN_RENDERING_ROADMAP.md) for the constrained-cache reproduction.
 

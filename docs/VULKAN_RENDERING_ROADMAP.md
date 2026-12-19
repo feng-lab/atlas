@@ -208,7 +208,7 @@ Repeat with a slice alone and with both the volume and slice visible.
 ```sh
 python3 util/benchmark/export_scene_animation_stability.py \
   --backend vulkan --scene "$SCENE" --scene-runs 1 \
-  --scene-width 1280 --scene-height 960 --output-root "$(mktemp -d)" \
+  --scene-width 1280 --scene-height 960 --output-root "$(mktemp -d)/result" \
   --vulkan-perf-mode light --extra-arg=--v=1 --extra-arg=--atlas_vk_device_index="$GPU"
 ```
 
@@ -583,6 +583,53 @@ changes.
   limit. With ample memory the respective totals were 4.97 / 5.10 and 4.90 / 5.00 seconds.
   The ample-memory export times differed by less than 0.1 seconds in both pairs. All 32 PNGs
   matched by frame across budgets and sizes. These short runs measure a segment of one scene.
+- [x] **Check whether memory capacity alone predicts a better animation layout.** On the M5 Pro
+  with automatic Vulkan sizing, compare the same 50-frame 4K export in both orders. With
+  the original temporary PNG settings, direct rendering took 61.23 / 57.12 seconds per export
+  versus 68.96 / 69.11 seconds for eight tiles. GPU scopes totaled 11.71 / 11.70 versus
+  16.15 / 16.08 seconds. Transfers fell from 34.96 to 8.60 GB. All 200 PNGs matched.
+
+  With a 1,680 MiB limit the preferred layout changed **within the same animation**.
+  These two-frame samples include memory snapshots. Each cell gives render seconds,
+  maximum paging rounds per tile and total host restores.
+
+  | 4K frames | 1,080 edge | 2,160 edge | Full frame |
+  |---|---:|---:|---:|
+  | 0–1 | 4.16 / 2 / 3,263 | 5.43 / 8 / 15,532 | 7.21 / 12 / 14,530 |
+  | 38–39 | 1.06 / 1 / 14 | 0.77 / 2 / 29 | 1.03 / 3 / 247 |
+
+  OpenGL and Vulkan also matched their respective frames 38–39 across layouts at 1080p,
+  4K and 8K. At 8K, full-frame Vulkan scratch reached 7.05 GiB versus 0.33 GiB tiled.
+  OpenGL peak process footprint rose from 11.74 to 22.62 GiB. Keep large tiles optional.
+  An automatic choice would need to account for the working set along the camera path,
+  per-channel caches and temporary targets.
+- [x] **Reduce temporary animation tile I/O.** Compare the same 50-frame 4K Vulkan
+  export on the M5 Pro, with eight tiles per frame and video encoding disabled.
+  Fast PNG reduced the time to save 400 tiles from about 39 to 12 seconds. Next, test
+  Zstd level 1 in both execution orders. Store either RGBA pixels or separate planes.
+  Subtracting green from red and blue is reversible modulo 256 and leaves alpha intact.
+
+  | Zstd input | Scratch MiB | Save from converted image (s) | Save directly from readback (s) |
+  |---|---:|---:|---:|
+  | Separate channels | 607.66 | 3.39 | — |
+  | Interleaved RGBA | 374.03 | 4.59 | 2.33 |
+  | Interleaved with green subtracted | 282.06 | 4.67 | 2.27 |
+  | Separate planes with green subtracted | 202.42 | 2.94 | 0.73 |
+
+  Times are two-run means from rendering completion to the last write, summed over tiles.
+  The direct experiment cropped the mapped pixels, deferred alpha correction to assembly
+  and skipped it for opaque tiles. All tiles in this animation were opaque. All 14
+  diagnostic exports matched the final PNGs and Vulkan paging records, excluding timing
+  fields. On two colored frames with a transparent background, interleaved differences
+  used 6.02 MB versus 6.53 MB for planar differences and 5.88 MB for fast PNG.
+
+  Use checksummed planar differences in [Z3DAnimationTile](../src/atlas/z3danimationtile.cpp).
+  The Release build uses the existing Vulkan still-image conversion before compression.
+  Warm fast-PNG runs bracketing the two Release exports averaged 41.14 seconds versus
+  29.37 seconds with Zstd. Tile writes fell from 11.43 to 0.91 seconds and temporary
+  storage from 265.70 to 202.42 MiB. Final PNG compression stayed unchanged. The
+  OpenGL and restricted Vulkan runs also matched all 50 reference images per backend
+  and their respective 334 and 454 paging records.
 - [x] **Match Vulkan block-ID discovery to the active outputs.** Interactive volume refinement uses
   two RGBA32UI targets by default. The fragment module writes exactly the leased count and traverses
   up to four IDs per target. At an unscaled 3840 × 2160 this requires 253 MiB instead of 1,013 MiB
