@@ -1,6 +1,7 @@
 #include "zimgregioncache.h"
 
 #include "zcpuinfo.h"
+#include "zpagingmemory.h"
 #include "zdiskcacheutils.h"
 #include "zimgdiskcacheentry.h"
 #include "zimgreadstatsscope.h"
@@ -23,8 +24,8 @@
 
 ABSL_FLAG(double,
           atlas_image_region_cache_memory_proportion,
-          0.3,
-          "Proportion of RAM that will be used for image region cache, default is 0.3");
+          nim::ZPagingMemory::regionCachePercent / 100.0,
+          "Maximum proportion of RAM for assembled image regions");
 
 ABSL_DECLARE_FLAG(uint64_t, atlas_disk_cache_imgregion_max_bytes);
 ABSL_DECLARE_FLAG(uint64_t, atlas_disk_cache_imgregion_async_max_pending_bytes);

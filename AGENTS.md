@@ -9,6 +9,7 @@ Scope: Required instructions for anyone (human or automated agent) changing this
 
 ## Intent & Principles
 - High-performance 2D/3D visualization built in modern C++20 with Qt, OpenGL, and emerging Vulkan support.
+- Optimize resource defaults for one Atlas process completing a heavy workload quickly. Let useful caches grow within physical memory, leave headroom for temporary allocations and respect explicit user limits.
 - Preserve progressive rendering, deterministic invalidation, and RAII-managed GPU resources.
 - Respect SOLID/KISS/YAGNI, but never at the expense of correctness or portability.
 - Correctness first: do not introduce arbitrary caps/limits that truncate, drop, or otherwise change behavior. When memory or latency matters, use streaming or block-wise processing that preserves full correctness. If a hard limit is unavoidable (e.g., user-specified), fail fast with a clear error instead of silently truncating.
@@ -114,9 +115,15 @@ Scope: Required instructions for anyone (human or automated agent) changing this
 - Keep `m_outputSize` and viewport sizes in sync across collaborating renderers to avoid redundant reallocations.
 
 ## Documentation & Handoff
-- Any change that affects user workflows, CLI flags, or scene serialization must update `docs/USER_GUIDE.md` or appropriate reference sections.
-- Record architectural shifts, threading changes, or resource policies in `docs/DEVELOPER_GUIDE.md`.
-- When handing off work, note pending validation (tests not run, platforms not exercised) and blockers.
+Give each topic one authoritative home and link to it from other documents. Match the detail to the reader.
+
+- **User Guide and reference sections** — Update user workflows, CLI flags and scene behavior when they change. Aim for good performance out of the box. Keep tuning optional and explain when it helps and what it costs. Give a numeric default once, only if it helps the user choose.
+- **Developer Guide** — Record architecture, ownership, threading, resource policies and invariants that future changes must preserve. Link to the User Guide for settings and to source for implementation details.
+- **Roadmaps and investigation notes** — Keep measurements, hardware-specific findings, alternatives and open questions here. Distinguish experimental settings from shipped behavior.
+- **Source code** — Keep defaults and implementation constants authoritative in code. Avoid repeating values in help text or guides when the application already reports them.
+- **Regression tests** — Capture expected behavior and correctness guarantees in executable tests.
+
+When handing off work, note pending validation (tests not run, platforms not exercised) and blockers.
 
 ## Communication Expectations
 - Final responses must be thorough and explicitly describe the root cause of the issue, the rationale for the chosen solution, and how the patch addresses the problem.

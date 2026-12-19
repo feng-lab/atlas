@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <boost/unordered/concurrent_flat_map.hpp>
 #include <cstdint>
@@ -340,6 +341,29 @@ public:
     return totalSize;
   }
 
+  // Temporarily lower the resident capacity without changing the configured
+  // ceiling or the disk cache. Concurrent inserts can refill a visited segment.
+  void trimMemoryTo(size_t targetBytes)
+  {
+    const size_t current = size();
+    if (current <= targetBytes) {
+      return;
+    }
+    size_t remaining = current - targetBytes;
+    const size_t targetPerSegment = targetBytes / m_numSegments;
+    for (const auto& segment : m_segments) {
+      // Prefer overfull segments, but don't rebalance an uneven cache for
+      // a small global reduction. Stop as soon as enough bytes are gone.
+      const auto bytes = segment->size.load(std::memory_order_relaxed);
+      const auto keep = std::max(targetPerSegment, bytes - std::min(bytes, remaining));
+      const auto removed = evict(*segment, keep);
+      if (removed >= remaining) {
+        break;
+      }
+      remaining -= removed;
+    }
+  }
+
   // Lifetime totals for capacity evictions only. Explicit removals and
   // clear() leave them unchanged. Each snapshot can span concurrent activity.
   [[nodiscard]] uint64_t evictionCount() const
@@ -413,7 +437,7 @@ private:
 
     // Check if eviction is necessary.
     if (segment.size.load(std::memory_order_relaxed) > m_maxSizePerSegment) {
-      evict(segment);
+      evict(segment, m_maxSizePerSegment);
     }
 
     if (writeDisk && m_diskBackend) {
@@ -474,12 +498,13 @@ private:
   /**
    * Evict items from the segment until its size is within limits.
    */
-  void evict(Segment& segment)
+  size_t evict(Segment& segment, size_t capacity)
   {
-    while (segment.size.load(std::memory_order_relaxed) > m_maxSizePerSegment) {
+    size_t removed = 0;
+    while (segment.size.load(std::memory_order_relaxed) > capacity) {
       std::unique_lock lock(segment.mutex);
-      if (segment.size.load(std::memory_order_relaxed) <= m_maxSizePerSegment) {
-        return;
+      if (segment.size.load(std::memory_order_relaxed) <= capacity) {
+        break;
       }
       // The map owns the node. Copy the candidate key before dropping the
       // segment lock so a concurrent remove cannot leave a dangling reference.
@@ -492,16 +517,18 @@ private:
       m_map.erase_if(key, [&](const auto& entry) {
         std::scoped_lock guard(segment.mutex);
         auto* node = entry.second.listNode.get();
-        if (segment.tail.prev != node || segment.size.load(std::memory_order_relaxed) <= m_maxSizePerSegment) {
+        if (segment.tail.prev != node || segment.size.load(std::memory_order_relaxed) <= capacity) {
           return false;
         }
         delink(node);
+        removed += node->size;
         segment.size.fetch_sub(node->size, std::memory_order_relaxed);
         segment.evictionCount.fetch_add(1, std::memory_order_relaxed);
         segment.evictedBytes.fetch_add(node->size, std::memory_order_relaxed);
         return true;
       });
     }
+    return removed;
   }
 
   /**

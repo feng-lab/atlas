@@ -1703,9 +1703,6 @@ Atlas supports a flag-based configuration file that lets you tweak performance, 
 Examples
 
 ```text
-# Increase cache memory usage (50% of RAM)
---atlas_image_cache_memory_proportion=0.5
-
 # Enable OpenGL debugging (slower; use when diagnosing issues)
 --atlas_debug_opengl=true
 
@@ -1732,10 +1729,15 @@ Examples
 --v=1
 ```
 
-Tips
+Use the flag file for persistent changes or [command-line flags](#122-command-line-flags) for a single run.
 
-- Start conservatively when raising limits (e.g., cache sizes or volume rounds). If performance regresses, reduce the values.
-- Prefer the flagfile for persistent tweaks. Use command-line flags to temporarily override settings (see section 12.2).
+#### Image cache memory
+
+The defaults favor fast rendering of large images. The image cache and image-region cache
+can each use up to 30% of RAM as needed. Atlas can release cached tiles when memory runs low.
+
+To leave more memory for other applications, lower either limit in **Settings → Memory & Cache**.
+Smaller caches can make revisiting the same areas slower.
 
 ### 10.2 Log Files and Diagnostics
 

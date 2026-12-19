@@ -531,7 +531,7 @@ source_group(csv-parser FILES ${CSVPARSER_SOURCES})
 
 # GPU memory capacity sources
 set(ATLAS_GPU_SYSTEM_INFO_SOURCES
-    zgpusysteminfo.h)
+    zgpusysteminfo.h zpagingmemory.h)
 if (WIN32)
   list(APPEND ATLAS_GPU_SYSTEM_INFO_SOURCES zgpusysteminfo_win.cpp)
 elseif (APPLE)
@@ -1040,7 +1040,7 @@ if (ATLAS_USE_MSVC_LIBRARY_SPLIT)
     absl::flat_hash_set)
   if (WIN32)
     # Required for importing the Windows system certificate store for HTTPS.
-    target_link_libraries(atlas_core_deps INTERFACE crypt32 dxgi)
+    target_link_libraries(atlas_core_deps INTERFACE crypt32 dxgi psapi)
   endif ()
   if (APPLE)
     target_link_libraries(atlas_core_deps INTERFACE "-framework Foundation" "-framework Metal")
@@ -1158,7 +1158,7 @@ else ()
     absl::flat_hash_set)
   if (WIN32)
     # Required for importing the Windows system certificate store for HTTPS.
-    target_link_libraries(atlas_lib PUBLIC crypt32 dxgi)
+    target_link_libraries(atlas_lib PUBLIC crypt32 dxgi psapi)
   endif ()
   if (APPLE)
     target_link_libraries(atlas_lib PUBLIC "-framework Foundation" "-framework Metal")

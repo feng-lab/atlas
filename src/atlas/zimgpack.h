@@ -85,7 +85,7 @@ public:
 
   explicit ZImgPack(std::shared_ptr<ZNeuroglancerPrecomputedVolume> ngVolume);
 
-  ~ZImgPack() override = default;
+  ~ZImgPack() override;
 
   const QString& sizeInfo() const;
 

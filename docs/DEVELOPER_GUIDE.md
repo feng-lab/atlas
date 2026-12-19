@@ -341,10 +341,13 @@ Neuroglancer Precomputed (HTTP)
     - Multi-process RW: multiple Atlas processes may concurrently read/write the same cache DB. SQLite contention yields best-effort behavior (writes may be dropped; reads degrade to cache misses).
     - On disk, the cache lives at `<root>/atlas_disk_cache_v1/http.sqlite` (WAL mode).
   - Additional persistent cache buckets can live under the same `<root>/atlas_disk_cache_v1/` directory (each bucket is its own SQLite DB).
-  - The in-memory decoded tile cache (`ZImgCache`) identifies a tile by its shared `ZImgSubBlock`. Holding that
-    object until eviction prevents a new image at the same `ZImgPack` address from retrieving the old pixels.
-    The cache accounts for decoded image bytes. The tile descriptor stays alive with the entry. Saving the image
-    removes the old entries before the pack rebuilds its tile index.
+  - `ZImgCache` keys decoded tiles by shared `ZImgSubBlock` identity. Aliases share a pack.
+    Atlas removes its entries on save, failed open or final close. Readers retain their pixels,
+    and fingerprinted regions remain reusable across opens.
+  - After a batch of file-backed 3D reads, [ZPagingMemory](../src/atlas/zpagingmemory.h) uses
+    process and system memory signals to trim cold decoded tiles. Shared GPU data may already
+    count toward the process footprint. Keep physical RAM separate from worker budgets and
+    [user cache limits](USER_GUIDE.md#image-cache-memory).
   - Optional persistent image-region disk cache (SQLite-backed) can be enabled behind `ZImgRegionCache` to persist computed `ZImg` region blocks for file-backed datasets:
     - Integrated behind the in-memory cache (call sites do not contain disk-cache logic): `src/img/zconcurrentlrucache.h` + `src/atlas/zimgregioncache.h` / `src/atlas/zimgregioncache.cpp`.
     - Enable with `--atlas_disk_cache_imgregion_max_bytes=<N>` (default 20 GiB; set to 0 to disable).
@@ -377,9 +380,9 @@ Neuroglancer Precomputed (HTTP)
   - UI entry point: `ZImgDoc::loadNeuroglancerState()` opens those layers and can also apply per-dataset source overrides (mesh/skeleton/annotations) discovered from the state (configuration only; unsupported layers are not created as objects in Atlas yet).
   - The same state-input decoder is also used by the 2D clipboard mesh loader: if the clipboard contains a Neuroglancer share link / JSON for the active segmentation dataset, Atlas synchronizes already-loaded mesh object visibility to the parsed `segments` state before loading any missing visible meshes. Plain clipboard ID lists still work as a fallback.
 - Caches (per opened Neuroglancer volume):
-  - Chunk cache size is controlled by `--atlas_ng_precomputed_chunk_cache_memory_proportion` (default `0.3`, valid range `[0, 1]`).
-  - Sharded minishard-index cache size is controlled by `--atlas_ng_precomputed_minishard_index_cache_memory_proportion` (default `0.05`, valid range `[0, 1]`).
-  - Higher values can significantly improve 2D/3D interaction (less network I/O and fewer recomputes), but opening multiple Neuroglancer layers simultaneously multiplies the memory budget.
+  - `--atlas_ng_precomputed_chunk_cache_memory_proportion` and
+    `--atlas_ng_precomputed_minishard_index_cache_memory_proportion` each take a fraction of RAM
+    in `[0, 1]`.
   - Integration point is `ZImgPack`: 2D uses on-demand chunk reads for the visible viewport; 3D paging uses `ZImgPack::readRegionToImgAsync()` to populate the GPU page cache. Synchronous “hot-path” queries (`displayValue()`/`value()`) are cache-only to avoid blocking UI/render threads on network I/O.
   - 2D Neuroglancer rendering is progressive: cache-only (best-effort from cached chunks) → preview (fetch coarsest XY to fill holes) → final (fetch best-for-scale after debounce). Preview is skipped if coarsest XY coverage is already cached.
   - Preview/final 2D rendering now always uses the coroutine fan-out path on all platforms: Atlas computes the chunk set for the current epoch, launches detached `readChunkAsync(...)` tile workers, and posts each completed tile back to the UI thread progressively.
@@ -1525,7 +1528,8 @@ Adding or updating flags for users
 
 Common examples in the generated settings file / dialog
 
-- `--atlas_image_cache_memory_proportion` and `--atlas_image_region_cache_memory_proportion` — tune memory usage.
+- `--atlas_image_cache_memory_proportion` and `--atlas_image_region_cache_memory_proportion` control
+  the [image cache limits](USER_GUIDE.md#image-cache-memory) for source tiles and assembled regions, respectively.
 - `--atlas_debug_opengl` / `--atlas_debug_vulkan` — enable GL/Vulkan debugging aids.
 - `--atlas_default_render_backend` — choose the default 3D renderer backend at startup (`opengl` or `vulkan`).
 - `--atlas_volume_rendering_maximum_round` sets the paging limit per visible volume channel and eye (default 100).
@@ -1688,9 +1692,12 @@ Notes
 
     To estimate capacity evictions over an interval, subtract consecutive `region_evictions`,
     `source_tile_evictions` and corresponding `*_evicted_bytes` samples from the same rendering
-    thread. These process-wide totals include all workers and exclude explicit removals and clears.
+    thread. These totals include capacity trims across workers and exclude explicit removals and clears.
     Atlas samples each counter independently, and concurrent threads can log samples out of order.
     Evicted bytes describe cache entries. Other owners can keep the payloads alive.
+
+    On unified-memory devices, check system memory pressure alongside GPU residency.
+    See the [paging experiments](VULKAN_RENDERING_ROADMAP.md#3-bound-memory-and-feedback-bandwidth).
 
 - Progressive accumulation
   - In the OpenGL production and benchmark raycasters, `sampleBlock()` reuses the logical brick

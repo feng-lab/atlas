@@ -324,9 +324,117 @@ changes.
   export still assembled 15,902 bricks from the source, including empty results. The order of host
   restores and reads affected slot reuse, so upload counts varied slightly. Treat these runs as
   correctness checks because they overlapped other work.
-- [ ] Evaluate releasing displaced copies under actual host memory pressure. Preserve pinned and
-  in-flight data and sole recovery copies, including for sources that can go offline. Avoid a fixed
-  per-channel cap until the policy accounts for shared ownership, working sets and reread cost.
+- [x] **Measure sustained paging on unified memory.** The 48 GiB M5 Pro reported a 37.44 GiB Metal
+  recommended working set and the same automatic MoltenVK budget. A single-channel 30 GiB local
+  NIM pan reached a system memory warning with only 8.71 GiB of tracked device residency. The
+  run stopped at the first warning. All 19 completed PNGs matched both Vulkan controls.
+  System pressure depends on other applications as well as Atlas.
+
+  At 1,280 × 960, visit 19 positions in alternating rows, retrace them, then repeat the first,
+  last and first views. Start at (4,800, 6,550, 84) with the eye 1,600 units back along −Z,
+  a 45° field of view and a negative Y up vector. Step 1,700 in X, reversing direction after
+  every ten views and increasing Y by 1,292. Use full-resolution opaque MIP with a sampling
+  rate of 2, 64³ padded bricks, fresh disk caches and one worker. The 8 GiB R8
+  grid occupied 8.25 GiB including allocation padding. The following are sampled peaks in GiB.
+  Process footprint comes from macOS `ri_phys_footprint`. The other columns describe payloads
+  within the application and must not be added to that footprint.
+
+  | Vulkan configuration | Decoded tiles | Distinct converted bricks | Tracked device | Process | Completed frames |
+  |---|---:|---:|---:|---:|---:|
+  | Defaults | 8.49 | 8.99 | 8.71 | 28.57 | 19/41, stopped |
+  | Only source tile ceiling reduced to 6% | 2.88 | 8.99 | 8.71 | 22.45 | 41/41 |
+  | Only strict device budget set to 12 GiB | 8.49 | 8.99 | 4.59 | 23.99 | 41/41 |
+
+  A shorter 13-position control kept 6.33 GiB of converted bricks whether the region ceiling
+  was 30% or 6%. Vulkan still owned the 3.45 GiB removed from the region cache. The two runs
+  peaked at 23.87 and 23.77 GiB respectively. Neither region nor tile eviction counts alone
+  measure released RAM.
+
+  For timings, disable memory snapshots and validation. Compare strict 20 and 12 GiB device
+  budgets in both orders. Match the R8 allocation plus decoded tile allowance at 11.13 GiB.
+  Set tile/region proportions to 0.06/0.30 and 0.1459375/0.2140625 respectively so both
+  configurations allow up to 1,400 read tasks per batch and the 8.99 GiB of converted data
+  fits either region ceiling. All 164 PNGs matched. Times sum per-frame rendering pipeline evaluations
+  in seconds, excluding PNG writes. The return includes the three extra visits.
+
+  | R8 grid | Outbound, runs 1 / 2 | Return, runs 1 / 2 | Return restores | Return transfer |
+  |---|---:|---:|---:|---:|
+  | 8 GiB | 17.00 / 13.94 | 1.72 / 1.69 | 6,081 | 1.91 GiB |
+  | 4 GiB | 14.06 / 13.55 | 2.59 / 2.60 | 23,201 | 6.93 GiB |
+
+  The larger grid helped on return. The smaller grid left more room for source reuse and
+  required fewer tile reads on the outbound pass. End-to-end times changed order between runs.
+
+  Two 50-frame 4K Vulkan exports at the default tile size each matched all reference PNGs.
+  They committed 14,111 bricks each and peaked at 17.72 GiB with the defaults and 16.08 GiB
+  with a 6% source ceiling. Source tile reads increased from 20,254 to 21,440. The wider image
+  visited less distinct data than the pan. Both exports included memory snapshots.
+
+  The OpenGL control used the first 12 positions, their reverse and three extra visits.
+  All 27 frames matched across the three configurations. Process footprint peaked at
+  20.65 GiB with defaults, 15.57 GiB with a 6% source ceiling and 17.04 GiB with a 4 GiB
+  R8 grid. The smaller grid required 9,806 region memory hits on return, with no source
+  tile reads. The other two runs kept the returning bricks mapped.
+- [x] **Measure the cost of releasing displaced Vulkan copies after region eviction.** Extend the
+  pan to 35 positions with an 8 GiB strict budget (2 GiB R8), 6% source tiles, the default
+  30% region ceiling and disk caching enabled. The region cache evicted 7,633 bricks, yet
+  Vulkan retained 16.26 GiB in total and restored all 63,857 returning requests directly.
+  Repeating the run with the experimental build that releases displaced references reduced distinct converted
+  data to 14.40 GiB. On return, 53,777 requests hit region memory, 6,272 hit the region disk
+  cache and 3,808 required source assembly. All 73 images matched. This comparison used fixed
+  limits. Releasing displaced Vulkan copies under pressure remains untested.
+- [x] Release pack-specific decoded tiles on final close and failed open. Across 17 opens of
+  the same NIM file (444,808 descriptors, 16 tiles touched per open), retained tile data fell
+  from 68 MiB to zero. All 16 reopens reused the same assembled region. Median final close
+  took 49.4 ms before and 54.9 ms after, one series each with a sparse working set.
+- [x] **Compare a half-RAM process target with retaining useful tiles.** On the 48 GiB M5 Pro,
+  the earlier 24 GiB target preserved the 41-frame pan on both APIs, a two-channel 15-frame
+  sequence and a 50-frame Vulkan 4K export. Most returns reused converted bricks, masking
+  the cost of evicting decoded tiles. Using a 16 GiB worker budget as physical RAM made
+  this worse, increasing source tile reads by 21%.
+
+  To force reassembly, visit the first 16 pan positions, change the display range from
+  [0, 255] to [10, 226], revisit positions 1–5 and repeat 1, 5, 1. Compare the half-RAM
+  prototype with the higher process threshold in opposite orders on Vulkan, with snapshots
+  disabled. No pressure warnings or swap-outs occurred. All 24 PNGs matched in each run.
+
+  | Execution order | Return tile reads, half / higher | Return render seconds, half / higher | Export wall seconds, half / higher |
+  |---|---:|---:|---:|
+  | Higher first | 13,460 / 0 | 4.90 / 4.03 | 28.15 / 29.89 |
+  | Half first | 13,781 / 0 | 4.83 / 3.86 | 26.19 / 24.48 |
+
+  Peak footprint rose from 25.39–26.19 to 29.06 GiB. The return pass benefited in both
+  orders. Whole-export timings were inconclusive. A longer 19-position experiment with
+  only the higher threshold stopped after 27 frames when system-wide swap-outs rose by
+  514 MiB. The system counters cannot identify which process swapped.
+- [x] **Use physical RAM and system pressure across backends.** Keep the existing cache ceilings
+  and GPU grids. After file-backed read batches, [ZPagingMemory](../src/atlas/zpagingmemory.h)
+  checks the process estimate and pressure independently to avoid double-counting shared pages.
+  A system shortfall can trigger a trim even if the driver accounts for GPU pages elsewhere.
+  Keep hot tiles across repeated warnings. Only decoded tiles can be released by this guard.
+
+  On macOS the asynchronous warning prototype missed a pressure event during a 19-position
+  changed-range run. System swap-outs rose by 146 MiB. The monitor stopped a two-channel
+  run after five frames. The revised implementation queries the pressure level directly at
+  each read-batch boundary when the OS exposes it.
+
+  Both replays encountered system warnings and completed without observed swap-outs. The
+  changed-range sequence matched all 29 images, peaking at 31.75 GiB. Five trims left
+  3,635 repeat source tile reads versus 17,938 with the half-RAM target. The two-channel
+  sequence matched all 15 images, peaked at 31.89 GiB and released 3.54 GiB of decoded
+  tiles in one trim. It retained both GPU caches (16.5 GiB total) and required no source
+  reads on return. These are single runs under varying system load.
+
+  Below the pressure threshold the 24-frame OpenGL and Vulkan runs matched all images
+  with no repeat tile reads. The 16 GiB worker matched 19 images with a read batch of 300
+  instead of 800. The 4K Vulkan export matched 50 frames and committed 14,111 bricks.
+  None of these runs trimmed tiles or recorded system swap-outs.
+- [ ] Validate native Windows and Linux memory counters on shared and dedicated GPUs.
+  Check lower-memory machines and concurrent exports under varying system load. If pressure
+  persists, evaluate releasing reconstructible displaced bricks. Protect pinned,
+  in-flight and sole recovery copies, including sources that can go offline. Choose grids at
+  attachment, preserving physical fit and explicit residency controls. Check interpolation
+  and convergence if a different grid would change the sampling path or number of rounds.
 - [ ] Repeat the simultaneous-device test on distinct physical GPUs. Two logical devices on one M5 Pro
   shared a converted brick through the region cache while retaining independent GPU allocations.
   Check both devices under pressure and avoid double-counting shared payloads.

@@ -21,6 +21,7 @@
 #include <boost/hash2/sha2.hpp>
 #include <bit>
 #include <folly/OperationCancelled.h>
+#include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
 #include <tbb/parallel_for.h>
@@ -498,11 +499,23 @@ ZImgInfo ZImgPackSubBlock::readInfo() const
   return m_img->info();
 }
 
+ZImgPack::~ZImgPack()
+{
+  ZImgCache::removeTiles(m_allTiles);
+}
+
 ZImgPack::ZImgPack(ZImgSource imgSource, ZImgInfo* pInfo, std::vector<std::shared_ptr<ZImgSubBlock>>* pSceneSubBlocks)
   : m_imgSource(std::move(imgSource))
   , m_hasUnsavedChange(false)
   , m_diskCached(true)
 {
+  // Pyramid generation and initial display range estimation can cache tiles
+  // before a later read fails. A failed constructor never runs ~ZImgPack.
+  SCOPE_FAIL
+  {
+    ZImgCache::removeTiles(m_allTiles);
+  };
+
   std::vector<std::shared_ptr<ZImgSubBlock>> sceneSubBlock;
   if (pInfo && pSceneSubBlocks) {
     m_imgInfo.swap(*pInfo);
@@ -1046,9 +1059,7 @@ void ZImgPack::save(const QString& fileName, FileFormat format, const ZImgWriteP
   m_imgSource = ZImgSource(fileName);
   m_hasUnsavedChange = false;
 
-  for (const auto& tile : m_allTiles) {
-    ZImgCache::instance().remove(tile);
-  }
+  ZImgCache::removeTiles(m_allTiles);
 
   // Invalidate the dataset fingerprint so any future ZImgRegionCache keys use the new
   // (post-save) dataset identity. ZImgRegionCache is keyed by this fingerprint, so we do

@@ -1,4 +1,5 @@
 #include "zgpusysteminfo.h"
+#include "zpagingmemory.h"
 
 #include "zlog.h"
 #include <QDir>
@@ -162,6 +163,44 @@ ZGpuMemoryCapacityInfo detectSystemGpuMemoryCapacity()
   }
 
   return info;
+}
+
+std::optional<ZPagingMemory> ZPagingMemory::sample()
+{
+  // Exclude file-backed mappings that the kernel can reclaim. MemAvailable
+  // also accounts for the effect of driver allocations outside the process.
+  QFile meminfo(QStringLiteral("/proc/meminfo"));
+  QFile status(QStringLiteral("/proc/self/status"));
+  if (!meminfo.open(QIODevice::ReadOnly) || !status.open(QIODevice::ReadOnly)) {
+    return {};
+  }
+  const auto system = meminfo.readAll();
+  const auto process = status.readAll();
+  auto bytes = [](const QByteArray& data, const char* field) -> std::optional<uint64_t> {
+    const auto pos = data.indexOf(field);
+    if (pos < 0) {
+      return std::nullopt;
+    }
+    const auto start = pos + qstrlen(field);
+    const auto end = data.indexOf('\n', start);
+    const auto value = data.sliced(start, end < 0 ? data.size() - start : end - start).trimmed();
+    if (!value.endsWith(" kB")) {
+      return std::nullopt;
+    }
+    bool ok = false;
+    const auto kb = value.chopped(3).toULongLong(&ok);
+    if (!ok || kb > UINT64_MAX / 1024) {
+      return std::nullopt;
+    }
+    return kb * 1024;
+  };
+  const auto total = bytes(system, "MemTotal:");
+  const auto resident = bytes(process, "\nRssAnon:");
+  if (!total || !resident) {
+    return {};
+  }
+  const auto available = bytes(system, "\nMemAvailable:");
+  return ZPagingMemory{*total, *resident, available ? shortfall(*total, *available) : 0};
 }
 
 } // namespace nim

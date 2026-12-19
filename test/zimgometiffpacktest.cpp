@@ -1,5 +1,7 @@
 #include "z3dimgpagingstats.h"
+#include "zexception.h"
 #include "zimg.h"
+#include "zimgcache.h"
 #include "zimgpack.h"
 #include "ztiff.h"
 
@@ -73,6 +75,74 @@ TEST(ZImgOmeTiffPack, ReusingPackStorageDoesNotReuseDecodedTiles)
     EXPECT_EQ(*brick->data<uint8_t>(0, 0, 0), value);
     EXPECT_EQ(*brick->data<uint8_t>(0, 0, 1), value);
   }
+}
+
+TEST(ZImgOmeTiffPack, LastOwnerReleasesOnlyItsDecodedTiles)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("one-tile.tif"));
+  writeTiffWithImageDescription(path, QStringLiteral("single strip"));
+  auto open = [&] {
+    return std::make_shared<ZImgPack>(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+  };
+  auto read = [](const ZImgPack& pack, double maximum) {
+    return folly::coro::blockingWait(pack.readRegionToImgAsync(1, 1, 0, 0, 0, 0, 0, pack.imgInfo(), 0., maximum));
+  };
+
+  auto& cache = ZImgCache::instance();
+  const auto before = cache.size();
+  const auto evictions = cache.evictionCount();
+  auto pack = open();
+  auto alias = pack;
+  const auto region = read(*pack, 255.);
+  ASSERT_NE(region, nullptr);
+  const auto tileBytes = region->byteNumber();
+  ASSERT_EQ(cache.size(), before + tileBytes);
+  pack.reset();
+  EXPECT_EQ(cache.size(), before + tileBytes);
+
+  // A separate open has its own tile identity even for the same file. A
+  // different display range forces it to assemble a region from that tile.
+  auto other = open();
+  ASSERT_NE(read(*other, 127.), nullptr);
+  ASSERT_EQ(cache.size(), before + 2 * tileBytes);
+  alias.reset();
+  EXPECT_EQ(cache.size(), before + tileBytes);
+  other.reset();
+  EXPECT_EQ(cache.size(), before);
+  EXPECT_EQ(cache.evictionCount(), evictions);
+
+  // Region identity survives closing the pack. A hit needs no decoded tiles.
+  EXPECT_EQ(read(*open(), 255.), region);
+  EXPECT_EQ(cache.size(), before);
+}
+
+TEST(ZImgOmeTiffPack, FailedOpenReleasesPreviouslyDecodedTiles)
+{
+  struct UnreadableTile : ZImgPackSubBlock
+  {
+    using ZImgPackSubBlock::ZImgPackSubBlock;
+    std::shared_ptr<ZImgSubBlock> first;
+    std::shared_ptr<ZImg> read() const override
+    {
+      EXPECT_TRUE(ZImgCache::instance().contains(first));
+      throw ZException("unreadable second slice");
+    }
+  };
+
+  // Opening a large float image samples its tiles to estimate a display range.
+  ZImgSource source;
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgInfo info(1, 1, 2, 1, 1, 4, VoxelFormat::Float);
+  auto pixel = std::make_shared<ZImg>(ZImgInfo(1, 1, 1, 1, 1, 4, VoxelFormat::Float));
+  pixel->fill(1);
+  auto unreadable = std::make_shared<UnreadableTile>(pixel, 1, 0, 1, 0, 0, 1, 1);
+  unreadable->first = std::make_shared<ZImgPackSubBlock>(pixel, 1, 0, 0, 0, 0, 1, 1);
+  std::vector<std::shared_ptr<ZImgSubBlock>> tiles{unreadable->first, unreadable};
+  auto& cache = ZImgCache::instance();
+  EXPECT_THROW(ZImgPack(source, &info, &tiles), ZException);
+  EXPECT_FALSE(cache.contains(unreadable->first));
 }
 
 TEST(ZImgOmeTiffPack, CountsSourceTileReadsSeparatelyFromAssembledRegions)

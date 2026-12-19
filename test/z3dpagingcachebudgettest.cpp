@@ -1,6 +1,7 @@
 #include "z3dpagedinterpolation.h"
 #include "z3dpagingcachebudget.h"
 #include "zexception.h"
+#include "zpagingmemory.h"
 
 #include <gtest/gtest.h>
 
@@ -15,6 +16,53 @@ namespace {
 constexpr uint64_t kMiB = 1024u * 1024u;
 constexpr uint64_t kUnlimited = std::numeric_limits<uint64_t>::max();
 constexpr size_t kExcessBlocks = 32u * 32u * 32u + 1u; // More than a 2048³ texture of 64³ bricks can hold.
+
+TEST(ZPagingMemoryTest, LeavesUsefulDataResidentUntilTheProcessNeedsHeadroom)
+{
+  uint64_t peak = 0;
+  ZPagingMemory memory{1000, 880, 0};
+  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 0u);
+  memory.processBytes = 900;
+  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 0u);
+  memory.processBytes = 930;
+  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 30u);
+  EXPECT_EQ(memory.tileBytesToTrim(40, peak), 20u);
+  EXPECT_EQ(memory.tileBytesToTrim(0, peak), 0u);
+  EXPECT_EQ(peak, 0u);
+  memory.physicalBytes = 0;
+  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 0u);
+  EXPECT_EQ(ZPagingMemory::reserve(kUnlimited), kUnlimited / 10);
+}
+
+TEST(ZPagingMemoryTest, RespondsToMissingSystemHeadroomWithoutDoubleCountingProcessBytes)
+{
+  EXPECT_EQ(ZPagingMemory::shortfall(1000, 100), 0u);
+  EXPECT_EQ(ZPagingMemory::shortfall(1000, 999), 0u);
+  uint64_t peak = 0;
+  ZPagingMemory memory{1000, 550, ZPagingMemory::shortfall(1000, 99)};
+  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 1u);
+  EXPECT_EQ(memory.tileBytesToTrim(299, peak), 0u);
+  memory.shortfallBytes = ZPagingMemory::shortfall(1000, 50);
+  EXPECT_EQ(memory.tileBytesToTrim(299, peak), 49u);
+  memory.processBytes = 930;
+  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 50u);
+  memory.processBytes = 980;
+  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 80u);
+}
+
+TEST(ZPagingMemoryTest, SustainedPressureProtectsRecentTilesAndRecoveryResetsThePeak)
+{
+  uint64_t peak = 0;
+  ZPagingMemory memory{1000, 600, ZPagingMemory::reserve(1000)};
+  EXPECT_EQ(memory.tileBytesToTrim(120, peak), 60u);
+  EXPECT_EQ(memory.tileBytesToTrim(60, peak), 0u);
+  EXPECT_EQ(memory.tileBytesToTrim(64, peak), 4u);
+  memory.shortfallBytes = 0;
+  EXPECT_EQ(memory.tileBytesToTrim(120, peak), 0u);
+  EXPECT_EQ(peak, 0u);
+  memory.shortfallBytes = 100;
+  EXPECT_EQ(memory.tileBytesToTrim(40, peak), 20u);
+}
 
 TEST(Z3DPagedInterpolationTest, ChoosesTheGridFromEveryPhysicalCacheAxis)
 {

@@ -13,6 +13,8 @@
 #include "zbenchtimer.h"
 #include "zcancellation.h"
 #include "zcpuinfo.h"
+#include "zimgcache.h"
+#include "zpagingmemory.h"
 #include "zneuroglancerprecomputed.h"
 #include <folly/OperationCancelled.h>
 #include <folly/coro/Collect.h>
@@ -260,12 +262,11 @@ Z3DImg::Z3DImg(const ZImgPack& imgPack,
 
     setScale(scale);
 
-    auto calculatedBlockUploadingBatchSize =
-      std::round(ZCpuInfo::instance().nPhysicalRAM *
-                 (1.0 - 0.1 - absl::GetFlag(FLAGS_atlas_image_cache_memory_proportion) -
-                  absl::GetFlag(FLAGS_atlas_image_region_cache_memory_proportion)) /
-                 (1.9 * 1024 * 1024 * 1024)) * // (2.56 * 1024 * 1024 * 1024))
-      100.;
+    const double readShare = 1.0 - ZPagingMemory::transientReservePercent / 100.0 -
+                             absl::GetFlag(FLAGS_atlas_image_cache_memory_proportion) -
+                             absl::GetFlag(FLAGS_atlas_image_region_cache_memory_proportion);
+    const auto calculatedBlockUploadingBatchSize =
+      std::round(ZCpuInfo::instance().nPhysicalRAM * readShare / (1.9 * 1024 * 1024 * 1024)) * 100.;
     m_blockUploadingBatchSize = static_cast<size_t>(std::clamp(calculatedBlockUploadingBatchSize, 100., 32768.));
     LOG(INFO) << fmt::format("use block uploading batch size: {}", m_blockUploadingBatchSize);
   }
@@ -1586,6 +1587,9 @@ Z3DImg::readImageBlocksToBufferAsync(size_t c,
         readImageBlockToBufferAsync(c, pendingTasks, taskIdx, resInfo, buffer, &failureMessages[taskIdx])));
     }
     co_await folly::coro::collectAllRange(std::move(blockTasks));
+    if (m_imgPack.isDiskCached() && !m_imgPack.isNeuroglancerPrecomputed()) {
+      ZImgCache::trimAfterReadBatch();
+    }
     maybeCancel(cancellationToken);
     LOG(INFO) << fmt::format("finish block {}", taskIdx);
   }
@@ -1669,6 +1673,9 @@ Z3DImg::readImageBlocksToQueueAsync(size_t c,
     }
 
     co_await folly::coro::collectAllRange(std::move(blockTasks));
+    if (m_imgPack.isDiskCached() && !m_imgPack.isNeuroglancerPrecomputed()) {
+      ZImgCache::trimAfterReadBatch();
+    }
   }
 
   maybeCancel(cancellationToken);

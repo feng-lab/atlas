@@ -231,6 +231,59 @@ TEST(ConcurrentLRUCache, CountsOnlyCapacityEvictionsAcrossRemovalsAndClear)
   EXPECT_EQ(cache.evictedBytes(), 13u);
 }
 
+TEST(ConcurrentLRUCache, TemporaryTrimPreservesDiskEntriesAndAllowsRefill)
+{
+  Cache cache(6, 1);
+  auto backend = std::make_unique<IntDiskBackend>();
+  auto* disk = backend.get();
+  cache.setDiskBackend(std::move(backend));
+  ASSERT_TRUE(cache.insert(1, 10, 2));
+  ASSERT_TRUE(cache.insert(2, 20, 3));
+  ASSERT_TRUE(cache.insert(3, 30, 1));
+  ASSERT_EQ(cache.find(1), 10);
+  cache.trimMemoryTo(3);
+  EXPECT_EQ(cache.size(), 3u);
+  EXPECT_EQ(cache.evictionCount(), 1u);
+  EXPECT_EQ(cache.evictedBytes(), 3u);
+  EXPECT_EQ(disk->eraseCount, 0);
+  EXPECT_EQ(disk->getCount, 0);
+  const auto restored = cache.findWithSource(2);
+  ASSERT_TRUE(restored);
+  EXPECT_EQ(restored->source, Cache::FindSource::Disk);
+  EXPECT_EQ(cache.size(), 6u);
+}
+
+TEST(ConcurrentLRUCache, SmallTrimDoesNotRebalanceUnevenSegments)
+{
+  Cache cache(256, 4);
+  for (int key = 0; key < 64; ++key) {
+    if (boost::hash<int>{}(key) % 4 == 0) {
+      ASSERT_TRUE(cache.insert(key, key, 1));
+    }
+  }
+  const auto before = cache.size();
+  ASSERT_GT(before, 1u);
+  cache.trimMemoryTo(before - 1);
+  EXPECT_EQ(cache.size(), before - 1);
+  EXPECT_EQ(cache.evictionCount(), 1u);
+}
+
+TEST(ConcurrentLRUCache, TrimmingAllSegmentsPreservesReaders)
+{
+  nim::ZConcurrentLRUCache<int, std::shared_ptr<int>> cache(256, 4);
+  for (int key = 0; key < 64; ++key) {
+    ASSERT_TRUE(cache.insert(key, std::make_shared<int>(key), 1));
+  }
+  const auto reader = cache.find(5);
+  ASSERT_TRUE(reader);
+  cache.trimMemoryTo(16);
+  EXPECT_LE(cache.size(), 16u);
+  cache.trimMemoryTo(0);
+  EXPECT_EQ(cache.size(), 0u);
+  EXPECT_EQ(cache.evictionCount(), 64u);
+  EXPECT_EQ(**reader, 5);
+}
+
 TEST(ConcurrentLRUCache, DiskPromotionCountsOnlyTheDisplacedMemoryEntry)
 {
   Cache cache(3, 1);
@@ -392,6 +445,9 @@ TEST(ConcurrentLRUCache, ConcurrentMixedOperationsKeepValidValuesAndCapacity)
       std::uniform_int_distribution<int> keyDist(0, kKeyRange - 1);
 
       for (int i = 0; i < kOperationCount; ++i) {
+        if (threadId == 0 && i % 100 == 0) {
+          cache.trimMemoryTo(kMaxCacheSize / 2);
+        }
         const int key = keyDist(rng);
         const int value = key * 10;
         switch (opDist(rng)) {

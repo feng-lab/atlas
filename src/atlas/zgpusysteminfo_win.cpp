@@ -1,7 +1,9 @@
 #include "zgpusysteminfo.h"
+#include "zpagingmemory.h"
 
 #include "zwindowsheader.h"
 #include <dxgi.h>
+#include <psapi.h>
 #include <memory>
 
 namespace nim {
@@ -67,6 +69,25 @@ ZGpuMemoryCapacityInfo detectSystemGpuMemoryCapacity()
   }
 
   return info;
+}
+
+std::optional<ZPagingMemory> ZPagingMemory::sample()
+{
+  MEMORYSTATUSEX system{};
+  system.dwLength = sizeof(system);
+  if (!GlobalMemoryStatusEx(&system)) {
+    return {};
+  }
+  PROCESS_MEMORY_COUNTERS_EX process{};
+  if (!GetProcessMemoryInfo(GetCurrentProcess(),
+                            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process),
+                            sizeof(process))) {
+    return {};
+  }
+  // PrivateUsage includes nonresident commitments. WorkingSetSize includes
+  // shared pages. Bound the estimate by both and check system headroom separately.
+  const auto resident = std::min(process.PrivateUsage, process.WorkingSetSize);
+  return ZPagingMemory{system.ullTotalPhys, resident, shortfall(system.ullTotalPhys, system.ullAvailPhys)};
 }
 
 } // namespace nim

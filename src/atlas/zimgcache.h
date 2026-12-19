@@ -3,6 +3,7 @@
 #include "zimg.h"
 #include "zconcurrentlrucache.h"
 
+#include <span>
 #include <tuple>
 
 namespace nim {
@@ -19,6 +20,8 @@ public:
   using FindStategy = ZParentImgCache::FindStrategy;
 
   static ZImgCache& instance();
+  static void trimAfterReadBatch();
+  static void removeTiles(std::span<const std::shared_ptr<ZImgSubBlock>> tiles);
 
   explicit ZImgCache(bool canSkipDestructor = false);
 
