@@ -200,13 +200,6 @@ public:
                                         uint32_t channel,
                                         const glm::uvec4& pageTableEntryKey,
                                         glm::uvec3 extent,
-                                        const void* data,
-                                        size_t size);
-
-  void recordPagedImageCacheBlockUpload(Z3DImg& owner,
-                                        uint32_t channel,
-                                        const glm::uvec4& pageTableEntryKey,
-                                        glm::uvec3 extent,
                                         std::shared_ptr<const ZImg> imageBlock);
 
   void recordPagedImageCacheBlockRestoredFromShadow(Z3DImg& owner,
@@ -214,11 +207,12 @@ public:
                                                     const glm::uvec4& pageTableEntryKey,
                                                     glm::uvec3 extent);
 
-  [[nodiscard]] bool copyPagedImageCacheBlockShadow(Z3DImg& owner,
-                                                    uint32_t channel,
-                                                    const glm::uvec4& pageTableEntryKey,
-                                                    glm::uvec3 extent,
-                                                    std::vector<uint8_t>& out);
+  // An empty handle means the brick is absent or needs a different conversion.
+  // Keep the returned pixels alive through the upload, even if the cache is reclaimed.
+  [[nodiscard]] std::shared_ptr<const ZImg> findPagedImageCacheBlockShadow(Z3DImg& owner,
+                                                                           uint32_t channel,
+                                                                           const glm::uvec4& pageTableEntryKey,
+                                                                           glm::uvec3 extent);
 
   // Ensure a dense, host-backed R8 3D volume texture is resident. The returned
   // pointer is owned by the manager and remains stable across eviction/recreate
@@ -311,7 +305,6 @@ private:
     struct HostBlockShadow
     {
       BlockConversion conversion{};
-      std::vector<uint8_t> data;
       std::shared_ptr<const ZImg> imageBlock;
     };
 

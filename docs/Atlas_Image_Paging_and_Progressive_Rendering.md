@@ -211,7 +211,9 @@ Dynamic Block Construction & Eviction (On‑Demand Paging)
   5) Queue the remaining bricks. OpenGL uses subimage uploads or a PBO for larger transfers.
      Vulkan first restores converted R8 bricks from matching host copies. The image, channel, `(x,y,z,level)`,
      display range, source sampling scale and padded extent must match. A range edit can change the bytes at
-     the same coordinates, while eviction of a GPU slot leaves the conversion valid.
+     the same coordinates, while eviction of a GPU slot leaves the conversion valid. The uploader holds
+     a shared reference to each matching brick until the batch completes. It copies the pixels directly
+     into staging without allocating a temporary host buffer for each restore.
   6) Workers fetch missing padded bricks through `ZImgPack::readRegionToImgAsync`. The Vulkan render thread
      consumes results in request order, skipping empty or failed reads. A partial batch of restored bricks can
      share a transfer with newly read bricks. Only the render thread assigns LRU slots and updates page entries.

@@ -360,15 +360,45 @@ changes.
   a 1,680 MiB budget gave 1,024 image slots. A 2,048-pixel tile repeatedly requested 3,322 IDs and missed
   the middle 1,274 until the 100-round limit. Rotating through the requests restored the affected tile in six
   rounds. Compare PNGs against the same tile geometry with sufficient memory.
-- [ ] Profile repeated brick replacement before tuning metadata further. A 50-frame 4K camera sequence
+- [x] **Profile repeated brick replacement before tuning metadata further.** A 50-frame 4K camera sequence
   needed 14,200 brick uploads on the Radeon and 210,977 on the UHD 630, including 849 and 197,626 host
   restores respectively. Both modes reproduced all 50 images per device. Partial updates eliminated most
-  page-table traffic but left the Intel render time nearly unchanged. Compare smaller export tiles at fixed
-  quality and measure the cost of repeated discovery and brick uploads separately.
-  On the M5 Pro, the 50-frame 4K volume-only export with analytic rays matched the direct PNGs at both
-  2,048 and 1,024 pixels with a 64-pixel border. Both tiled runs committed 14,112 bricks in a 32,768-slot
-  cache. With full publication, page-table uploads rose from 13.70 to 36.47 GB as the number of tile
-  renders rose from 200 to 600. Brick uploads stayed at 3.70 GB. Compare under constrained residency too.
+  page-table traffic but left the Intel render time nearly unchanged.
+  - On the M5 Pro with 32,768 slots, the direct and 1,024-pixel exports at `88ba4d1a` restored no
+    bricks. They committed 13,351 and 14,111 bricks, respectively. Each changed fill published a 108 MiB
+    page table and a 4,080-byte directory. Going from 45 to 322 publications accounted for 31.37 GB
+    of the 31.57 GB increase. The GPU discovery batch grew from 4.80 to 6.84 seconds.
+  - With `--atlas_vk_residency_budget_bytes=1761607680` (1,024 slots) and a 64-pixel border, switching
+    from 2,048 to 1,024 pixels reduced host restores from 203,953 to 27,755. Both runs read 15,902
+    source bricks. Discovery passes increased from 411 to 715, but the time from recording discovery
+    to parsing its results fell from 17.22 to 9.76 seconds. Paging time fell from 17.24 to 8.00 seconds.
+    These are host intervals from the verbose logs. Strict budgets disable GPU timestamps.
+- [x] **Reuse converted bricks during Vulkan restores.** Hold the immutable image through the upload fence
+  and copy it directly into staging. In two opposite execution orders using the first seven frames at
+  2,048 pixels under the same budget, each run restored 53,727 bricks and avoided an intermediate 14.08 GB
+  copy on the new path. All 86 fills per run matched for demand, transfers and wait counts. Across
+  the 12 fills with host restores and no source reads, total paging time fell from 403 to 264 ms on
+  average. The change preserves GPU transfer volume, the 16 MiB batch target and the publication policy.
+  On the full 50-frame pan, total paging time fell from 17.24 to 13.42 seconds at 2,048 pixels and
+  from 8.00 to 7.29 seconds at 1,024 pixels. Total rendering time fell 5.2% and rose 4.0% respectively
+  in these single comparisons. All 927 per-fill counter records matched between builds.
+
+  The M5 Pro sweep below used the shared host bricks, the same 1,680 MiB budget, a 64-pixel border
+  and full publication. Each size ran once. Each of the 200 PNGs matched its full-memory direct
+  reference. All four exports issued 15,902 source requests. Render time sums engine intervals.
+  Export time includes file I/O and PNG assembly without video compression.
+
+  | Tile edge | Tiles per frame | Peak rounds | Host restores | GPU transfers (GB) | Render (s) | Export (s) |
+  | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 2,048 | 4 | 8 | 203,953 | 81.19 | 45.61 | 91.09 |
+  | 1,080 | 8 | 2 | 42,347 | 42.99 | 36.98 | 81.32 |
+  | 1,024 | 12 | 2 | 27,755 | 45.14 | 41.83 | 87.14 |
+  | 768 | 15 | 1 | 12,874 | 44.72 | 46.56 | 91.58 |
+
+  A 1,080-pixel edge covers 2,160 rows in two passes down the image. A 1,024-pixel edge adds a
+  third row only 112 pixels high. At 768 pixels each tile needed a single discovery pass, but the
+  extra borders and publications outweighed the savings. Include exact divisors of the output height
+  in future constrained-device tests. Keep the existing defaults pending evidence across scenes and devices.
 - [ ] Derive one shared block-ID plan for slices and volumes. Include traversal, active shader outputs, scratch
   leases, ID bounds, dispatch and readback. Specialize the two-attachment interactive path as a unit. Reducing
   the lease alone leaves unmatched fragment outputs. At 4K, two RGBA32UI attachments hold 253 MiB and eight hold

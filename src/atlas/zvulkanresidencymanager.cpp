@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstring>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -683,46 +682,6 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockUpload(Z3DImg& owner,
                                                                uint32_t channel,
                                                                const glm::uvec4& pageTableEntryKey,
                                                                glm::uvec3 extent,
-                                                               const void* data,
-                                                               size_t size)
-{
-  CHECK(data != nullptr) << "Paged image-cache host-shadow upload requires source data";
-  CHECK(extent.x > 0u && extent.y > 0u && extent.z > 0u)
-    << "Paged image-cache host-shadow upload requires a non-empty extent";
-  const uint64_t blockBytes = static_cast<uint64_t>(extent.x) * extent.y * extent.z;
-  CHECK_EQ(static_cast<uint64_t>(size), blockBytes) << "Paged image-cache block byte count must match R8 extent";
-
-  TextureKey key{};
-  key.owner = &owner;
-  key.kind = TextureKind::PagedImageCacheR8;
-  key.index = channel;
-
-  std::scoped_lock lock(m_mutex);
-  auto it = m_textures.find(key);
-  CHECK(it != m_textures.end()) << "recordPagedImageCacheBlockUpload called for unknown texture";
-  ManagedTexture& record = it->second;
-  CHECK(record.logicalSize.x > 0u && record.logicalSize.y > 0u && record.logicalSize.z > 0u)
-    << "Paged image-cache host-shadow upload has no logical cache size";
-  ManagedTexture::PagedBlockKey blockKey{pageTableEntryKey.x,
-                                         pageTableEntryKey.y,
-                                         pageTableEntryKey.z,
-                                         pageTableEntryKey.w};
-  auto& shadow = record.hostBlocks[blockKey];
-  shadow.conversion = {owner.displayRange(channel), owner.pageSourceScale(blockKey.level), extent};
-  shadow.imageBlock.reset();
-  shadow.data.resize(size);
-  std::memcpy(shadow.data.data(), data, size);
-
-  record.hostValid = true;
-  record.dirty = false;
-  record.knownZero = false;
-  record.lastUsedTick = m_usageTick++;
-}
-
-void ZVulkanResidencyManager::recordPagedImageCacheBlockUpload(Z3DImg& owner,
-                                                               uint32_t channel,
-                                                               const glm::uvec4& pageTableEntryKey,
-                                                               glm::uvec3 extent,
                                                                std::shared_ptr<const ZImg> imageBlock)
 {
   CHECK(imageBlock != nullptr) << "Paged image-cache host-shadow upload requires an image block";
@@ -752,7 +711,6 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockUpload(Z3DImg& owner,
                                          pageTableEntryKey.w};
   auto& shadow = record.hostBlocks[blockKey];
   shadow.conversion = {owner.displayRange(channel), owner.pageSourceScale(blockKey.level), extent};
-  shadow.data.clear();
   shadow.imageBlock = std::move(imageBlock);
 
   record.hostValid = true;
@@ -791,9 +749,9 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockRestoredFromShadow(Z3DIm
                                                    extent};
   CHECK(shadow.conversion == conversion) << "Paged image-cache conversion changed during restore";
   const uint64_t blockBytes = static_cast<uint64_t>(extent.x) * extent.y * extent.z;
-  const uint64_t shadowBytes = shadow.imageBlock ? static_cast<uint64_t>(shadow.imageBlock->byteNumber())
-                                                 : static_cast<uint64_t>(shadow.data.size());
-  CHECK_EQ(shadowBytes, blockBytes) << "Paged image-cache restored shadow byte count does not match extent";
+  CHECK(shadow.imageBlock);
+  CHECK_EQ(static_cast<uint64_t>(shadow.imageBlock->byteNumber()), blockBytes)
+    << "Paged image-cache restored shadow byte count does not match extent";
 
   record.hostValid = true;
   record.dirty = false;
@@ -801,11 +759,10 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockRestoredFromShadow(Z3DIm
   record.lastUsedTick = m_usageTick++;
 }
 
-bool ZVulkanResidencyManager::copyPagedImageCacheBlockShadow(Z3DImg& owner,
-                                                             uint32_t channel,
-                                                             const glm::uvec4& pageTableEntryKey,
-                                                             glm::uvec3 extent,
-                                                             std::vector<uint8_t>& out)
+std::shared_ptr<const ZImg> ZVulkanResidencyManager::findPagedImageCacheBlockShadow(Z3DImg& owner,
+                                                                                    uint32_t channel,
+                                                                                    const glm::uvec4& pageTableEntryKey,
+                                                                                    glm::uvec3 extent)
 {
   TextureKey key{};
   key.owner = &owner;
@@ -815,7 +772,7 @@ bool ZVulkanResidencyManager::copyPagedImageCacheBlockShadow(Z3DImg& owner,
   std::scoped_lock lock(m_mutex);
   auto it = m_textures.find(key);
   if (it == m_textures.end()) {
-    return false;
+    return {};
   }
 
   ManagedTexture& record = it->second;
@@ -825,7 +782,7 @@ bool ZVulkanResidencyManager::copyPagedImageCacheBlockShadow(Z3DImg& owner,
                                          pageTableEntryKey.w};
   auto blockIt = record.hostBlocks.find(blockKey);
   if (blockIt == record.hostBlocks.end()) {
-    return false;
+    return {};
   }
 
   const ManagedTexture::HostBlockShadow& shadow = blockIt->second;
@@ -835,23 +792,11 @@ bool ZVulkanResidencyManager::copyPagedImageCacheBlockShadow(Z3DImg& owner,
   // Remapping or evicting the GPU cache preserves matching host data. A different
   // conversion requires a new read through the range-aware source cache.
   if (shadow.conversion != conversion) {
-    return false;
+    return {};
   }
-  const uint64_t blockBytes = static_cast<uint64_t>(extent.x) * extent.y * extent.z;
-  if (shadow.imageBlock != nullptr) {
-    CHECK_EQ(static_cast<uint64_t>(shadow.imageBlock->byteNumber()), blockBytes)
-      << "Paged image-cache host shadow byte count does not match extent";
-    const uint8_t* sourceData = shadow.imageBlock->channelData<uint8_t>(0);
-    CHECK(sourceData != nullptr) << "Paged image-cache host shadow image block has no data";
-    out.resize(static_cast<size_t>(blockBytes));
-    std::memcpy(out.data(), sourceData, out.size());
-  } else {
-    CHECK_EQ(static_cast<uint64_t>(shadow.data.size()), blockBytes)
-      << "Paged image-cache host shadow byte count does not match extent";
-    out = shadow.data;
-  }
+  CHECK(shadow.imageBlock);
   record.lastUsedTick = m_usageTick++;
-  return true;
+  return shadow.imageBlock;
 }
 
 bool ZVulkanResidencyManager::pinIfManaged(ZVulkanTexture* texture)
@@ -1427,12 +1372,7 @@ ZVulkanResidencyManager::PagingMemoryStats ZVulkanResidencyManager::pagingMemory
       }
       stats.shadowBlocks += record.hostBlocks.size();
       for (const auto& [_, shadow] : record.hostBlocks) {
-        if (!shadow.imageBlock) {
-          // A raw upload owns an independent payload for each logical key.
-          ++stats.uniqueShadowBlocks;
-          stats.shadowBytes += shadow.data.size();
-          continue;
-        }
+        CHECK(shadow.imageBlock);
         const auto* image = shadow.imageBlock.get();
         if (shadowImages.insert(image).second) {
           const auto bytes = image->byteNumber();
@@ -1445,7 +1385,7 @@ ZVulkanResidencyManager::PagingMemoryStats ZVulkanResidencyManager::pagingMemory
       }
     }
   }
-  stats.uniqueShadowBlocks += shadowImages.size();
+  stats.uniqueShadowBlocks = shadowImages.size();
   stats.uniqueHostBytes = stats.regionBytes + (stats.shadowBytes - stats.sharedBytes);
   return stats;
 }

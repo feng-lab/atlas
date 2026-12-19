@@ -213,8 +213,8 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   {
     glm::uvec4 key;
     glm::uvec4* entry;
-    std::shared_ptr<const ZImg> source;
-    std::vector<uint8_t> shadow;
+    std::shared_ptr<const ZImg> imageBlock;
+    bool fromShadow;
   };
   CHECK_GT(bytesPerBlock, 0u);
   const uint64_t stagingBytes =
@@ -253,9 +253,8 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
         submit();
         slots.insert(pos);
       }
-      const auto data = block.source
-                          ? std::span<const uint8_t>(block.source->channelData<uint8_t>(0), block.source->byteNumber())
-                          : std::span<const uint8_t>(block.shadow);
+      const auto data =
+        std::span<const uint8_t>(block.imageBlock->channelData<uint8_t>(0), block.imageBlock->byteNumber());
       copies.push_back({
         {static_cast<int32_t>(pos.x), static_cast<int32_t>(pos.y), static_cast<int32_t>(pos.z)},
         data
@@ -265,11 +264,11 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
 
     size_t hostHits = 0;
     for (auto& block : batch) {
-      if (block.source) {
-        residency.recordPagedImageCacheBlockUpload(image, channelIndex, block.key, extent, std::move(block.source));
-      } else {
+      if (block.fromShadow) {
         residency.recordPagedImageCacheBlockRestoredFromShadow(image, channelIndex, block.key, extent);
         ++hostHits;
+      } else {
+        residency.recordPagedImageCacheBlockUpload(image, channelIndex, block.key, extent, std::move(block.imageBlock));
       }
     }
     if (hostHits && Z3DPerfCollector::enabled()) {
@@ -291,9 +290,8 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   for (const auto& task : pendingTasks) {
     maybeCancel(cancellationToken);
     const auto& [key, entry] = task;
-    std::vector<uint8_t> shadow;
-    if (residency.copyPagedImageCacheBlockShadow(image, channelIndex, key, extent, shadow)) {
-      enqueue({key, entry, {}, std::move(shadow)});
+    if (auto shadow = residency.findPagedImageCacheBlockShadow(image, channelIndex, key, extent)) {
+      enqueue({key, entry, std::move(shadow), /*fromShadow=*/true});
     } else {
       sourcePendingTasks.push_back(task);
     }
@@ -357,7 +355,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
         ++emptyBlockCount;
         *pageTableEntryPtr = image.emptyPageTableEntry();
       } else {
-        enqueue({pageTableEntryKey, pageTableEntryPtr, std::move(result.imageBlock), {}});
+        enqueue({pageTableEntryKey, pageTableEntryPtr, std::move(result.imageBlock), /*fromShadow=*/false});
       }
 
       readyResults[taskIndex].reset();

@@ -456,19 +456,26 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
     return bytes;
   };
 
-  const auto firstA = readBrick(image, 0);
-  image.setChannelDisplayRanges(rangeB);
-  std::vector<uint8_t> shadow;
-  const auto copyFirstShadow = [&]() {
-    return device->residencyManager().copyPagedImageCacheBlockShadow(image,
-                                                                     0,
-                                                                     glm::uvec4(0),
-                                                                     image.imageBlockExtent(),
-                                                                     shadow);
+  const auto firstShadow = [&]() {
+    return device->residencyManager().findPagedImageCacheBlockShadow(image, 0, glm::uvec4(0), image.imageBlockExtent());
   };
-  EXPECT_FALSE(copyFirstShadow());
+  const auto shadowBytes = [](const ZImg& block) {
+    return std::span<const uint8_t>(block.channelData<uint8_t>(0), block.byteNumber());
+  };
+  const auto firstA = readBrick(image, 0);
+  const auto shadowA = firstShadow();
+  ASSERT_TRUE(shadowA);
+  EXPECT_EQ(firstShadow(), shadowA);
+  image.setChannelDisplayRanges(rangeB);
+  EXPECT_FALSE(firstShadow());
   const auto firstB = readBrick(image, 0);
   EXPECT_NE(firstB, firstA);
+  // A pending upload retains the old pixels when a new conversion replaces the shadow.
+  const auto shadowB = firstShadow();
+  ASSERT_TRUE(shadowB);
+  EXPECT_NE(shadowB, shadowA);
+  EXPECT_TRUE(std::ranges::equal(shadowBytes(*shadowA), firstA));
+  EXPECT_TRUE(std::ranges::equal(shadowBytes(*shadowB), firstB));
   const auto secondB = readBrick(image, 1);
   EXPECT_NE(secondB, firstB);
   EXPECT_EQ(readBrick(image, 0), firstB);
@@ -484,8 +491,7 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
   });
   ASSERT_EQ(reclaimed.resourcesReleased, 1u);
   ASSERT_GT(image.pageCacheGeneration(0), generation);
-  ASSERT_TRUE(copyFirstShadow());
-  EXPECT_EQ(shadow, firstB);
+  EXPECT_EQ(firstShadow(), shadowB);
   Z3DImg reference(pack, glm::vec3(1.f), rangeB, budget);
   reference.attachVulkanImageBlockUploader(&uploader);
   reference.setChannelDisplayRanges(rangeB);
@@ -495,6 +501,8 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
     EXPECT_EQ(x == 0 ? firstB : secondB, expected);
     EXPECT_EQ(readBrick(image, x), expected);
   }
+
+  EXPECT_EQ(firstShadow(), shadowB);
 
   // Both image owners share the two converted region-cache payloads, even
   // though each owner has just one GPU slot and keeps two logical shadows.

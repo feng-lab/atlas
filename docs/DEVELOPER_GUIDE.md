@@ -1635,7 +1635,11 @@ Notes
     by default, the full page table. Both backends skip publication when the generation is unchanged.
   - `Z3DImg` owns the canonical CPU page-directory/page-table state and exposes a per-channel page-cache generation. Vulkan image renderers share the backend-owned `ZVulkanPagedImageBlockUploader`, so raycaster and slice paths sample the same page-directory/page-table/image-cache texture owner for a backend. The uploader records the generation uploaded into its metadata textures and refreshes when the shared CPU generation changes, preserving the no-op upload fast path without allowing stale metadata after cache resets or future uploader recreation.
 
-  - Vulkan fills matching host shadows first. CPU workers read remaining bricks in parallel while the render thread
+  - Vulkan fills matching host shadows first. `ZVulkanResidencyManager::findPagedImageCacheBlockShadow`
+    checks the display range, source scale and padded extent under the residency lock. It returns a shared
+    handle to the converted R8 brick. Each ready batch holds the immutable pixels through the upload fence,
+    so the uploader can copy them directly to staging even if the shadow is replaced. A failed lookup
+    requires a source request. CPU workers read remaining bricks in parallel while the render thread
     consumes the ready prefix in request order. This preserves LRU assignment across different worker schedules.
     `--atlas_vk_paging_upload_batch_bytes` targets 16 MiB per transfer by default, rounded down to whole padded
     bricks with a minimum of one. Each batch pins the R8 image, maps the reusable staging buffer once and copies
