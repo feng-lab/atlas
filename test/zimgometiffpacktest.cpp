@@ -1,3 +1,4 @@
+#include "z3dimgpagingstats.h"
 #include "zimg.h"
 #include "zimgpack.h"
 #include "ztiff.h"
@@ -9,6 +10,10 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <optional>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace nim {
 namespace {
@@ -68,6 +73,56 @@ TEST(ZImgOmeTiffPack, ReusingPackStorageDoesNotReuseDecodedTiles)
     EXPECT_EQ(*brick->data<uint8_t>(0, 0, 0), value);
     EXPECT_EQ(*brick->data<uint8_t>(0, 0, 1), value);
   }
+}
+
+TEST(ZImgOmeTiffPack, CountsSourceTileReadsSeparatelyFromAssembledRegions)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("one-tile.tif"));
+  writeTiffWithImageDescription(path, QStringLiteral("single strip"));
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+  const auto info = pack.imgInfo();
+  Z3DImgPagingFrameStats stats({.label = "tile reads", .numChannels = 2, .maxRounds = 2});
+
+  // Both rounds assemble a new region. Only the first reads the underlying
+  // TIFF strip because the second reuses the decoded source tile.
+  for (uint32_t round = 0; round < 2; ++round) {
+    auto read = pack.readRegionToImgAsync(1,
+                                          1,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          0,
+                                          info,
+                                          0.,
+                                          255.,
+                                          &stats,
+                                          {0, round},
+                                          ZImgPack::ReadRegionCachePolicy::Bypass);
+    ASSERT_NE(folly::coro::blockingWait(std::move(read)), nullptr);
+  }
+
+  // A network chunk may report decoded bytes without a file tile read.
+  stats.onSourceLogicalBytes({1, 0}, 128);
+  const auto summary = stats.formatSummary(true);
+  SCOPED_TRACE(summary);
+  std::istringstream stream(summary);
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(stream, line);) {
+    if (line.find("source_tile_reads=") != std::string::npos) {
+      lines.push_back(line);
+    }
+  }
+  ASSERT_EQ(lines.size(), 6u);
+  EXPECT_TRUE(lines[0].starts_with("  Source decoded:") && lines[0].ends_with("source_tile_reads=1"));
+  EXPECT_TRUE(lines[1].starts_with("  ch0: blocks=2 (mem=0 disk=0 source=2") &&
+              lines[1].ends_with("source_tile_reads=1"));
+  EXPECT_TRUE(lines[2].starts_with("    r0:") && lines[2].ends_with("source_tile_reads=1"));
+  EXPECT_TRUE(lines[3].starts_with("    r1:") && lines[3].ends_with("source_tile_reads=0"));
+  EXPECT_TRUE(lines[4].starts_with("  ch1:") && lines[4].ends_with("source_tile_reads=0"));
+  EXPECT_TRUE(lines[5].starts_with("    r0:") && lines[5].ends_with("source_tile_reads=0"));
 }
 
 TEST(ZImgOmeTiffPack, ReadRatioUsesNativeSubIfdOverview)

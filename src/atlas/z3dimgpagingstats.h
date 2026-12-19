@@ -15,7 +15,7 @@ namespace nim {
 // Aggregates 3D image paging read statistics for a single user-visible render operation.
 //
 // Threading:
-// - onImgRegionBlockResolved() may be called from the global CPU executor threads.
+// - Block, source tile and I/O callbacks can run on the global CPU executor threads.
 // - on3dPagingRoundSummary() is called by the rendering thread after paging decisions are made.
 class Z3DImgPagingFrameStats final : public ZImgReadStatsSink
 {
@@ -39,6 +39,8 @@ public:
   void on3dPagingRoundSummary(const ZImgReadStatsContext& ctx, const ZImgPagingRoundSummary& summary) override;
 
   void onSourceLogicalBytes(const ZImgReadStatsContext& ctx, size_t bytes) override;
+
+  void onSourceTileRead(const ZImgReadStatsContext& ctx, size_t decodedBytes) override;
 
   void onUnderlyingIoBytes(const ZImgReadStatsContext& ctx, ZImgUnderlyingIoKind kind, size_t bytes) override;
 
@@ -110,6 +112,7 @@ private:
 
     // Logical source bytes touched (decoded/uncompressed), e.g. source tiles/chunks that were materialized.
     std::atomic<uint64_t> sourceLogicalBytes{0};
+    std::atomic<uint64_t> sourceTileReads{0};
 
     // GPU uploads (bytes pushed into paging GPU resources).
     std::atomic<uint64_t> gpuUploadBytesImageBlocks{0};
@@ -148,6 +151,7 @@ private:
       underlyingFileBytes.store(other.underlyingFileBytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
       sourceLogicalBytes.store(other.sourceLogicalBytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      sourceTileReads.store(other.sourceTileReads.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
       gpuUploadBytesImageBlocks.store(other.gpuUploadBytesImageBlocks.load(std::memory_order_relaxed), std::memory_order_relaxed);
       gpuUploadBlocksImageBlocks.store(other.gpuUploadBlocksImageBlocks.load(std::memory_order_relaxed),
@@ -187,6 +191,7 @@ private:
   std::atomic<uint64_t> m_totalUnderlyingFileBytes{0};
 
   std::atomic<uint64_t> m_totalSourceLogicalBytes{0};
+  std::atomic<uint64_t> m_totalSourceTileReads{0};
 
   std::atomic<uint64_t> m_totalGpuUploadBytesImageBlocks{0};
   std::atomic<uint64_t> m_totalGpuUploadBlocksImageBlocks{0};

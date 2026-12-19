@@ -283,9 +283,53 @@ changes.
   image payloads once across one device's shadows and the process-wide image-region cache. Record device
   residency, scratch and staging alongside the existing per-fill counters. Measure timing separately with
   memory collection disabled.
-- [ ] Extend working-set measurements to multiple channels and simultaneous devices. Track actual source reads
-  and evictions during disjoint pans, including after the host region cache starts evicting data. Protect
-  pinned pages and sole recovery copies.
+- [x] Measure multi-channel paging through region and source tile cache evictions. On the M5 Pro
+  with a 1,680 MiB budget, a two-channel volume used 128.52 MiB of GPU page metadata. Deferring
+  allocation saved 64.26 MiB only until the second channel was used. With both channels visible on
+  opening, hiding one, panning and showing it again produced the same allocations and paging records
+  in both implementations. Keep eager metadata allocation and acquire the R8 brick cache on demand.
+  - Four disjoint views followed by a return to the first produced identical frames under the restricted
+    and automatic budgets. With the restricted budget and smaller host caches, the region cache held
+    97.5 MiB but the device still referenced 1,436.5 MiB of converted host bricks, including that overlap.
+    Each channel restored 807 bricks on return without a source tile read. Under the automatic budget,
+    those bricks stayed mapped. The two-channel fixture linked two NIM sources through HDF5 and was
+    used for memory and correctness measurements only.
+  - The restricted layout held 1,024 slots per channel at 256 KiB per brick. Even if the 512 MiB of
+    logical slot contents and 97.5 MiB of regions were disjoint, at least 827 MiB of the converted
+    bricks lay outside both sets. The shorter A → B → A pan restored 621 bricks per channel, or
+    310.5 MiB total. Preserve that short-pan benefit when testing smaller retention budgets.
+- [x] Test shorter retention of displaced R8 bricks on a local single-channel NIM volume. The M5 Pro
+  used a 1,680 MiB GPU budget, 1,024 slots and 256 KiB bricks. A temporary build kept every occupied
+  slot's recovery copy. After completed uploads it released the oldest displaced copies by upload
+  or restore time. Two trials in opposite orders measured the last paging fill with validation and
+  memory snapshots off. The MiB values below come from separate snapshots of the region cache and
+  Vulkan host copies, counting shared payloads once.
+
+  | Displaced copies per channel | Region cache | Short return (ms) | Four-view return (ms) | Four-view max sampled MiB |
+  |---|---|---:|---:|---:|
+  | Current policy | 97.5 MiB | 24.5 / 25.6 | 37.4 / 31.7 | 718.25 |
+  | None | 97.5 MiB | 163.4 / 180.3 | 375.3 / 431.1 | 256 |
+  | Up to 160 MiB | 97.5 MiB | 24.6 / 25.0 | 388.8 / 406.7 | 416 |
+  | None | Default (30% of RAM) | 24.8 / 24.7 | 31.6 / 32.1 | 718.25 |
+
+  A 160 MiB allowance covered the 621 short-pan restores. After three intervening views, even a
+  256 MiB allowance missed all 807 returning bricks. With the default region cache, the same 807
+  requests hit memory and dropping the extra references freed no payloads. All completed images
+  matched their unrestricted counterparts. The source tile cache used 6% of RAM, with region disk
+  caching disabled. Cache misses can still hit the operating system's file cache.
+
+  Both experimental 4K exports matched all 50 reference frames at the default 1,080-pixel tile size
+  and normal host cache settings. Retaining 160 MiB of displaced copies gave 33,577 direct restores
+  and 8,747 region memory hits. With none retained, the region cache served 42,310 requests. Each
+  export still assembled 15,902 bricks from the source, including empty results. The order of host
+  restores and reads affected slot reuse, so upload counts varied slightly. Treat these runs as
+  correctness checks because they overlapped other work.
+- [ ] Evaluate releasing displaced copies under actual host memory pressure. Preserve pinned and
+  in-flight data and sole recovery copies, including for sources that can go offline. Avoid a fixed
+  per-channel cap until the policy accounts for shared ownership, working sets and reread cost.
+- [ ] Repeat the simultaneous-device test on distinct physical GPUs. Two logical devices on one M5 Pro
+  shared a converted brick through the region cache while retaining independent GPU allocations.
+  Check both devices under pressure and avoid double-counting shared payloads.
 - [x] Evaluate `--atlas_vk_partial_page_table` across discrete, integrated and Apple Silicon GPUs. The earlier
   experiment in `3187b19b` uploaded individual 32³ blocks. The shared ownership and generation checks from
   `83db2b28` now let one fill publish smaller regions together and recover with a full copy after eviction

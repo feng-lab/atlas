@@ -102,6 +102,13 @@ public:
     (void)bytes;
   }
 
+  // A source tile read completed after a miss in ZImgCache. A materialized
+  // pyramid can supply the tile from memory without any file I/O.
+  virtual void onSourceTileRead(const ZImgReadStatsContext& ctx, size_t decodedBytes)
+  {
+    onSourceLogicalBytes(ctx, decodedBytes);
+  }
+
   // Called when bytes are read from the underlying I/O source (e.g., network / HTTP disk cache).
   // Default implementation is a no-op so sinks can opt in as needed.
   virtual void onUnderlyingIoBytes(const ZImgReadStatsContext& ctx, ZImgUnderlyingIoKind kind, size_t bytes)

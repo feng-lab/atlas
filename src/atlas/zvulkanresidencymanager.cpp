@@ -3,6 +3,7 @@
 #include "z3dimg.h"
 #include "zexception.h"
 #include "zimg.h"
+#include "zimgcache.h"
 #include "zimgregioncache.h"
 #include "zlog.h"
 #include "zvulkandevice.h"
@@ -1319,7 +1320,8 @@ std::vector<ZVulkanResidencyManager::ResourceReport> ZVulkanResidencyManager::me
   return reports;
 }
 
-ZVulkanResidencyManager::PagingMemoryStats ZVulkanResidencyManager::pagingMemoryStats() const
+ZVulkanResidencyManager::PagingMemoryStats
+ZVulkanResidencyManager::pagingMemoryStats(std::optional<TextureKey> channel) const
 {
   PagingMemoryStats stats;
   stats.gpuImmediateUploadBytes = m_device.immediateUploadStagingBufferSize();
@@ -1351,7 +1353,14 @@ ZVulkanResidencyManager::PagingMemoryStats ZVulkanResidencyManager::pagingMemory
 
   // Retain the region values until comparison finishes so a concurrent
   // eviction cannot cause an address to be recycled. Never nest cache locks.
-  const auto regions = ZImgRegionCache::instance().snapshotMemoryValues();
+  const auto& regionCache = ZImgRegionCache::instance();
+  const auto& tileCache = ZImgCache::instance();
+  stats.regionEvictions = regionCache.evictionCount();
+  stats.regionEvictedBytes = regionCache.evictedBytes();
+  stats.sourceTileBytes = tileCache.size();
+  stats.sourceTileEvictions = tileCache.evictionCount();
+  stats.sourceTileEvictedBytes = tileCache.evictedBytes();
+  const auto regions = regionCache.snapshotMemoryValues();
   stats.regionBlocks = regions.size();
   std::unordered_set<const ZImg*> regionImages;
   regionImages.reserve(regions.size());
@@ -1364,16 +1373,24 @@ ZVulkanResidencyManager::PagingMemoryStats ZVulkanResidencyManager::pagingMemory
   stats.uniqueRegionBlocks = regionImages.size();
 
   std::unordered_set<const ZImg*> shadowImages;
+  std::unordered_set<const ZImg*> channelImages;
   {
     std::scoped_lock lock(m_mutex);
     for (const auto& [key, record] : m_textures) {
       if (key.kind != TextureKind::PagedImageCacheR8) {
         continue;
       }
+      const bool selected = channel && key == *channel;
       stats.shadowBlocks += record.hostBlocks.size();
       for (const auto& [_, shadow] : record.hostBlocks) {
         CHECK(shadow.imageBlock);
         const auto* image = shadow.imageBlock.get();
+        if (selected && channelImages.insert(image).second) {
+          stats.channelShadowBytes += image->byteNumber();
+          if (regionImages.contains(image)) {
+            stats.channelSharedBytes += image->byteNumber();
+          }
+        }
         if (shadowImages.insert(image).second) {
           const auto bytes = image->byteNumber();
           stats.shadowBytes += bytes;

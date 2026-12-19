@@ -13,7 +13,7 @@ ABSL_FLAG(
   bool,
   atlas_log_3d_paging_frame_stats,
   false,
-  "Log per-frame 3D image paging stats (resolved blocks/bytes by cache tier, underlying I/O bytes, source decoded bytes, GPU upload bytes).");
+  "Log per-frame 3D image paging stats (resolved blocks/bytes by cache tier, underlying I/O bytes, source tile reads and decoded bytes, GPU upload bytes).");
 
 ABSL_FLAG(bool,
           atlas_log_3d_paging_round_stats,
@@ -54,6 +54,7 @@ struct AggregatedBlocks
   uint64_t memBlocks = 0;
   uint64_t diskBlocks = 0;
   uint64_t sourceBlocks = 0;
+  uint64_t sourceTileReads = 0;
   uint64_t skippedEmptyBlocks = 0;
   uint64_t emptyResults = 0;
 };
@@ -183,6 +184,15 @@ void Z3DImgPagingFrameStats::onSourceLogicalBytes(const ZImgReadStatsContext& ct
   m_totalSourceLogicalBytes.fetch_add(ubytes, std::memory_order_relaxed);
 }
 
+void Z3DImgPagingFrameStats::onSourceTileRead(const ZImgReadStatsContext& ctx, size_t decodedBytes)
+{
+  // Only ZImgCache misses reach this callback. Network chunks also contribute
+  // decoded bytes through onSourceLogicalBytes(), which checks the indices.
+  onSourceLogicalBytes(ctx, decodedBytes);
+  m_channels[ctx.channel].rounds[ctx.round].sourceTileReads.fetch_add(1, std::memory_order_relaxed);
+  m_totalSourceTileReads.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Z3DImgPagingFrameStats::onUnderlyingIoBytes(const ZImgReadStatsContext& ctx, ZImgUnderlyingIoKind kind, size_t bytes)
 {
   const size_t channel = static_cast<size_t>(ctx.channel);
@@ -257,6 +267,7 @@ bool Z3DImgPagingFrameStats::hasActivity() const
          m_totalBlocksSkippedEmpty.load(std::memory_order_relaxed) != 0 ||
          m_totalEmptyResults.load(std::memory_order_relaxed) != 0 ||
          m_totalSourceLogicalBytes.load(std::memory_order_relaxed) != 0 ||
+         m_totalSourceTileReads.load(std::memory_order_relaxed) != 0 ||
          m_totalUnderlyingNetworkBytes.load(std::memory_order_relaxed) != 0 ||
          m_totalUnderlyingHttpDiskCacheBytes.load(std::memory_order_relaxed) != 0 ||
          m_totalUnderlyingImgRegionDiskCacheBytes.load(std::memory_order_relaxed) != 0 ||
@@ -280,6 +291,7 @@ std::string Z3DImgPagingFrameStats::formatSummary(bool includeRoundBreakdown) co
            rs.underlyingImgRegionDiskCacheBytes.load(std::memory_order_relaxed) != 0 ||
            rs.underlyingFileBytes.load(std::memory_order_relaxed) != 0 ||
            rs.sourceLogicalBytes.load(std::memory_order_relaxed) != 0 ||
+           rs.sourceTileReads.load(std::memory_order_relaxed) != 0 ||
            rs.gpuUploadBytesImageBlocks.load(std::memory_order_relaxed) != 0 ||
            rs.gpuUploadBytesPageDirectory.load(std::memory_order_relaxed) != 0 ||
            rs.gpuUploadBytesPageTableCache.load(std::memory_order_relaxed) != 0;
@@ -301,6 +313,7 @@ std::string Z3DImgPagingFrameStats::formatSummary(bool includeRoundBreakdown) co
       out.memBlocks += rs.blocksMemoryCache.load(std::memory_order_relaxed);
       out.diskBlocks += rs.blocksDiskCache.load(std::memory_order_relaxed);
       out.sourceBlocks += rs.blocksSourceRead.load(std::memory_order_relaxed);
+      out.sourceTileReads += rs.sourceTileReads.load(std::memory_order_relaxed);
       out.skippedEmptyBlocks += rs.blocksSkippedEmpty.load(std::memory_order_relaxed);
       out.emptyResults += rs.emptyResults.load(std::memory_order_relaxed);
     }
@@ -419,7 +432,9 @@ std::string Z3DImgPagingFrameStats::formatSummary(bool includeRoundBreakdown) co
                      formatBytes(underlyingHttpDiskCacheBytes),
                      formatBytes(underlyingImgRegionDiskCacheBytes),
                      formatBytes(underlyingFileBytes));
-  out += fmt::format("  Source decoded:  {} (uncompressed; tile/chunk cache misses)\n", formatBytes(sourceLogicalBytes));
+  out += fmt::format("  Source decoded:  {} (uncompressed; tile/chunk cache misses) source_tile_reads={}\n",
+                     formatBytes(sourceLogicalBytes),
+                     m_totalSourceTileReads.load(std::memory_order_relaxed));
   out += fmt::format("  GPU uploads:     {} (img_blocks={} blocks={} page_directory={} page_table={})\n",
                      formatBytes(gpuUploadBytesTotal),
                      formatBytes(gpuUploadBytesImageBlocks),
@@ -464,18 +479,18 @@ std::string Z3DImgPagingFrameStats::formatSummary(bool includeRoundBreakdown) co
     const auto gpu = sumGpuUploadsForChannel(ch);
     const uint64_t logical = sumSourceLogicalForChannel(ch);
     const auto rounds = sumRoundSummaryForChannel(ch);
-    const bool active =
-      (blocks.memBlocks + blocks.diskBlocks + blocks.sourceBlocks + blocks.skippedEmptyBlocks) != 0 ||
-      rounds.missingBlocks != 0 || rounds.blocksQueuedForRead != 0 || io.networkBytes != 0 || io.httpDiskCacheBytes != 0 ||
-      io.imgRegionDiskCacheBytes != 0 || io.fileBytes != 0 ||
-      gpu.imageBlocksBytes != 0 || gpu.pageDirectoryBytes != 0 || gpu.pageTableCacheBytes != 0 || logical != 0;
+    const bool active = (blocks.memBlocks + blocks.diskBlocks + blocks.sourceBlocks + blocks.skippedEmptyBlocks) != 0 ||
+                        blocks.sourceTileReads != 0 || rounds.missingBlocks != 0 || rounds.blocksQueuedForRead != 0 ||
+                        io.networkBytes != 0 || io.httpDiskCacheBytes != 0 || io.imgRegionDiskCacheBytes != 0 ||
+                        io.fileBytes != 0 || gpu.imageBlocksBytes != 0 || gpu.pageDirectoryBytes != 0 ||
+                        gpu.pageTableCacheBytes != 0 || logical != 0;
     if (!active) {
       continue;
     }
 
     out += fmt::format(
       "  ch{}: blocks={} (mem={} disk={} source={} skipped_empty={} empty={}) bytes={} (mem={} disk={} source={}) "
-      "io(net/http/imgregion/file)=({}/{}/{}/{}) src_decoded={} gpu(img/pd/pt)=({}/{}/{}) img_blocks_uploaded={} rounds_missing={} queued_read={} mapped={}\n",
+      "io(net/http/imgregion/file)=({}/{}/{}/{}) src_decoded={} gpu(img/pd/pt)=({}/{}/{}) img_blocks_uploaded={} rounds_missing={} queued_read={} mapped={} source_tile_reads={}\n",
       c,
       (blocks.memBlocks + blocks.diskBlocks + blocks.sourceBlocks),
       blocks.memBlocks,
@@ -498,7 +513,8 @@ std::string Z3DImgPagingFrameStats::formatSummary(bool includeRoundBreakdown) co
       gpu.imageBlocks,
       rounds.missingBlocks,
       rounds.blocksQueuedForRead,
-      rounds.alreadyMappedBlocks);
+      rounds.alreadyMappedBlocks,
+      blocks.sourceTileReads);
 
     if (includeRoundBreakdown) {
       for (size_t r = 0; r < ch.rounds.size(); ++r) {
@@ -509,7 +525,7 @@ std::string Z3DImgPagingFrameStats::formatSummary(bool includeRoundBreakdown) co
         out += fmt::format(
           "    r{}: missing={} processed={} skipped={} mapped={} empty_marked={} queued_read={} empty_read={} filled={} | "
           "blocks(mem/disk/source)=({}/{}/{}) bytes(mem/disk/source)=({}/{}/{}) io(net/http/imgregion/file)=({}/{}/{}/{}) src_decoded={} "
-          "gpu(img/pd/pt)=({}/{}/{}) img_blocks_uploaded={}\n",
+          "gpu(img/pd/pt)=({}/{}/{}) img_blocks_uploaded={} source_tile_reads={}\n",
           r,
           rs.missingBlocks.load(std::memory_order_relaxed),
           rs.processedMissingBlocks.load(std::memory_order_relaxed),
@@ -533,7 +549,8 @@ std::string Z3DImgPagingFrameStats::formatSummary(bool includeRoundBreakdown) co
           formatBytes(rs.gpuUploadBytesImageBlocks.load(std::memory_order_relaxed)),
           formatBytes(rs.gpuUploadBytesPageDirectory.load(std::memory_order_relaxed)),
           formatBytes(rs.gpuUploadBytesPageTableCache.load(std::memory_order_relaxed)),
-          rs.gpuUploadBlocksImageBlocks.load(std::memory_order_relaxed));
+          rs.gpuUploadBlocksImageBlocks.load(std::memory_order_relaxed),
+          rs.sourceTileReads.load(std::memory_order_relaxed));
       }
     }
   }

@@ -2313,7 +2313,7 @@ folly::coro::Task<void> ZImgPack::readTileToImgAsync(size_t tileIndex,
   bool didRead = false;
   auto imgPtr = ZImgCache::instance().getOrRead(tile, ZImgCache::FindStategy::UpdateLRUList, &didRead);
   if (didRead && statsSink) {
-    statsSink->onSourceLogicalBytes(statsContext, imgPtr ? imgPtr->byteNumber() : 0);
+    statsSink->onSourceTileRead(statsContext, imgPtr->byteNumber());
   }
   ZVoxelCoordinate start(std::round((static_cast<double>(tile->x) / xyRatio - sx) * xyRatio / readRatio[0]),
                          std::round((static_cast<double>(tile->y) / xyRatio - sy) * xyRatio / readRatio[1]),

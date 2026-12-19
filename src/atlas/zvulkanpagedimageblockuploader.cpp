@@ -523,7 +523,12 @@ void ZVulkanPagedImageBlockUploader::logPagingMemory(const Z3DImg& image,
 {
   // Sample after the timed fill, outside the uploader lock. Memory providers
   // include this uploader, and walking the process-wide region cache costs CPU.
-  const auto stats = m_device.residencyManager().pagingMemoryStats();
+  CHECK_LT(channel, image.numChannels());
+  CHECK_LE(channel, std::numeric_limits<uint32_t>::max());
+  const auto stats = m_device.residencyManager().pagingMemoryStats(
+    ZVulkanResidencyManager::TextureKey{&image,
+                                        ZVulkanResidencyManager::TextureKind::PagedImageCacheR8,
+                                        static_cast<uint32_t>(channel)});
   size_t boxes = 0;
   size_t covered = 0;
   for (const auto& box : update.boxes) {
@@ -538,7 +543,9 @@ void ZVulkanPagedImageBlockUploader::logPagingMemory(const Z3DImg& image,
     "directory_bytes={} table_bytes={} full_table_bytes={} boxes={} box_bytes={} partial={} "
     "shadow_refs={} shadow_blocks={} shadow_bytes={} region_refs={} region_blocks={} region_bytes={} "
     "shared_blocks={} shared_bytes={} unique_host_bytes={} gpu_budget={} gpu_resident={} gpu_cache={} gpu_metadata={} "
-    "gpu_scratch={} upload_arena={} immediate_staging={} readback={}",
+    "gpu_scratch={} upload_arena={} immediate_staging={} readback={} "
+    "channel_shadow_bytes={} channel_shared_bytes={} region_evictions={} region_evicted_bytes={} "
+    "source_tile_bytes={} source_tile_evictions={} source_tile_evicted_bytes={}",
     Z3DRenderGlobalState::instance().currentRenderFrameToken(),
     channel,
     round,
@@ -568,7 +575,14 @@ void ZVulkanPagedImageBlockUploader::logPagingMemory(const Z3DImg& image,
     stats.gpuScratchBytes,
     stats.gpuUploadBytes,
     stats.gpuImmediateUploadBytes,
-    stats.gpuReadbackBytes);
+    stats.gpuReadbackBytes,
+    stats.channelShadowBytes,
+    stats.channelSharedBytes,
+    stats.regionEvictions,
+    stats.regionEvictedBytes,
+    stats.sourceTileBytes,
+    stats.sourceTileEvictions,
+    stats.sourceTileEvictedBytes);
 }
 
 ZVulkanTexture* ZVulkanPagedImageBlockUploader::pageDirectoryTexture(Z3DImg& image, size_t channel)

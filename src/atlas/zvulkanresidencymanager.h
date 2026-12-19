@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -125,6 +126,18 @@ public:
     uint64_t sharedBlocks = 0;
     uint64_t sharedBytes = 0;
     uint64_t uniqueHostBytes = 0;
+
+    // Distinct payloads in the requested owner/channel, already included above.
+    uint64_t channelShadowBytes = 0;
+    uint64_t channelSharedBytes = 0;
+
+    // Process-wide capacities in use and lifetime LRU removals. The source
+    // cache holds decoded tiles, separate from the converted region cache.
+    uint64_t regionEvictions = 0;
+    uint64_t regionEvictedBytes = 0;
+    uint64_t sourceTileBytes = 0;
+    uint64_t sourceTileEvictions = 0;
+    uint64_t sourceTileEvictedBytes = 0;
 
     // Resident totals cover broker-reported classes subject to the strict
     // budget. Host-visible staging capacities are reported separately.
@@ -251,7 +264,7 @@ public:
 
   [[nodiscard]] std::vector<ResourceReport> memoryReports() const;
   // Opt-in diagnostic on the device owner thread. Scans both host caches.
-  [[nodiscard]] PagingMemoryStats pagingMemoryStats() const;
+  [[nodiscard]] PagingMemoryStats pagingMemoryStats(std::optional<TextureKey> channel = std::nullopt) const;
   [[nodiscard]] std::string describeMemoryByClass() const;
   [[nodiscard]] std::string describeMemoryByLabel() const;
   [[nodiscard]] uint64_t effectiveBrokerBudgetBytes() const;

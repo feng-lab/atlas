@@ -976,6 +976,10 @@ Render-frame Identity and Performance Instrumentation
   `host_hits` counts converted R8 bricks restored directly from the residency manager. `failed` counts pages still
   unmapped after read retries. `committed` counts newly copied bricks. Transfer totals include both metadata textures.
   `elapsed_ms` covers the entire fill. It includes `wait_ms` and can overlap asynchronous reads.
+- With `--atlas_log_3d_paging_frame_stats`, `source_tile_reads` counts completed tile reads after
+  `ZImgCache` misses, with optional per-round detail from `--atlas_log_3d_paging_round_stats`. Several
+  bricks can share a tile and concurrent misses can read a tile more than once. A materialized pyramid
+  can supply the tile from memory. Use the underlying I/O counters to distinguish file and network reads.
 - Modes (Abseil flags):
   - `--atlas_perf_mode=off|light|full` (default `light`). `off` keeps only the functional render-frame identity and skips
     collector timing, GPU timestamp queries, filter/script CPU timing, pipeline-bind accounting, and collector ingestion.
@@ -1677,6 +1681,16 @@ Notes
     staging and readback counters describe tracked allocations at sampling time. They exclude allocator
     overhead and cannot establish peak process memory. Keep this flag off for timing runs because walking
     the caches can affect subsequent work.
+
+    The current image and channel contribute `channel_shadow_bytes` to the device's converted R8 copies.
+    `channel_shared_bytes` measures their overlap with the region cache. The separate source tile cache
+    contributes `source_tile_bytes` and is excluded from `unique_host_bytes`.
+
+    To estimate capacity evictions over an interval, subtract consecutive `region_evictions`,
+    `source_tile_evictions` and corresponding `*_evicted_bytes` samples from the same rendering
+    thread. These process-wide totals include all workers and exclude explicit removals and clears.
+    Atlas samples each counter independently, and concurrent threads can log samples out of order.
+    Evicted bytes describe cache entries. Other owners can keep the payloads alive.
 
 - Progressive accumulation
   - In the OpenGL production and benchmark raycasters, `sampleBlock()` reuses the logical brick
