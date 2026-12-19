@@ -440,7 +440,7 @@ public:
   // descriptors while recording.
   void bindlessPrePrimeImgRaycasterBlockIdCompaction(
     const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& blockIdLease,
-    uint32_t effectiveAttachmentCount,
+    bool planarGeometry,
     uint32_t maxBlockId,
     std::string_view debugLabel = {});
 

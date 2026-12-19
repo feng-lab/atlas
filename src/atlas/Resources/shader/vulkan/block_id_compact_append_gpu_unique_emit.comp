@@ -30,15 +30,14 @@ void emitId(uint id)
 
 void main()
 {
-    uint wordIndex = gl_GlobalInvocationID.x;
-    if (wordIndex >= pc.word_count) {
-        return;
-    }
-
-    uint word = payload[wordIndex];
-    while (word != 0u) {
-        uint bit = uint(findLSB(word));
-        emitId(wordIndex * 32u + bit);
-        word &= (word - 1u);
+    // The bitset can span more words than one device-sized dispatch.
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint wordIndex = gl_GlobalInvocationID.x; wordIndex < pc.word_count; wordIndex += stride) {
+        uint word = payload[wordIndex];
+        while (word != 0u) {
+            uint bit = uint(findLSB(word));
+            emitId(wordIndex * 32u + bit);
+            word &= (word - 1u);
+        }
     }
 }

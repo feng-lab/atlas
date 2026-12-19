@@ -5,6 +5,7 @@
 #include "z3dimgslicerenderer.h"
 #include "zcolormap.h"
 #include "zlog.h"
+#include "zvulkanblockidplan.h"
 #include "zvulkandevice.h"
 #include "zvulkanpipeline.h"
 #include "zvulkancontext.h"
@@ -53,7 +54,6 @@ constexpr float kQuadDepth = 0.0f;
 
 constexpr uint32_t kInvalidBlockID = 0u;
 constexpr uint32_t kUnmappedBlockID = 0xFFFFFFFFu;
-constexpr uint32_t kBlockIdCompactionHeaderWords = 1u + 8u; // [count][counts[8]]
 constexpr uint32_t kDenseBitsetInvalidBlockIdFlag = 0x80000000u;
 constexpr uint32_t kDenseSliceVolumeBinding = 0u;
 constexpr uint32_t kDenseSliceColormapBinding = 1u;
@@ -93,14 +93,17 @@ inline VulkanBlockIdCompactionMethod vkBlockIdCompactionMethod()
   return absl::GetFlag(FLAGS_atlas_vk_blockid_compaction_method);
 }
 
-size_t denseBitsetWordCount(uint32_t maxBlockId)
+ZVulkanBlockIdPlan sliceBlockIdPlan(vk::Extent3D extent,
+                                    uint32_t maxBlockId,
+                                    VulkanBlockIdCompactionMethod method,
+                                    const ZVulkanDeviceSupport& limits)
 {
-  return std::max<size_t>(1u, (static_cast<size_t>(maxBlockId) + 32u) / 32u);
-}
-
-bool blockIdCompactionMethodUsesAppendGpuUnique(VulkanBlockIdCompactionMethod method)
-{
-  return method == VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique;
+  if (blockIdCompactionMethodIsDense(method)) {
+    throw ZException("Vulkan slice block-ID discovery requires an append compaction method");
+  }
+  // Each slice has its own cleared target. image3d_slice_with_transfun_blockID
+  // writes one ID in the red lane and zeros the three remaining lanes.
+  return ZVulkanBlockIdPlan::make(extent.width, extent.height, 1u, maxBlockId, method, limits, 1u);
 }
 
 struct ChannelInputs
@@ -127,6 +130,7 @@ struct ZVulkanSliceDiscovery
   size_t channelIndex;
   folly::CancellationToken cancellationToken;
   bool appendGpuUnique;
+  uint32_t maxBlockId;
   uint32_t capacity;
   uint32_t payloadOffsetWords;
   std::vector<Output> outputs{};
@@ -141,7 +145,7 @@ struct ZVulkanSliceDiscovery
         co_await output.header.awaitAndDiscard();
         continue;
       }
-      std::array<uint32_t, kBlockIdCompactionHeaderWords> header{};
+      std::array<uint32_t, ZVulkanBlockIdPlan::headerWords> header{};
       co_await output.header.awaitCopyTo(header.data(), sizeof(header));
       if (cancellationToken.isCancellationRequested()) {
         continue;
@@ -167,6 +171,7 @@ struct ZVulkanSliceDiscovery
       std::memcpy(ids.data(), payloadBytes.data(), idBytes);
       for (uint32_t id : ids) {
         if (id != kInvalidBlockID && id != kUnmappedBlockID) {
+          CHECK_LE(id, maxBlockId) << "Slice block-ID compaction returned an ID outside maxPagedBlockID";
           unique.insert(id);
         }
       }
@@ -275,18 +280,29 @@ void ZVulkanImgSlicePipelineContext::preRecordPrimeBlockIdCompaction(
   ZVulkanTexture* blockColor = blockIdLease->colorAttachment(0);
   CHECK(blockColor != nullptr) << "Slice preRecordPrimeBlockIdCompaction missing blockIdLease color attachment";
 
-  const vk::Extent3D extent = blockColor->extent();
-  const uint32_t imgW = std::max<uint32_t>(1u, extent.width);
-  const uint32_t imgH = std::max<uint32_t>(1u, extent.height);
-  const uint32_t capacityIDs = std::max<uint32_t>(1u, imgW * imgH * 4u);
   const VulkanBlockIdCompactionMethod compactionMethod = vkBlockIdCompactionMethod();
-  const size_t payloadWords = blockIdCompactionMethodUsesAppendGpuUnique(compactionMethod)
-                                ? denseBitsetWordCount(maxBlockId) + static_cast<size_t>(maxBlockId)
-                                : static_cast<size_t>(capacityIDs);
-  const size_t bytesPerSlice = (static_cast<size_t>(kBlockIdCompactionHeaderWords) + payloadWords) * sizeof(uint32_t);
-
-  // Ensure device-local output buffer exists for this slice index.
-  auto& frameOutputs = m_blockIdOutputsByFrame[frameKey];
+  const auto outputIndex = m_preparedBlockIdCompactions.size();
+  auto [it, inserted] = m_preparedBlockIdCompactions.try_emplace(blockIdLease.get());
+  auto& prepared = it->second;
+  auto& outputs = m_blockIdOutputsByFrame[frameKey];
+  if (inserted) {
+    prepared.outputIndex = outputIndex;
+    prepared.method = compactionMethod;
+    prepared.maxBlockId = maxBlockId;
+    prepared.plan = sliceBlockIdPlan(blockColor->extent(),
+                                     maxBlockId,
+                                     compactionMethod,
+                                     m_backend.device().context().selectedDeviceSupport());
+    prepared.descriptors.resize(sliceCount);
+    if (outputs.size() <= outputIndex) {
+      outputs.resize(outputIndex + 1u);
+    }
+  }
+  CHECK(prepared.method == compactionMethod && prepared.maxBlockId == maxBlockId);
+  CHECK_EQ(prepared.descriptors.size(), sliceCount);
+  CHECK(!prepared.descriptors[sliceIndex]) << "Slice block-ID descriptor primed twice";
+  const size_t bytesPerSlice = prepared.plan.outputBytes;
+  auto& frameOutputs = outputs.at(prepared.outputIndex);
   if (frameOutputs.bytesPerSlice != bytesPerSlice) {
     frameOutputs.bytesPerSlice = bytesPerSlice;
     frameOutputs.sliceOutputs.clear();
@@ -310,18 +326,6 @@ void ZVulkanImgSlicePipelineContext::preRecordPrimeBlockIdCompaction(
   // Ensure compaction pipeline/layout exists for current method.
   ensureBlockIdCompactionPipeline();
 
-  if (m_blockIdCompactDescriptorSliceCount != sliceCount || m_blockIdCompactDescriptorBytesPerSlice != bytesPerSlice) {
-    m_blockIdCompactDescriptors.clear();
-    m_blockIdCompactDescriptorSliceCount = sliceCount;
-    m_blockIdCompactDescriptorBytesPerSlice = bytesPerSlice;
-  }
-  if (m_blockIdCompactDescriptors.size() < static_cast<size_t>(sliceCount)) {
-    m_blockIdCompactDescriptors.resize(static_cast<size_t>(sliceCount));
-  }
-
-  CHECK(compactionMethod != VulkanBlockIdCompactionMethod::DenseBitsetReadback &&
-        compactionMethod != VulkanBlockIdCompactionMethod::DenseBitsetFlagsReadback)
-    << "Slice block-ID selected compaction method is not implemented yet";
   const bool storageRead = blockIdCompactionMethodUsesStorage(compactionMethod);
 
   if (storageRead) {
@@ -333,7 +337,7 @@ void ZVulkanImgSlicePipelineContext::preRecordPrimeBlockIdCompaction(
     // binding 0 = output BlockList SSBO, binding 1 = input uimage2D
     ds->updateStorageBuffer(0, *outBuffer);
     ds->updateStorageImage(1, *blockColor, vk::ImageLayout::eGeneral, vk::ImageAspectFlagBits::eColor);
-    m_blockIdCompactDescriptors[static_cast<size_t>(sliceIndex)] = std::move(ds);
+    prepared.descriptors[sliceIndex] = std::move(ds);
     return;
   }
 
@@ -346,7 +350,7 @@ void ZVulkanImgSlicePipelineContext::preRecordPrimeBlockIdCompaction(
   CHECK(ds != nullptr) << "Slice block-ID sampled compaction: failed to allocate descriptor set";
   // binding 0 = output BlockList SSBO
   ds->updateStorageBuffer(0, *outBuffer);
-  m_blockIdCompactDescriptors[static_cast<size_t>(sliceIndex)] = std::move(ds);
+  prepared.descriptors[sliceIndex] = std::move(ds);
 }
 
 void ZVulkanImgSlicePipelineContext::resetFrame()
@@ -354,9 +358,7 @@ void ZVulkanImgSlicePipelineContext::resetFrame()
   // Per-frame descriptor sets used by slice/raycaster helpers are owned by the
   // backend and persist for the lifetime of the frame-slot. Only reset the
   // per-submission block-ID compaction descriptor state here.
-  m_blockIdCompactDescriptors.clear();
-  m_blockIdCompactDescriptorSliceCount = 0u;
-  m_blockIdCompactDescriptorBytesPerSlice = 0u;
+  m_preparedBlockIdCompactions.clear();
 }
 
 std::optional<ZVulkanImgSlicePipelineContext::Finalization> ZVulkanImgSlicePipelineContext::takePendingFinalization()
@@ -589,19 +591,15 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     CHECK(payload.image != nullptr) << "Slice BlockIdDiscovery compute requires image";
 
     const vk::Extent3D extent = blockColor->extent();
-    const uint32_t imgW = std::max<uint32_t>(1u, extent.width);
-    const uint32_t imgH = std::max<uint32_t>(1u, extent.height);
-    const uint32_t capacityIDs = std::max<uint32_t>(1u, imgW * imgH * 4u);
-    const VulkanBlockIdCompactionMethod compactionMethod = vkBlockIdCompactionMethod();
-    const bool appendGpuUnique = blockIdCompactionMethodUsesAppendGpuUnique(compactionMethod);
-    const uint32_t maxBlockId = payload.image->maxPagedBlockID();
-    const size_t bitsetWords = denseBitsetWordCount(maxBlockId);
-    CHECK_LE(bitsetWords + kBlockIdCompactionHeaderWords, static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
-      << "Slice block-ID bitset output offsets exceed uint32 push-constant range";
-    const size_t payloadWords =
-      appendGpuUnique ? bitsetWords + static_cast<size_t>(maxBlockId) : static_cast<size_t>(capacityIDs);
-    const size_t bytesPerSlice = (static_cast<size_t>(kBlockIdCompactionHeaderWords) + payloadWords) * sizeof(uint32_t);
-    const size_t headerBytes = static_cast<size_t>(kBlockIdCompactionHeaderWords) * sizeof(uint32_t);
+    const auto primed = m_preparedBlockIdCompactions.find(payload.blockIdLease.get());
+    CHECK(primed != m_preparedBlockIdCompactions.end()) << "Missing prepared slice block-ID lease";
+    const auto& prepared = primed->second;
+    const auto compactionMethod = prepared.method;
+    const bool appendGpuUnique = compactionMethod == VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique;
+    const uint32_t maxBlockId = prepared.maxBlockId;
+    const auto& plan = prepared.plan;
+    const size_t bytesPerSlice = plan.outputBytes;
+    constexpr size_t headerBytes = ZVulkanBlockIdPlan::headerWords * sizeof(uint32_t);
 
     void* frameKey = m_backend.activeFrameKey();
     CHECK(frameKey != nullptr) << "Slice block-ID compaction requested with no active Vulkan frame";
@@ -615,7 +613,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     auto itOutputs = m_blockIdOutputsByFrame.find(frameKey);
     CHECK(itOutputs != m_blockIdOutputsByFrame.end())
       << "Slice block-ID compaction requires pre-record primed per-slice outputs";
-    auto& frameOutputs = itOutputs->second;
+    auto& frameOutputs = itOutputs->second.at(prepared.outputIndex);
     CHECK(frameOutputs.bytesPerSlice == bytesPerSlice)
       << "Slice block-ID compaction output size mismatch; missing pre-record priming";
     CHECK(frameOutputs.sliceOutputs.size() >= sliceCount)
@@ -631,7 +629,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     // also needs a cleared bitset before its mark pass.
     CHECK((outBuffer->usage() & vk::BufferUsageFlagBits::eTransferDst) != vk::BufferUsageFlags{})
       << "Slice Block-ID compaction output must support vkCmdFillBuffer (eTransferDst usage missing)";
-    const size_t clearBytes = appendGpuUnique ? (headerBytes + bitsetWords * sizeof(uint32_t)) : headerBytes;
+    const size_t clearBytes = plan.payloadOffsetWords * sizeof(uint32_t);
     cmd.fillBuffer(outBuffer->buffer(), /*dstOffset=*/0, clearBytes, /*data=*/0u);
     // Ensure the filled output range is visible to the compaction compute shader.
     {
@@ -651,9 +649,6 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
 
     ensureBlockIdCompactionPipeline();
 
-    CHECK(compactionMethod != VulkanBlockIdCompactionMethod::DenseBitsetReadback &&
-          compactionMethod != VulkanBlockIdCompactionMethod::DenseBitsetFlagsReadback)
-      << "Slice block-ID selected compaction method is not implemented yet";
     const bool storageRead = blockIdCompactionMethodUsesStorage(compactionMethod);
 
     ZVulkanComputePassSpec compSpec{};
@@ -670,17 +665,12 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     }
     compSpec.descriptorSetFirst = 0;
     compSpec.expectedDescriptorSetCount = 2;
-    compSpec.groupX = (imgW + 15) / 16;
-    compSpec.groupY = (imgH + 15) / 16;
+    compSpec.groupX = plan.groupsX;
+    compSpec.groupY = plan.groupsY;
     compSpec.groupZ = 1;
 
-    CHECK(m_blockIdCompactDescriptorSliceCount == static_cast<uint32_t>(sliceCount) &&
-          m_blockIdCompactDescriptorBytesPerSlice == bytesPerSlice)
-      << "Slice block-ID compaction descriptor state mismatch; missing pre-record priming";
-    CHECK(m_blockIdCompactDescriptors.size() >= sliceCount)
-      << "Slice block-ID compaction descriptor vector too small; missing pre-record priming";
-
-    auto* ds = m_blockIdCompactDescriptors[sliceIndex].get();
+    CHECK_EQ(prepared.descriptors.size(), sliceCount);
+    auto* ds = prepared.descriptors[sliceIndex].get();
     CHECK(ds != nullptr) << "Slice block-ID compaction missing pre-record descriptor for sliceIndex=" << sliceIndex;
 
     const vk::DescriptorSet bindlessSet = m_backend.bindlessSampledImageDescriptorSet();
@@ -692,8 +682,8 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     // IMPORTANT: keep the backing storage alive until recordComputePass() pushes
     // the constants. Do not take the address of a block-scoped local and use it
     // after leaving the scope.
-    const uint32_t payloadLimitWords = appendGpuUnique ? static_cast<uint32_t>(bitsetWords) : capacityIDs;
-    BlockIdCompactionPushConstants compactPush{imgW, imgH, imgW, payloadLimitWords, 0u, 0u};
+    const uint32_t payloadLimitWords = appendGpuUnique ? plan.bitsetWords : plan.capacity;
+    BlockIdCompactionPushConstants compactPush{extent.width, extent.height, extent.width, payloadLimitWords, 0u, 0u};
     if (storageRead) {
       CHECK(blockColor->layout() == vk::ImageLayout::eGeneral)
         << "Slice block-ID storage compaction requires blockColor in VK_IMAGE_LAYOUT_GENERAL";
@@ -753,14 +743,10 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       emitSpec.descriptorSetFirst = 0;
       emitSpec.expectedDescriptorSetCount = 2;
       emitSpec.descriptorSets = descriptorSets;
-      emitSpec.groupX = static_cast<uint32_t>((bitsetWords + 255u) / 256u);
+      emitSpec.groupX = plan.emitGroups;
       emitSpec.groupY = 1;
       emitSpec.groupZ = 1;
-      CHECK_LE(bitsetWords, static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
-      BlockIdEmitPushConstants emitPush{static_cast<uint32_t>(bitsetWords),
-                                        maxBlockId,
-                                        static_cast<uint32_t>(bitsetWords),
-                                        maxBlockId};
+      BlockIdEmitPushConstants emitPush{plan.bitsetWords, maxBlockId, plan.bitsetWords, plan.capacity};
       emitSpec.pushConstantsData = &emitPush;
       emitSpec.pushConstantsSize = sizeof(emitPush);
       emitSpec.pushConstantsStages = vk::ShaderStageFlagBits::eCompute;
@@ -776,9 +762,9 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
                                       .channelIndex = channelIndex,
                                       .cancellationToken = cancellationToken,
                                       .appendGpuUnique = appendGpuUnique,
-                                      .capacity = appendGpuUnique ? maxBlockId : capacityIDs,
-                                      .payloadOffsetWords = static_cast<uint32_t>(
-                                        kBlockIdCompactionHeaderWords + (appendGpuUnique ? bitsetWords : 0u))};
+                                      .maxBlockId = maxBlockId,
+                                      .capacity = plan.capacity,
+                                      .payloadOffsetWords = plan.payloadOffsetWords};
 
       // Frame slots retain spare buffers. Only current slices have fresh headers.
       discovery.outputs.reserve(sliceCount);

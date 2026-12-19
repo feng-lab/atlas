@@ -17,6 +17,7 @@
 #include "z3dscratchresourcepool.h"
 #include "z3drenderglobalstate.h"
 #include "z3drenderervulkanbackend.h"
+#include "zvulkanblockidplan.h"
 #include "zvulkantexture.h"
 #include <folly/OperationCancelled.h>
 #include <algorithm>
@@ -498,8 +499,6 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     switch (phase) {
       case VulkanProgressivePhase::BlockIdDiscovery: {
         auto blockLease = pool.acquireBlockIdRenderTarget(m_outputSize, 1, discoveryScale, RenderBackend::Vulkan);
-        common.blockIdAttachmentCount = blockLease.attachments;
-        common.blockIdEffectiveAttachmentCount = 1u;
         common.blockIdLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(std::move(blockLease));
 
         ImgRaycasterPayload blockId = common;
@@ -542,12 +541,16 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   const VulkanProgressivePhase phase = m_vulkanProgressivePhase[eye];
   switch (phase) {
     case VulkanProgressivePhase::BlockIdDiscovery: {
-      auto blockLease = pool.acquireBlockIdRenderTarget(m_outputSize, -1, discoveryScale, RenderBackend::Vulkan);
-      common.blockIdAttachmentCount = blockLease.attachments;
-      common.blockIdEffectiveAttachmentCount =
-        common.interactiveProgressivePaging
-          ? absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments)
-          : 0u;
+      // The shader, render target and compactor use the same prefix. Captures
+      // retain the full configured count even when interactive refinement is capped.
+      const uint32_t cap = common.interactiveProgressivePaging
+                             ? absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments)
+                             : 0u;
+      const auto attachments = ZVulkanBlockIdPlan::volumeAttachments(pool.blockIdMaxAttachments(), cap);
+      auto blockLease = pool.acquireBlockIdRenderTarget(m_outputSize,
+                                                        static_cast<int>(attachments),
+                                                        discoveryScale,
+                                                        RenderBackend::Vulkan);
       common.blockIdLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(std::move(blockLease));
 
       ImgRaycasterPayload blockId = common;

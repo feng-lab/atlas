@@ -28,6 +28,7 @@
 #include "zswc.h"
 #include "zswcdoc.h"
 #include "zvulkanbindlessdescriptorset.h"
+#include "zvulkanblockidplan.h"
 #include "zvulkanbuffer.h"
 #include "zvulkancontext.h"
 #include "zvulkandescriptorpool.h"
@@ -238,6 +239,55 @@ TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWa
   EXPECT_EQ(currentRenderThreadExecutorOrNull(), nullptr);
 }
 
+TEST(ZVulkanBlockIdCompactionTest, ScratchResidencyTracksActiveOutputsAcrossCaptureAndRefinement)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the block-ID scratch smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  Z3DScratchResourcePool pool(RenderBackend::Vulkan);
+  pool.setVulkanDevice(device.get());
+
+  const glm::uvec2 extent{53u, 37u};
+  const uint64_t bytesPerOutput = uint64_t{extent.x} * extent.y * 4u * sizeof(uint32_t);
+  auto renderPass = [&](uint32_t count) {
+    SCOPED_TRACE(count);
+    auto lease = pool.acquireBlockIdRenderTarget(extent, static_cast<int>(count), 1.0);
+    ASSERT_EQ(lease.attachments, count);
+    ASSERT_EQ(lease.descriptor.attachments.size(), count);
+    std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> uses;
+    for (uint32_t i = 0; i < count; ++i) {
+      ASSERT_NE(lease.colorAttachment(i), nullptr);
+      uses.push_back({.texture = lease.colorAttachment(i), .contentsRequired = false});
+    }
+    const auto estimate = pool.estimateVulkanScratchTexturesForPass(uses);
+    EXPECT_EQ(estimate.hotImageCount, 1u);
+    EXPECT_EQ(estimate.hotTotalBytes, count * bytesPerOutput);
+    pool.prepareVulkanScratchTexturesForPass(uses, "block_id_scratch_test");
+    EXPECT_EQ(pool.estimateVulkanScratchTexturesForPass(uses).missingBytes, 0u);
+  };
+
+  renderPass(8u);
+  renderPass(2u);
+  EXPECT_EQ(pool.vulkanScratchBackingReport().residentBytes, 2u * bytesPerOutput);
+  renderPass(8u);
+  EXPECT_EQ(pool.creationCounter(), 1u);
+  EXPECT_EQ(pool.vulkanScratchBackingReport().residentBytes, 8u * bytesPerOutput);
+
+  // Alternating slices and volumes should reuse both targets without
+  // repeatedly dropping and rebuilding the volume's attachments.
+  renderPass(1u);
+  const auto changes = pool.changeCounter();
+  renderPass(8u);
+  renderPass(1u);
+  EXPECT_EQ(pool.creationCounter(), 2u);
+  EXPECT_EQ(pool.changeCounter(), changes);
+  EXPECT_EQ(pool.vulkanScratchBackingReport().inUseSlots, 0u);
+}
+
 TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
 {
   if (!vulkanSmokeEnabled()) {
@@ -301,17 +351,25 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
                                                                .pPushConstantRanges = &range});
   auto pool = device->createTransientDescriptorPool();
   using Method = VulkanBlockIdCompactionMethod;
-  const auto verify = [&](Method method, uint32_t maxId) {
+  const auto verify = [&](Method method, uint32_t maxId, bool fullPayload = false) {
     SCOPED_TRACE(std::string(blockIdCompactionMethodName(method)));
     SCOPED_TRACE(maxId);
     const bool mark = method == Method::AppendStorageParallelFlushGpuUnique;
     constexpr uint32_t kHeaderWords = 1u + 8u; // Count or presence flag, then eight attachment counts.
-    constexpr uint32_t kAttachment = 1u;
-    const uint32_t capacity = mark ? maxId / 32u + 1u : static_cast<uint32_t>(pixels.size());
-    const uint32_t words = kHeaderWords + capacity;
+    constexpr uint32_t kAttachments = 2u;
+    const auto plan =
+      ZVulkanBlockIdPlan::make(kWidth, kHeight, kAttachments, maxId, method, context.selectedDeviceSupport());
+    const uint32_t capacity = mark ? plan.bitsetWords : plan.capacity;
+    if (mark) {
+      ASSERT_EQ(capacity, maxId / 32u + 1u);
+      ASSERT_GE(plan.outputBytes, (kHeaderWords + capacity) * sizeof(uint32_t));
+    } else {
+      ASSERT_EQ(capacity, kAttachments * pixels.size());
+      ASSERT_EQ(plan.outputBytes, (kHeaderWords + capacity) * sizeof(uint32_t));
+    }
     using BufferUsage = vk::BufferUsageFlagBits;
     using Memory = vk::MemoryPropertyFlagBits;
-    const size_t bytes = words * sizeof(uint32_t);
+    const size_t bytes = plan.outputBytes;
     // Match the renderer's device-local atomics and separate host readback.
     auto output =
       device->createBuffer(bytes,
@@ -334,7 +392,6 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
     vk::raii::Pipeline pipeline(context.device(),
                                 nullptr,
                                 vk::ComputePipelineCreateInfo{.stage = shader, .layout = *layout});
-    const std::array push{kWidth, kHeight, kWidth, capacity, kAttachment, mark ? maxId : sampledIndex};
     device->frameExecutor().executeImmediate([&](vk::raii::CommandBuffer& cmd) {
       using Stage = vk::PipelineStageFlagBits2;
       using Access = vk::AccessFlagBits2;
@@ -347,13 +404,23 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
                .dstStageMask = Stage::eComputeShader,
                .dstAccessMask = Access::eShaderRead | Access::eShaderWrite});
       ZVulkanPipelineCommandRecorder recorder(cmd);
-      recorder.recordComputePass({.pipeline = &pipeline,
-                                  .pipelineLayout = &layout,
-                                  .descriptorSets = sets,
-                                  .pushConstantsData = push.data(),
-                                  .pushConstantsSize = sizeof(push),
-                                  .pushConstantsStages = stage,
-                                  .groupY = 2u});
+      // Reuse the input to exercise identical IDs in two attachments sharing one output.
+      for (uint32_t att = 0; att < kAttachments; ++att) {
+        if (att != 0u) {
+          barrier({.srcStageMask = Stage::eComputeShader,
+                   .srcAccessMask = Access::eShaderWrite,
+                   .dstStageMask = Stage::eComputeShader,
+                   .dstAccessMask = Access::eShaderRead | Access::eShaderWrite});
+        }
+        const std::array push{kWidth, kHeight, kWidth, capacity, att, mark ? maxId : sampledIndex};
+        recorder.recordComputePass({.pipeline = &pipeline,
+                                    .pipelineLayout = &layout,
+                                    .descriptorSets = sets,
+                                    .pushConstantsData = push.data(),
+                                    .pushConstantsSize = sizeof(push),
+                                    .pushConstantsStages = stage,
+                                    .groupY = plan.groupsY});
+      }
       barrier({.srcStageMask = Stage::eComputeShader | Stage::eTransfer,
                .srcAccessMask = Access::eShaderWrite | Access::eTransferWrite,
                .dstStageMask = Stage::eTransfer,
@@ -367,25 +434,29 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
 
     auto mapping = staging->mapRange(0u, bytes);
     auto* result = mapping.as<uint32_t>();
-    std::vector<uint32_t> expected(words);
-    for (uint32_t i = 0; i < kDistinct; ++i) {
-      const uint32_t id = blockId(i);
-      if (id > maxId) {
-        expected[1] = 0x80000000u; // Invalid block-ID flag in counts[0].
-        continue;
-      }
-      ++expected[1u + kAttachment];
-      if (mark) {
-        expected[0] = 1u;
-        expected[kHeaderWords + id / 32u] |= 1u << (id % 32u);
-      } else {
-        expected[kHeaderWords + i] = id;
-        ++expected[0];
+    std::vector<uint32_t> expected(bytes / sizeof(uint32_t));
+    const auto entries = fullPayload ? pixels.size() : kDistinct;
+    for (uint32_t att = 0; att < kAttachments; ++att) {
+      for (uint32_t i = 0; i < entries; ++i) {
+        const uint32_t id = fullPayload ? pixels[i] : blockId(i);
+        if (id > maxId) {
+          expected[1] |= 0x80000000u; // Invalid block-ID flag in counts[0].
+          continue;
+        }
+        ++expected[1u + att];
+        if (mark) {
+          expected[0] = 1u;
+          expected[kHeaderWords + id / 32u] |= 1u << (id % 32u);
+        } else {
+          expected[kHeaderWords + expected[0]] = id;
+          ++expected[0];
+        }
       }
     }
     if (!mark) {
       // Workgroups append in arbitrary order. Sort only the expected payload
       // length so even a corrupt GPU count cannot extend the mapped range.
+      std::sort(expected.begin() + kHeaderWords, expected.begin() + kHeaderWords + expected[0]);
       std::sort(result + kHeaderWords, result + kHeaderWords + expected[0]);
     }
     const auto [want, got] = std::mismatch(expected.begin(), expected.end(), result);
@@ -397,6 +468,15 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
   verify(Method::AppendStorageParallelFlushGpuUnique, kMaxId - 1u);
   verify(Method::AppendStorageParallelFlush, kMaxId);
   verify(Method::AppendSampledParallelFlush, kMaxId);
+
+  // Every lane is distinct within its workgroup, but IDs repeat across groups and
+  // attachments. Raw append must return all 2176 entries even with only 1024 IDs.
+  for (uint32_t i = 0; i < pixels.size(); ++i) {
+    pixels[i] = 1u + i % kFullGroup;
+  }
+  input->uploadData(pixels.data(), sizeof(pixels), vk::ImageLayout::eGeneral);
+  verify(Method::AppendStorageParallelFlush, kFullGroup, true);
+  verify(Method::AppendSampledParallelFlush, kFullGroup, true);
 }
 
 TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)

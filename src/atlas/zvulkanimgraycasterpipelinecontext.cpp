@@ -205,7 +205,7 @@ ImgRaySetupUBOStd140 buildRaySetupUBO(const Z3DAnalyticRaySetup& setup)
 
 // Block-ID compaction table parameters (must match GLSL)
 constexpr uint32_t kEmptyBlockID = 0xFFFFFFFFu;
-constexpr uint32_t kBlockIdCompactionHeaderWords = 1u + 8u; // [count][counts[8]]
+constexpr uint32_t kBlockIdCompactionHeaderWords = ZVulkanBlockIdPlan::headerWords;
 
 // An unprocessed attachment would leave a zero count and falsely signal
 // completion. Validate the same inputs when priming and recording.
@@ -214,13 +214,12 @@ struct BlockIdCompactionInputs
   std::array<ZVulkanTexture*, kBlockIdCompactionHeaderWords - 1u> textures{};
   uint32_t count;
 
-  BlockIdCompactionInputs(const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease,
-                          uint32_t effectiveCount)
+  explicit BlockIdCompactionInputs(const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease)
   {
     CHECK(lease && lease->hasVulkanImage());
     CHECK_GT(lease->attachments, 0u);
     CHECK_LE(lease->attachments, textures.size());
-    count = effectiveCount ? std::min(lease->attachments, effectiveCount) : lease->attachments;
+    count = lease->attachments;
     for (uint32_t att = 0; att < count; ++att) {
       textures[att] = lease->colorAttachment(att);
       CHECK(textures[att] != nullptr) << "Missing block-ID attachment " << att;
@@ -412,60 +411,62 @@ void ZVulkanImgRaycasterPipelineContext::preRecordBindlessWarmup(const BindlessW
 
 void ZVulkanImgRaycasterPipelineContext::preRecordPrimeBlockIdCompaction(
   const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& blockIdLease,
-  uint32_t effectiveAttachmentCount,
+  bool planarGeometry,
   uint32_t maxBlockId)
 {
   CHECK(!m_backend.isRecording()) << "Raycaster preRecordPrimeBlockIdCompaction called while recording";
-  const BlockIdCompactionInputs inputs(blockIdLease, effectiveAttachmentCount);
+  const BlockIdCompactionInputs inputs(blockIdLease);
   const uint32_t imgW = inputs.textures[0]->width();
   const uint32_t imgH = inputs.textures[0]->height();
   const uint32_t effectiveCount = inputs.count;
 
-  // Ensure pipelines/layouts exist for the active compaction method.
-  ensureBlockIdCompactionPipeline();
-
-  const uint32_t capacityIDs = std::max<uint32_t>(1u, imgW * imgH * 4u);
-  const VulkanBlockIdCompactionMethod productionMethod = vkBlockIdCompactionMethod();
-  const std::vector<VulkanBlockIdCompactionMethod> methods = blockIdCompactionMethodsToRecord(productionMethod);
-
-  for (const VulkanBlockIdCompactionMethod method : methods) {
-    const size_t bitsetWords = denseBitsetWordCount(maxBlockId);
-    const size_t payloadWords =
-      blockIdCompactionMethodUsesAppendGpuUnique(method)
-        ? bitsetWords + static_cast<size_t>(maxBlockId)
-        : (blockIdCompactionMethodReadsBackDenseBitset(method) ? bitsetWords : static_cast<size_t>(capacityIDs));
-    const size_t bytes = (static_cast<size_t>(kBlockIdCompactionHeaderWords) + payloadWords) * sizeof(uint32_t);
-    auto& out = ensureBlockIdCompactOutput(method, bytes);
-    CHECK(out.buffer != nullptr) << "Raycaster block-ID compaction: missing output buffer";
-    ZVulkanBuffer* outBuffer = out.buffer.get();
-    CHECK(outBuffer != nullptr);
+  const auto& limits = m_backend.device().context().selectedDeviceSupport();
+  // Planar fragments write one ID and zero the other three components.
+  const uint32_t lanes = planarGeometry ? 1u : 4u;
+  auto methods = blockIdCompactionMethodsToRecord(vkBlockIdCompactionMethod());
+  if (!ZVulkanBlockIdPlan::rawFits(imgW, imgH, effectiveCount, limits, lanes)) {
+    // Raw lists can repeat every ID across attachments. A deduplicated
+    // dispatch preserves the exact set when the raw worst case cannot fit.
+    const auto removed = std::erase_if(methods, [](VulkanBlockIdCompactionMethod method) {
+      return method == VulkanBlockIdCompactionMethod::AppendStorageParallelFlush ||
+             method == VulkanBlockIdCompactionMethod::AppendSampledParallelFlush;
+    });
+    if (removed != 0u) {
+      LOG_FIRST_N(WARNING, 1) << "Raw block-ID output exceeds the device range. Using GPU-unique compaction "
+                              << "and omitting oversized raw benchmarks.";
+    }
+    if (methods.empty()) {
+      methods.push_back(VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique);
+    }
+  }
+  ensureBlockIdCompactionPipeline(methods);
+  const size_t leaseIndex = m_preparedBlockIdCompactions.size();
+  auto& prepared = m_preparedBlockIdCompactions[blockIdLease.get()];
+  CHECK(prepared.empty()) << "Block-ID lease primed twice in one submission";
+  prepared.reserve(methods.size());
+  for (const auto method : methods) {
+    const auto plan = ZVulkanBlockIdPlan::make(imgW, imgH, effectiveCount, maxBlockId, method, limits, lanes);
+    auto& out = ensureBlockIdCompactOutput({leaseIndex, method}, plan.outputBytes);
+    CHECK(out.buffer);
+    auto& pack = prepared.emplace_back(PreparedBlockIdCompaction{method, plan, out.buffer, {}});
+    ZVulkanBuffer* outBuffer = pack.output.get();
 
     if (blockIdCompactionMethodUsesStorage(method)) {
       CHECK(m_blockIdCompactSetLayoutStorage.has_value()) << "Raycaster block-ID storage compaction layout missing";
-      auto& storageByMethod = blockIdCompactionMethodIsDense(method)
-                                ? m_blockIdCompactDescriptorDenseStorageByMethodAndLease
-                                : m_blockIdCompactDescriptorStorageByMethodAndLease;
-      auto& storageMap = storageByMethod[method];
-      BlockIdStorageDescriptorPack& pack = storageMap[blockIdLease.get()];
-      if (pack.perAttachment.size() < effectiveCount) {
-        pack.perAttachment.resize(effectiveCount);
-      }
-
+      pack.descriptors.resize(effectiveCount);
       for (uint32_t att = 0; att < effectiveCount; ++att) {
         ZVulkanTexture* blockTex = inputs.textures[att];
         blockTex->setDescriptorLayout(vk::ImageLayout::eGeneral);
 
-        if (!pack.perAttachment[att]) {
-          pack.perAttachment[att] = m_backend.allocateFrameDescriptorSet(**m_blockIdCompactSetLayoutStorage);
-        }
-        CHECK(pack.perAttachment[att] != nullptr)
+        pack.descriptors[att] = m_backend.allocateFrameDescriptorSet(**m_blockIdCompactSetLayoutStorage);
+        CHECK(pack.descriptors[att] != nullptr)
           << "Raycaster block-ID storage compaction: failed to allocate descriptor set (method="
           << blockIdCompactionMethodName(method) << " att=" << att << ")";
-        pack.perAttachment[att]->updateStorageBuffer(0, *outBuffer);
-        pack.perAttachment[att]->updateStorageImage(1,
-                                                    *blockTex,
-                                                    vk::ImageLayout::eGeneral,
-                                                    vk::ImageAspectFlagBits::eColor);
+        pack.descriptors[att]->updateStorageBuffer(0, *outBuffer);
+        pack.descriptors[att]->updateStorageImage(1,
+                                                  *blockTex,
+                                                  vk::ImageLayout::eGeneral,
+                                                  vk::ImageAspectFlagBits::eColor);
       }
       continue;
     }
@@ -479,7 +480,7 @@ void ZVulkanImgRaycasterPipelineContext::preRecordPrimeBlockIdCompaction(
       (void)m_backend.bindlessRegisterSampledImageAuto(*blockTex, "ray_blockid_compact_input");
     }
 
-    auto& sampledDescriptor = m_blockIdCompactDescriptorSampledByMethod[method];
+    auto& sampledDescriptor = pack.descriptors.emplace_back();
     sampledDescriptor = m_backend.allocateFrameDescriptorSet(**m_blockIdCompactSetLayoutSampled);
     CHECK(sampledDescriptor != nullptr) << "Raycaster block-ID sampled compaction: failed to allocate descriptor set";
     sampledDescriptor->updateStorageBuffer(0, *outBuffer);
@@ -491,9 +492,7 @@ void ZVulkanImgRaycasterPipelineContext::resetFrame()
   // Descriptor sets for indices/page-data are backend-shared per frame-slot and
   // persist across submissions. Only reset per-submission descriptor state
   // allocated from the frame descriptor arena here.
-  m_blockIdCompactDescriptorSampledByMethod.clear();
-  m_blockIdCompactDescriptorStorageByMethodAndLease.clear();
-  m_blockIdCompactDescriptorDenseStorageByMethodAndLease.clear();
+  m_preparedBlockIdCompactions.clear();
   m_progressivePrep.reset();
   m_lastDebugDumpBlockIdKey.reset();
   m_depthClearedThisFrame.clear();
@@ -2374,7 +2373,8 @@ bool blockIdCompactionMethodUsesAppendGpuUnique(VulkanBlockIdCompactionMethod me
   return method == VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique;
 }
 
-void ZVulkanImgRaycasterPipelineContext::ensureBlockIdCompactionPipeline()
+void ZVulkanImgRaycasterPipelineContext::ensureBlockIdCompactionPipeline(
+  std::span<const VulkanBlockIdCompactionMethod> methods)
 {
   auto& device = m_backend.device().context().device();
   const vk::DescriptorSetLayout bindlessLayout = m_backend.bindlessSampledImageDescriptorSetLayout();
@@ -2608,8 +2608,6 @@ void ZVulkanImgRaycasterPipelineContext::ensureBlockIdCompactionPipeline()
     }
   };
 
-  const std::vector<VulkanBlockIdCompactionMethod> methods =
-    blockIdCompactionMethodsToRecord(vkBlockIdCompactionMethod());
   for (const VulkanBlockIdCompactionMethod method : methods) {
     switch (method) {
       case VulkanBlockIdCompactionMethod::AppendStorageParallelFlush:
@@ -2634,7 +2632,7 @@ void ZVulkanImgRaycasterPipelineContext::ensureBlockIdCompactionPipeline()
 // (probe pipelines removed)
 
 ZVulkanImgRaycasterPipelineContext::BlockIdCompactionOutput&
-ZVulkanImgRaycasterPipelineContext::ensureBlockIdCompactOutput(VulkanBlockIdCompactionMethod method, size_t bytes)
+ZVulkanImgRaycasterPipelineContext::ensureBlockIdCompactOutput(BlockIdOutputKey outputKey, size_t bytes)
 {
   CHECK(bytes > 0) << "ensureBlockIdCompactOutput called with zero bytes";
   void* key = m_backend.activeFrameKey();
@@ -2651,10 +2649,14 @@ ZVulkanImgRaycasterPipelineContext::ensureBlockIdCompactOutput(VulkanBlockIdComp
     m_blockIdCompactMaxFramesInFlight = maxFrames;
   }
 
-  auto& out = m_blockIdCompactOutputs[key][method];
+  auto& out = m_blockIdCompactOutputs[key][outputKey];
   if (out.buffer && out.capacity >= bytes) {
     return out;
   }
+
+  // This retired frame slot has a distinct output for each lease and method.
+  // Release its smaller buffer before allocating the replacement.
+  out = {};
 
   // Allocate a device-local SSBO for compaction output.
   //
@@ -2694,20 +2696,17 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
   // The completion callback uses this token after submission. Merely snapshot
   // it here; cancellation must not throw while the command buffer is active.
   const auto cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
-  const BlockIdCompactionInputs inputs(payload.blockIdLease, payload.blockIdEffectiveAttachmentCount);
+  const BlockIdCompactionInputs inputs(payload.blockIdLease);
   const uint32_t effectiveAttachmentCount = inputs.count;
-  ensureBlockIdCompactionPipeline();
   const uint32_t imgW = inputs.textures[0]->width();
   const uint32_t imgH = inputs.textures[0]->height();
   CHECK(payload.image != nullptr);
-  const VulkanBlockIdCompactionMethod productionMethod = vkBlockIdCompactionMethod();
+  const auto it = m_preparedBlockIdCompactions.find(payload.blockIdLease.get());
+  CHECK(it != m_preparedBlockIdCompactions.end() && !it->second.empty());
+  const auto& prepared = it->second;
+  const VulkanBlockIdCompactionMethod productionMethod = prepared.front().method;
   const bool benchmarkCompaction = benchmarkVkBlockIdCompaction();
-  const std::vector<VulkanBlockIdCompactionMethod> methods = blockIdCompactionMethodsToRecord(productionMethod);
-  const uint32_t capacityIDs = std::max<uint32_t>(1u, imgW * imgH * 4u);
   const uint32_t maxBlockId = payload.image->maxPagedBlockID();
-  const size_t bitsetWordCount = denseBitsetWordCount(maxBlockId);
-  CHECK_LE(bitsetWordCount + kBlockIdCompactionHeaderWords, static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
-    << "Block-ID bitset output offsets exceed uint32 push-constant range";
   const size_t headerBytes = static_cast<size_t>(kBlockIdCompactionHeaderWords) * sizeof(uint32_t);
 
   struct RecordedCompaction
@@ -2720,27 +2719,22 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     uint32_t payloadReadbackCapacityWords = 0;
   };
   std::vector<RecordedCompaction> recordedCompactions;
-  recordedCompactions.reserve(methods.size());
+  recordedCompactions.reserve(prepared.size());
 
   ZVulkanPipelineCommandRecorder recorder(cmd);
   const vk::DescriptorSet bindlessSet = m_backend.bindlessSampledImageDescriptorSet();
 
-  for (const VulkanBlockIdCompactionMethod method : methods) {
+  for (const auto& pack : prepared) {
+    const auto method = pack.method;
+    const auto& plan = pack.plan;
     const bool denseReadback = blockIdCompactionMethodReadsBackDenseBitset(method);
     const bool appendGpuUnique = blockIdCompactionMethodUsesAppendGpuUnique(method);
     const bool bitsetPayload = denseReadback || appendGpuUnique;
     const bool storageRead = blockIdCompactionMethodUsesStorage(method);
     const bool sampledRead = blockIdCompactionMethodUsesSampled(method);
-    const size_t payloadWords = appendGpuUnique ? bitsetWordCount + static_cast<size_t>(maxBlockId)
-                                                : (denseReadback ? bitsetWordCount : static_cast<size_t>(capacityIDs));
-    const uint32_t payloadReadbackOffsetWords =
-      appendGpuUnique ? static_cast<uint32_t>(kBlockIdCompactionHeaderWords + bitsetWordCount)
-                      : kBlockIdCompactionHeaderWords;
-    const uint32_t payloadReadbackCapacityWords = appendGpuUnique ? maxBlockId : static_cast<uint32_t>(payloadWords);
-    const size_t outputBytes = (static_cast<size_t>(kBlockIdCompactionHeaderWords) + payloadWords) * sizeof(uint32_t);
-    auto& out = ensureBlockIdCompactOutput(method, outputBytes);
-    CHECK(out.buffer != nullptr);
-    auto compactOutput = out.buffer;
+    const uint32_t bitsetWordCount = plan.bitsetWords;
+    const size_t outputBytes = plan.outputBytes;
+    const auto& compactOutput = pack.output;
     CHECK((compactOutput->usage() & vk::BufferUsageFlagBits::eTransferDst) != vk::BufferUsageFlags{})
       << "Block-ID compaction output must support vkCmdFillBuffer (eTransferDst usage missing)";
     const size_t clearBytes = bitsetPayload ? (headerBytes + bitsetWordCount * sizeof(uint32_t)) : headerBytes;
@@ -2779,38 +2773,10 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     }
     spec.descriptorSetFirst = 0;
     spec.expectedDescriptorSetCount = 2;
-    spec.groupX = (imgW + 15) / 16;
-    spec.groupY = (imgH + 15) / 16;
+    spec.groupX = plan.groupsX;
+    spec.groupY = plan.groupsY;
     spec.groupZ = 1;
-
-    ZVulkanDescriptorSet* sampledDescriptor = nullptr;
-    const BlockIdStorageDescriptorPack* storagePack = nullptr;
-    if (storageRead) {
-      const auto& storageByMethod = denseReadback ? m_blockIdCompactDescriptorDenseStorageByMethodAndLease
-                                                  : m_blockIdCompactDescriptorStorageByMethodAndLease;
-      auto methodStorageIt = storageByMethod.find(method);
-      CHECK(methodStorageIt != storageByMethod.end())
-        << "Raycaster block-ID storage compaction requires pre-record primed descriptor sets for method="
-        << blockIdCompactionMethodName(method);
-      const auto& storageMap = methodStorageIt->second;
-      auto it = storageMap.find(payload.blockIdLease.get());
-      CHECK(it != storageMap.end())
-        << "Raycaster block-ID storage compaction requires pre-record primed descriptor sets";
-      storagePack = &it->second;
-      CHECK(storagePack->perAttachment.size() >= effectiveAttachmentCount)
-        << "Raycaster block-ID storage compaction descriptor pack too small: have=" << storagePack->perAttachment.size()
-        << " need=" << effectiveAttachmentCount;
-    } else {
-      CHECK(sampledRead);
-      auto sampledIt = m_blockIdCompactDescriptorSampledByMethod.find(method);
-      CHECK(sampledIt != m_blockIdCompactDescriptorSampledByMethod.end())
-        << "Raycaster block-ID sampled compaction requires pre-record primed descriptor set for method="
-        << blockIdCompactionMethodName(method);
-      sampledDescriptor = sampledIt->second.get();
-      CHECK(sampledDescriptor != nullptr)
-        << "Raycaster block-ID compaction requires pre-record primed sampled descriptor set";
-    }
-
+    CHECK_EQ(pack.descriptors.size(), storageRead ? effectiveAttachmentCount : 1u);
     auto gpuScope = m_backend.beginGpuScope(fmt::format("block_id_compact_{}", blockIdCompactionMethodName(method)));
     for (uint32_t att = 0; att < effectiveAttachmentCount; ++att) {
       ZVulkanTexture* blockTex = inputs.textures[att];
@@ -2862,23 +2828,13 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
         cmd.pipelineBarrier2(dep);
       }
 
-      ZVulkanDescriptorSet* ds = nullptr;
-      if (storageRead) {
-        CHECK(storagePack != nullptr);
-        ds = storagePack->perAttachment[att].get();
-      } else {
-        ds = sampledDescriptor;
-      }
+      auto* ds = pack.descriptors[storageRead ? att : 0u].get();
       CHECK(ds != nullptr) << "Block-ID compaction missing descriptor set for method="
                            << blockIdCompactionMethodName(method) << " att=" << att;
 
       const std::array<vk::DescriptorSet, 2> descriptorSets{bindlessSet, ds->descriptorSet()};
       spec.descriptorSets = descriptorSets;
-      uint32_t payloadLimitWords = capacityIDs;
-      if (bitsetPayload) {
-        CHECK_LE(bitsetWordCount, static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
-        payloadLimitWords = static_cast<uint32_t>(bitsetWordCount);
-      }
+      const uint32_t payloadLimitWords = bitsetPayload ? bitsetWordCount : plan.capacity;
       BlockIdCompactionPushConstants compactPush{imgW, imgH, imgW, payloadLimitWords, att, 0u};
       if (bitsetPayload) {
         compactPush.imageOrMaxId = maxBlockId;
@@ -2896,9 +2852,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     }
 
     if (appendGpuUnique) {
-      CHECK(storagePack != nullptr);
-      CHECK(!storagePack->perAttachment.empty() && storagePack->perAttachment.front() != nullptr)
-        << "Append GPU-unique compaction requires at least one storage descriptor set";
+      CHECK(storageRead && pack.descriptors.front());
       {
         vk::BufferMemoryBarrier2 bb{};
         bb.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
@@ -2934,17 +2888,12 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
       emitSpec.pipelineLayout = &*m_blockIdCompactPipelineLayoutDenseBitsetStorage;
       emitSpec.descriptorSetFirst = 0;
       emitSpec.expectedDescriptorSetCount = 2;
-      const std::array<vk::DescriptorSet, 2> descriptorSets{bindlessSet,
-                                                            storagePack->perAttachment.front()->descriptorSet()};
+      const std::array<vk::DescriptorSet, 2> descriptorSets{bindlessSet, pack.descriptors.front()->descriptorSet()};
       emitSpec.descriptorSets = descriptorSets;
-      emitSpec.groupX = static_cast<uint32_t>((bitsetWordCount + 255u) / 256u);
+      emitSpec.groupX = plan.emitGroups;
       emitSpec.groupY = 1;
       emitSpec.groupZ = 1;
-      CHECK_LE(bitsetWordCount, static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
-      BlockIdEmitPushConstants emitPush{static_cast<uint32_t>(bitsetWordCount),
-                                        maxBlockId,
-                                        static_cast<uint32_t>(bitsetWordCount),
-                                        maxBlockId};
+      BlockIdEmitPushConstants emitPush{bitsetWordCount, maxBlockId, bitsetWordCount, plan.capacity};
       emitSpec.pushConstantsData = &emitPush;
       emitSpec.pushConstantsSize = sizeof(emitPush);
       emitSpec.pushConstantsStages = vk::ShaderStageFlagBits::eCompute;
@@ -2959,8 +2908,8 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
                                                      .output = compactOutput,
                                                      .outputBytes = outputBytes,
                                                      .bitsetWords = bitsetWordCount,
-                                                     .payloadReadbackOffsetWords = payloadReadbackOffsetWords,
-                                                     .payloadReadbackCapacityWords = payloadReadbackCapacityWords});
+                                                     .payloadReadbackOffsetWords = plan.payloadOffsetWords,
+                                                     .payloadReadbackCapacityWords = plan.capacity});
   }
   CHECK(!recordedCompactions.empty()) << "No Vulkan block-ID compaction methods were recorded";
 
@@ -3015,7 +2964,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
       struct ParsedCompaction
       {
         VulkanBlockIdCompactionMethod method = VulkanBlockIdCompactionMethod::AppendSampledParallelFlush;
-        uint32_t rawCount = 0;
+        uint64_t rawCount = 0;
         size_t payloadReadbackBytes = 0;
         double payloadReadbackMs = 0.0;
         double cpuParseMs = 0.0;
@@ -3052,9 +3001,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
           for (uint32_t att = 0; att < attCount; ++att) {
             rawSum += result.counts[att];
           }
-          CHECK_LE(rawSum, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
-            << "Append GPU-unique raw count exceeds uint32 range";
-          result.rawCount = static_cast<uint32_t>(rawSum);
+          result.rawCount = rawSum;
         } else {
           result.rawCount = headerCount;
         }
@@ -3095,7 +3042,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
           }
         } else {
           const bool appendGpuUnique = blockIdCompactionMethodUsesAppendGpuUnique(recorded.method);
-          const uint32_t count = appendGpuUnique ? headerCount : result.rawCount;
+          const uint32_t count = headerCount;
           CHECK_LE(count, recorded.payloadReadbackCapacityWords)
             << fmt::format("Block-ID compaction count exceeds capacity (would truncate): {}x{} cap={} count={}",
                            imgW,
@@ -3339,7 +3286,10 @@ ZVulkanImgRaycasterPipelineContext::ensureBlockIdPipeline(const BlockIdPipelineK
   instance.shader = std::make_unique<ZVulkanShader>(
     device,
     ZVulkanShader::spirvResourcePath(QStringLiteral("pass.vert.spv")),
-    ZVulkanShader::spirvResourcePath(QStringLiteral("image3d_raycaster_blockID.frag.spv")),
+    ZVulkanShader::spirvResourcePath(
+      key.attachmentCount == ZVulkanBlockIdPlan::maxAttachments
+        ? QStringLiteral("image3d_raycaster_blockID.frag.spv")
+        : QStringLiteral("image3d_raycaster_blockID_%1.frag.spv").arg(key.attachmentCount)),
     std::nullopt);
 
   vk::VertexInputBindingDescription binding{.binding = 0,
@@ -3357,7 +3307,7 @@ ZVulkanImgRaycasterPipelineContext::ensureBlockIdPipeline(const BlockIdPipelineK
 
   instance.pipeline = device.createPipeline(*instance.shader, vertexInput, vk::PrimitiveTopology::eTriangleStrip);
   instance.pipeline->setDescriptorSetLayouts({bindlessLayout, raySetupLayout, pageDataLayout});
-  std::vector<vk::Format> colorFormats(std::max(1u, key.attachmentCount), colorFormat);
+  std::vector<vk::Format> colorFormats(key.attachmentCount, colorFormat);
   instance.pipeline->setAttachmentFormats(colorFormats, std::nullopt);
   // Disable blending for block-ID outputs (integer formats are not blendable).
   {

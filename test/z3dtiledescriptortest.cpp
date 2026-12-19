@@ -4,6 +4,7 @@
 #include "z3dvolumeprojection.h"
 #include "zmesh.h"
 #include "z3drenderedframe.h"
+#include "zvulkanblockidplan.h"
 
 #include <gtest/gtest.h>
 
@@ -607,6 +608,126 @@ TEST(Z3DTileDescriptorTest, InvalidExtentsAndAttachmentOverflowFailFast)
   EXPECT_DEATH_IF_SUPPORTED((void)makeZ3DFixedRegionDescriptors(glm::uvec2(7, 5), 0u, 0u), "count must be positive");
   EXPECT_DEATH_IF_SUPPORTED((void)makeZ3DFixedRegionDescriptors(glm::uvec2(2, 5), 3u, 0u),
                             "cannot exceed the physical output width");
+}
+
+class ZVulkanBlockIdPlanTest : public ::testing::Test
+{
+protected:
+  using Plan = ZVulkanBlockIdPlan;
+  using Method = VulkanBlockIdCompactionMethod;
+  static constexpr auto unique = Method::AppendStorageParallelFlushGpuUnique;
+
+  ZVulkanDeviceSupport limits;
+
+  void SetUp() override
+  {
+    limits.maxComputeWorkGroupCountX = 65535u;
+    limits.maxComputeWorkGroupCountY = 65535u;
+    limits.maxBufferSize = 1024u * 1024u * 1024u;
+    limits.maxStorageBufferRange = 128u * 1024u * 1024u;
+    limits.maxMemoryAllocationSize = 1024u * 1024u * 1024u;
+  }
+};
+
+TEST_F(ZVulkanBlockIdPlanTest, InteractiveCapUsesOnlyAvailableAttachments)
+{
+  EXPECT_EQ(Plan::volumeAttachments(8u, 0u), 8u);
+  EXPECT_EQ(Plan::volumeAttachments(8u, 3u), 3u);
+  EXPECT_EQ(Plan::volumeAttachments(2u, 4u), 2u);
+  EXPECT_THROW((void)Plan::volumeAttachments(0u, 0u), ZException);
+  EXPECT_THROW((void)Plan::volumeAttachments(9u, 1u), ZException);
+}
+
+TEST_F(ZVulkanBlockIdPlanTest, UniqueOutputIsBoundedByBothInputLanesAndInclusiveDomain)
+{
+  const auto volume = Plan::make(17u, 16u, 2u, 1000000u, unique, limits);
+  EXPECT_EQ(volume.groupsX, 2u);
+  EXPECT_EQ(volume.groupsY, 1u);
+  EXPECT_EQ(volume.bitsetWords, 31251u);
+  EXPECT_EQ(volume.payloadOffsetWords, 9u + 31251u);
+  EXPECT_EQ(volume.capacity, 17u * 16u * 2u * 4u);
+  EXPECT_EQ(volume.outputBytes, (9u + 31251u + volume.capacity) * sizeof(uint32_t));
+  EXPECT_EQ(volume.emitGroups, 123u);
+
+  const auto slice = Plan::make(17u, 16u, 1u, 1000000u, unique, limits, 1u);
+  EXPECT_EQ(slice.bitsetWords, volume.bitsetWords);
+  EXPECT_EQ(slice.capacity, 17u * 16u);
+  EXPECT_EQ(slice.outputBytes, (9u + 31251u + slice.capacity) * sizeof(uint32_t));
+  for (uint32_t lastId : {0u, 31u, 32u, 33u}) {
+    const auto plan = Plan::make(17u, 16u, 1u, lastId, unique, limits);
+    EXPECT_EQ(plan.bitsetWords, lastId < 32u ? 1u : 2u);
+    EXPECT_EQ(plan.capacity, lastId);
+  }
+}
+
+TEST_F(ZVulkanBlockIdPlanTest, DenseAndRawHaveDistinctPayloadBounds)
+{
+  for (auto method : {Method::DenseBitsetReadback, Method::DenseBitsetFlagsReadback}) {
+    const auto dense = Plan::make(17u, 16u, 2u, 32u, method, limits);
+    EXPECT_EQ(dense.capacity, 2u);
+    EXPECT_EQ(dense.payloadOffsetWords, 9u);
+    EXPECT_EQ(dense.outputBytes, (9u + 2u) * sizeof(uint32_t));
+    EXPECT_EQ(dense.emitGroups, 0u);
+  }
+  for (auto method : {Method::AppendStorageParallelFlush, Method::AppendSampledParallelFlush}) {
+    const auto raw = Plan::make(17u, 16u, 2u, 32u, method, limits);
+    EXPECT_EQ(raw.bitsetWords, 0u);
+    EXPECT_EQ(raw.capacity, 17u * 16u * 2u * 4u);
+    EXPECT_EQ(raw.payloadOffsetWords, 9u);
+    EXPECT_EQ(raw.outputBytes, (9u + raw.capacity) * sizeof(uint32_t));
+    EXPECT_EQ(Plan::make(17u, 16u, 1u, 32u, method, limits, 1u).capacity, 17u * 16u);
+    EXPECT_TRUE(Plan::rawFits(3840u, 2160u, 1u, limits));
+    EXPECT_FALSE(Plan::rawFits(3840u, 2160u, 2u, limits));
+    EXPECT_THROW((void)Plan::make(3840u, 2160u, 2u, 32u, method, limits), ZException);
+  }
+}
+
+TEST_F(ZVulkanBlockIdPlanTest, StorageAndAllocationLimitsIncludeHeaderAndBitset)
+{
+  // One pixel emits at most four IDs. The inclusive domain through 32 needs two words.
+  limits.maxStorageBufferRange = (9u + 2u + 4u) * sizeof(uint32_t);
+  EXPECT_EQ(Plan::make(1u, 1u, 1u, 32u, unique, limits).outputBytes, limits.maxStorageBufferRange);
+  --limits.maxStorageBufferRange;
+  EXPECT_THROW((void)Plan::make(1u, 1u, 1u, 32u, unique, limits), ZException);
+  limits.maxBufferSize = (9u + 4u) * sizeof(uint32_t);
+  EXPECT_TRUE(Plan::rawFits(1u, 1u, 1u, limits));
+  --limits.maxBufferSize;
+  EXPECT_FALSE(Plan::rawFits(1u, 1u, 1u, limits));
+  ++limits.maxBufferSize;
+  limits.maxMemoryAllocationSize = (9u + 4u) * sizeof(uint32_t);
+  EXPECT_TRUE(Plan::rawFits(1u, 1u, 1u, limits));
+  --limits.maxMemoryAllocationSize;
+  EXPECT_FALSE(Plan::rawFits(1u, 1u, 1u, limits));
+  EXPECT_THROW((void)Plan::make(1u, 1u, 1u, 4u, unique, limits), ZException);
+}
+
+TEST_F(ZVulkanBlockIdPlanTest, EmitCanStrideButImageDispatchMustFit)
+{
+  limits.maxComputeWorkGroupCountX = 2u;
+  limits.maxComputeWorkGroupCountY = 1u;
+  const auto plan = Plan::make(32u, 16u, 1u, 16384u, unique, limits);
+  EXPECT_EQ(plan.bitsetWords, 513u);
+  EXPECT_EQ(plan.emitGroups, 2u);
+  EXPECT_THROW((void)Plan::make(33u, 16u, 1u, 32u, unique, limits), ZException);
+  EXPECT_THROW((void)Plan::make(32u, 17u, 1u, 32u, unique, limits), ZException);
+}
+
+TEST_F(ZVulkanBlockIdPlanTest, InvalidInputsAndCounterOverflowFailBeforeAllocation)
+{
+  constexpr auto maxUint = std::numeric_limits<uint32_t>::max();
+  EXPECT_THROW((void)Plan::make(0u, 1u, 1u, 32u, unique, limits), ZException);
+  EXPECT_THROW((void)Plan::make(1u, 1u, 9u, 32u, unique, limits), ZException);
+  EXPECT_THROW((void)Plan::make(1u, 1u, 1u, maxUint, unique, limits), ZException);
+  EXPECT_THROW((void)Plan::make(1u, 1u, 1u, 32u, unique, limits, 0u), ZException);
+  // The invalid-ID flag shares bit 31 with a per-attachment count for GPU
+  // unique, the global count for dense, and no counter in dense flags mode.
+  EXPECT_THROW((void)Plan::make(32768u, 16384u, 1u, 1024u, unique, limits), ZException);
+  EXPECT_EQ(Plan::make(16384u, 16384u, 2u, 1024u, unique, limits).capacity, 1024u);
+  EXPECT_THROW((void)Plan::make(16384u, 16384u, 2u, 1024u, Method::DenseBitsetReadback, limits), ZException);
+  EXPECT_EQ(Plan::make(16384u, 16384u, 2u, 1024u, Method::DenseBitsetFlagsReadback, limits).bitsetWords, 33u);
+  limits.maxComputeWorkGroupCountX = limits.maxComputeWorkGroupCountY = maxUint;
+  EXPECT_FALSE(Plan::rawFits(maxUint, maxUint, 8u, limits));
+  EXPECT_THROW((void)Plan::make(maxUint, maxUint, 8u, 32u, unique, limits), ZException);
 }
 
 } // namespace

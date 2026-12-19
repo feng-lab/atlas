@@ -295,7 +295,10 @@ struct ZVulkanDeviceSupport
   bool maintenance7 = false;
   bool nestedCommandBuffer = false;
   bool portabilityTriangleFans = false;
+  vk::DeviceSize maxBufferSize = 0u;
+  uint32_t maxStorageBufferRange = 0u;
   uint32_t maxComputeWorkGroupCountX = 0u;
+  uint32_t maxComputeWorkGroupCountY = 0u;
   std::vector<Rejection> rejections;
 
   [[nodiscard]] bool supportsPushDescriptors() const

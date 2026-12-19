@@ -3408,7 +3408,7 @@ void Z3DRendererVulkanBackend::bindlessPreWarmupImgSlice(Z3DImg* image,
 
 void Z3DRendererVulkanBackend::bindlessPrePrimeImgRaycasterBlockIdCompaction(
   const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& blockIdLease,
-  uint32_t effectiveAttachmentCount,
+  bool planarGeometry,
   uint32_t maxBlockId,
   std::string_view debugLabel)
 {
@@ -3420,7 +3420,7 @@ void Z3DRendererVulkanBackend::bindlessPrePrimeImgRaycasterBlockIdCompaction(
   CHECK(!isRecording()) << "bindlessPrePrimeImgRaycasterBlockIdCompaction must run before command recording begins"
                         << (debugLabel.empty() ? "" : " (") << debugLabel << (debugLabel.empty() ? "" : ")");
 
-  m_imgRaycasterContext->preRecordPrimeBlockIdCompaction(blockIdLease, effectiveAttachmentCount, maxBlockId);
+  m_imgRaycasterContext->preRecordPrimeBlockIdCompaction(blockIdLease, planarGeometry, maxBlockId);
 }
 
 void Z3DRendererVulkanBackend::bindlessPrePrimeImgSliceBlockIdCompaction(

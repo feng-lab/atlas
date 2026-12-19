@@ -3,6 +3,7 @@
 #include "z3drendercommands.h"
 #include "zvulkan.h"
 #include "zvulkanrenderconversions.h"
+#include "zvulkanblockidplan.h"
 
 #include <array>
 #include <map>
@@ -84,7 +85,7 @@ public:
 
   void preRecordBindlessWarmup(const BindlessWarmupDesc& desc);
   void preRecordPrimeBlockIdCompaction(const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& blockIdLease,
-                                       uint32_t effectiveAttachmentCount,
+                                       bool planarGeometry,
                                        uint32_t maxBlockId);
 
 private:
@@ -331,24 +332,24 @@ private:
     std::shared_ptr<ZVulkanBuffer> buffer;
     size_t capacity = 0; // bytes
   };
-  std::unordered_map<void*, std::map<VulkanBlockIdCompactionMethod, BlockIdCompactionOutput>> m_blockIdCompactOutputs;
+  // Two leases prepared for one submission must not overwrite each other's
+  // results or invalidate a descriptor when a larger output is allocated.
+  using BlockIdOutputKey = std::pair<size_t, VulkanBlockIdCompactionMethod>;
+  std::unordered_map<void*, std::map<BlockIdOutputKey, BlockIdCompactionOutput>> m_blockIdCompactOutputs;
   ZVulkanDevice* m_blockIdCompactDevice = nullptr; // non-owning; used to detect executor rebuilds
   uint32_t m_blockIdCompactMaxFramesInFlight = 0;
   // Pre-record prepared descriptor state for compaction.
   // These descriptor sets are allocated from the per-frame descriptor arena and
   // must be written only before command-buffer recording begins.
-  std::map<VulkanBlockIdCompactionMethod, std::unique_ptr<ZVulkanDescriptorSet>>
-    m_blockIdCompactDescriptorSampledByMethod; // set 1 (bindless sampled variants)
-  struct BlockIdStorageDescriptorPack
+  struct PreparedBlockIdCompaction
   {
-    std::vector<std::unique_ptr<ZVulkanDescriptorSet>> perAttachment; // set 1 (storage variant)
+    VulkanBlockIdCompactionMethod method;
+    ZVulkanBlockIdPlan plan;
+    std::shared_ptr<ZVulkanBuffer> output;
+    std::vector<std::unique_ptr<ZVulkanDescriptorSet>> descriptors;
   };
-  using BlockIdStorageDescriptorMap =
-    std::unordered_map<const Z3DScratchResourcePool::RenderTargetLease*, BlockIdStorageDescriptorPack>;
-  std::map<VulkanBlockIdCompactionMethod, BlockIdStorageDescriptorMap>
-    m_blockIdCompactDescriptorStorageByMethodAndLease;
-  std::map<VulkanBlockIdCompactionMethod, BlockIdStorageDescriptorMap>
-    m_blockIdCompactDescriptorDenseStorageByMethodAndLease;
+  std::unordered_map<const Z3DScratchResourcePool::RenderTargetLease*, std::vector<PreparedBlockIdCompaction>>
+    m_preparedBlockIdCompactions;
 
   std::vector<ChannelResources> m_channelResources;
 
@@ -425,8 +426,8 @@ private:
   void uploadEntryGeometry(const ImgRaycasterPayload& payload);
   void ensureEntryGeometryUploadedThisFrame(const ImgRaycasterPayload& payload);
 
-  void ensureBlockIdCompactionPipeline();
-  BlockIdCompactionOutput& ensureBlockIdCompactOutput(VulkanBlockIdCompactionMethod method, size_t bytes);
+  void ensureBlockIdCompactionPipeline(std::span<const VulkanBlockIdCompactionMethod> methods);
+  BlockIdCompactionOutput& ensureBlockIdCompactOutput(BlockIdOutputKey outputKey, size_t bytes);
   void
   recordBlockIdCompaction(const RenderBatch& batch, const ImgRaycasterPayload& payload, vk::raii::CommandBuffer& cmd);
 

@@ -453,18 +453,13 @@ void appendTextureUsesFromBatch(const RenderBatch& batch,
     appendTextureUseFromHandle(use.handle, true, out);
   }
 
-  auto appendLeaseColors = [&](const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease,
-                               uint32_t requestedAttachments,
-                               bool contentsRequired) {
+  auto appendLeaseColors = [&](const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease) {
     if (!lease || !lease->hasVulkanImage()) {
       return;
     }
-    const uint32_t count =
-      requestedAttachments == 0u ? lease->attachments : std::min(requestedAttachments, lease->attachments);
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < lease->attachments; ++i) {
       if (auto* texture = lease->colorAttachment(i)) {
-        out.push_back(
-          Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = texture, .contentsRequired = contentsRequired});
+        out.push_back(Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = texture, .contentsRequired = true});
       }
     }
   };
@@ -474,11 +469,11 @@ void appendTextureUsesFromBatch(const RenderBatch& batch,
       using T = std::decay_t<decltype(payload)>;
       if constexpr (std::is_same_v<T, ImgRaycasterPayload>) {
         if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction) {
-          appendLeaseColors(payload.blockIdLease, payload.blockIdEffectiveAttachmentCount, true);
+          appendLeaseColors(payload.blockIdLease);
         }
       } else if constexpr (std::is_same_v<T, ImgSlicePayload>) {
         if (payload.stage == ImgSlicePayload::Stage::BlockIdDiscovery && payload.blockIdLease) {
-          appendLeaseColors(payload.blockIdLease, 1u, true);
+          appendLeaseColors(payload.blockIdLease);
         }
       } else {
       }
@@ -932,14 +927,11 @@ ZVulkanLinearScript::collectScratchTextureUsesForNodes(std::span<const Node> nod
       requireInitialContents(textureFromHandle(use.handle));
     }
 
-    auto requireLeaseColors = [&](const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease,
-                                  uint32_t requestedAttachments) {
+    auto requireLeaseColors = [&](const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease) {
       if (!lease || !lease->hasVulkanImage()) {
         return;
       }
-      const uint32_t count =
-        requestedAttachments == 0u ? lease->attachments : std::min(requestedAttachments, lease->attachments);
-      for (uint32_t i = 0; i < count; ++i) {
+      for (uint32_t i = 0; i < lease->attachments; ++i) {
         requireInitialContents(lease->colorAttachment(i));
       }
     };
@@ -949,11 +941,11 @@ ZVulkanLinearScript::collectScratchTextureUsesForNodes(std::span<const Node> nod
         using T = std::decay_t<decltype(payload)>;
         if constexpr (std::is_same_v<T, ImgRaycasterPayload>) {
           if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction) {
-            requireLeaseColors(payload.blockIdLease, payload.blockIdEffectiveAttachmentCount);
+            requireLeaseColors(payload.blockIdLease);
           }
         } else if constexpr (std::is_same_v<T, ImgSlicePayload>) {
           if (payload.stage == ImgSlicePayload::Stage::BlockIdDiscovery && payload.blockIdLease) {
-            requireLeaseColors(payload.blockIdLease, 1u);
+            requireLeaseColors(payload.blockIdLease);
           }
         } else {
         }
@@ -1171,8 +1163,7 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
     struct RaycasterBlockIdCompactionPrime
     {
       std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> lease;
-      // 0 means "use lease->attachments" (parity with record() semantics).
-      uint32_t effectiveAttachmentCount = 0;
+      bool planarGeometry = false;
       uint32_t maxBlockId = 0;
     };
     std::unordered_map<const Z3DScratchResourcePool::RenderTargetLease*, RaycasterBlockIdCompactionPrime>
@@ -1209,15 +1200,12 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
                     auto& entry = raycasterBlockIdCompactionPrimes[raw];
                     if (!entry.lease) {
                       entry.lease = payload.blockIdLease;
-                    }
-                    const uint32_t request = payload.blockIdEffectiveAttachmentCount;
-                    if (entry.effectiveAttachmentCount == 0u || request == 0u) {
-                      // 0 means "use all attachments" (parity with record() logic).
-                      entry.effectiveAttachmentCount = 0u;
+                      entry.planarGeometry = payload.planarGeometry;
+                      entry.maxBlockId = payload.image->maxPagedBlockID();
                     } else {
-                      entry.effectiveAttachmentCount = std::max(entry.effectiveAttachmentCount, request);
+                      CHECK_EQ(entry.planarGeometry, payload.planarGeometry);
+                      CHECK_EQ(entry.maxBlockId, payload.image->maxPagedBlockID());
                     }
-                    entry.maxBlockId = std::max(entry.maxBlockId, payload.image->maxPagedBlockID());
                   }
                 }
 
@@ -1447,15 +1435,12 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
                     auto& entry = raycasterBlockIdCompactionPrimes[raw];
                     if (!entry.lease) {
                       entry.lease = payload.blockIdLease;
-                    }
-                    const uint32_t request = payload.blockIdEffectiveAttachmentCount;
-                    if (entry.effectiveAttachmentCount == 0u || request == 0u) {
-                      // 0 means "use all attachments" (parity with record() logic).
-                      entry.effectiveAttachmentCount = 0u;
+                      entry.planarGeometry = payload.planarGeometry;
+                      entry.maxBlockId = payload.image->maxPagedBlockID();
                     } else {
-                      entry.effectiveAttachmentCount = std::max(entry.effectiveAttachmentCount, request);
+                      CHECK_EQ(entry.planarGeometry, payload.planarGeometry);
+                      CHECK_EQ(entry.maxBlockId, payload.image->maxPagedBlockID());
                     }
-                    entry.maxBlockId = std::max(entry.maxBlockId, payload.image->maxPagedBlockID());
                   }
                 }
 
@@ -1864,7 +1849,7 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
       {
         const Z3DScratchResourcePool::RenderTargetLease* rawLease = nullptr;
         std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> lease;
-        uint32_t effectiveAttachmentCount = 0;
+        bool planarGeometry = false;
         uint32_t maxBlockId = 0;
       };
       std::vector<PrimeGroup> groups;
@@ -1877,7 +1862,7 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
         PrimeGroup g{};
         g.rawLease = raw;
         g.lease = entry.lease;
-        g.effectiveAttachmentCount = entry.effectiveAttachmentCount;
+        g.planarGeometry = entry.planarGeometry;
         g.maxBlockId = entry.maxBlockId;
         groups.emplace_back(std::move(g));
       }
@@ -1895,7 +1880,7 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
           (void)renderer;
           for (const auto& g : *groups) {
             backend.bindlessPrePrimeImgRaycasterBlockIdCompaction(g.lease,
-                                                                  g.effectiveAttachmentCount,
+                                                                  g.planarGeometry,
                                                                   g.maxBlockId,
                                                                   "linear_script");
           }

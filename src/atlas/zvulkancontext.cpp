@@ -1004,7 +1004,8 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
   ZVulkanDeviceSupport result;
   const auto properties2 = physicalDevice.getProperties2<vk::PhysicalDeviceProperties2,
                                                          vk::PhysicalDeviceDescriptorIndexingProperties,
-                                                         vk::PhysicalDeviceMaintenance3Properties>();
+                                                         vk::PhysicalDeviceMaintenance3Properties,
+                                                         vk::PhysicalDeviceMaintenance4Properties>();
   const auto& properties = properties2.get<vk::PhysicalDeviceProperties2>().properties;
   const auto& maintenance3 = properties2.get<vk::PhysicalDeviceMaintenance3Properties>();
   result.maxPerSetDescriptors = maintenance3.maxPerSetDescriptors;
@@ -1012,7 +1013,10 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
   const auto extensions = physicalDevice.enumerateDeviceExtensionProperties();
   const auto queueFamilies = findQueueFamilies(physicalDevice);
   result.graphicsFamily = queueFamilies.graphicsFamily;
+  result.maxBufferSize = properties2.get<vk::PhysicalDeviceMaintenance4Properties>().maxBufferSize;
+  result.maxStorageBufferRange = properties.limits.maxStorageBufferRange;
   result.maxComputeWorkGroupCountX = properties.limits.maxComputeWorkGroupCount[0];
+  result.maxComputeWorkGroupCountY = properties.limits.maxComputeWorkGroupCount[1];
 
   auto reject = [&result](ZVulkanDeviceSupport::RejectionCode code, std::string detail) {
     result.rejections.push_back({.code = code, .detail = std::move(detail)});

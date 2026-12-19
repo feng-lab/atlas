@@ -2,6 +2,7 @@
 
 #include "z3drendercommands.h"
 #include "zvulkan.h"
+#include "zvulkanblockidplan.h"
 
 #include <map>
 #include <memory>
@@ -194,13 +195,20 @@ private:
     size_t bytesPerSlice = 0;
     std::vector<std::unique_ptr<ZVulkanBuffer>> sliceOutputs;
   };
-  std::unordered_map<void*, FrameBlockIdOutputs> m_blockIdOutputsByFrame;
-  // Pre-record prepared descriptor state for block-ID compaction. Descriptor
-  // sets are allocated from the per-frame descriptor arena and must not be
-  // mutated while recording.
-  std::vector<std::unique_ptr<ZVulkanDescriptorSet>> m_blockIdCompactDescriptors;
-  uint32_t m_blockIdCompactDescriptorSliceCount = 0;
-  size_t m_blockIdCompactDescriptorBytesPerSlice = 0;
+  std::unordered_map<void*, std::vector<FrameBlockIdOutputs>> m_blockIdOutputsByFrame;
+
+  // Each lease owns a distinct set of slice buffers and frame-arena
+  // descriptors, even when two discovery passes share the same frame slot.
+  struct PreparedBlockIdCompaction
+  {
+    size_t outputIndex;
+    VulkanBlockIdCompactionMethod method;
+    uint32_t maxBlockId;
+    ZVulkanBlockIdPlan plan;
+    std::vector<std::unique_ptr<ZVulkanDescriptorSet>> descriptors;
+  };
+  std::unordered_map<const Z3DScratchResourcePool::RenderTargetLease*, PreparedBlockIdCompaction>
+    m_preparedBlockIdCompactions;
 
   // Bindless + dynamic-UBO descriptor state.
   // - set 0: backend bindless sampled-image tables (shared, per frame-slot)

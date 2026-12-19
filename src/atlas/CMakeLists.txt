@@ -478,20 +478,32 @@ list(APPEND ATLAS_VK_SHADER_INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/slice_depth.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/weighted_blended.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/volume_projection.glslinc)
-foreach(SRC ${ATLAS_VK_SHADER_SOURCES})
-  set(OUT ${ATLAS_VULKAN_SHADER_OUT}/${SRC}.spv)
+function(atlas_compile_vulkan_shader SRC MODULE)
+  set(OUT ${ATLAS_VULKAN_SHADER_OUT}/${MODULE}.spv)
   add_custom_command(
           OUTPUT ${OUT}
           COMMAND ${CMAKE_COMMAND} -E make_directory ${ATLAS_VULKAN_SHADER_OUT}
           COMMAND ${_GLSLC_EXE}
-          -O --target-env=vulkan1.3
+          -O --target-env=vulkan1.3 ${ARGN}
           -I ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader
           -o ${OUT}
           ${ATLAS_VULKAN_SHADER_DIR}/${SRC}
           DEPENDS ${ATLAS_VULKAN_SHADER_DIR}/${SRC} ${ATLAS_VK_SHADER_INCLUDES}
           COMMENT "[glslc] ${SRC} -> ${OUT}"
           VERBATIM)
-  list(APPEND ATLAS_VK_SPV_OUTPUTS ${OUT})
+  set(ATLAS_VK_SPV_OUTPUTS ${ATLAS_VK_SPV_OUTPUTS} ${OUT} PARENT_SCOPE)
+endfunction()
+
+foreach(SRC ${ATLAS_VK_SHADER_SOURCES})
+  atlas_compile_vulkan_shader(${SRC} ${SRC})
+endforeach()
+
+# The original module writes eight locations. Smaller leases need matching
+# fragment outputs, including non-default attachment counts requested by flags.
+foreach(COUNT RANGE 1 7)
+  atlas_compile_vulkan_shader(image3d_raycaster_blockID.frag
+                              image3d_raycaster_blockID_${COUNT}.frag
+                              -DATLAS_BLOCK_ID_ATTACHMENTS=${COUNT})
 endforeach()
 
 add_custom_target(vulkan_shaders ALL DEPENDS ${ATLAS_VK_SPV_OUTPUTS})
@@ -867,6 +879,7 @@ set(SOURCES
     zvulkan.h
     zvulkanmemoryutils.h
     zvulkandevicesupport.h
+    zvulkanblockidplan.h
     zvulkancontext.h
     zvulkancontext.cpp
     zvulkandevice.h

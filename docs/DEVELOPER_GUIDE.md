@@ -1143,6 +1143,17 @@ Vulkan Block-ID Compaction
   The flush therefore counts each valid ID once per group and attachment. Only the GPU-unique method deduplicates
   across groups and attachments before emitting a list. Run `ZVulkanBlockIdCompactionTest.*` in
   `zvulkantileworkerpooltest` to check collisions, duplicates, sentinels and invalid-ID reporting on a device.
+- `ZVulkanBlockIdPlan` checks dispatch and storage limits before allocation. The interactive
+  `--atlas_volume_rendering_progressive_blockid_effective_attachments` cap defaults to two.
+  Zero uses all configured outputs. The ray traversal, fragment outputs, scratch lease and compaction
+  dispatches use the same count. Blocking captures always use the configured count (eight by default).
+- The default method reserves one bit for each possible ID, including the unused zero bit, and a list
+  of at most `min(maxBlockId, inputLanes)` IDs. A volume has four lanes per pixel and attachment.
+  A slice or planar target has one active lane per pixel. The emit pass strides over the bitset when
+  a single dispatch cannot cover it. Each lease has its own output storage and descriptors during recording.
+- Raw append methods need space for every input lane. If that exceeds a device limit, volume discovery
+  logs the fallback to GPU-unique compaction and skips oversized raw benchmark methods. A raw slice
+  request beyond the limit reports an error before allocation. Dense readback is volume-only.
 - Methods:
   - `--atlas_vk_blockid_compaction_method=append_storage_parallel_flush_gpu_unique|append_storage_parallel_flush|append_sampled_parallel_flush|dense_bitset_readback|dense_bitset_flags_readback`
     - `append_storage_parallel_flush_gpu_unique` (default): Read via `uimage2D + imageLoad` with the append-style workgroup-local scan, atomically mark IDs into a GPU bitset, emit a unique ID payload on GPU, and read back only `unique_count * sizeof(uint32_t)`.
@@ -1150,7 +1161,7 @@ Vulkan Block-ID Compaction
     - `append_storage_parallel_flush`: Read via `uimage2D + imageLoad`, append workgroup-local unique IDs, and flush the local table cooperatively across the workgroup.
     - `dense_bitset_readback`: Read via `uimage2D + imageLoad`, atomically OR IDs into a dense SSBO bitset, and read back/scan that bitset on CPU.
     - `dense_bitset_flags_readback`: Same dense bitset output, but header counts are zero/non-zero flags to avoid per-ID count atomics.
-  - `--atlas_benchmark_vk_blockid_compaction=true` keeps the production method intact, also dispatches the competitive raycaster compaction candidates against the same block-ID attachments, validates identical output IDs, and logs separate per-method payload readback and CPU parse timings.
+  - `--atlas_benchmark_vk_blockid_compaction=true` also dispatches the supported raycaster compaction candidates against the same block-ID attachments, validates identical output IDs, and logs separate per-method payload readback and CPU parse timings.
 - Synchronization: block-ID attachments transition from color-attachment writes to the layout required by the selected compute method, then compute writes are made visible before CPU readback. Storage-image methods use `GENERAL`; sampled-image methods use `SHADER_READ_ONLY_OPTIMAL`.
 - Output buffer format (SSBO header, u32 words):
   - Append payload methods: `[count][counts[8]][ids...]`

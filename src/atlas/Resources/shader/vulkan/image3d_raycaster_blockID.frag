@@ -2,16 +2,38 @@
 #extension GL_GOOGLE_include_directive : require
 #include "volume_projection.glslinc"
 
-// Block ID capture ray pass
+// Each color target holds four consecutive brick IDs. Keep the fragment
+// interface and the traversal limit in sync with the leased target count.
+#ifndef ATLAS_BLOCK_ID_ATTACHMENTS
+#define ATLAS_BLOCK_ID_ATTACHMENTS 8
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS < 1 || ATLAS_BLOCK_ID_ATTACHMENTS > 8
+#error Invalid block ID attachment count
+#endif
+const int IDS_PER_RAY = 4 * ATLAS_BLOCK_ID_ATTACHMENTS;
 
 layout(location = 0) out uvec4 FragData0;
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 1
 layout(location = 1) out uvec4 FragData1;
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 2
 layout(location = 2) out uvec4 FragData2;
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 3
 layout(location = 3) out uvec4 FragData3;
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 4
 layout(location = 4) out uvec4 FragData4;
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 5
 layout(location = 5) out uvec4 FragData5;
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 6
 layout(location = 6) out uvec4 FragData6;
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 7
 layout(location = 7) out uvec4 FragData7;
+#endif
 
 #include "include/raycaster_common.glslinc"
 // Match GL shader constants
@@ -45,34 +67,22 @@ void main()
   float nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
 
 #if BLOCKID_DEBUG_ZE_DUMP
-  // Debug: emit ze_to_screen_pixel_voxel_size, zeFront, and two highest-level voxel sizes.
-  // Use safe indices in case LEVEL_COUNT < 5.
-  int i3 = min(3, LEVEL_COUNT - 1);
-  int i4 = min(4, LEVEL_COUNT - 1);
-  FragData0 = uvec4(floatBitsToUint(pg.ze_to_screen_pixel_voxel_size),
-                    floatBitsToUint(zeFront),
-                    0u,
-                    0u);
-  FragData1 = uvec4(floatBitsToUint(pg.levels[i3].voxel_world_size_pad.x),
-                    floatBitsToUint(pg.levels[i4].voxel_world_size_pad.x),
-                    0u,
-                    0u);
-  FragData2 = uvec4(0u);
-  FragData3 = uvec4(0u);
-  FragData4 = uvec4(0u);
-  FragData5 = uvec4(0u);
-  FragData6 = uvec4(0u);
-  FragData7 = uvec4(0u);
-  return;
+  uint missBlockIDs[IDS_PER_RAY];
+  for (int i = 0; i < IDS_PER_RAY; ++i) missBlockIDs[i] = 0u;
+  missBlockIDs[0] = floatBitsToUint(pg.ze_to_screen_pixel_voxel_size);
+  missBlockIDs[1] = floatBitsToUint(zeFront);
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 1
+  missBlockIDs[4] = floatBitsToUint(pg.levels[min(3, LEVEL_COUNT - 1)].voxel_world_size_pad.x);
+  missBlockIDs[5] = floatBitsToUint(pg.levels[min(4, LEVEL_COUNT - 1)].voxel_world_size_pad.x);
 #endif
-
+#else
   vec3 rayVector = exitRayPosition - startRayPosition;
   vec3 numVoxels = abs(rayVector * pg.levels[curLevel].image_dimensions.xyz);
   float stepSize = 1.0 / (rp.sampling_rate * max(max(numVoxels.x, numVoxels.y), numVoxels.z));
 
-  uint missBlockIDs[32];
+  uint missBlockIDs[IDS_PER_RAY];
   int missBlockIDsIndex = 0;
-  for (int i = 0; i < 32; ++i) missBlockIDs[i] = 0u;
+  for (int i = 0; i < IDS_PER_RAY; ++i) missBlockIDs[i] = 0u;
 
   uvec3 pageDirAddress = uvec3(0xFFFFFFFFu);
   uvec4 pageDirEntry   = uvec4(0xFFFFFFFFu);
@@ -113,12 +123,12 @@ void main()
                      0);
         if (pageTableEntry.w != 40000u) {
           // record block id
-          if (missBlockIDsIndex < 32) {
+          if (missBlockIDsIndex < IDS_PER_RAY) {
             uint blockID = pg.levels[curLevel].pos_to_block_ids.x + pageTableCoord.x
                          + pg.levels[curLevel].pos_to_block_ids.y * pageTableCoord.y
                          + pg.levels[curLevel].pos_to_block_ids.z * pageTableCoord.z;
             missBlockIDs[missBlockIDsIndex++] = blockID;
-            if (missBlockIDsIndex == 32) { finished = true; }
+            if (missBlockIDsIndex == IDS_PER_RAY) { finished = true; }
           }
         }
         // advance to next block
@@ -132,12 +142,12 @@ void main()
         } while (voxelCoord / pg.image_block_size.xyz == pageTableCoord && currentRayLength <= 1.0);
       } else if (pagingFlag == 0u) {
         // unmapped page directory: record block id
-        if (missBlockIDsIndex < 32) {
+        if (missBlockIDsIndex < IDS_PER_RAY) {
           uint blockID = pg.levels[curLevel].pos_to_block_ids.x + pageTableCoord.x
                        + pg.levels[curLevel].pos_to_block_ids.y * pageTableCoord.y
                        + pg.levels[curLevel].pos_to_block_ids.z * pageTableCoord.z;
           missBlockIDs[missBlockIDsIndex++] = blockID;
-          if (missBlockIDsIndex == 32) { finished = true; }
+          if (missBlockIDsIndex == IDS_PER_RAY) { finished = true; }
         }
         // advance to next block
         do {
@@ -163,28 +173,28 @@ void main()
     }
   }
 
-  // Write 32 IDs across 8 uvec4 attachments
-#if 0
-  // Debug mode: write a known constant per pixel to FragData0 to verify draw
-  uvec4 outv[8];
-  for (int i=0;i<8;++i) outv[i] = uvec4(123u);
-  FragData0 = outv[0];
-  FragData1 = outv[1];
-  FragData2 = outv[2];
-  FragData3 = outv[3];
-  FragData4 = outv[4];
-  FragData5 = outv[5];
-  FragData6 = outv[6];
-  FragData7 = outv[7];
-#else
+#endif
+
   FragData0 = uvec4(missBlockIDs[0], missBlockIDs[1], missBlockIDs[2], missBlockIDs[3]);
-  // FragData0 = uvec4(LEVEL_COUNT, uint(curLevel), pageDirEntry.w, 0); 
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 1
   FragData1 = uvec4(missBlockIDs[4], missBlockIDs[5], missBlockIDs[6], missBlockIDs[7]);
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 2
   FragData2 = uvec4(missBlockIDs[8], missBlockIDs[9], missBlockIDs[10], missBlockIDs[11]);
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 3
   FragData3 = uvec4(missBlockIDs[12], missBlockIDs[13], missBlockIDs[14], missBlockIDs[15]);
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 4
   FragData4 = uvec4(missBlockIDs[16], missBlockIDs[17], missBlockIDs[18], missBlockIDs[19]);
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 5
   FragData5 = uvec4(missBlockIDs[20], missBlockIDs[21], missBlockIDs[22], missBlockIDs[23]);
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 6
   FragData6 = uvec4(missBlockIDs[24], missBlockIDs[25], missBlockIDs[26], missBlockIDs[27]);
+#endif
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 7
   FragData7 = uvec4(missBlockIDs[28], missBlockIDs[29], missBlockIDs[30], missBlockIDs[31]);
 #endif
 }

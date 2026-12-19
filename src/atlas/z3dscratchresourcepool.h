@@ -294,11 +294,10 @@ public:
     Z3DScratchResourcePool* m_ownerPool = nullptr;
   };
 
-  // Acquire a Block ID FBO sized to viewport*scale with the requested number
-  // of color attachments (RGBA32UI). The pool returns a lease to a slot that can have
-  // capacity >= requested; lease.attachments equals min(requested, capacity).
-  // If requestedAttachments < 0, pool uses the configured default. If scale <= 0, pool
-  // uses the configured default. Slots only grow (size/capacity) and never shrink until trim().
+  // Acquire an RGBA32UI block-ID target at viewport * scale. Nonpositive
+  // counts and scales select the configured defaults. OpenGL slots can keep
+  // excess capacity. Vulkan matches the active attachment count so residency
+  // accounting includes only the leased outputs.
   RenderTargetLease acquireBlockIdRenderTarget(const glm::uvec2& viewport,
                                                int requestedAttachments = -1,
                                                double scale = -1.0,

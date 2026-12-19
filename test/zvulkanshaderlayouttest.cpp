@@ -689,5 +689,47 @@ TEST(ZVulkanShaderLayoutTest, CompiledUniformsAndPushConstantsMatchHost)
   RecordProperty("push_constant_blocks", pushCount);
 }
 
+TEST(ZVulkanShaderLayoutTest, BlockIdOutputsMatchAttachmentCount)
+{
+  const QString root = QStringLiteral(ATLAS_VULKAN_SHADER_DIR);
+  const QString source = QStringLiteral("image3d_raycaster_blockID.frag");
+  QTemporaryDir temporary;
+  ASSERT_TRUE(temporary.isValid());
+  const auto debugFile = temporary.filePath(QStringLiteral("named.spv"));
+  for (int count = 1; count <= 8; ++count) {
+    SCOPED_TRACE(count);
+    const auto module = count == 8 ? source : QStringLiteral("image3d_raycaster_blockID_%1.frag").arg(count);
+    const auto release = reflect(root + "/spv/" + module + ".spv");
+    const auto outputs = release["outputs"].toArray();
+    ASSERT_EQ(outputs.size(), count);
+    std::vector<int> locations;
+    for (const QJsonValue output : outputs) {
+      EXPECT_EQ(output["type"].toString().toStdString(), "uvec4");
+      EXPECT_TRUE(output["array"].toArray().isEmpty());
+      locations.push_back(output["location"].toInt(-1));
+    }
+    std::ranges::sort(locations);
+    for (int index = 0; index < count; ++index) {
+      EXPECT_EQ(locations[index], index);
+    }
+
+    // The source manifest covers the default eight-output module. Verify
+    // the same upload layouts for every additional compiled variant.
+    if (count < 8) {
+      runTool(ATLAS_GLSLC,
+              {"-O",
+               "-g",
+               "--target-env=vulkan1.3",
+               QStringLiteral("-DATLAS_BLOCK_ID_ATTACHMENTS=%1").arg(count),
+               "-I",
+               root + "/..",
+               "-o",
+               debugFile,
+               root + "/" + source});
+      checkModule(reflect(debugFile), release, source.toStdString());
+    }
+  }
+}
+
 } // namespace
 } // namespace nim

@@ -431,15 +431,18 @@ changes.
   limit. With ample memory the respective totals were 4.97 / 5.10 and 4.90 / 5.00 seconds.
   The ample-memory export times differed by less than 0.1 seconds in both pairs. All 32 PNGs
   matched by frame across budgets and sizes. These short runs measure a segment of one scene.
-- [ ] Derive one shared block-ID plan for slices and volumes. Include traversal, active shader outputs, scratch
-  leases, ID bounds, dispatch and readback. Specialize the two-attachment interactive path as a unit. Reducing
-  the lease alone leaves unmatched fragment outputs. At 4K, two RGBA32UI attachments hold 253 MiB and eight hold
-  1,013 MiB before allocation overhead. Keep full export quality and verify eventual convergence.
-- [ ] Bound the unique list by the smaller of the domain and active pixel lanes using checked 64-bit arithmetic.
-  Keep the bitset until an exact replacement is validated. Account for per-slice buffers, duplicate raw appends,
-  storage range and dispatch limits. The optional raw append methods currently share one attachment's capacity
-  across all active attachments. Stress multiple full attachments, split or replay on overflow and verify against
-  dense readback.
+- [x] **Match Vulkan block-ID discovery to the active outputs.** Interactive volume refinement uses
+  two RGBA32UI targets by default. The fragment module writes exactly the leased count and traverses
+  up to four IDs per target. At an unscaled 3840 × 2160 this requires 253 MiB instead of 1,013 MiB
+  for eight outputs, before allocation overhead. Captures keep the full configured count. Slices
+  and planar views use one output. On the M5 Pro the move-and-resize test exercised counts
+  one through eight and the uncapped setting. All five compaction methods agreed in 50 discovery
+  passes. Switching the same resolution from eight outputs to two also released the six unused
+  attachments in the scratch residency regression.
+- [x] **Bound the compacted ID list without losing requests.** Keep the bitset over the complete ID
+  domain and reserve at most one unique ID per active input lane. Raw append methods can repeat IDs
+  across workgroups and attachments. Reserve all of their lanes and check device limits before
+  allocation. The collision regression fills 2,176 raw entries from 1,024 distinct IDs.
 
 ## 4. Reduce interaction latency and clarify ownership
 

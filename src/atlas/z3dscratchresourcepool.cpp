@@ -356,15 +356,11 @@ bool attachmentsCompatibleForReuse(ScratchImageUsage usage,
     return candidate.attachments == requested.attachments;
   }
 
-  if (candidate.attachments.size() < requested.attachments.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < requested.attachments.size(); ++i) {
-    if (candidate.attachments[i] != requested.attachments[i]) {
-      return false;
-    }
-  }
-  return true;
+  // Block-ID targets always contain RGBA32UI colors. Keep a single-output
+  // target for slices and planar views so alternating with a volume does
+  // not repeatedly rebuild its multi-output target. Free volume slots can
+  // grow or shrink when switching between interactive and capture passes.
+  return (candidate.attachments.size() == 1u) == (requested.attachments.size() == 1u);
 }
 
 void attachTexturesForDescriptor(Z3DRenderTarget& fbo, const ScratchImageDescriptor& descriptor)
@@ -2927,20 +2923,17 @@ Z3DScratchResourcePool::acquireVulkanScratchImage(const ScratchImageDescriptor& 
     }
 
     const auto& candDesc = reusable->descriptor;
-    ScratchImageDescriptor reusableDescriptor = descriptor;
-    if (descriptor.usage == ScratchImageUsage::BlockId && candDesc.attachments.size() > descriptor.attachments.size()) {
-      reusableDescriptor.attachments = candDesc.attachments;
-    }
-    const bool needRetarget = candDesc.size != reusableDescriptor.size || candDesc.layers < reusableDescriptor.layers ||
-                              candDesc.attachments != reusableDescriptor.attachments;
+    // Residency is charged and restored for the entire image. A smaller
+    // Block-ID lease must shed unused attachments even at the same extent.
+    const bool needRetarget = candDesc.size != descriptor.size || candDesc.layers < descriptor.layers ||
+                              candDesc.attachments != descriptor.attachments;
     if (needRetarget) {
-      retargetScratchImage(*reusable, reusableDescriptor);
-      outDescriptor = reusableDescriptor;
+      retargetScratchImage(*reusable, descriptor);
+      outDescriptor = descriptor;
       outRetargeted = true;
       outAcquireKind = ScratchAcquireKind::RetargetReuse;
     } else {
-      // Keep existing descriptor (may have equal/larger layers or, for BlockID,
-      // more color attachments than requested).
+      // Keep the existing descriptor, which may have more layers than requested.
       outDescriptor = candDesc;
       outRetargeted = false;
       outAcquireKind = ScratchAcquireKind::CompatibleReuse;
@@ -3000,7 +2993,7 @@ Z3DScratchResourcePool::acquireVulkanScratchImage(const ScratchImageDescriptor& 
   const bool residentRecreated = false;
   markSlotAcquired(*slot);
   auto lease = RenderTargetLease{*this};
-  lease.descriptor = (descriptor.usage == ScratchImageUsage::BlockId) ? descriptor : slot->descriptor;
+  lease.descriptor = slot->descriptor;
   lease.backend = RenderBackend::Vulkan;
   lease.vulkanImage = slot->image.get();
   lease.attachments = colorAttachmentCount(descriptor);
