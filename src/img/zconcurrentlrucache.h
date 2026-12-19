@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <boost/unordered/concurrent_flat_map.hpp>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -74,6 +75,8 @@ class ZConcurrentLRUCache
     ListNode tail;
     std::mutex mutex;
     std::atomic<size_t> size{0};
+    std::atomic<uint64_t> evictionCount{0};
+    std::atomic<uint64_t> evictedBytes{0};
   };
 
 public:
@@ -337,6 +340,26 @@ public:
     return totalSize;
   }
 
+  // Lifetime totals for capacity evictions only. Explicit removals and
+  // clear() leave them unchanged. Each snapshot can span concurrent activity.
+  [[nodiscard]] uint64_t evictionCount() const
+  {
+    uint64_t total = 0;
+    for (const auto& segment : m_segments) {
+      total += segment->evictionCount.load(std::memory_order_relaxed);
+    }
+    return total;
+  }
+
+  [[nodiscard]] uint64_t evictedBytes() const
+  {
+    uint64_t total = 0;
+    for (const auto& segment : m_segments) {
+      total += segment->evictedBytes.load(std::memory_order_relaxed);
+    }
+    return total;
+  }
+
 private:
   std::optional<TValue> findMemoryOnly(const TKey& key, FindStrategy findStrategy)
   {
@@ -474,6 +497,8 @@ private:
         }
         delink(node);
         segment.size.fetch_sub(node->size, std::memory_order_relaxed);
+        segment.evictionCount.fetch_add(1, std::memory_order_relaxed);
+        segment.evictedBytes.fetch_add(node->size, std::memory_order_relaxed);
         return true;
       });
     }

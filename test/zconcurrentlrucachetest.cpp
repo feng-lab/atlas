@@ -205,6 +205,49 @@ TEST(ConcurrentLRUCache, EvictionUsesObjectSize)
   EXPECT_LE(cache.size(), 3u);
 }
 
+TEST(ConcurrentLRUCache, CountsOnlyCapacityEvictionsAcrossRemovalsAndClear)
+{
+  Cache cache(7, 1);
+  EXPECT_TRUE(cache.insert(1, 10, 2));
+  EXPECT_TRUE(cache.insert(2, 20, 3));
+  EXPECT_TRUE(cache.insert(3, 30, 2));
+  EXPECT_FALSE(cache.insert(1, 11, 6));
+  EXPECT_EQ(cache.evictionCount(), 0u);
+  EXPECT_EQ(cache.evictedBytes(), 0u);
+
+  EXPECT_TRUE(cache.insert(4, 40, 4));
+  EXPECT_EQ(cache.evictionCount(), 2u);
+  EXPECT_EQ(cache.evictedBytes(), 5u);
+  cache.remove(3);
+  cache.clear();
+  EXPECT_EQ(cache.size(), 0u);
+  EXPECT_EQ(cache.evictionCount(), 2u);
+  EXPECT_EQ(cache.evictedBytes(), 5u);
+
+  // An oversized item evicts itself, even from an empty segment.
+  EXPECT_TRUE(cache.insert(1, 11, 8));
+  EXPECT_EQ(cache.size(), 0u);
+  EXPECT_EQ(cache.evictionCount(), 3u);
+  EXPECT_EQ(cache.evictedBytes(), 13u);
+}
+
+TEST(ConcurrentLRUCache, DiskPromotionCountsOnlyTheDisplacedMemoryEntry)
+{
+  Cache cache(3, 1);
+  auto backend = std::make_unique<IntDiskBackend>();
+  auto* disk = backend.get();
+  cache.setDiskBackend(std::move(backend));
+  ASSERT_TRUE(cache.insert(1, 10, 3));
+  disk->entries[2] = {20, 1};
+  const auto hit = cache.findWithSource(2);
+  ASSERT_TRUE(hit.has_value());
+  EXPECT_EQ(hit->source, Cache::FindSource::Disk);
+  EXPECT_EQ(cache.evictionCount(), 1u);
+  EXPECT_EQ(cache.evictedBytes(), 3u);
+  EXPECT_EQ(disk->eraseCount, 0);
+  EXPECT_TRUE(disk->entries.contains(1));
+}
+
 TEST(ConcurrentLRUCache, DiskHitReportsSourceAndPromotesToMemory)
 {
   Cache cache(2, 1);
@@ -253,6 +296,35 @@ TEST(ConcurrentLRUCache, DiskBackendExceptionsAreBestEffortFailures)
   EXPECT_FALSE(cache.find(1).has_value());
   EXPECT_NO_THROW({ EXPECT_TRUE(cache.insert(1, 10, 1)); });
   EXPECT_NO_THROW({ cache.remove(1); });
+}
+
+TEST(ConcurrentLRUCache, ConcurrentInsertsAccountForEveryByteAcrossSegments)
+{
+  constexpr int threads = 4;
+  constexpr int entries = 1024;
+  constexpr size_t capacity = 128;
+  Cache cache(capacity, 4);
+  std::vector<std::thread> workers;
+  for (int i = 0; i < threads; ++i) {
+    workers.emplace_back([&cache, i] {
+      for (int j = 0; j < entries; ++j) {
+        const int key = i * entries + j;
+        cache.insert(key, key, j % 2 == 0 ? 1u : 3u);
+      }
+    });
+  }
+  for (auto& worker : workers) {
+    worker.join();
+  }
+  const auto retained = cache.snapshotMemoryValues();
+  size_t bytes = 0;
+  for (int key : retained) {
+    bytes += key % 2 == 0 ? 1u : 3u;
+  }
+  EXPECT_LE(bytes, capacity);
+  EXPECT_EQ(cache.size(), bytes);
+  EXPECT_EQ(cache.evictionCount() + retained.size(), threads * entries);
+  EXPECT_EQ(cache.evictedBytes() + bytes, 2u * threads * entries);
 }
 
 TEST(ConcurrentLRUCache, RechecksCapacityAndRecencyBeforeEvicting)
@@ -351,5 +423,7 @@ TEST(ConcurrentLRUCache, ConcurrentMixedOperationsKeepValidValuesAndCapacity)
 
   EXPECT_FALSE(sawBadValue.load(std::memory_order_relaxed));
   EXPECT_LE(cache.size(), kMaxCacheSize);
+  EXPECT_GT(cache.evictionCount(), 0u);
+  EXPECT_EQ(cache.evictedBytes(), cache.evictionCount() * sizeof(int));
   EXPECT_EQ(cache.snapshotMemoryValues().size() * sizeof(int), cache.size());
 }
