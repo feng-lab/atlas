@@ -52,7 +52,10 @@ std::optional<ZPagingMemory> ZPagingMemory::sample()
                         length == sizeof(level) &&
                         (level == DISPATCH_MEMORYPRESSURE_WARN || level == DISPATCH_MEMORYPRESSURE_CRITICAL);
   // macOS reports a level, so use the transient reserve as the requested relief.
-  return ZPagingMemory{physical, info.phys_footprint, pressure ? reserve(physical) : 0};
+  return ZPagingMemory{physical,
+                       info.phys_footprint,
+                       pressure ? reserve(physical) : 0,
+                       pressure && level == DISPATCH_MEMORYPRESSURE_CRITICAL};
 }
 
 } // namespace nim

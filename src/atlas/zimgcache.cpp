@@ -54,8 +54,8 @@ void ZImgCache::trimAfterReadBatch()
   if (!memory) {
     return; // Keep the configured limits if the OS cannot report usage.
   }
-  static uint64_t pressurePeak = 0; // Protected by mutex.
-  const auto trim = memory->tileBytesToTrim(bytes, pressurePeak);
+  static ZPagingMemory::PressureHistory history; // Protected by mutex.
+  const auto trim = memory->tileBytesToTrim(bytes, history);
   if (trim > 0) {
     cache.trimMemoryTo(bytes - trim);
     VLOG(1) << fmt::format("Paging memory trim: process={} shortfall={} requested={} tiles_before={} tiles_after={}",

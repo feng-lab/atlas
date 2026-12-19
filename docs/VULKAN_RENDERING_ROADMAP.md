@@ -382,7 +382,7 @@ changes.
   Repeating the run with the experimental build that releases displaced references reduced distinct converted
   data to 14.40 GiB. On return, 53,777 requests hit region memory, 6,272 hit the region disk
   cache and 3,808 required source assembly. All 73 images matched. This comparison used fixed
-  limits. Releasing displaced Vulkan copies under pressure remains untested.
+  limits. The pressure tests below use default host cache limits.
 - [x] Release pack-specific decoded tiles on final close and failed open. Across 17 opens of
   the same NIM file (444,808 descriptors, 16 tiles touched per open), retained tile data fell
   from 68 MiB to zero. All 16 reopens reused the same assembled region. Median final close
@@ -429,9 +429,48 @@ changes.
   with no repeat tile reads. The 16 GiB worker matched 19 images with a read batch of 300
   instead of 800. The 4K Vulkan export matched 50 frames and committed 14,111 bricks.
   None of these runs trimmed tiles or recorded system swap-outs.
+- [x] **Distinguish pressure at startup from pressure during a job.** A warning present
+  at the first read batch could keep the decoded cache near the size of that batch.
+  Under a simulated continuous warning, the 12-position display-range replay on the
+  48 GiB M5 Pro retained 0.35 GiB and needed about 17,570 repeat tile reads. A small
+  protected cache still needed 14,816. Allowing the process to grow up to the default
+  host cache share retained 6.51 GiB and avoided all repeat reads. Timings varied.
+
+  Applying that allowance to new warnings as well delayed relief. With a 4 GiB idle
+  helper the monitor stopped the export after 20 frames as system swap-outs rose by
+  283 MiB. Limit the allowance to a warning already active at startup. End it on
+  recovery, critical pressure or reaching the host share. Later warnings act immediately.
+
+  The 16-position replay then matched all 24 reference frames with both an idle and
+  an active helper. The idle helper's resident set fell to 36 MiB. The active helper
+  touched each page repeatedly and retained about 4 GiB. Both runs trimmed decoded
+  tiles and recorded zero system swap-outs. Warning onset varied, so these runs check
+  the response and cannot rank background workloads by cost.
+- [x] **Keep displaced Vulkan bricks after decoded-tile trims.** Repeat the 35-position pan
+  on the 48 GiB M5 Pro with default host caches. The first pressure warning preceded the
+  first region eviction. At the turn, the region cache still shared 14.40 GiB of converted
+  bricks with Vulkan. Only 1.86 GiB belonged exclusively to Vulkan.
+
+  | Treatment during pressure, automatic GPU budget | Vulkan-only at turn (GiB) | Peak process (GiB) | Return region requests | Return render (s) |
+  |---|---:|---:|---:|---:|
+  | Keep displaced copies | 1.86 | 31.53 | 0 | 5.22 |
+  | Compress uniquely held displaced copies with LZ4 | 1.30 | 31.87 | 0 | 6.39 |
+  | Release uniquely held displaced copies | 0.05 | 31.51 | 7,916 | 7.72 |
+  | Release all eligible displaced copies | 0.05 | 31.50 | 35,861 | 7.34 |
+
+  These are single runs with memory snapshots. The three experimental variants had
+  access to the local source. Selective release cost 7,112 region disk hits and 804 fresh
+  assemblies. Releasing shared references saved no additional memory at the turn. Neither
+  release policy guarantees recovery after losing the source. Compression avoided region
+  requests, but its savings came too late to lower the peak.
+
+  With snapshots disabled and displaced copies retained, automatic sizing restored 36,420
+  bricks in 4.58 seconds of return rendering, compared with 63,857 in 6.78 seconds at an
+  8 GiB GPU budget. Both avoided region requests on return. All seven runs matched the same
+  73 PNGs and recorded no system swap-outs.
 - [ ] Validate native Windows and Linux memory counters on shared and dedicated GPUs.
-  Check lower-memory machines and concurrent exports under varying system load. If pressure
-  persists, evaluate releasing reconstructible displaced bricks. Protect pinned,
+  Check lower-memory machines and concurrent exports under varying system load. Revisit
+  displaced copies if they dominate memory during sustained pressure. Protect pinned,
   in-flight and sole recovery copies, including sources that can go offline. Choose grids at
   attachment, preserving physical fit and explicit residency controls. Check interpolation
   and convergence if a different grid would change the sampling path or number of rounds.

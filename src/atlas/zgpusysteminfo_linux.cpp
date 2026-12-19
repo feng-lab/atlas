@@ -200,7 +200,7 @@ std::optional<ZPagingMemory> ZPagingMemory::sample()
     return {};
   }
   const auto available = bytes(system, "\nMemAvailable:");
-  return ZPagingMemory{*total, *resident, available ? shortfall(*total, *available) : 0};
+  return fromAvailable(*total, *resident, available.value_or(*total));
 }
 
 } // namespace nim

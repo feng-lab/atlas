@@ -87,7 +87,7 @@ std::optional<ZPagingMemory> ZPagingMemory::sample()
   // PrivateUsage includes nonresident commitments. WorkingSetSize includes
   // shared pages. Bound the estimate by both and check system headroom separately.
   const auto resident = std::min(process.PrivateUsage, process.WorkingSetSize);
-  return ZPagingMemory{system.ullTotalPhys, resident, shortfall(system.ullTotalPhys, system.ullAvailPhys)};
+  return fromAvailable(system.ullTotalPhys, resident, system.ullAvailPhys);
 }
 
 } // namespace nim

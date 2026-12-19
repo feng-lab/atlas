@@ -19,18 +19,18 @@ constexpr size_t kExcessBlocks = 32u * 32u * 32u + 1u; // More than a 2048³ tex
 
 TEST(ZPagingMemoryTest, LeavesUsefulDataResidentUntilTheProcessNeedsHeadroom)
 {
-  uint64_t peak = 0;
+  ZPagingMemory::PressureHistory history;
   ZPagingMemory memory{1000, 880, 0};
-  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 0u);
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 0u);
   memory.processBytes = 900;
-  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 0u);
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 0u);
   memory.processBytes = 930;
-  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 30u);
-  EXPECT_EQ(memory.tileBytesToTrim(40, peak), 20u);
-  EXPECT_EQ(memory.tileBytesToTrim(0, peak), 0u);
-  EXPECT_EQ(peak, 0u);
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 30u);
+  EXPECT_EQ(memory.tileBytesToTrim(40, history), 20u);
+  EXPECT_EQ(memory.tileBytesToTrim(0, history), 0u);
+  EXPECT_EQ(history.peakTiles, 0u);
   memory.physicalBytes = 0;
-  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 0u);
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 0u);
   EXPECT_EQ(ZPagingMemory::reserve(kUnlimited), kUnlimited / 10);
 }
 
@@ -38,30 +38,84 @@ TEST(ZPagingMemoryTest, RespondsToMissingSystemHeadroomWithoutDoubleCountingProc
 {
   EXPECT_EQ(ZPagingMemory::shortfall(1000, 100), 0u);
   EXPECT_EQ(ZPagingMemory::shortfall(1000, 999), 0u);
-  uint64_t peak = 0;
-  ZPagingMemory memory{1000, 550, ZPagingMemory::shortfall(1000, 99)};
-  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 1u);
-  EXPECT_EQ(memory.tileBytesToTrim(299, peak), 0u);
+  ZPagingMemory::PressureHistory history;
+  ZPagingMemory memory{1000, 550, 0};
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 0u);
+  memory.shortfallBytes = ZPagingMemory::shortfall(1000, 99);
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 1u);
+  EXPECT_EQ(memory.tileBytesToTrim(299, history), 0u);
   memory.shortfallBytes = ZPagingMemory::shortfall(1000, 50);
-  EXPECT_EQ(memory.tileBytesToTrim(299, peak), 49u);
+  EXPECT_EQ(memory.tileBytesToTrim(299, history), 49u);
   memory.processBytes = 930;
-  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 50u);
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 50u);
   memory.processBytes = 980;
-  EXPECT_EQ(memory.tileBytesToTrim(300, peak), 80u);
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 80u);
+}
+
+TEST(ZPagingMemoryTest, PreexistingWarningAllowsGrowthUpToTheHostShare)
+{
+  ZPagingMemory::PressureHistory history;
+  ZPagingMemory memory{1000, 400, 100};
+  for (uint64_t tiles = 10; tiles <= 120; tiles += 10) {
+    EXPECT_EQ(memory.tileBytesToTrim(tiles, history), 0u);
+  }
+  EXPECT_EQ(history.peakTiles, 0u);
+  memory.processBytes = 599;
+  EXPECT_EQ(memory.tileBytesToTrim(120, history), 0u);
+  memory.processBytes = 600;
+  EXPECT_EQ(memory.tileBytesToTrim(120, history), 60u);
+  memory.processBytes = 550;
+  EXPECT_EQ(memory.tileBytesToTrim(64, history), 4u);
+}
+
+TEST(ZPagingMemoryTest, RecoveryEndsTheStartupAllowanceEvenBelowTheHostShare)
+{
+  ZPagingMemory::PressureHistory history;
+  ZPagingMemory memory{1000, 400, 100};
+  EXPECT_EQ(memory.tileBytesToTrim(40, history), 0u);
+  memory.shortfallBytes = 0;
+  EXPECT_EQ(memory.tileBytesToTrim(120, history), 0u);
+  memory.shortfallBytes = 100;
+  EXPECT_EQ(memory.tileBytesToTrim(120, history), 60u);
+  EXPECT_EQ(memory.tileBytesToTrim(60, history), 0u);
+  memory.shortfallBytes = 0;
+  EXPECT_EQ(memory.tileBytesToTrim(60, history), 0u);
+  EXPECT_EQ(history.peakTiles, 0u);
+  memory.shortfallBytes = 100;
+  EXPECT_EQ(memory.tileBytesToTrim(40, history), 20u);
+}
+
+TEST(ZPagingMemoryTest, CriticalPressureBypassesStartupAndRebasesAfterTheCacheShrinks)
+{
+  ZPagingMemory::PressureHistory history;
+  auto memory = ZPagingMemory::fromAvailable(1000, 400, 51);
+  EXPECT_EQ(memory.tileBytesToTrim(100, history), 0u);
+  memory.processBytes = 650;
+  EXPECT_EQ(memory.tileBytesToTrim(300, history), 49u);
+  // Closing a large image can leave the new cache below the old retention target.
+  memory = ZPagingMemory::fromAvailable(1000, 400, 50);
+  EXPECT_EQ(memory.tileBytesToTrim(40, history), 20u);
+  EXPECT_EQ(memory.tileBytesToTrim(20, history), 0u);
+  memory = ZPagingMemory::fromAvailable(1000, 400, 0);
+  EXPECT_EQ(memory.tileBytesToTrim(24, history), 4u);
+  memory = ZPagingMemory::fromAvailable(1000, 400, 100);
+  EXPECT_EQ(memory.tileBytesToTrim(20, history), 0u);
+  EXPECT_FALSE(history.critical);
+  EXPECT_EQ(history.peakTiles, 0u);
 }
 
 TEST(ZPagingMemoryTest, SustainedPressureProtectsRecentTilesAndRecoveryResetsThePeak)
 {
-  uint64_t peak = 0;
+  ZPagingMemory::PressureHistory history;
   ZPagingMemory memory{1000, 600, ZPagingMemory::reserve(1000)};
-  EXPECT_EQ(memory.tileBytesToTrim(120, peak), 60u);
-  EXPECT_EQ(memory.tileBytesToTrim(60, peak), 0u);
-  EXPECT_EQ(memory.tileBytesToTrim(64, peak), 4u);
+  EXPECT_EQ(memory.tileBytesToTrim(120, history), 60u);
+  EXPECT_EQ(memory.tileBytesToTrim(60, history), 0u);
+  EXPECT_EQ(memory.tileBytesToTrim(64, history), 4u);
   memory.shortfallBytes = 0;
-  EXPECT_EQ(memory.tileBytesToTrim(120, peak), 0u);
-  EXPECT_EQ(peak, 0u);
+  EXPECT_EQ(memory.tileBytesToTrim(120, history), 0u);
+  EXPECT_EQ(history.peakTiles, 0u);
   memory.shortfallBytes = 100;
-  EXPECT_EQ(memory.tileBytesToTrim(40, peak), 20u);
+  EXPECT_EQ(memory.tileBytesToTrim(40, history), 20u);
 }
 
 TEST(Z3DPagedInterpolationTest, ChoosesTheGridFromEveryPhysicalCacheAxis)
