@@ -397,8 +397,40 @@ changes.
 
   A 1,080-pixel edge covers 2,160 rows in two passes down the image. A 1,024-pixel edge adds a
   third row only 112 pixels high. At 768 pixels each tile needed a single discovery pass, but the
-  extra borders and publications outweighed the savings. Include exact divisors of the output height
-  in future constrained-device tests. Keep the existing defaults pending evidence across scenes and devices.
+  extra borders and publications outweighed the savings.
+
+- [x] **Use a 1,080-pixel tile edge for animation export.** The 64-pixel border stays in place.
+  Two runs per size in opposite orders on the same M5 Pro and 30 GiB volume gave the following
+  totals for 50 frames at 3840 × 2160. Paired values list runs in chronological order.
+  Each PNG matched the direct reference. GPU time sums the measured render scopes. The strict
+  budget disables GPU timestamps.
+
+  | Cache slots | Edge | Render (s) | GPU (s) | Export (s) | GPU transfers (GB) |
+  | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 1,024 | 1,024 | 41.83 / 39.61 | — | 87.14 / 84.41 | 45.14 |
+  | 1,024 | 1,080 | 36.98 / 35.14 | — | 81.32 / 79.47 | 42.99 |
+  | 32,768 | 1,024 | 25.65 / 25.86 | 16.50 / 16.83 | 71.13 / 70.80 | 40.17 |
+  | 32,768 | 1,080 | 26.00 / 24.12 | 16.15 / 16.11 | 74.51 / 69.10 | 34.96 |
+
+  At 32,768 slots neither tiled layout restored bricks. The first 1,080 run spent 4.12 seconds
+  rendering the first output frame, compared with 2.56–2.68 seconds in the other three runs.
+  Excluding that frame, 1,080 saved 4.9% and 7.0% of render time. A single 4,096-pixel tile took
+  16.50 seconds to render and 57.34 seconds to export with that budget. It remains an explicit
+  option for scenes that fit. The new default reduces the 4K area including borders by 5.0%,
+  while a full tile with borders grows from 1,152² to 1,208². Check smaller tiles when the
+  working set approaches the residency limit. Other adapters and scenes can have different optima.
+
+  On the rebuilt application, omitting both tile flags reproduced all 50 Vulkan reference PNGs
+  under the 1,680 MiB limit. All 454 fills matched the explicit 1,080 run in order, requests,
+  uploads, transferred bytes and waits. With the same tile defaults, OpenGL also reproduced all
+  50 of its own 4K reference PNGs. At 1920 × 1080, two Vulkan frames under both budgets matched
+  across tile sizes. The number of tiles per frame fell from four to two.
+
+  At 7680 × 4320, each run covered frames 36–39 of the same animation. Using 32 tiles
+  instead of 40 cut rendering time from 7.70 / 7.82 seconds to 7.23 / 7.25 seconds under the
+  limit. With ample memory the respective totals were 4.97 / 5.10 and 4.90 / 5.00 seconds.
+  The ample-memory export times differed by less than 0.1 seconds in both pairs. All 32 PNGs
+  matched by frame across budgets and sizes. These short runs measure a segment of one scene.
 - [ ] Derive one shared block-ID plan for slices and volumes. Include traversal, active shader outputs, scratch
   leases, ID bounds, dispatch and readback. Specialize the two-attachment interactive path as a unit. Reducing
   the lease alone leaves unmatched fragment outputs. At 4K, two RGBA32UI attachments hold 253 MiB and eight hold

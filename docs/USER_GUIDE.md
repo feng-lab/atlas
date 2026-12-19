@@ -1418,7 +1418,7 @@ For automation or cluster rendering:
      does not create or replace the video)
    - `--output_image_name_prefix frame_`
    - `--output_image_name_field_width 5`
-   - `--output_tile_size 1024 --output_tile_border 64` (default for 3D animation export)
+   - `--output_tile_size 1080 --output_tile_border 64` (default for 3D animation export)
    - `--output_tile_size 512 --output_tile_border 64` for huge out-of-core or low-VRAM exports where smaller tiles improve page-cache reuse
    - `--limit_memory_usage_in_gb_to=<gib>` sets an explicit total host-memory sizing budget. A multi-process
      animation export divides the value among its active render workers. The default value of zero uses detected-memory
@@ -1858,7 +1858,7 @@ Use **Help → Shortcuts** in either the 2D or 3D window to open this section di
 | `--skip_video_compression` | Render frames only and skip final video encoding. Requires an explicit `--output_image_folder_name`; the video target is not created or replaced. |
 | `--output_image_name_prefix`, `--output_image_name_field_width` | Control image sequence naming. |
 | `--atlas_volume_rendering_maximum_round` | Positive paging limit per visible volume channel and eye, default 100. Atlas saves the accumulated result when it reaches the limit. |
-| `--output_tile_size`, `--output_tile_border` | Enable tiled rendering for high-resolution outputs. Animation export defaults to `1024`/`64`; use `512`/`64` for huge out-of-core or low-VRAM exports where smaller tiles improve page-cache reuse. Scene export uses its built-in still-image defaults unless either flag is provided explicitly. |
+| `--output_tile_size`, `--output_tile_border` | Enable tiled rendering for high-resolution outputs. Animation export defaults to `1080`/`64`. Use `512`/`64` for huge out-of-core or low-VRAM exports where smaller tiles improve page-cache reuse. Scene export uses its built-in still-image defaults unless either flag is provided explicitly. |
 | `--limit_memory_usage_in_gb_to` | Set Atlas' host-memory sizing budget in GiB. The default value of zero uses detected-memory sizing in each process. Multi-process animation divides an explicitly supplied total among active render workers. |
 | `--atlas_vk_paging_upload_batch_bytes` | Target bytes per Vulkan 3D image-cache transfer. The default is 16 MiB (16777216 bytes). Atlas groups whole padded bricks and always transfers at least one, even with a target of zero. Smaller values use less staging space per batch and increase the number of GPU waits. Image quality and paging round limits stay the same. |
 | `--atlas_vk_partial_page_table` | Experimentally copy changed areas of the Vulkan page table together when the previous table is available. Atlas still copies the full directory and restores the full table when needed. Off by default. |

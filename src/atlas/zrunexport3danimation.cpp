@@ -69,7 +69,7 @@ ABSL_FLAG(uint64_t,
           0,
           "Set the Atlas host-memory sizing budget in GiB. Multi-process animation divides an explicit total among "
           "active workers. Default: 0 (use detected memory in each process)");
-ABSL_FLAG(int32_t, output_tile_size, 1024, "Tile size for segmented rendering. Default: 1024");
+ABSL_FLAG(int32_t, output_tile_size, 1080, "Tile size for segmented rendering. Default: 1080");
 ABSL_FLAG(int32_t, output_tile_border, 64, "Tile border size for segmented rendering. Default: 64");
 ABSL_FLAG(int32_t, maximum_output_width, 15360, "Maximum possible output video width. Default: 15360");
 ABSL_FLAG(int32_t, maximum_output_height, 8640, "Maximum possible output video height. Default: 8640");
