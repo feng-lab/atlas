@@ -455,17 +455,27 @@ private:
   {
     while (segment.size.load(std::memory_order_relaxed) > m_maxSizePerSegment) {
       std::unique_lock lock(segment.mutex);
-      auto moribund = segment.tail.prev;
-      if (moribund == &segment.head) {
-        // List is empty, can't evict
+      if (segment.size.load(std::memory_order_relaxed) <= m_maxSizePerSegment) {
         return;
       }
-      delink(moribund);
-      segment.size.fetch_sub(moribund->size, std::memory_order_relaxed);
+      // The map owns the node. Copy the candidate key before dropping the
+      // segment lock so a concurrent remove cannot leave a dangling reference.
+      const TKey key = segment.tail.prev->key;
       lock.unlock();
-      // Remove from the hash map
-      m_map.erase(moribund->key);
-      // Node will be deleted when unique_ptr goes out of scope
+
+      // Insert, find and remove take the map lock first. Choose the victim
+      // under both locks, using the current LRU and size even if the key
+      // was removed and inserted again while we waited.
+      m_map.erase_if(key, [&](const auto& entry) {
+        std::scoped_lock guard(segment.mutex);
+        auto* node = entry.second.listNode.get();
+        if (segment.tail.prev != node || segment.size.load(std::memory_order_relaxed) <= m_maxSizePerSegment) {
+          return false;
+        }
+        delink(node);
+        segment.size.fetch_sub(node->size, std::memory_order_relaxed);
+        return true;
+      });
     }
   }
 

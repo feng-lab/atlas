@@ -5,17 +5,45 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
 #include <random>
+#include <semaphore>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
 
 using Cache = nim::ZConcurrentLRUCache<int, int>;
+
+// Pause the inserting thread when it looks up the eviction candidate, before
+// Boost locks that entry. Other threads can still access the same key.
+struct EvictionPause
+{
+  std::binary_semaphore selected{0};
+  std::binary_semaphore resume{0};
+};
+
+struct EvictionKey
+{
+  int id;
+  static inline thread_local EvictionPause* pause = nullptr;
+  bool operator==(const EvictionKey&) const = default;
+};
+
+size_t hash_value(const EvictionKey& key)
+{
+  if (key.id == 1 && EvictionKey::pause) {
+    auto* gate = std::exchange(EvictionKey::pause, nullptr);
+    gate->selected.release();
+    EXPECT_TRUE(gate->resume.try_acquire_for(std::chrono::seconds(10)));
+  }
+  return boost::hash<int>{}(key.id);
+}
 
 class IntDiskBackend final : public Cache::DiskBackend
 {
@@ -227,12 +255,57 @@ TEST(ConcurrentLRUCache, DiskBackendExceptionsAreBestEffortFailures)
   EXPECT_NO_THROW({ cache.remove(1); });
 }
 
+TEST(ConcurrentLRUCache, RechecksCapacityAndRecencyBeforeEvicting)
+{
+  for (bool replace : {false, true}) {
+    SCOPED_TRACE(replace);
+    using TestCache = nim::ZConcurrentLRUCache<EvictionKey, int>;
+    TestCache cache(3, 1);
+    ASSERT_TRUE(cache.insert({1}, 10, 2));
+    ASSERT_TRUE(cache.insert({2}, 20, 1));
+    EvictionPause gate;
+    std::thread inserter([&] {
+      EvictionKey::pause = &gate;
+      EXPECT_TRUE(cache.insert({3}, 30, 1));
+    });
+
+    const bool paused = gate.selected.try_acquire_for(std::chrono::seconds(10));
+    if (paused && replace) {
+      // Make the new value LRU again, but leave the segment exactly full.
+      cache.remove({1});
+      EXPECT_TRUE(cache.insert({1}, 11, 1));
+      EXPECT_EQ(cache.find({2}), 20);
+      EXPECT_EQ(cache.find({3}), 30);
+    } else if (paused) {
+      // Keep the segment over capacity but make key 2 the oldest.
+      EXPECT_EQ(cache.find({1}), 10);
+    }
+    gate.resume.release();
+    inserter.join();
+    ASSERT_TRUE(paused);
+
+    const auto peek = TestCache::FindStrategy::NoUpdateLRUList;
+    EXPECT_EQ(cache.size(), 3u);
+    EXPECT_EQ(cache.find({1}, peek), replace ? 11 : 10);
+    EXPECT_EQ(cache.find({2}, peek).has_value(), replace);
+    EXPECT_EQ(cache.find({3}, peek), 30);
+    if (replace) {
+      // The replacement becomes eligible only when another insert exceeds capacity.
+      EXPECT_TRUE(cache.insert({4}, 40, 1));
+      EXPECT_FALSE(cache.find({1}, peek));
+      EXPECT_EQ(cache.size(), 3u);
+    }
+  }
+}
+
 TEST(ConcurrentLRUCache, ConcurrentMixedOperationsKeepValidValuesAndCapacity)
 {
   constexpr int kThreadCount = 4;
   constexpr int kOperationCount = 4000;
   constexpr int kKeyRange = 512;
-  constexpr size_t kMaxCacheSize = 4096;
+  // Leave room for only a fraction of the keys. Exercise concurrent
+  // remove/reinsert while another thread tries to evict an LRU entry.
+  constexpr size_t kMaxCacheSize = 128;
 
   Cache cache(kMaxCacheSize, 8);
   std::atomic<bool> sawBadValue{false};
@@ -278,4 +351,5 @@ TEST(ConcurrentLRUCache, ConcurrentMixedOperationsKeepValidValuesAndCapacity)
 
   EXPECT_FALSE(sawBadValue.load(std::memory_order_relaxed));
   EXPECT_LE(cache.size(), kMaxCacheSize);
+  EXPECT_EQ(cache.snapshotMemoryValues().size() * sizeof(int), cache.size());
 }
