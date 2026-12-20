@@ -783,6 +783,8 @@ Scene Load/Save (JSON)
 Animation System
 
 - A `Z3DAnimation` binds to the engine (view) and maintains timelines (`ZParameterAnimation` keys) for parameters (global: camera, etc.; object-specific).
+- Camera keys include field of view. Apply it at both endpoints as well as between keys so seeking and
+  alternating tile traversal reproduce the same framing. The receiving view owns viewport and clipping.
 - Binding and updates:
   - `ZAnimation::rebindView()` obtains parameter lists via `Z3DRenderingEngine::parametersOfViewSetting(id)` on the engine thread and binds animations without crossing QObject ownership.
   - `ZAnimation::tryLinkAnimationWith(id)` binds late objects and applies `m_currentTime` to their parameters immediately.

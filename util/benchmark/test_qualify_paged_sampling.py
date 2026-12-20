@@ -527,6 +527,11 @@ class TestSampling(unittest.TestCase):
                 )
 
             self.assertEqual(len(audit(text)["images"]), 4)
+            first = folder / "frames" / "pan_000.png"
+            first.write_bytes(solid_png(768, 96, 3))
+            with self.assertRaisesRegex(ValueError, "first frame"):
+                audit(text)
+            first.write_bytes(solid_png(768, 96, 1))
             with self.assertRaisesRegex(ValueError, "host restores"):
                 audit(text.replace("host_hits=2", "host_hits=0"))
             with self.assertRaisesRegex(ValueError, "eviction"):

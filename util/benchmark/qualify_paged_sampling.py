@@ -595,7 +595,9 @@ def audit_frames(folder, text, backend, scene, mode, poses):
                 "wrong or truncated PNG",
             )
     hashes = [digest(path) for path in paths]
-    # The first frame can still display a lower resolution preview.
+    # Each correctness sequence starts with two identical camera poses and settings.
+    if scene != "timing":
+        require(hashes[0] == hashes[1], "first frame differs from the repeated pose")
     if scene not in ("switch", "timing"):
         require(
             hashes[1] == hashes[3] != hashes[2],

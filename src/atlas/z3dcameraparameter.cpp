@@ -312,8 +312,8 @@ void Z3DCameraParameter::setValueSameAs(const ZParameter& rhs)
   const auto* src = static_cast<const Z3DCameraParameter*>(&rhs);
   m_value.setProjectionType(src->get().projectionType());
   m_value.setCamera(src->get().eye(), src->get().center(), src->get().upVector());
-  // m_value.setFrustum(src->get().fieldOfView(), m_value.aspectRatio(),
-  //                    src->get().nearDist(), src->get().farDist());
+  // Camera keys own the field of view. The destination owns the viewport and clipping range.
+  m_value.setFieldOfView(src->get().fieldOfView());
   m_value.setEyeSeparationAngle(src->get().eyeSeparationAngle());
   updatePara();
 }

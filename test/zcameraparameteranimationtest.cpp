@@ -188,6 +188,30 @@ TEST(ZCameraParameterTest, TileFrustumIdentifiesSynchronousRenderRegionChange)
   EXPECT_FALSE(applyingRenderRegionFrustum);
 }
 
+TEST(ZCameraParameterAnimationTest, KeyEndpointsRestoreFieldOfViewAndPreserveTargetViewport)
+{
+  ZCameraParameterAnimation anim("Camera");
+  Z3DCameraParameter source("Camera");
+  source.setFrustum(glm::radians(30.f), 1.f, 1.f, 1000.f);
+  anim.addKey(std::make_unique<ZCameraParameterKey>(0.0, source), /*keepRedundant=*/true);
+  source.setFrustum(glm::radians(70.f), 1.f, 1.f, 1000.f);
+  anim.addKey(std::make_unique<ZCameraParameterKey>(2.0, source), /*keepRedundant=*/true);
+
+  Z3DCameraParameter target("Camera");
+  target.viewportChanged(glm::uvec2(1920, 1080));
+  const auto checkFrame = [&](double time, float degrees) {
+    SCOPED_TRACE(time);
+    anim.updateParaToTime(time, &target);
+    EXPECT_FLOAT_EQ(target.get().fieldOfView(), glm::radians(degrees));
+    EXPECT_FLOAT_EQ(target.get().windowAspectRatio(), 16.f / 9.f);
+  };
+
+  // Seek from an interpolated frame so neither endpoint can reuse the preceding field of view.
+  checkFrame(1.0, 50.f);
+  checkFrame(0.0, 30.f);
+  checkFrame(2.0, 70.f);
+}
+
 TEST(ZCameraParameterAnimationTest, RotationSplineUsesSignConsistentQuaternions)
 {
   // Construct a sequence of camera rotations that crosses 180° so that the raw
