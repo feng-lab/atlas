@@ -833,7 +833,12 @@ changes.
   Full-scene stills matched the prior build for both APIs with one and four tiles. The mesh tests in
   `Z3DGeometryTest` cover required-fragment failure, retry, empty views, picking and in-place replacement.
   Replacing a 184-byte mesh beside a 132-byte mesh staged only the changed mesh.
-- [ ] Measure repeated geometry staging and reuse unchanged streamed mesh selections.
+- [x] **Reuse unchanged streamed mesh selections.** With identical bounds and LODs, all 124 frames
+  matched a control that refreshed each selection, including split meshes and single-object edits.
+  On the 34-frame zoom through 69 meshes, Vulkan geometry staging fell from 995 to 415 MB.
+  Device-local copies rose from 11 to 68 MB as stable selections entered the static cache. Across
+  four alternating pairs, median time in the rendering network summed over frames 1–33 fell from
+  282 to 254 ms. GPU time alone was less conclusive.
 - [ ] Profile remaining uploads when only part of one mesh changes LOD. Measure the cost of
   retaining individual rows against extra draws, cache entries and device memory.
 - [ ] Compare dual depth peeling chunk sizes by depth complexity and profile the PPLL prefix-sum

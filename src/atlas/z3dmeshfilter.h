@@ -293,6 +293,8 @@ private:
   std::vector<ZMesh*> m_runtimeNgVisibleMeshes;
   std::vector<glm::mat4> m_runtimeNgVisiblePosTransforms;
   std::vector<glm::mat3> m_runtimeNgVisiblePosTransformNormalMatrices;
+  // Ordered immutable submeshes last submitted to the renderer. Owned by m_runtimeNgLoadedRows.
+  std::vector<ZMesh*> m_runtimeNgPreparedMeshes;
   QTimer m_runtimeNgIdleTimer;
   uint64_t m_runtimeNgEpoch = 0;
   bool m_runtimeNgBaseReady = false;

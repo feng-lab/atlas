@@ -405,6 +405,8 @@ Neuroglancer Precomputed (HTTP)
     - Resolve all visible mesh manifests before selecting export detail or sharing the camera with tile workers.
       Each engine freezes its visible chunks for the full frame. Missing required data aborts the frame and releases
       the selection. Keep the manifest and its fragment offsets alive together throughout row loading.
+    - An unchanged ordered list of immutable submeshes can reuse geometry within the same source lifetime. Refresh
+      transforms and material values independently. Imported meshes can change in place, even at the same vertex count.
     - Saving/exporting an external-source Neuroglancer mesh materializes the finest mesh into the document before writing, clears the external-source JSON, and emits `meshChanged` so 3D views drop runtime LOD and treat the mesh as an ordinary local object.
   - Precomputed skeletons (`skeletons/`) are supported via `ZNeuroglancerPrecomputedSkeletonSource` (`src/atlas/zneuroglancerprecomputedskeleton.*`) and are imported into `ZSkeletonDoc` for SWC-like rendering.
   - Precomputed annotations collections are supported via `ZNeuroglancerPrecomputedAnnotationsSource` (`src/atlas/zneuroglancerprecomputedannotations.*`):

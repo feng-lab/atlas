@@ -879,9 +879,19 @@ void Z3DMeshFilter::prepareData()
     return;
   }
 
-  deregisterPickingObjects();
-
-  m_triangleListRenderer.setData(&m_meshList);
+  // Export and interactive selection share immutable chunks within a source
+  // epoch. Only the ordered selection determines geometry and picking IDs.
+  // Imported meshes can be edited in place and always require a refresh.
+  const bool runtimeMeshes = m_runtimeNgExportActive || hasRuntimeNeuroglancerLod();
+  if (!runtimeMeshes || m_runtimeNgPreparedMeshes.empty() || m_runtimeNgPreparedMeshes != m_meshList) {
+    deregisterPickingObjects();
+    m_triangleListRenderer.setData(&m_meshList);
+    if (runtimeMeshes) {
+      m_runtimeNgPreparedMeshes = m_meshList;
+    } else {
+      m_runtimeNgPreparedMeshes.clear();
+    }
+  }
   if (!m_meshPosTransforms.empty()) {
     CHECK(m_meshPosTransforms.size() == m_meshPosTransformNormalMatrices.size())
       << "Per-mesh transform arrays must match in size";
@@ -1142,6 +1152,7 @@ void Z3DMeshFilter::resetRuntimeNeuroglancerLodState()
   m_runtimeNgManifest.reset();
   m_runtimeNgBaseRows.clear();
   clearRuntimeNeuroglancerRequestFrontier();
+  m_runtimeNgPreparedMeshes.clear();
   m_runtimeNgLoadedRows.clear();
   m_runtimeNgRowsInFlight.clear();
   m_runtimeNgFailedRows.clear();
