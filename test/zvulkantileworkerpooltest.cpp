@@ -81,6 +81,7 @@
 #include <vector>
 
 ABSL_DECLARE_FLAG(nim::RenderBackend, atlas_default_render_backend);
+ABSL_DECLARE_FLAG(uint64_t, atlas_mesh_preferred_triangle_budget_per_segment);
 
 namespace nim {
 namespace {
@@ -3363,6 +3364,27 @@ void runMeshReplacementSmoke(RenderBackend backend)
   state["Color Mode StringIntOption"] = "Mesh Color";
   engine.read(id, state);
   EXPECT_EQ(capture(9), first);
+
+  // Split the same plane into an indexed quad and one unindexed triangle.
+  // Both pieces must keep the source color and picking ID after replacement.
+  absl::SetFlag(&FLAGS_atlas_mesh_preferred_triangle_budget_per_segment, uint64_t{2});
+  ZMesh subdivided;
+  subdivided.setVertices(std::vector<glm::vec3>{
+    {0,   48, 48},
+    {128, 48, 48},
+    {128, 96, 48},
+    {0,   96, 48},
+    {64,  96, 48}
+  });
+  subdivided.setIndices({2, 1, 0, 4, 2, 0, 3, 4, 0});
+  subdivided.generateNormals();
+  subdivided.setColors(std::vector<glm::vec4>(5, glm::vec4(1, 0, 0, 1)));
+  doc.meshDoc().replaceMeshGeometry(id, subdivided);
+  EXPECT_EQ(capture(10), first);
+  EXPECT_EQ(capture(11), first);
+  for (int x : {60, 260}) {
+    EXPECT_EQ(params.pickingManager.pickingObjectAtWidgetPos({x, 210}).objectId, id);
+  }
 }
 
 TEST(Z3DGeometryTest, VulkanMeshReplacementRefreshesVertexColors)

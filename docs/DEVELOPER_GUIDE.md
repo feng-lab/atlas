@@ -940,6 +940,7 @@ Vulkan Pipeline Invariants
   - Renderers should own a lazy segmentation plan per active backend capability set. The canonical source data stays untouched; backend switch invalidates only the derived plan and rebuilds it on first use for the new backend.
   - The common case must stay on a pass-through fast path: if no physical split is required and the full payload already fits one batch, renderers should keep using the original source vectors directly and emit exactly one segment with ordinal `0`.
   - Physical mesh splitting and batch packing are one renderer-owned policy. The normal mesh target is a preferred triangle budget chosen for throughput/UX; if a single mesh unit is too large, split it once into preferred mesh units first, then pack those units into one or more `RenderBatch` segments toward that preferred budget.
+  - Split pieces preserve triangle order and attribute seams. Reuse vertices by source index only when normals are complete. Keep separate corners when the renderer will generate normals after splitting, so adjacent faces retain flat shading.
   - Preferred segment budgets are user-tunable Abseil flags/settings. Current knobs are:
     - `--atlas_mesh_preferred_triangle_budget_per_segment`
     - `--atlas_sphere_preferred_instance_budget_per_segment`

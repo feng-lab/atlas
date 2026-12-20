@@ -239,7 +239,9 @@ public:
 
   void transformVerticesByMatrix(const glm::mat4& tfmat);
 
-  [[nodiscard]] std::vector<ZMesh> split(size_t numTriangle = 100000) const;
+  // Triangle lists in source order. Indexed meshes with complete normals
+  // retain shared vertices within each piece.
+  [[nodiscard]] std::vector<ZMesh> split(size_t trianglesPerPiece = 100000) const;
 
   void generateNormals(bool useAreaWeight = true);
 
@@ -384,8 +386,6 @@ private:
     Intersection,
     Difference
   };
-
-  void appendTriangle(const ZMesh& mesh, const glm::uvec3& triangle);
 
   [[nodiscard]] double signedVolumeOfTriangle(const glm::vec3& v1, const glm::vec3& v2, const glm::vec3& v3) const;
 

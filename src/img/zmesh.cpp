@@ -668,7 +668,7 @@ size_t ZMesh::numTriangles() const
     return n / 3;
   }
   if (m_type == Type::TRIANGLE_STRIP || m_type == Type::TRIANGLE_FAN) {
-    return n - 2;
+    return n < 3 ? 0 : n - 2;
   }
 
   return 0;
@@ -686,53 +686,11 @@ std::vector<glm::vec3> ZMesh::triangleVertices(size_t index) const
 
 std::vector<glm::uvec3> ZMesh::triangleIndices() const
 {
+  const size_t count = numTriangles();
   std::vector<glm::uvec3> result;
-  if (m_indices.empty()) {
-    if (m_type == Type::TRIANGLES) {
-      for (size_t i = 0; i < m_vertices.size() - 2; i += 3) {
-        result.emplace_back(i, i + 1, i + 2);
-      }
-    } else if (m_type == Type::TRIANGLE_STRIP) {
-      for (size_t i = 0; i < m_vertices.size() - 2; ++i) {
-        glm::uvec3 triangle;
-        if (i % 2 == 0) {
-          triangle[0] = i;
-          triangle[1] = i + 1;
-        } else {
-          triangle[0] = i + 1;
-          triangle[1] = i;
-        }
-        triangle[2] = i + 2;
-        result.push_back(triangle);
-      }
-    } else /*(m_type == Type::TRIANGLE_FAN)*/ {
-      for (size_t i = 1; i < m_vertices.size() - 1; ++i) {
-        result.emplace_back(0, i, i + 1);
-      }
-    }
-  } else {
-    if (m_type == Type::TRIANGLES) {
-      for (size_t i = 0; i < m_indices.size() - 2; i += 3) {
-        result.emplace_back(m_indices[i], m_indices[i + 1], m_indices[i + 2]);
-      }
-    } else if (m_type == Type::TRIANGLE_STRIP) {
-      for (size_t i = 0; i < m_indices.size() - 2; ++i) {
-        glm::uvec3 triangle;
-        if (i % 2 == 0) {
-          triangle[0] = m_indices[i];
-          triangle[1] = m_indices[i + 1];
-        } else {
-          triangle[0] = m_indices[i + 1];
-          triangle[1] = m_indices[i];
-        }
-        triangle[2] = m_indices[i + 2];
-        result.push_back(triangle);
-      }
-    } else /*(m_type == Type::TRIANGLE_FAN)*/ {
-      for (size_t i = 1; i < m_indices.size() - 1; ++i) {
-        result.emplace_back(m_indices[0], m_indices[i], m_indices[i + 1]);
-      }
-    }
+  result.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    result.push_back(triangleIndices(i));
   }
   return result;
 }
@@ -800,17 +758,72 @@ void ZMesh::transformVerticesByMatrix(const glm::mat4& tfmat)
   generateNormals();
 }
 
-std::vector<ZMesh> ZMesh::split(size_t numTriangle) const
+std::vector<ZMesh> ZMesh::split(size_t trianglesPerPiece) const
 {
-  size_t totalNumTri = numTriangles();
-  size_t numResult = std::ceil(1.0 * totalNumTri / numTriangle);
-  std::vector<ZMesh> res(numResult);
-  for (size_t i = 0; i < numResult; ++i) {
-    for (size_t j = i * numTriangle; j < std::min(totalNumTri, (i + 1) * numTriangle); ++j) {
-      res[i].appendTriangle(*this, triangleIndices(j));
-    }
+  CHECK_GT(trianglesPerPiece, 0u);
+  const size_t total = numTriangles();
+  if (total == 0) {
+    return {};
   }
-  return res;
+
+  // The renderer generates missing normals after splitting. Keep separate
+  // corners in that case so adjacent faces retain their original flat shading.
+  const bool share = hasIndices() && numNormals() == numVertices();
+  std::vector<uint32_t> localIndex(share ? numVertices() : 0);
+  std::vector<uint32_t> sourceVertices;
+  std::vector<ZMesh> pieces(1 + (total - 1) / trianglesPerPiece);
+  size_t first = 0;
+  for (auto& piece : pieces) {
+    const size_t count = std::min(trianglesPerPiece, total - first);
+    sourceVertices.clear();
+    std::vector<uint32_t> indices;
+    if (share) {
+      indices.reserve(3 * count);
+    }
+    for (size_t i = first; i < first + count; ++i) {
+      const auto triangle = triangleIndices(i);
+      for (int corner = 0; corner < 3; ++corner) {
+        const uint32_t source = triangle[corner];
+        if (source >= numVertices()) {
+          throw ZException(fmt::format("Triangle {} references missing vertex {}", i, source));
+        }
+        if (!share) {
+          sourceVertices.push_back(source);
+          continue;
+        }
+        // Check the reverse mapping to ignore entries from earlier pieces
+        // without clearing a source-sized table at every split.
+        auto& local = localIndex[source];
+        if (local >= sourceVertices.size() || sourceVertices[local] != source) {
+          local = static_cast<uint32_t>(sourceVertices.size());
+          sourceVertices.push_back(source);
+        }
+        indices.push_back(local);
+      }
+    }
+    first += count;
+    if (indices.size() > sourceVertices.size()) {
+      piece.m_indices = std::move(indices);
+    }
+
+    // Copy all complete streams in the same order. Distinct source indices
+    // preserve seams even when the positions happen to coincide.
+    const auto gather = [&](const auto& src, auto& dst) {
+      if (src.size() >= numVertices()) {
+        dst.reserve(sourceVertices.size());
+        for (uint32_t source : sourceVertices) {
+          dst.push_back(src[source]);
+        }
+      }
+    };
+    gather(m_vertices, piece.m_vertices);
+    gather(m_normals, piece.m_normals);
+    gather(m_colors, piece.m_colors);
+    gather(m_1DTextureCoordinates, piece.m_1DTextureCoordinates);
+    gather(m_2DTextureCoordinates, piece.m_2DTextureCoordinates);
+    gather(m_3DTextureCoordinates, piece.m_3DTextureCoordinates);
+  }
+  return pieces;
 }
 
 void ZMesh::generateNormals(bool useAreaWeight)
@@ -1775,47 +1788,6 @@ ZImg ZMesh::toLabelImg(size_t width, size_t height, size_t depth, const glm::mat
     data[i] = selectEnclosedPoints->IsInside(i);
   }
   return res;
-}
-
-void ZMesh::appendTriangle(const ZMesh& mesh, const glm::uvec3& triangle)
-{
-  if (!m_indices.empty() || m_type != Type::TRIANGLES) {
-    return;
-  }
-
-  m_vertices.push_back(mesh.m_vertices[triangle[0]]);
-  m_vertices.push_back(mesh.m_vertices[triangle[1]]);
-  m_vertices.push_back(mesh.m_vertices[triangle[2]]);
-
-  if (mesh.num1DTextureCoordinates() > 0) {
-    m_1DTextureCoordinates.push_back(mesh.m_1DTextureCoordinates[triangle[0]]);
-    m_1DTextureCoordinates.push_back(mesh.m_1DTextureCoordinates[triangle[1]]);
-    m_1DTextureCoordinates.push_back(mesh.m_1DTextureCoordinates[triangle[2]]);
-  }
-
-  if (mesh.num2DTextureCoordinates() > 0) {
-    m_2DTextureCoordinates.push_back(mesh.m_2DTextureCoordinates[triangle[0]]);
-    m_2DTextureCoordinates.push_back(mesh.m_2DTextureCoordinates[triangle[1]]);
-    m_2DTextureCoordinates.push_back(mesh.m_2DTextureCoordinates[triangle[2]]);
-  }
-
-  if (mesh.num3DTextureCoordinates() > 0) {
-    m_3DTextureCoordinates.push_back(mesh.m_3DTextureCoordinates[triangle[0]]);
-    m_3DTextureCoordinates.push_back(mesh.m_3DTextureCoordinates[triangle[1]]);
-    m_3DTextureCoordinates.push_back(mesh.m_3DTextureCoordinates[triangle[2]]);
-  }
-
-  if (mesh.numNormals() > 0) {
-    m_normals.push_back(mesh.m_normals[triangle[0]]);
-    m_normals.push_back(mesh.m_normals[triangle[1]]);
-    m_normals.push_back(mesh.m_normals[triangle[2]]);
-  }
-
-  if (mesh.numColors() > 0) {
-    m_colors.push_back(mesh.m_colors[triangle[0]]);
-    m_colors.push_back(mesh.m_colors[triangle[1]]);
-    m_colors.push_back(mesh.m_colors[triangle[2]]);
-  }
 }
 
 double ZMesh::signedVolumeOfTriangle(const glm::vec3& v1, const glm::vec3& v2, const glm::vec3& v3) const

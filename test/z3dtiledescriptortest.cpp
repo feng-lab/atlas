@@ -676,6 +676,176 @@ TEST(Z3DTileDescriptorTest, InvalidExtentsAndAttachmentOverflowFailFast)
                             "cannot exceed the physical output width");
 }
 
+TEST(ZMeshTest, SplitKeepsSharedIndicesAndAttributeSeamsWithinEachPiece)
+{
+  // Two adjacent quads. Vertices 0 and 4 occupy the same position on a seam.
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {0, 0, 0},
+    {1, 0, 0},
+    {1, 1, 0},
+    {0, 1, 0},
+    {0, 0, 0},
+    {2, 0, 0},
+    {2, 1, 0}
+  });
+  mesh.setIndices({2, 0, 1, 4, 2, 3, 1, 5, 2, 5, 6, 2});
+  std::vector<glm::vec3> normals(mesh.numVertices(), {0, 0, 1});
+  normals[4] = {0, 1, 0};
+  mesh.setNormals(normals);
+  std::vector<glm::vec4> colors;
+  std::vector<float> tex1;
+  std::vector<glm::vec2> tex2;
+  std::vector<glm::vec3> tex3;
+  for (size_t i = 0; i < mesh.numVertices(); ++i) {
+    const float t = static_cast<float>(i) / 8.f;
+    colors.emplace_back(1.f, 0.f, t, 1.f - t);
+    tex1.push_back(t);
+    tex2.emplace_back(t, 1.f);
+    tex3.emplace_back(0.f, 1.f, t);
+  }
+  mesh.setColors(colors);
+  mesh.setTextureCoordinates(tex1);
+  mesh.setTextureCoordinates(tex2);
+  mesh.setTextureCoordinates(tex3);
+
+  const auto pieces = mesh.split(2);
+  ASSERT_EQ(pieces.size(), 2u);
+  EXPECT_EQ(pieces[0].numVertices(), 5u);
+  EXPECT_EQ(pieces[1].numVertices(), 4u);
+  size_t corner = 0;
+  for (const auto& piece : pieces) {
+    ASSERT_EQ(piece.indices().size(), 6u);
+    ASSERT_EQ(piece.numNormals(), piece.numVertices());
+    ASSERT_EQ(piece.numColors(), piece.numVertices());
+    ASSERT_EQ(piece.num1DTextureCoordinates(), piece.numVertices());
+    ASSERT_EQ(piece.num2DTextureCoordinates(), piece.numVertices());
+    ASSERT_EQ(piece.num3DTextureCoordinates(), piece.numVertices());
+    for (const auto local : piece.indices()) {
+      SCOPED_TRACE(corner);
+      const auto source = mesh.indices()[corner++];
+      ASSERT_LT(local, piece.numVertices());
+      EXPECT_EQ(piece.vertices()[local], mesh.vertices()[source]);
+      EXPECT_EQ(piece.normals()[local], normals[source]);
+      EXPECT_EQ(piece.colors()[local], colors[source]);
+      EXPECT_EQ(piece.textureCoordinates1D()[local], tex1[source]);
+      EXPECT_EQ(piece.textureCoordinates2D()[local], tex2[source]);
+      EXPECT_EQ(piece.textureCoordinates3D()[local], tex3[source]);
+    }
+  }
+}
+
+TEST(ZMeshTest, SplitKeepsUnindexedTrianglesInOrder)
+{
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {0, 0, 0},
+    {1, 0, 0},
+    {1, 1, 0},
+    {0, 0, 0},
+    {1, 1, 0},
+    {0, 1, 0}
+  });
+  const auto pieces = mesh.split(1);
+  ASSERT_EQ(pieces.size(), 2u);
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    EXPECT_FALSE(pieces[i].hasIndices());
+    ASSERT_EQ(pieces[i].numTriangles(), 1u);
+    EXPECT_EQ(pieces[i].vertices(), mesh.triangleVertices(i));
+  }
+}
+
+TEST(ZMeshTest, SplitPreservesStripWindingAndFanCenterAcrossOddBoundary)
+{
+  for (const auto type : {ZMesh::Type::TRIANGLE_STRIP, ZMesh::Type::TRIANGLE_FAN}) {
+    ZMesh mesh(type);
+    mesh.setVertices(std::vector<glm::vec3>{
+      {0,  0, 0},
+      {1,  0, 0},
+      {2,  1, 0},
+      {2,  2, 0},
+      {1,  3, 0},
+      {0,  3, 0},
+      {-1, 1, 0}
+    });
+    mesh.setNormals(std::vector<glm::vec3>(mesh.numVertices(), {0, 0, 1}));
+    mesh.setIndices({6, 0, 1, 2, 3, 4, 5});
+    const auto triangles = mesh.triangleIndices();
+    ASSERT_EQ(triangles.size(), 5u);
+    EXPECT_EQ(triangles[3], type == ZMesh::Type::TRIANGLE_STRIP ? glm::uvec3(3, 2, 4) : glm::uvec3(6, 3, 4));
+    const auto pieces = mesh.split(3);
+    ASSERT_EQ(pieces.size(), 2u);
+    size_t triangle = 0;
+    for (const auto& piece : pieces) {
+      ASSERT_EQ(piece.type(), ZMesh::Type::TRIANGLES);
+      ASSERT_EQ(piece.numTriangles(), triangle == 0 ? 3u : 2u);
+      EXPECT_EQ(piece.numVertices(), piece.numTriangles() + 2);
+      for (size_t i = 0; i < piece.numTriangles(); ++i) {
+        EXPECT_EQ(piece.triangleVertices(i), mesh.triangleVertices(triangle++));
+      }
+    }
+  }
+}
+
+TEST(ZMeshTest, SplitWithoutNormalsKeepsFlatShading)
+{
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {0, 0, 0},
+    {1, 0, 0},
+    {0, 1, 0},
+    {0, 0, 1}
+  });
+  mesh.setIndices({0, 1, 2, 0, 3, 1, 0, 2, 3});
+  auto pieces = mesh.split(2);
+  ASSERT_EQ(pieces.size(), 2u);
+  auto& corner = pieces.front();
+  EXPECT_FALSE(corner.hasIndices());
+  corner.generateNormals();
+  ASSERT_EQ(corner.numNormals(), 6u);
+  EXPECT_EQ(corner.normals()[0], glm::vec3(0, 0, 1));
+  EXPECT_EQ(corner.normals()[3], glm::vec3(0, 1, 0));
+}
+
+TEST(ZMeshTest, SplitDropsUnusedIndicesAndIncompleteAttributes)
+{
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {0, 0, 0},
+    {1, 0, 0},
+    {1, 1, 0},
+    {0, 1, 0}
+  });
+  mesh.setIndices({0, 1, 2, 0, 2, 3});
+  mesh.setNormals(std::vector<glm::vec3>(4, {0, 0, 1}));
+  mesh.setColors(std::vector<glm::vec4>(3, glm::vec4(1.f)));
+  const auto pieces = mesh.split(1);
+  ASSERT_EQ(pieces.size(), 2u);
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    EXPECT_FALSE(pieces[i].hasIndices());
+    EXPECT_EQ(pieces[i].vertices(), mesh.triangleVertices(i));
+    EXPECT_TRUE(pieces[i].colors().empty());
+  }
+}
+
+TEST(ZMeshTest, SplitHandlesShortPrimitivesAndRejectsMissingVertices)
+{
+  for (const auto type : {ZMesh::Type::TRIANGLES, ZMesh::Type::TRIANGLE_STRIP, ZMesh::Type::TRIANGLE_FAN}) {
+    ZMesh mesh(type);
+    EXPECT_TRUE(mesh.split(1).empty());
+    EXPECT_TRUE(mesh.triangleIndices().empty());
+    mesh.setVertices(std::vector<glm::vec3>{
+      {0, 0, 0},
+      {1, 0, 0}
+    });
+    EXPECT_TRUE(mesh.split(1).empty());
+    mesh.setIndices({0});
+    EXPECT_TRUE(mesh.triangleIndices().empty());
+    mesh.setIndices({0, 1, 2});
+    EXPECT_THROW((void)mesh.split(1), ZException);
+  }
+}
+
 class ZVulkanBlockIdPlanTest : public ::testing::Test
 {
 protected:

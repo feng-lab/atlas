@@ -843,12 +843,19 @@ changes.
   reduced mesh uploads by about a quarter on all three zoom paths. Earlier promotion and caching
   individual submeshes did not consistently improve frame time. Grouping by source chunk helped
   close views but slowed the wider zoom. Keep the existing batch and cache policy for now.
-- [ ] Preserve shared vertices when splitting large indexed meshes. Check attribute seams, normals,
-  triangle order, picking and hard stream limits on both backends.
-- [ ] Test bounded reuse of whole mesh batches across animation tiles. With indexed splits and reuse,
-  a six-frame 4K zoom on the M5 Pro rendered in 1.1 s versus 2.5 s with compact colors alone.
-  The prototype retained every batch identity. Measure long exports, memory pressure and invalidation
-  before adopting it.
+- [x] **Preserve shared vertices when splitting indexed meshes.** On the M5 Pro, all six 4K
+  mesh zoom frames matched on each backend. Across both execution orders, summed rendering time
+  fell from 2.50 to 2.01 s on Vulkan and from 2.25 to 1.82 s on OpenGL. In the separate PPLL
+  stress view, both builds varied only where differently colored fragments had identical depth.
+- [x] **Compare mesh batch reuse with changing tile order.** On an 18-frame Vulkan zoom,
+  retaining four versions per batch reduced rendering from 5.88 to 3.40 s. Completing each
+  frame's tiles together took 2.47 s with identical images and required no history cache.
+  Keep parallel frame assembly. Saving frames synchronously erased the wall-time gain.
+- [ ] **Evaluate frame ordering for mesh LOD animations.** Animated visibility and transforms
+  matched on both backends. The six-frame zoom also improved with a 4 GiB Vulkan residency
+  budget. With automatic budgeting, peak process memory grew by 0.8 GB. Check larger scenes,
+  stereo, cancellation and tighter budgets before changing traversal. Preserve tile locality
+  for paged volumes.
 - [x] **Check depth peeling convergence and submission cost.** A zero-alpha rear surface could
   hide interior layers on both backends. OpenGL also needed the previous peel's textures for image
   layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on
