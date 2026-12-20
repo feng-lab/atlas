@@ -537,6 +537,11 @@ Architecture Overview
   or a brief pause. A new move must request a fresh preview even when the compositor is already invalid.
   Keep the idle interval separate from the time allowed for a slow preview. Release can cancel a superseded
   preview immediately. Both that request and any delayed cancellation must target only the original preview.
+  Publish each resize immediately for input and capture. Display the last completed image at native size
+  until the next frame arrives. Finish pending Vulkan previews before replacing their targets and invalidate
+  the old picking map until the compositor draws at the new size. Use Qt's nearest-pixel rounding for
+  canvas dimensions. Keep pointer positions in logical coordinates until picking, and explicit export
+  dimensions in physical pixels.
 - Rendering engine (`Z3DRenderingEngine`) — owns one complete GL or Vulkan rendering pipeline, including its context or
   device, scratch pool, global parameters, compositor, network evaluator, and per-object 3D views. Each active Vulkan
   pipeline uses one logical device; a Vulkan worker has immutable backend and exact-device-selection affinity.

@@ -768,7 +768,11 @@ std::optional<glm::uvec2> Z3DRenderingEngine::ZVulkanTileWorkerPool::fullOutputP
   CHECK_GE(devicePixelRatio, 1.0);
   CHECK(!m_interactiveRegions.empty());
   CHECK_EQ(m_interactiveRegions.size(), participantCount());
-  if (logicalPosition.x < 0 || logicalPosition.y < 0) {
+  // A rounded-up physical extent can include part of the first pixel outside
+  // the logical canvas. Reject out-of-view input before scaling coordinates.
+  const auto logicalSize = m_canonicalEngine.m_canvasLogicalSize;
+  if (logicalPosition.x < 0 || logicalPosition.y < 0 || static_cast<uint32_t>(logicalPosition.x) >= logicalSize.x ||
+      static_cast<uint32_t>(logicalPosition.y) >= logicalSize.y) {
     return std::nullopt;
   }
   const glm::uvec2 fullExtent = m_interactiveRegions.front().fullOutputExtent();

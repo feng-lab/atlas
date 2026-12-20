@@ -732,10 +732,18 @@ changes.
   1,280 × 960 volume view under both Vulkan budgets and OpenGL. Neither deadline fired at this size.
   At 2,560 × 1,920 the shorter timer fired mostly during resize. All 80 paired settled captures matched
   across the 32 runs. The idle interval before refinement stays at 32 ms.
-- [ ] **Keep large Vulkan resizes responsive.** With automatic budgeting, 42 readbacks completed during
-  four rapid resizes starting at 2,560 × 1,920. None reached the canvas before release under either
-  deadline. A separate trace confirmed that newer sizes invalidated the pending readbacks. Try coalescing
-  size changes while presenting the last valid image. Preserve revision checks and picking coordinates.
+- [x] **Keep large Vulkan resizes responsive.** Finish pending previews before changing the target revision.
+  Keep size notifications immediate for capture and input. On the M5 Pro, four 20-step drags between
+  2,496 × 1,728 and 3,136 × 1,968 at 16 ms intervals showed 52 fresh frames on the 30 GiB volume
+  with automatic budgeting, up from zero. At 1,680 MiB both versions showed 48. Leaving the image at
+  native size can briefly expose the canvas edges during enlargement. It reduced median Qt paint time
+  from 1.65 to 0.50 ms on the automatic volume compared with stretching the previous image. All 24
+  paired images matched across the volume, transparent mesh and OpenGL checks.
+- [x] **Match Qt's physical canvas size at fractional scales.** At 125%, a 902 × 582 logical viewport now
+  renders all 1,128 × 728 pixels. Truncation had left the last row and column uncovered. On the M5 Pro,
+  all 20 OpenGL and Vulkan viewport captures matched the rendered pixels at simulated scales from 100%
+  to 200%. Mesh picking and current-size captures passed, and fixed exports stayed at 513 × 321.
+  Native fractional displays, moving between monitors and multi-GPU presentation still need hardware checks.
 - [x] **Wake on mandatory Vulkan fence completion.** Strict residency split each painted volume preview into
   nine synchronous submissions. Sleeping after each unsuccessful poll delayed even short passes. Enabling
   strict scheduling with the original 32,768 slots reproduced the delay. A bounded fence wait preserves every

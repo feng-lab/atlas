@@ -3133,7 +3133,19 @@ void Z3DRenderingEngine::onCanvasResized(size_t physicalWidth,
   CHECK_LE(physicalHeight, static_cast<size_t>(std::numeric_limits<int>::max()));
   CHECK_LE(logicalWidth, static_cast<size_t>(std::numeric_limits<int>::max()));
   CHECK_LE(logicalHeight, static_cast<size_t>(std::numeric_limits<int>::max()));
-  m_canvasOutputSize = glm::uvec2(physicalWidth, physicalHeight);
+  const glm::uvec2 newSize(physicalWidth, physicalHeight);
+  if (!m_vulkanTileWorkerPool && newSize != m_outputSize) {
+    if (m_motionTimer && m_compositor->rendererBase().activeBackend() == RenderBackend::Vulkan &&
+        m_vkDevice->frameExecutor().hasInFlightFrames()) {
+      // Replacing the output targets already requires GPU completion. Drain while the
+      // previous extent and revision are still valid so its preview can reach Qt.
+      m_scratchPool->reclaimVulkanScratchMemory(Z3DScratchResourcePool::VulkanScratchReclaimMode::WaitForIdle);
+    }
+    // Input can precede the next preview. Its coordinates no longer address
+    // the previous picking attachments. The compositor rebinds them when drawn.
+    m_globalParas->pickingManager.resetRenderTarget();
+  }
+  m_canvasOutputSize = newSize;
   m_canvasLogicalSize = glm::uvec2(logicalWidth, logicalHeight);
   m_canvasDevicePixelRatio = devicePixelRatio;
   m_globalParas->setDevicePixelRatio(static_cast<float>(devicePixelRatio));

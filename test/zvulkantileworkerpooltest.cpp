@@ -49,8 +49,10 @@
 
 #include <QApplication>
 #include <QEvent>
+#include <QGraphicsPixmapItem>
 #include <QImage>
 #include <QMouseEvent>
+#include <QResizeEvent>
 #include <QSignalSpy>
 #include <QSurfaceFormat>
 #include <QTemporaryDir>
@@ -1828,11 +1830,66 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
   QCoreApplication::sendPostedEvents(&engine, QEvent::LayoutRequest);
   ASSERT_TRUE(complete()) << "Release must resume refinement without waiting for the timer";
 
-  // Resize has no mouse release. Let the actual event loop resume refinement.
-  canvas.canvasSizeChanged(640, 128, 640, 128, 1.);
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+  const auto* item = qgraphicsitem_cast<QGraphicsPixmapItem*>(canvas.scene()->items().value(0));
+  ASSERT_NE(item, nullptr);
+  ASSERT_FALSE(item->pixmap().isNull());
+  const auto originalKey = item->pixmap().cacheKey();
+#endif
+  auto& picking = engine.globalParas().pickingManager;
+  const auto hasPicking = [&] {
+    return backend == RenderBackend::Vulkan ? picking.hasVulkanTarget() : picking.hasGlTarget();
+  };
+  ASSERT_TRUE(hasPicking());
+  const auto resize = [&](QSize size) {
+    // A hidden canvas defers resize events.
+    QResizeEvent event(size, canvas.size());
+    canvas.resize(size);
+    QApplication::sendEvent(canvas.viewport(), &event);
+    const QSize pixels = size * canvas.devicePixelRatio();
+    const glm::uvec2 expected(pixels.width(), pixels.height());
+    EXPECT_EQ(canvas.physicalSize(), expected);
+    EXPECT_EQ(engine.outputSize(), expected);
+    EXPECT_FALSE(hasPicking());
+  };
+  for (const QSize size : {QSize(513, 161), QSize(514, 162)}) {
+    resize(size);
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+    EXPECT_EQ(item->pixmap().cacheKey(), originalKey);
+    EXPECT_TRUE(item->sceneTransform().isIdentity());
+#endif
+  }
   ASSERT_NO_FATAL_FAILURE(preview(resized));
-  EXPECT_EQ(resized.size(), QSize(640, 128));
+  EXPECT_TRUE(hasPicking());
+  const auto physical = canvas.physicalSize();
+  EXPECT_EQ(resized.size(), QSize(physical.x, physical.y));
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+  EXPECT_EQ(item->pixmap().size(), resized.size());
+  EXPECT_TRUE(item->sceneTransform().isIdentity());
+#endif
+  // Resize has no mouse release. Let the actual event loop resume refinement.
   EXPECT_TRUE(QTest::qWaitFor(complete, 10000));
+  if (backend == RenderBackend::Vulkan) {
+    auto& compositor = engine.compositor();
+    compositor.setReadbackCompletionPolicy(ReadbackCompletionPolicy::ReturnAfterSubmit);
+    const auto previous = compositor.lastPublishedRenderFrameToken(MonoEye);
+    resize({512, 160});
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+    const auto submittedSize = canvas.physicalSize();
+#endif
+    QCoreApplication::sendPostedEvents(&engine, QEvent::UpdateRequest);
+    // Resize again without pumping completions. The submitted preview must
+    // have reached the canvas by the time its targets are replaced.
+    resize({640, 128});
+    EXPECT_GT(compositor.lastPublishedRenderFrameToken(MonoEye), previous);
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+    EXPECT_EQ(item->pixmap().size(), QSize(submittedSize.x, submittedSize.y));
+    EXPECT_TRUE(item->sceneTransform().isIdentity());
+#endif
+    compositor.setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+    ASSERT_NO_FATAL_FAILURE(preview(resized));
+    EXPECT_TRUE(QTest::qWaitFor(complete, 10000));
+  }
   EXPECT_TRUE(errors.isEmpty());
 }
 
@@ -1848,7 +1905,10 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mod
   ASSERT_TRUE(setCommandLineOption("atlas_log_benchmark_render_timings", "true"));
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
   ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
-  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(768u * 1024 * 1024)));
+  // Strict residency forces synchronous completion even for a submitted preview.
+  const bool asyncResize = backend == RenderBackend::Vulkan && mode == NavigationMode::Smooth;
+  const auto budgetBytes = asyncResize ? 0u : 768u * 1024 * 1024;
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(budgetBytes)));
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
   const QString path = directory.filePath(QStringLiteral("interactive.tif"));

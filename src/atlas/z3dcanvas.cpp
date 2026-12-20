@@ -47,6 +47,13 @@ namespace {
 constexpr qreal kRegionalPixmapZValue = 1.0;
 #endif
 
+[[nodiscard]] glm::uvec2 physicalCanvasSize(const QSize& logicalSize, qreal devicePixelRatio)
+{
+  // QSize rounds like Qt's backing store, including half-pixel extents.
+  const QSize pixels = logicalSize * devicePixelRatio;
+  return glm::uvec2(pixels.width(), pixels.height());
+}
+
 [[nodiscard]] std::optional<glm::dmat3> tryExtractCoordLinearInvFromView3DJson(const json::object& view3dJson)
 {
   const std::string coordKey = "Coord Transform 3DTransform";
@@ -131,7 +138,6 @@ Z3DCanvas::Z3DCanvas(const QString& title, int width, int height, QWidget* paren
   Q_UNUSED(f)
   m_scene = std::make_unique<QGraphicsScene>(0, 0, width, height);
   m_pixmapItem = new QGraphicsPixmapItem();
-  // m_pixmapItem->setTransformationMode(Qt::SmoothTransformation);
   m_scene->addItem(m_pixmapItem);
   setScene(m_scene.get());
 #endif
@@ -1305,6 +1311,11 @@ void Z3DCanvas::resizeEvent(QResizeEvent* event)
   publishCanvasGeometry(event->size());
 }
 
+glm::uvec2 Z3DCanvas::physicalSize() const
+{
+  return physicalCanvasSize(size(), devicePixelRatio());
+}
+
 void Z3DCanvas::publishCanvasGeometry(const QSize& logicalSize)
 {
   CHECK_GT(logicalSize.width(), 0);
@@ -1315,12 +1326,11 @@ void Z3DCanvas::publishCanvasGeometry(const QSize& logicalSize)
   const qreal dpr = devicePixelRatio();
   CHECK(std::isfinite(dpr));
   CHECK_GE(dpr, 1.0);
-  const size_t logicalWidth = static_cast<size_t>(logicalSize.width());
-  const size_t logicalHeight = static_cast<size_t>(logicalSize.height());
-  Q_EMIT canvasSizeChanged(static_cast<size_t>(logicalWidth * dpr),
-                           static_cast<size_t>(logicalHeight * dpr),
-                           logicalWidth,
-                           logicalHeight,
+  const auto pixels = physicalCanvasSize(logicalSize, dpr);
+  Q_EMIT canvasSizeChanged(pixels.x,
+                           pixels.y,
+                           static_cast<size_t>(logicalSize.width()),
+                           static_cast<size_t>(logicalSize.height()),
                            dpr);
 }
 

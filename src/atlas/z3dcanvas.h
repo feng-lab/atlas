@@ -92,11 +92,7 @@ public:
   // ownership crosses from the rendering engine.
   void presentRegionalRendering(Z3DRenderingEngine* sourceEngine, size_t regionIndex, const Z3DTileDescriptor& region);
 
-  // for high dpi support like retina
-  glm::uvec2 physicalSize()
-  {
-    return glm::uvec2(width() * devicePixelRatio(), height() * devicePixelRatio());
-  }
+  [[nodiscard]] glm::uvec2 physicalSize() const;
 
   glm::uvec2 logicalSize()
   {
@@ -161,8 +157,6 @@ protected:
   //  { viewport()->setCursor(c); }
 
 private:
-  // double devicePixelRatio();
-
   void publishCanvasGeometry(const QSize& logicalSize);
 
   void ensure3dSwcNodeActions();
