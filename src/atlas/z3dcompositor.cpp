@@ -41,6 +41,8 @@
 
 ABSL_FLAG(bool, atlas_vk_copy_yflip_in_shader, true, "Use y-flip in Vulkan final copy shader instead of UI flip");
 ABSL_DECLARE_FLAG(bool, atlas_vk_ddp_indirect_count);
+ABSL_DECLARE_FLAG(bool, run_export_3d_scene);
+ABSL_DECLARE_FLAG(bool, run_export_3d_animation);
 ABSL_FLAG(int32_t, atlas_ddp_max_passes, 100, "Maximum dual-depth peeling peel passes (applies to GL and Vulkan)");
 ABSL_FLAG(int32_t,
           atlas_vk_ddp_cpu_chunk_passes,
@@ -51,6 +53,13 @@ ABSL_FLAG(int32_t,
 
 namespace {
 using namespace nim;
+
+// Only dedicated export processes have no picking consumer. Desktop screenshots
+// and interactive tiles can still be queried for the object under the cursor.
+bool needsPicking()
+{
+  return !absl::GetFlag(FLAGS_run_export_3d_scene) && !absl::GetFlag(FLAGS_run_export_3d_animation);
+}
 
 // Called only between submissions. A refusal here can safely subdivide the
 // export. Once a Vulkan frame is open, a failed submission is never retried.
@@ -555,8 +564,10 @@ Z3DCompositor::Z3DCompositor(Z3DGlobalParameters& globalParas, QObject* parent)
     m_ddpFinalShader = std::make_unique<Z3DShaderProgram>();
     m_ddpFinalShader->loadFromSourceFile("pass.vert", "dual_peeling_final.frag", m_rendererBase.generateHeader());
 
-    ensurePickingTarget(glm::uvec2(32u, 32u));
-  } else {
+    if (needsPicking()) {
+      ensurePickingTarget(glm::uvec2(32u, 32u));
+    }
+  } else if (needsPicking()) {
     ensurePickingTargetVulkan(glm::uvec2(32u, 32u));
   }
   addInteractionHandler(globalParas.interactionHandler);
@@ -1604,61 +1615,62 @@ double Z3DCompositor::processGL(Z3DEye eye)
     CHECK_GL_ERROR
   }
 
-  // render picking objects
-  ensurePickingTarget(m_monoCurrentTarget->renderTarget->size());
-  if (filters.empty() && !showHandleFilters.empty()) {
-    pickingManager().bindTarget();
-    pickingManager().clearTarget();
-    for (auto& showHandleFilter : showHandleFilters) {
-      showHandleFilter->setViewport(pickingManager().renderTarget().size());
-      showHandleFilter->renderHandlePicking(eye);
-    }
-    pickingManager().releaseTarget();
-  } else if (showHandleFilters.empty() && !filters.empty()) {
-    pickingManager().bindTarget();
-    pickingManager().clearTarget();
-    for (auto geomFilter : filters) {
-      if (geomFilter->isReady(eye)) {
-        geomFilter->setViewport(pickingManager().renderTarget().size());
-        geomFilter->renderPicking(eye);
+  if (needsPicking()) {
+    ensurePickingTarget(m_monoCurrentTarget->renderTarget->size());
+    if (filters.empty() && !showHandleFilters.empty()) {
+      pickingManager().bindTarget();
+      pickingManager().clearTarget();
+      for (auto& showHandleFilter : showHandleFilters) {
+        showHandleFilter->setViewport(pickingManager().renderTarget().size());
+        showHandleFilter->renderHandlePicking(eye);
       }
-    }
-    pickingManager().releaseTarget();
-  } else if (!filters.empty() && !showHandleFilters.empty()) {
-    auto pickSize = pickingManager().renderTarget().size();
-    auto leaseHandles = m_rendererBase.scratchPool().acquireTempRenderTarget2D(pickSize);
-    // VLOG(1) << "lease acquired";
-    auto leaseGeoms = m_rendererBase.scratchPool().acquireTempRenderTarget2D(pickSize);
-    // VLOG(1) << "lease acquired";
-
-    leaseHandles.renderTarget->bind();
-    leaseHandles.renderTarget->clear();
-    for (auto& showHandleFilter : showHandleFilters) {
-      showHandleFilter->setViewport(leaseHandles.renderTarget->size());
-      showHandleFilter->renderHandlePicking(eye);
-    }
-    leaseHandles.renderTarget->release();
-
-    leaseGeoms.renderTarget->bind();
-    leaseGeoms.renderTarget->clear();
-    for (auto geomFilter : filters) {
-      if (geomFilter->isReady(eye)) {
-        geomFilter->setViewport(leaseGeoms.renderTarget->size());
-        geomFilter->renderPicking(eye);
-        CHECK_GL_ERROR
+      pickingManager().releaseTarget();
+    } else if (showHandleFilters.empty() && !filters.empty()) {
+      pickingManager().bindTarget();
+      pickingManager().clearTarget();
+      for (auto geomFilter : filters) {
+        if (geomFilter->isReady(eye)) {
+          geomFilter->setViewport(pickingManager().renderTarget().size());
+          geomFilter->renderPicking(eye);
+        }
       }
-    }
-    leaseGeoms.renderTarget->release();
+      pickingManager().releaseTarget();
+    } else if (!filters.empty() && !showHandleFilters.empty()) {
+      auto pickSize = pickingManager().renderTarget().size();
+      auto leaseHandles = m_rendererBase.scratchPool().acquireTempRenderTarget2D(pickSize);
+      // VLOG(1) << "lease acquired";
+      auto leaseGeoms = m_rendererBase.scratchPool().acquireTempRenderTarget2D(pickSize);
+      // VLOG(1) << "lease acquired";
 
-    pickingManager().bindTarget();
-    pickingManager().clearTarget();
-    setViewport(pickingManager().renderTarget().size());
-    m_firstOnTopRenderer.setColorTexture1(leaseHandles.renderTarget->colorTexture());
-    m_firstOnTopRenderer.setDepthTexture1(leaseHandles.renderTarget->depthTexture());
-    m_firstOnTopRenderer.setColorTexture2(leaseGeoms.renderTarget->colorTexture());
-    m_firstOnTopRenderer.setDepthTexture2(leaseGeoms.renderTarget->depthTexture());
-    m_rendererBase.render(eye, m_firstOnTopRenderer);
-    pickingManager().releaseTarget();
+      leaseHandles.renderTarget->bind();
+      leaseHandles.renderTarget->clear();
+      for (auto& showHandleFilter : showHandleFilters) {
+        showHandleFilter->setViewport(leaseHandles.renderTarget->size());
+        showHandleFilter->renderHandlePicking(eye);
+      }
+      leaseHandles.renderTarget->release();
+
+      leaseGeoms.renderTarget->bind();
+      leaseGeoms.renderTarget->clear();
+      for (auto geomFilter : filters) {
+        if (geomFilter->isReady(eye)) {
+          geomFilter->setViewport(leaseGeoms.renderTarget->size());
+          geomFilter->renderPicking(eye);
+          CHECK_GL_ERROR
+        }
+      }
+      leaseGeoms.renderTarget->release();
+
+      pickingManager().bindTarget();
+      pickingManager().clearTarget();
+      setViewport(pickingManager().renderTarget().size());
+      m_firstOnTopRenderer.setColorTexture1(leaseHandles.renderTarget->colorTexture());
+      m_firstOnTopRenderer.setDepthTexture1(leaseHandles.renderTarget->depthTexture());
+      m_firstOnTopRenderer.setColorTexture2(leaseGeoms.renderTarget->colorTexture());
+      m_firstOnTopRenderer.setDepthTexture2(leaseGeoms.renderTarget->depthTexture());
+      m_rendererBase.render(eye, m_firstOnTopRenderer);
+      pickingManager().releaseTarget();
+    }
   }
 
   glDisable(GL_DEPTH_TEST);
@@ -2719,8 +2731,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     renderAxisVulkan(eye, *outLease, script);
   }
 
-  // Vulkan picking (render to RGBA8+Depth24 Vulkan scratch image)
-  {
+  if (needsPicking()) {
     // Match GL behavior: picking targets are always output-sized and must not
     // depend on the supersampling mode. When supersampling is enabled, the
     // compositor viewport is temporarily set to the supersampled size; Vulkan

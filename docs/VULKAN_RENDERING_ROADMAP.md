@@ -850,6 +850,10 @@ changes.
   7 µs on the M5 Pro. The wait included the preceding GPU work and supplied the exact allocation
   size. Keep that check. Removing record padding saved a quarter of fragment storage at full
   precision. The 32-layer stress scene needed fewer subdivisions under memory pressure.
+- [x] **Separate picking from export rendering.** On the M5 Pro, changing only the first PPLL
+  allocation shifted the next frame's output attachments into another memory block and changed
+  picking time. The final copy was negligible. Dedicated scene and animation exports now skip
+  picking on both backends. Desktop screenshots and interactive tiles retain it.
 - [ ] Repeat the compact PPLL comparison on a discrete GPU. Measure transparency and picking
   separately and warm every frame in flight before comparing timings.
 - [ ] Compare compute-based discovery against the specialized raster path. Preserve ray setup, clipping, sampling

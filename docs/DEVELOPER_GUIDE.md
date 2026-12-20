@@ -802,7 +802,8 @@ Compositor and Rendering
   filters, progressive state, engine/filter-local caches, render-thread `ZQtExecutor`, and native Vulkan resources. The
   canonical engine and worker engines refer to the same document-owned objects and packs, but each engine and logical
   device remains on its own rendering thread and owns a separate `ZVulkanFrameExecutor`. Engines do not share live filter
-  QObjects or native Vulkan resources. Each participant retains its engine-owned local color, depth, and picking targets.
+  QObjects or native Vulkan resources. Each participant owns its color and depth targets. Desktop screenshots and
+  interactive regions also retain picking targets. Dedicated command-line scene and animation exports skip picking.
   The canonical engine owns all Qt input dispatch, gesture state, camera changes, and document mutations under the full
   camera frustum. Regional workers render the complete color pipeline for their regions and service synchronous read-only
   queries against their last completed depth and picking targets. Ordinary picking queries start in logical canvas

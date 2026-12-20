@@ -3214,6 +3214,70 @@ TEST(Z3DGeometryTest, OpenGLMeshLodExportRequiresVisibleRows)
   runMeshLodExportSmoke(RenderBackend::OpenGL);
 }
 
+void runExportPickingSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  QImage reference;
+  for (const auto* option : {"", "run_export_3d_scene", "run_export_3d_animation"}) {
+    SCOPED_TRACE(option);
+    absl::FlagSaver exportFlags;
+    const bool exporting = *option != '\0';
+    if (exporting) {
+      ASSERT_TRUE(setCommandLineOption(option, "true"));
+    }
+    ZDoc doc;
+    ZSwc swc;
+    swc.appendRoot(SwcNode(1, 3, 64., 48., 48., 24., -1));
+    const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("sphere.swc"));
+    Z3DRenderingEngine engine(doc);
+    engine.init();
+    json::object state;
+    engine.write(id, state);
+    state["Rendering Mode StringIntOption"] = "Normal";
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    state["Opacity Float"] = 0.5;
+    engine.read(id, state);
+    setOrthographicTestView(engine, -134.f);
+    auto& params = engine.globalParas();
+    params.geometriesAAMode.select(QStringLiteral("2x2"));
+    params.transparencyMethod.select(backend == RenderBackend::Vulkan
+                                       ? QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")
+                                       : QStringLiteral("Dual Depth Peeling"));
+    const auto path = directory.filePath(QStringLiteral("sphere.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    const QImage image(path);
+    ASSERT_EQ(image.size(), QSize(320, 240));
+    auto& picking = params.pickingManager;
+    EXPECT_EQ(picking.hasGlTarget() || picking.hasVulkanTarget(), !exporting);
+    if (exporting) {
+      EXPECT_EQ(image, reference);
+    } else {
+      EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).objectId, id);
+      reference = image;
+    }
+  }
+}
+
+TEST(Z3DGeometryTest, VulkanCommandLineExportsSkipPicking)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the export picking smoke";
+  }
+  runExportPickingSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, OpenGLCommandLineExportsSkipPicking)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the export picking smoke";
+  }
+  runExportPickingSmoke(RenderBackend::OpenGL);
+}
+
 void runMeshReplacementSmoke(RenderBackend backend)
 {
   auto app = makeSmokeTestApplicationIfNeeded(backend);
