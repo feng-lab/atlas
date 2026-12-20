@@ -481,13 +481,17 @@ private:
                                                                   const Z3DTileDescriptor& tile,
                                                                   folly::CancellationToken cancellationToken = {});
 
+  [[nodiscard]] Z3DRenderedTile
+  renderDirectExportTile(const Z3DTileDescriptor& tile, bool stereo, const folly::CancellationToken& cancellationToken);
+
   // private version will throw exception on error
   void takeScreenShotPrivate(const QString& filename,
                              Z3DScreenShotType sst,
-                             bool reportProgress = false,
-                             folly::CancellationToken cancellationToken = {});
+                             bool reportProgress,
+                             folly::CancellationToken cancellationToken,
+                             uint32_t retryBorder);
 
-  void resetOutputSizeToMatchCanvasSize() noexcept;
+  void restoreOutputSizeAfterCapture(glm::uvec2 size) noexcept;
 
   void configureCanvasVulkanTileWorkersFromFlags();
   void updateVulkanInteractivePresentation();

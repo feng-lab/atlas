@@ -40,6 +40,7 @@
 #include "zexception.h"
 #include "z3dperfcollector.h"
 #include "z3drenderedframe.h"
+#include "z3dexportcapacityerror.h"
 #include "z3dtiledescriptor.h"
 #include "zvulkantileworkerpool_p.h"
 #include "zabslflagtypes.h"
@@ -281,6 +282,8 @@ namespace {
 // Cancelling every 32 ms can otherwise prevent any camera updates reaching Qt.
 constexpr auto kMotionIdleInterval = std::chrono::milliseconds(32);
 constexpr auto kMotionPreviewLimit = std::chrono::milliseconds(100);
+
+constexpr int kDefaultTileBorder = 128;
 
 bool shouldFlipYWhenSaving(RenderBackend backend)
 {
@@ -1473,7 +1476,9 @@ bool Z3DRenderingEngine::takeFixedSizeScreenShotImpl(const QString& filename,
     Q_EMIT progressChanged(100);
   });
   auto resetOutputSizeGuard = folly::makeGuard([this]() {
-    resetOutputSizeToMatchCanvasSize();
+    if (m_canvas) {
+      restoreOutputSizeAfterCapture(m_canvasOutputSize);
+    }
   });
   auto captureCancellationSource = Z3DRenderGlobalState::instance().ensureCaptureCancellationSource();
   CHECK(captureCancellationSource);
@@ -1821,7 +1826,7 @@ void Z3DRenderingEngine::takeScreenShot(const QString& filename, Z3DScreenShotTy
       QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
     }
     const auto token = captureCancellationSource->getToken();
-    takeScreenShotPrivate(filename, sst, true, token);
+    takeScreenShotPrivate(filename, sst, true, token, kDefaultTileBorder);
   }
   catch (const ZCancellationException&) {
     LOG(INFO) << "takeScreenShot cancelled";
@@ -1961,7 +1966,9 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
       Z3DRenderGlobalState::instance().resetCaptureCancellationSource();
     });
     auto resetOutputSizeGuard = folly::makeGuard([this]() {
-      resetOutputSizeToMatchCanvasSize();
+      if (m_canvas) {
+        restoreOutputSizeAfterCapture(m_canvasOutputSize);
+      }
     });
     auto progressGuard = folly::makeGuard([this]() {
       Q_EMIT progressChanged(100);
@@ -3788,6 +3795,58 @@ Z3DLocalColorBuffer* Z3DRenderingEngine::rightReadyLocalBuffer() const
   return m_compositor->rightReadyLocalBuffer();
 }
 
+Z3DRenderedTile Z3DRenderingEngine::renderDirectExportTile(const Z3DTileDescriptor& tile,
+                                                           bool stereo,
+                                                           const folly::CancellationToken& cancellationToken)
+{
+  const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
+  auto render = [&](const Z3DTileDescriptor& region) {
+    maybeCancel(cancellationToken);
+    // The caller has already sized an untiled capture. Its border applies only
+    // to smaller regions if the original working set does not fit.
+    const bool wholeFrame = region.validOutputExtent() == region.fullOutputExtent();
+    if (!wholeFrame) {
+      setOutputSize(region.attachmentExtent());
+      m_globalParas->camera.viewportChanged(region.fullOutputExtent());
+      setRenderingRegion(region);
+    }
+
+    auto reclaimScratch = [this, backend]() {
+      if (backend == RenderBackend::Vulkan) {
+        m_scratchPool->reclaimVulkanScratchMemory(Z3DScratchResourcePool::VulkanScratchReclaimMode::WaitForIdle);
+      }
+    };
+    try {
+      processFrame(stereo, false, cancellationToken);
+    }
+    catch (const Z3DExportCapacityError&) {
+      reclaimScratch();
+      throw;
+    }
+    maybeCancel(cancellationToken);
+    auto pixels = [&](const Z3DLocalColorBuffer* buffer) {
+      CHECK(buffer != nullptr);
+      if (wholeFrame) {
+        return localColorBufferToRGBAImg(*buffer);
+      }
+      // Direct still and animation assembly apply any Y flip to the final image.
+      return backend == RenderBackend::Vulkan ? vulkanColorBufferToValidRGBAImg(*buffer, region, /*flipY=*/false)
+                                              : localColorBufferToRGBAImg(*buffer).crop(validAttachmentRegion(region));
+    };
+    Z3DRenderedTile result;
+    result.primaryColor = pixels(stereo ? m_compositor->leftReadyLocalBuffer() : m_compositor->monoReadyLocalBuffer());
+    if (stereo) {
+      result.rightColor = pixels(m_compositor->rightReadyLocalBuffer());
+    }
+    if (!wholeFrame) {
+      // The host owns the pixels now. Reuse scratch leases across changing extents.
+      reclaimScratch();
+    }
+    return result;
+  };
+  return renderZ3DExportTile(tile, stereo, shouldFlipYWhenSaving(backend), render);
+}
+
 void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
   const QString& filename,
   int width,
@@ -3803,7 +3862,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
   CHECK_GT(height, 0);
   CHECK(tileSize >= 0 && tileBorder >= 0);
   constexpr int kDefaultTileSize = 2048;
-  constexpr int kDefaultTileBorder = 128;
   const int resolvedTileSize = tileSize > 0 ? tileSize : kDefaultTileSize;
   const int resolvedTileBorder = (tileSize > 0 || tileBorder > 0) ? tileBorder : kDefaultTileBorder;
   const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
@@ -3823,7 +3881,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
       Q_EMIT progressChanged(20);
     }
 
-    takeScreenShotPrivate(filename, sst, reportProgress, cancellationToken);
+    takeScreenShotPrivate(filename, sst, reportProgress, cancellationToken, static_cast<uint32_t>(resolvedTileBorder));
   } else {
     m_globalParas->camera.viewportChanged(glm::uvec2(width, height));
     const bool useWorkerPool = allowVulkanWorkerPool && m_vulkanTileWorkerPool != nullptr;
@@ -3904,38 +3962,12 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
       for (const Z3DTileDescriptor& tile : tileDescriptors) {
         maybeCancel(cancellationToken);
 
-        const ZImgRegion validRegion = validAttachmentRegion(tile);
-        setOutputSize(tile.attachmentExtent());
-        m_globalParas->camera.viewportChanged(tile.fullOutputExtent());
-
-        // The descriptor defines the tile projection and crop; the engine
-        // evaluates the tile through its direct filter pipeline.
-        setRenderingRegion(tile);
-
-        processFrame(sst != Z3DScreenShotType::MonoView, false, cancellationToken);
-
-        auto validTileImage = [this, backend, &tile, &validRegion](const Z3DLocalColorBuffer& buffer) {
-          if (backend == RenderBackend::Vulkan) {
-            // Direct export uses bottom-origin assembly plus a final
-            // full-frame flip when shader-side Y flip is disabled.
-            return vulkanColorBufferToValidRGBAImg(buffer, tile, /*flipY=*/false);
-          }
-          return localColorBufferToRGBAImg(buffer).crop(validRegion);
-        };
-
+        const auto pixels = renderDirectExportTile(tile, sst != Z3DScreenShotType::MonoView, cancellationToken);
         const glm::uvec2 pasteOrigin = saveAssemblyOrigin(tile, flipYForSave);
         const ZVoxelCoordinate pasteCoordinate(pasteOrigin.x, pasteOrigin.y);
-        if (sst == Z3DScreenShotType::MonoView) {
-          const Z3DLocalColorBuffer* const monoBuffer = m_compositor->monoReadyLocalBuffer();
-          CHECK(monoBuffer != nullptr);
-          img.pasteImg(validTileImage(*monoBuffer), pasteCoordinate);
-        } else {
-          const Z3DLocalColorBuffer* const leftBuffer = m_compositor->leftReadyLocalBuffer();
-          const Z3DLocalColorBuffer* const rightBuffer = m_compositor->rightReadyLocalBuffer();
-          CHECK(leftBuffer != nullptr);
-          CHECK(rightBuffer != nullptr);
-          img.pasteImg(validTileImage(*leftBuffer), pasteCoordinate);
-          rightImg.pasteImg(validTileImage(*rightBuffer), pasteCoordinate);
+        img.pasteImg(pixels.primaryColor, pasteCoordinate);
+        if (pixels.rightColor) {
+          rightImg.pasteImg(*pixels.rightColor, pasteCoordinate);
         }
 
         ++completedTiles;
@@ -3943,13 +3975,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
           const auto tileProgress = static_cast<int>(
             std::floor(static_cast<double>(completedTiles) * 70.0 / static_cast<double>(tileDescriptors.size())));
           Q_EMIT progressChanged(20 + tileProgress);
-        }
-
-        if (backend == RenderBackend::Vulkan) {
-          // Tiled export varies scratch sizes between full and edge tiles. Once
-          // tile pixels are copied to CPU memory, drain completed Vulkan leases
-          // so old edge/full-size scratch slots can be reused across tiles.
-          m_scratchPool->reclaimVulkanScratchMemory(Z3DScratchResourcePool::VulkanScratchReclaimMode::WaitForIdle);
         }
       }
     }
@@ -4021,7 +4046,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
   const glm::uvec2 fullOutputExtent = tile.fullOutputExtent();
   const glm::uvec2 validOutputOrigin = tile.validOutputOrigin();
   const glm::uvec2 validOutputExtent = tile.validOutputExtent();
-  const glm::uvec2 attachmentExtent = tile.attachmentExtent();
 
   m_globalParas->camera.viewportChanged(fullOutputExtent);
   prepareMeshFiltersForExport(fullOutputExtent, cancellationToken);
@@ -4029,28 +4053,13 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
     finishMeshFiltersForExport();
   });
 
-  setOutputSize(attachmentExtent);
-  m_globalParas->camera.viewportChanged(fullOutputExtent);
-
   auto regionGuard = folly::makeGuard([this]() {
     setRenderingRegion();
   });
-  setRenderingRegion(tile);
-  // Evaluate the filter pipeline for this tile.
-  processFrame(sst != Z3DScreenShotType::MonoView, false, cancellationToken);
-
+  auto pixels = renderDirectExportTile(tile, sst != Z3DScreenShotType::MonoView, cancellationToken);
   maybeCancel(cancellationToken);
-
-  const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
-  auto saveTile = [this, backend, &tile](const Z3DLocalColorBuffer& buffer, const QString& path) {
-    // As in still capture, convert just the valid Vulkan pixels. Assembly handles the final Y flip.
-    auto pixels = backend == RenderBackend::Vulkan
-                    ? vulkanColorBufferToValidRGBAImg(buffer, tile, /*flipY=*/false)
-                    : localColorBufferToRGBAImg(buffer).crop(validAttachmentRegion(tile));
-    Z3DAnimationTile::write(path, std::move(pixels));
-  };
+  Z3DAnimationTile::write(filename, std::move(pixels.primaryColor));
   if (sst == Z3DScreenShotType::MonoView) {
-    saveTile(*m_compositor->monoReadyLocalBuffer(), filename);
     LOG(INFO) << fmt::format("Saved tiled rendering (total: {} x {}, tile: X {}, Y {}, valid: {} x {}, border {}) "
                              "to file: {}",
                              fullOutputExtent.x,
@@ -4062,7 +4071,6 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
                              tile.guardPixels(),
                              filename);
   } else {
-    saveTile(*m_compositor->leftReadyLocalBuffer(), filename);
     LOG(INFO) << fmt::format(
       "Saved left tiled rendering (total: {} x {}, tile: X {}, Y {}, valid: {} x {}, border {}) to file: {}",
       fullOutputExtent.x,
@@ -4073,7 +4081,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
       validOutputExtent.y,
       tile.guardPixels(),
       filename);
-    saveTile(*m_compositor->rightReadyLocalBuffer(), rightFilename);
+    Z3DAnimationTile::write(rightFilename, std::move(*pixels.rightColor));
     LOG(INFO) << fmt::format(
       "Saved right tiled rendering (total: {} x {}, tile: X {}, Y {}, valid: {} x {}, border {}) to file: {}",
       fullOutputExtent.x,
@@ -4085,20 +4093,13 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
       tile.guardPixels(),
       rightFilename);
   }
-
-  if (backend == RenderBackend::Vulkan) {
-    // This helper is used by animation export's per-tile path, where each call
-    // writes one tile to disk. Release fence-completed Vulkan scratch now so a
-    // long tiled sequence can reuse free scratch slots without destroying
-    // bindless identities.
-    m_scratchPool->reclaimVulkanScratchMemory(Z3DScratchResourcePool::VulkanScratchReclaimMode::WaitForIdle);
-  }
 }
 
 void Z3DRenderingEngine::takeScreenShotPrivate(const QString& filename,
                                                Z3DScreenShotType sst,
                                                bool reportProgress,
-                                               folly::CancellationToken cancellationToken)
+                                               folly::CancellationToken cancellationToken,
+                                               uint32_t retryBorder)
 {
   maybeCancel(cancellationToken);
 
@@ -4115,14 +4116,21 @@ void Z3DRenderingEngine::takeScreenShotPrivate(const QString& filename,
 
   const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
   const bool flipYForSave = shouldFlipYWhenSaving(backend);
-  processFrame(sst != Z3DScreenShotType::MonoView, false, cancellationToken);
+  const Z3DTileDescriptor fullFrame(m_outputSize, glm::uvec2(0u), m_outputSize, retryBorder);
+  auto regionGuard = folly::makeGuard([this, size = m_outputSize]() {
+    if (m_globalParas->renderingTile || m_outputSize != size) {
+      setRenderingRegion();
+      restoreOutputSizeAfterCapture(size);
+    }
+  });
+  auto pixels = renderDirectExportTile(fullFrame, sst != Z3DScreenShotType::MonoView, cancellationToken);
   if (reportProgress) {
     Q_EMIT progressChanged(85);
   }
   maybeCancel(cancellationToken);
 
   if (sst == Z3DScreenShotType::MonoView) {
-    auto img = localColorBufferToRGBAImg(*m_compositor->monoReadyLocalBuffer());
+    auto& img = pixels.primaryColor;
     if (flipYForSave) {
       img.flip(Dimension::Y).save(filename);
     } else {
@@ -4130,8 +4138,8 @@ void Z3DRenderingEngine::takeScreenShotPrivate(const QString& filename,
     }
     LOG(INFO) << "Saved rendering (" << img.width() << ", " << img.height() << ") to file: " << filename;
   } else {
-    auto leftImg = localColorBufferToRGBAImg(*m_compositor->leftReadyLocalBuffer());
-    auto rightImg = localColorBufferToRGBAImg(*m_compositor->rightReadyLocalBuffer());
+    auto& leftImg = pixels.primaryColor;
+    auto& rightImg = *pixels.rightColor;
 
     if (sst == Z3DScreenShotType::FullSideBySideStereoView) {
       if (flipYForSave) {
@@ -4169,16 +4177,12 @@ void Z3DRenderingEngine::saveCurrentFrameDepth(const QString& filename, Z3DEye e
   m_compositor->saveOutputDepthToImage(filename, eye);
 }
 
-void Z3DRenderingEngine::resetOutputSizeToMatchCanvasSize() noexcept
+void Z3DRenderingEngine::restoreOutputSizeAfterCapture(glm::uvec2 size) noexcept
 {
-  if (!m_canvas) {
-    return;
-  }
-
-  CHECK_GT(m_canvasOutputSize.x, 0u);
-  CHECK_GT(m_canvasOutputSize.y, 0u);
+  CHECK_GT(size.x, 0u);
+  CHECK_GT(size.y, 0u);
   try {
-    setOutputSize(m_canvasOutputSize);
+    setOutputSize(size);
   }
   catch (const std::exception& error) {
     const auto message = fmt::format("Failed to restore the 3D canvas output size after capture: {}", error.what());

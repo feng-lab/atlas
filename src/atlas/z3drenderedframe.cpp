@@ -1,6 +1,8 @@
 #include "z3drenderedframe.h"
 
+#include "z3dexportcapacityerror.h"
 #include "z3dtiledescriptor.h"
+#include "zlog.h"
 
 namespace nim {
 
@@ -16,7 +18,9 @@ Z3DRenderedFrame::Z3DRenderedFrame(glm::uvec2 fullOutputExtent, bool stereoPair)
   }
 }
 
-void Z3DRenderedFrame::pasteTile(const Z3DTileDescriptor& descriptor, const Z3DRenderedTile& renderedTile)
+void Z3DRenderedFrame::pasteTile(const Z3DTileDescriptor& descriptor,
+                                 const Z3DRenderedTile& renderedTile,
+                                 bool bottomUp)
 {
   const glm::uvec2 fullOutputExtent(primaryColor.width(), primaryColor.height());
   CHECK(descriptor.fullOutputExtent() == fullOutputExtent)
@@ -30,7 +34,7 @@ void Z3DRenderedFrame::pasteTile(const Z3DTileDescriptor& descriptor, const Z3DR
   CHECK_EQ(renderedTile.rightColor.has_value(), rightColor.has_value())
     << "Every tile in a rendered frame must use the same eye mode";
 
-  const glm::uvec2 assemblyOrigin = descriptor.topLeftAssemblyOrigin();
+  const glm::uvec2 assemblyOrigin = bottomUp ? descriptor.validOutputOrigin() : descriptor.topLeftAssemblyOrigin();
   const ZVoxelCoordinate pasteOrigin(assemblyOrigin.x, assemblyOrigin.y);
   primaryColor.pasteImg(renderedTile.primaryColor, pasteOrigin);
 
@@ -43,6 +47,46 @@ void Z3DRenderedFrame::pasteTile(const Z3DTileDescriptor& descriptor, const Z3DR
     CHECK_EQ(renderedTile.rightColor->info().numTimes, 1u);
     rightColor->pasteImg(*renderedTile.rightColor, pasteOrigin);
   }
+}
+
+Z3DRenderedTile renderZ3DExportTile(const Z3DTileDescriptor& tile,
+                                    bool stereo,
+                                    bool bottomUp,
+                                    const std::function<Z3DRenderedTile(const Z3DTileDescriptor&)>& render)
+{
+  try {
+    return render(tile);
+  }
+  catch (const Z3DExportCapacityError& error) {
+    const auto extent = tile.validOutputExtent();
+    if (extent == glm::uvec2(1u)) {
+      throw Z3DExportCapacityError(fmt::format(
+        "{} Cannot export even one pixel with the requested border ({}). Increase the available memory or reduce the requested border.",
+        error.what(),
+        tile.guardPixels()));
+    }
+    LOG(INFO) << fmt::format("ATLAS_EXPORT_REGION_RETRY x={} y={} width={} height={} border={} {}",
+                             tile.validOutputOrigin().x,
+                             tile.validOutputOrigin().y,
+                             extent.x,
+                             extent.y,
+                             tile.guardPixels(),
+                             error.what());
+  }
+
+  // Halve each splittable axis. Only the paste coordinates are local to
+  // this tile. Projection, guard pixels and sampling stay in the full frame.
+  const auto extent = tile.validOutputExtent();
+  Z3DRenderedFrame result(extent, stereo);
+  const auto half = extent / 2u + extent % 2u;
+  for (const auto& part : makeZ3DTileDescriptors(extent, half, tile.guardPixels())) {
+    const Z3DTileDescriptor child(tile.fullOutputExtent(),
+                                  tile.validOutputOrigin() + part.validOutputOrigin(),
+                                  part.validOutputExtent(),
+                                  tile.guardPixels());
+    result.pasteTile(part, renderZ3DExportTile(child, stereo, bottomUp, render), bottomUp);
+  }
+  return {std::move(result.primaryColor), std::move(result.rightColor)};
 }
 
 } // namespace nim

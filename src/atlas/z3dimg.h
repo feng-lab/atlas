@@ -321,6 +321,13 @@ public:
                                                                   ZBenchTimer& bt,
                                                                   uint32_t roundIndex = 0);
 
+  // A slice needs its entire working set in one draw. Report incomplete fills
+  // to the filter after the current submission finishes.
+  PageFillResult fillSlicePages(const std::vector<uint32_t>& blockIds,
+                                size_t channel,
+                                const folly::CancellationToken& cancellationToken,
+                                ZBenchTimer& timer);
+
   // Optional per-frame/paging telemetry sink (typically installed by the 3D renderer).
   // When null, paging read operations are uninstrumented.
   void setReadStatsSink(/*nullable*/ ZImgReadStatsSink* sink)
@@ -336,6 +343,7 @@ public:
   void clearPendingPagingWarnings();
   void recordPagingFailure(const glm::uvec4& pageTableEntryKey, std::string errorMessage);
   [[nodiscard]] std::optional<std::string> takePendingPagingWarning();
+  [[nodiscard]] std::optional<std::string> takePendingSliceCapacityWarning();
   [[nodiscard]] const std::optional<std::string>& previewWarning() const
   {
     return m_previewWarning;
@@ -500,6 +508,7 @@ private:
   ZImgReadStatsSink* m_readStatsSink = nullptr;
   uint32_t m_activeReadStatsRound = 0;
   size_t m_failedPageReads = 0;
+  std::optional<std::string> m_pendingSliceCapacityWarning;
   std::optional<std::string> m_previewWarning;
 };
 

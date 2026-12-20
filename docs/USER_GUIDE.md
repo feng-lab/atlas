@@ -1458,6 +1458,10 @@ With **Full Resolution Rendering** enabled, Atlas refines each visible volume ch
 samples collected so far. Lower the limit for a quicker result or raise it if you need more detail.
 The time per round depends on the data and the connection.
 
+When a slice exceeds the available image cache, Atlas can display a preview while you work.
+With **Full Resolution Rendering** enabled, exporting the slice may take longer. If Atlas cannot
+load the required detail, it reports an error and leaves the affected frame unsaved.
+
 For a paged 3D image, open **Object View Setting**, enable **Full Resolution Rendering** and turn on
 **High-precision paged interpolation** when the depth of a maximum intensity projection matters.
 For example, two nearly equal peaks can lie on opposite sides of a slice. Hardware filtering can
@@ -1483,10 +1487,8 @@ If the limit stops refinement before Atlas can confirm completion, a command-lin
 and still succeeds. Finishing naturally on the last round produces no warning. Each export process logs
 this warning at most once, so a multi-process animation can report it once per worker.
 
-Slices use the preview wherever the requested blocks do not fit in the cache. Smaller tiles such as
-`--output_tile_size=512 --output_tile_border=64` can help. If Atlas cannot read image data after retries,
-the interactive view shows the available data and a brief warning. A capture or export stops before
-saving the affected frame.
+If image data remains unreadable after retries, the interactive view shows the available data and a
+brief warning. A capture or export stops before saving the affected frame.
 
 If rendering fails or you cancel, Atlas leaves the previous screenshot or video in place. Completed frames
 in an explicitly selected image folder remain available. Once video encoding starts, the usual overwrite

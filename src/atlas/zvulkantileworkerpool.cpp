@@ -396,18 +396,25 @@ void Z3DRenderingEngine::ZVulkanTileWorkerPool::renderLane(Z3DRenderingEngine& e
         break;
       }
 
-      maybeCancel(batch->cancellationToken);
-      const uint64_t renderFrameToken =
-        engine.submitVulkanTile(batch->tiles[tileIndex], batch->renderStereoPair, batch->cancellationToken);
-      CHECK_GT(renderFrameToken, 0u);
+      auto render = [&](const Z3DTileDescriptor& region) {
+        maybeCancel(batch->cancellationToken);
+        if (batch->stop.load(std::memory_order_acquire)) {
+          throw folly::OperationCancelled();
+        }
+        const uint64_t renderFrameToken =
+          engine.submitVulkanTile(region, batch->renderStereoPair, batch->cancellationToken);
+        CHECK_GT(renderFrameToken, 0u);
 
-      // A submitted tile owns Vulkan resources until its final readback is
-      // published. Finish that ownership boundary even when another lane asks
-      // the batch to stop; cancellation is observed before the next tile.
-      while (!engine.isVulkanTileReady(renderFrameToken)) {
-        std::this_thread::sleep_for(kCompletionPollInterval);
-      }
-      Z3DRenderedTile renderedTile = engine.collectVulkanTile(renderFrameToken);
+        // A submitted tile owns Vulkan resources until its final readback is
+        // published. Finish that ownership boundary even when another lane asks
+        // the batch to stop; cancellation is observed before the next tile.
+        while (!engine.isVulkanTileReady(renderFrameToken)) {
+          std::this_thread::sleep_for(kCompletionPollInterval);
+        }
+        return engine.collectVulkanTile(renderFrameToken);
+      };
+      const auto renderedTile =
+        renderZ3DExportTile(batch->tiles[tileIndex], batch->renderStereoPair, /*bottomUp=*/false, render);
       if (logWorkerSummary) {
         const glm::uvec2 validExtent = batch->tiles[tileIndex].validOutputExtent();
         const glm::uvec2 attachmentExtent = batch->tiles[tileIndex].attachmentExtent();

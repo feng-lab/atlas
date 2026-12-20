@@ -6,10 +6,9 @@
 
 namespace nim {
 
-// Host-owned, guard-free output from one complete worker-engine spatial tile
-// attempt. Images are RGBA and top-left-origin regardless of Vulkan readback
-// orientation. primaryColor is mono or left-eye output; rightColor is present
-// only when the same attempt rendered the complete stereo pair.
+// Guard-free RGBA from one complete export region. Workers return top-left
+// rows. Direct captures can defer the Y flip until the frame is assembled.
+// primaryColor is mono or left-eye output. A stereo pair always travels together.
 struct Z3DRenderedTile
 {
   ZImg primaryColor;

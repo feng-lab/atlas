@@ -7,6 +7,7 @@
 #include "zlog.h"
 #include "z3drendertarget.h"
 #include "z3drenderglobalstate.h"
+#include "z3dexportcapacityerror.h"
 #include "zmesh.h"
 #include "zcancellation.h"
 #include "zneuroglancerprecomputed.h"
@@ -719,11 +720,20 @@ void Z3DImgFilter::emitPendingPagingWarning() const
     return;
   }
 
+  // Never retry a failed read as a smaller region, even if another channel
+  // also exceeded the cache capacity during this pass.
+  const auto capacityWarning = m_3dImg->takePendingSliceCapacityWarning();
   if (auto warning = m_3dImg->takePendingPagingWarning()) {
     if (!m_progressiveRendering) {
       throw ZException(*warning);
     }
     Q_EMIT deferredRenderingWarning(QString::fromStdString(*warning));
+  }
+  if (capacityWarning) {
+    if (!m_progressiveRendering) {
+      throw Z3DExportCapacityError(*capacityWarning);
+    }
+    LOG(WARNING) << *capacityWarning << " Using preview samples for unmapped blocks.";
   }
 }
 

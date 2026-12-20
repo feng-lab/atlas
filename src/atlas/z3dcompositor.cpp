@@ -1622,14 +1622,17 @@ double Z3DCompositor::processGL(Z3DEye eye)
                                                        : *m_rightCurrentLocalBuffer);
 #endif
 
+  // Export regions are read back for assembly. The canvas must never present
+  // a partial image, including smaller regions from a retry.
+  const bool present = m_progressiveRendering || !m_globalParameters.renderingTile;
   if (eye == MonoEye) {
     {
       const std::scoped_lock lock(m_globalParameters.targetSwitchMutex);
       std::swap(m_monoReadyTarget, m_monoCurrentTarget);
       std::swap(m_monoReadyLocalBuffer, m_monoCurrentLocalBuffer);
+      m_globalParameters.hasNewRendering = present;
     }
 
-    m_globalParameters.hasNewRendering = true;
     VLOG(1) << fmt::format("{} finished to {}",
                            m_progressiveRendering ? "progressive rendering" : "rendering",
                            (void*)m_monoReadyLocalBuffer);
@@ -1650,7 +1653,9 @@ double Z3DCompositor::processGL(Z3DEye eye)
       VLOG(1) << pool.describeReuseStats(true);
       s_lastReuse = curReuse;
     }
-    Q_EMIT renderingFinished();
+    if (present) {
+      Q_EMIT renderingFinished();
+    }
 
   } else if (eye == LeftEye) {
     {
@@ -1663,11 +1668,13 @@ double Z3DCompositor::processGL(Z3DEye eye)
       const std::scoped_lock lock(m_globalParameters.targetSwitchMutex);
       std::swap(m_rightReadyTarget, m_rightCurrentTarget);
       std::swap(m_rightReadyLocalBuffer, m_rightCurrentLocalBuffer);
+      m_globalParameters.hasNewRendering = present;
     }
 
-    m_globalParameters.hasNewRendering = true;
     VLOG(1) << fmt::format("{} finished", m_progressiveRendering ? "progressive rendering" : "rendering");
-    Q_EMIT renderingFinished();
+    if (present) {
+      Q_EMIT renderingFinished();
+    }
   }
 
   return 1.0;
@@ -2816,7 +2823,9 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     ZVulkanTexture* finalColor = outLease->colorAttachment(0);
     auto* scratchPool = &pool;
 
-    auto publishFinalColorReadback = [scratchPool](ZVulkanFinalReadbackCompletion completion) {
+    // A completion can arrive after the engine has changed its region.
+    const bool present = m_progressiveRendering || !m_globalParameters.renderingTile;
+    auto publishFinalColorReadback = [scratchPool, present](ZVulkanFinalReadbackCompletion completion) {
       Z3DCompositor* owner = completion.owner.data();
       const uint64_t currentOwnerRevision = owner ? owner->m_vulkanFinalReadbackOwnerRevision : 0u;
       const glm::uvec2 currentOutputSize = owner ? owner->m_outputSize : glm::uvec2{0u, 0u};
@@ -2966,6 +2975,9 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
             emitFinished = true;
             finishedLabel = noCopy ? "(right, no copy)" : "(right)";
           }
+          if (emitFinished) {
+            owner->m_globalParameters.hasNewRendering = present;
+          }
         }
       }
 
@@ -2978,9 +2990,9 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
         return;
       }
 
-      // Mono/right-eye publish complete. Emit update signal (left eye waits for right).
-      if (emitFinished) {
-        owner->m_globalParameters.hasNewRendering = true;
+      // The readback token is also needed for worker tiles, independently of presentation.
+      if (!present) {
+        return;
       }
 
       if (eyeCopy == MonoEye) {

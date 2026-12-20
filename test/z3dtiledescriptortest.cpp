@@ -4,6 +4,7 @@
 #include "z3dvolumeprojection.h"
 #include "zmesh.h"
 #include "z3drenderedframe.h"
+#include "z3dexportcapacityerror.h"
 #include "zvulkanblockidplan.h"
 
 #include <gtest/gtest.h>
@@ -588,6 +589,57 @@ TEST(Z3DTileDescriptorTest, RenderedFrameAssemblyPlacesMonoAndStereoTilesInTopLe
       }
     }
   }
+}
+
+TEST(Z3DTileDescriptorTest, SliceRetryPreservesGuardFullProjectionAndStereoRowOrder)
+{
+  const Z3DTileDescriptor parent({19, 11}, {7, 3}, {5, 3}, 4);
+  for (const bool bottomUp : {false, true}) {
+    std::array<unsigned, 15> visits{};
+    auto render = [&](const Z3DTileDescriptor& region) {
+      EXPECT_EQ(region.guardPixels(), parent.guardPixels());
+      EXPECT_EQ(region.fullOutputExtent(), parent.fullOutputExtent());
+      if (region.validOutputExtent() != glm::uvec2(1u)) {
+        throw Z3DExportCapacityError("test cache full");
+      }
+      const auto relative = region.validOutputOrigin() - parent.validOutputOrigin();
+      const auto index = relative.y * 5u + relative.x;
+      ++visits.at(index);
+      Z3DRenderedTile pixel{ZImg(ZImgInfo(1, 1, 1, 4)), ZImg(ZImgInfo(1, 1, 1, 4))};
+      pixel.primaryColor.fill(index);
+      pixel.rightColor->fill(index + 100u);
+      return pixel;
+    };
+    const auto output = renderZ3DExportTile(parent, true, bottomUp, render);
+    ASSERT_TRUE(output.rightColor.has_value());
+    for (unsigned y = 0; y < 3; ++y) {
+      for (unsigned x = 0; x < 5; ++x) {
+        const auto index = (bottomUp ? y : 2u - y) * 5u + x;
+        EXPECT_EQ(visits.at(index), 1u);
+        EXPECT_EQ(*output.primaryColor.data(x, y, 0u), index);
+        EXPECT_EQ(*output.rightColor->data(x, y, 0u), index + 100u);
+      }
+    }
+  }
+}
+
+TEST(Z3DTileDescriptorTest, SliceRetryStopsAtOnePixelAndPropagatesOtherFailures)
+{
+  const Z3DTileDescriptor tile({1, 5}, {0, 0}, {1, 5}, 16);
+  int attempts = 0;
+  auto full = [&](const Z3DTileDescriptor&) -> Z3DRenderedTile {
+    ++attempts;
+    throw Z3DExportCapacityError("test cache full");
+  };
+  EXPECT_THROW((void)renderZ3DExportTile(tile, false, false, full), Z3DExportCapacityError);
+  EXPECT_EQ(attempts, 4); // Heights 5, 3, 2, 1.
+  attempts = 0;
+  auto failed = [&](const Z3DTileDescriptor&) -> Z3DRenderedTile {
+    ++attempts;
+    throw std::runtime_error("test read error");
+  };
+  EXPECT_THROW((void)renderZ3DExportTile(tile, false, false, failed), std::runtime_error);
+  EXPECT_EQ(attempts, 1);
 }
 
 TEST(Z3DTileDescriptorTest, InvalidExtentsAndAttachmentOverflowFailFast)

@@ -824,7 +824,7 @@ set(SOURCES
     z3draysetup.h z3draysetup.cpp z3dvolumeprojection.h
     z3dimgraycasterrenderer.h z3dimgraycasterrenderer.cpp
     z3dvolumerefinement.h
-    z3dimg.h z3dimg.cpp z3dpagedinterpolation.h z3dpagedshader.h
+    z3dimg.h z3dimg.cpp z3dpagedinterpolation.h z3dpagedshader.h z3dexportcapacityerror.h
     z3dpagingcachebudget.h z3dpagingcachebudget.cpp
     z3dimgpagingstats.h z3dimgpagingstats.cpp
     z3dimgfilter.h z3dimgfilter.cpp

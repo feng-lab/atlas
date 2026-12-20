@@ -1633,6 +1633,8 @@ Notes
     1) Renders a fast result first (downsampled path) for instant feedback.
     2) Iteratively fills a GPU cache of full-res blocks and accumulates a refined image across rounds per channel.
   - Progressive state and cache uploads are cancellation-aware through `Z3DGlobalParameters::cancellationSource`.
+  - Full-resolution captures must resolve paged slices before publishing a frame. See
+    [slice paging and export retries](Atlas_Image_Paging_and_Progressive_Rendering.md).
 
 - Ray setup and optional entry/exit textures
   - The default fragment shader intersects each ray with the volume as described in **Volume Ray Setup**.

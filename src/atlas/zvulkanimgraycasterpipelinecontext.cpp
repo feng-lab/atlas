@@ -3160,14 +3160,13 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
       Z3DImg::PageFillResult result{.filled = true};
       if (!missingBlocks.empty()) {
         ZBenchTimer timer("vulkan_raycaster_blockid_compaction");
-        result =
-          image.updateAndUploadPageDirectoryCaches(missingBlocks, channelIndex, cancellationToken, timer, roundIndex);
-        maybeCancel(cancellationToken);
-      }
-
-      if (planarGeometry && !result.filled && result.failedBlockCount == 0) {
-        LOG(WARNING) << "Planar image cache full for channel " << channelIndex
-                     << ". Using preview samples for unmapped blocks.";
+        if (planarGeometry) {
+          result = image.fillSlicePages(missingBlocks, channelIndex, cancellationToken, timer);
+        } else {
+          result =
+            image.updateAndUploadPageDirectoryCaches(missingBlocks, channelIndex, cancellationToken, timer, roundIndex);
+          maybeCancel(cancellationToken);
+        }
       }
 
       // Only the matching volume draw and merge may advance the channel.

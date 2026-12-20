@@ -254,6 +254,11 @@ void Z3DCanvas::renderingFinished()
     m_glWidget->update();
 #else
     const std::scoped_lock lock(m_engine->targetSwitchMutex());
+    // A queued interactive notification can arrive after an export tile
+    // replaced the ready buffer. Check its presentation flag under the same lock.
+    if (!m_engine->hasNewRenderingFlag()) {
+      return;
+    }
     auto localBuffer = m_engine->monoReadyLocalBuffer();
     QImage image;
     const bool vulkanZeroCopy = localBuffer->external && localBuffer->width > 0 && localBuffer->height > 0;

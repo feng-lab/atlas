@@ -1818,11 +1818,7 @@ Z3DImgRaycasterRenderer::render2DSliceOf3DImage(Z3DEye eye, const std::vector<si
 
     maybeCancel(cancellationToken);
 
-    const auto fill = m_img->updateAndUploadPageDirectoryCaches(missingBlockIDs, c, cancellationToken, bt, 0u);
-    maybeCancel(cancellationToken);
-    if (!fill.filled && fill.failedBlockCount == 0) {
-      LOG(WARNING) << "Planar image cache full for channel " << c << ". Using preview samples for unmapped blocks.";
-    }
+    m_img->fillSlicePages(missingBlockIDs, c, cancellationToken, bt);
 
     // render channels one by one
     auto& shader = m_img->bindFullResRenderShader(*m_image3DSliceWithTransferfunShader, c);

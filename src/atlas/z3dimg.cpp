@@ -1290,6 +1290,25 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
   return {.filled = filledAllMissingBlocks, .evictedPageTable = evictedPageTable, .failedBlockCount = failedBlockCount};
 }
 
+Z3DImg::PageFillResult Z3DImg::fillSlicePages(const std::vector<uint32_t>& blockIds,
+                                              size_t channel,
+                                              const folly::CancellationToken& cancellationToken,
+                                              ZBenchTimer& timer)
+{
+  const auto fill = updateAndUploadPageDirectoryCaches(blockIds, channel, cancellationToken, timer);
+  maybeCancel(cancellationToken);
+  if (!fill.filled && fill.failedBlockCount == 0) {
+    const auto& pages = m_pageTableCacheNumBlocks;
+    m_pendingSliceCapacityWarning = fmt::format(
+      "Slice paging capacity exceeded for channel {} ({} requested blocks, {} image slots, {} page table slots).",
+      channel,
+      blockIds.size(),
+      numCachedImages(channel),
+      size_t(pages.x) * pages.y * pages.z);
+  }
+  return fill;
+}
+
 // #define ATLAS_uploadImageCache_USE_MPMCQueue
 
 void Z3DImg::readVolumes()
@@ -2042,6 +2061,12 @@ void Z3DImg::invalidateVulkanPagedImageCache(size_t c)
 void Z3DImg::clearPendingPagingWarnings()
 {
   m_failedPageReads = 0;
+  m_pendingSliceCapacityWarning.reset();
+}
+
+std::optional<std::string> Z3DImg::takePendingSliceCapacityWarning()
+{
+  return std::exchange(m_pendingSliceCapacityWarning, std::nullopt);
 }
 
 std::optional<std::string> Z3DImg::takePendingPagingWarning()

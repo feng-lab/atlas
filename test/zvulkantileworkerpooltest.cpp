@@ -53,6 +53,7 @@
 #include <QGraphicsPixmapItem>
 #include <QImage>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QResizeEvent>
 #include <QSignalSpy>
 #include <QSurfaceFormat>
@@ -1921,6 +1922,18 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
     ASSERT_NO_FATAL_FAILURE(preview(resized));
     EXPECT_TRUE(QTest::qWaitFor(complete, 10000));
   }
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+  const auto settledKey = item->pixmap().cacheKey();
+  frames.clear();
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("tiled.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 513, 161, Z3DScreenShotType::MonoView, 256, 16));
+  QCoreApplication::sendPostedEvents(&canvas, QEvent::MetaCall);
+  EXPECT_TRUE(frames.isEmpty());
+  EXPECT_EQ(item->pixmap().cacheKey(), settledKey);
+  EXPECT_EQ(engine.outputSize(), canvas.physicalSize());
+#endif
   EXPECT_TRUE(errors.isEmpty());
 }
 
@@ -2334,6 +2347,170 @@ TEST(Z3DImagePagingTest, OpenGLCameraReturnPreservesPagedMipAndSliceAfterSlotReu
     GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the camera-return smoke";
   }
   runPagedCameraReturnSmoke(RenderBackend::OpenGL);
+}
+
+void runSliceCaptureRetrySmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const QString source = directory.filePath(QStringLiteral("slice.tif"));
+  // The width forces paging. Every visible brick has fine detail missing from the preview.
+  ZImg volume(ZImgInfo(2520, 756, 16));
+  volume.fill(1);
+  for (size_t y = 0; y < volume.height(); ++y) {
+    auto* row = volume.data<uint8_t>(0, y, 8);
+    for (size_t x = 0; x < volume.width(); ++x) {
+      row[x] = (x / 4 + y / 5) % 2 == 0 ? 32 : 224;
+    }
+  }
+  volume.save(source, FileFormat::Tiff);
+
+  constexpr int size = 512;
+  constexpr auto mono = Z3DScreenShotType::MonoView;
+  std::array<std::array<QImage, 2>, 2> references;
+  for (const bool restricted : {false, true}) {
+    // Both APIs honor this cache tier override. The two tiers fit sixteen and eight bricks.
+    const uint32_t budgetMiB = restricted ? 768 : 1680;
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(budgetMiB * 1024 * 1024)));
+    ZDoc doc;
+    QString error;
+    const size_t id = doc.imgDoc().loadFile(source, error);
+    ASSERT_NE(id, 0u) << error.toStdString();
+    doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+    Z3DRenderingEngine engine(doc);
+    engine.init();
+    ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+    engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+    engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+    engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+    QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+    json::object state;
+    engine.write(id, state);
+    configureMipAndSlice(state, 8);
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    state["High-precision paged interpolation Bool"] = true;
+    for (const bool planar : {false, true}) {
+      SCOPED_TRACE(planar ? "transfer function" : "colormap");
+      state["Show Channel 1 Bool"] = planar;
+      state["Show Z Slice Bool"] = !planar;
+      if (planar) {
+        state["Z Cut FloatSpan"] = json::array{8.5, 8.5};
+      }
+      engine.setOutputSize(glm::uvec2(size));
+      engine.read(id, state);
+      // A 384 × 384 voxel view centered on a 252 × 252 brick also sees its eight neighbors.
+      engine.camera().setCamera({1134.f, 378.f, -759.5f}, {1134.f, 378.f, 8.5f}, {0.f, -1.f, 0.f});
+      engine.camera().setFrustum(2.f * std::atan(0.25f), 1.f, 1.f, 2000.f);
+      const ScopedLogCapture retries("ATLAS_EXPORT_REGION_RETRY", absl::LogSeverity::kInfo);
+
+      // The first 448-pixel tile still needs all nine bricks. Its neighbors test edge cropping.
+      for (const int tile : {0, 448}) {
+        SCOPED_TRACE(tile);
+        const size_t before = retries.count();
+        const QString name = QStringLiteral("slice-%1-%2-%3.png").arg(budgetMiB).arg(planar ? 1 : 0).arg(tile);
+        const QString output = directory.filePath(name);
+        // Use the exact same projections in the reference. Moving a rasterized
+        // slice to another tile can change a color by one level on OpenGL.
+        auto& reference = references[planar][tile != 0];
+        constexpr int border = 16;
+        if (!restricted) {
+          const int half = (tile ? tile : size) / 2;
+          ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size, mono, half, border));
+          reference = QImage(output);
+          ASSERT_EQ(reference.size(), QSize(size, size));
+          if (tile) {
+            // Only the bottom-left parent needs splitting. The top and right
+            // edge tiles retain their original extents in the restricted run.
+            ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size, mono, tile, border));
+            const QImage edges(output);
+            ASSERT_EQ(edges.size(), reference.size());
+            QPainter painter(&reference);
+            painter.setCompositionMode(QPainter::CompositionMode_Source);
+            painter.drawImage(0, 0, edges, 0, 0, size, size - tile);
+            painter.drawImage(tile, 0, edges, tile, 0, size - tile, size);
+          }
+          EXPECT_EQ(retries.count(), 0u);
+          EXPECT_GT(std::abs(qGreen(reference.pixel(256, 256)) - qGreen(reference.pixel(260, 256))), 100);
+        } else {
+          QSignalSpy presented(&engine, &Z3DRenderingEngine::renderingFinished);
+          ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size, mono, tile, border));
+          ASSERT_EQ(retries.count(), before + 1);
+          EXPECT_TRUE(presented.isEmpty());
+          EXPECT_FALSE(engine.hasNewRenderingFlag());
+          EXPECT_EQ(QImage(output), reference);
+          if (!tile) {
+            EXPECT_EQ(engine.outputSize(), glm::uvec2(size));
+          }
+        }
+        ASSERT_TRUE(errors.isEmpty());
+      }
+      if (restricted) {
+        // The same over-capacity view should still finish interactively with preview samples.
+        const ScopedLogCapture capacity("Slice paging capacity exceeded");
+        const size_t before = retries.count();
+        engine.setOutputSize(glm::uvec2(size));
+        engine.renderFast();
+        engine.render();
+        ASSERT_TRUE(errors.isEmpty());
+        QImage interactive;
+        ASSERT_NO_FATAL_FAILURE(copyReadyMonoFrame(engine, backend, interactive));
+        EXPECT_GT(capacity.count(), 0u);
+        EXPECT_EQ(retries.count(), before);
+
+        // Saving the current view must revalidate the interactive fallback.
+        const QString saved = directory.filePath(QStringLiteral("current-%1.png").arg(planar ? 1 : 0));
+        engine.takeScreenShot(saved, mono);
+        ASSERT_TRUE(errors.isEmpty());
+        EXPECT_GT(retries.count(), before);
+        EXPECT_EQ(QImage(saved).size(), QSize(size, size));
+        EXPECT_EQ(engine.outputSize(), glm::uvec2(size));
+        EXPECT_FALSE(engine.hasNewRenderingFlag());
+      }
+    }
+
+    if (restricted) {
+      if (backend == RenderBackend::Vulkan) {
+        // Exercise worker submission and readback even on a single-adapter machine.
+        const auto selection = engine.activeVulkanDeviceSelection();
+        engine.configureVulkanTileWorkers(std::span(&selection, 1u));
+        const ScopedLogCapture retries("ATLAS_EXPORT_REGION_RETRY", absl::LogSeverity::kInfo);
+        const QString path = directory.filePath(QStringLiteral("worker.png"));
+        ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, size, size, mono, 448, 16));
+        EXPECT_EQ(retries.count(), 1u);
+        EXPECT_EQ(QImage(path), references[1][1]);
+        ASSERT_TRUE(errors.isEmpty());
+      }
+      // A guard this wide still spans the nine bricks at the smallest possible interior.
+      const QString output = directory.filePath(QStringLiteral("protected.png"));
+      ASSERT_TRUE(references[0][0].save(output));
+      const ScopedLogCapture capacity("Slice paging capacity exceeded");
+      EXPECT_FALSE(engine.takeFixedSizeScreenShot(output, size, size, mono, 64, 448));
+      EXPECT_GT(capacity.count(), 0u);
+      EXPECT_FALSE(errors.isEmpty());
+      EXPECT_EQ(QImage(output), references[0][0]);
+    }
+  }
+}
+
+TEST(Z3DImagePagingTest, OpenGLRetriesOverCapacitySliceCaptures)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the slice capture smoke";
+  }
+  runSliceCaptureRetrySmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImagePagingTest, RetriesOverCapacitySliceCaptures)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the slice capture smoke";
+  }
+  runSliceCaptureRetrySmoke(RenderBackend::Vulkan);
 }
 
 TEST(Z3DImagePagingTest, OpenGLImageReplacementDisconnectsPreviousPack)

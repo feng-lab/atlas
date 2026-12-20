@@ -399,9 +399,13 @@ Slice Progressive Accumulation (2D Slices from 3D)
 - Show the fast preview first. For each channel discover all required bricks, fill the working set, draw the
   slices with the colormap or transfer function and merge the layers. Vulkan separates discovery and drawing
   into two steps. The volume round limit does not apply.
-- A slice samples mapped bricks at the requested level and known-empty bricks at intensity zero. Where the
-  working set exceeds capacity, the shader samples the resident preview for unmapped pixels. Smaller tiles
-  reduce the working set. See `Z3DImgSliceRenderer` and `ZVulkanImgSlicePipelineContext`.
+- A slice samples mapped bricks at the requested level and known-empty bricks at intensity zero.
+  Interactive views can use the resident preview where the slice exceeds cache capacity.
+- For full-resolution captures, `Z3DImgFilter` reports an incomplete slice fill after the pass finishes.
+  This also covers planar transfer-function rendering. Read failures and cancellation stop the capture.
+  Only a capacity shortfall triggers `renderZ3DExportTile` to split the affected region and render it
+  again. Children keep the full-frame projection and original border. Both eyes must finish before
+  their parent is published. If a single pixel with its border still cannot fit, the capture fails.
 
 Block‑ID Encoding and Mapping
 

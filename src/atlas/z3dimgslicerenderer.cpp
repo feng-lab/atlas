@@ -92,28 +92,6 @@ uint64_t computeSliceMeshesSignature(std::span<const ZMesh> slices)
   return hash;
 }
 
-void fillSlicePages(Z3DImg& image,
-                    size_t channel,
-                    const std::vector<uint32_t>& blockIds,
-                    const folly::CancellationToken& cancellationToken,
-                    ZBenchTimer& timer)
-{
-  const auto fill = image.updateAndUploadPageDirectoryCaches(blockIds, channel, cancellationToken, timer, 0u);
-  maybeCancel(cancellationToken);
-  // The filter reports read failures separately. The shader samples the
-  // resident preview only where an individual page is unavailable.
-  if (!fill.filled && fill.failedBlockCount == 0) {
-    const auto pages = image.pageTableCacheSize() / image.pageTableBlockSize();
-    LOG(WARNING) << fmt::format(
-      "Slice paging capacity exceeded for channel {} ({} requested blocks, {} image slots, {} page table slots). "
-      "Using preview samples for unmapped blocks.",
-      channel,
-      blockIds.size(),
-      image.numCachedImages(channel),
-      size_t(pages.x) * pages.y * pages.z);
-  }
-}
-
 } // namespace
 
 Z3DImgSliceRenderer::Z3DImgSliceRenderer(Z3DRendererBase& rendererBase)
@@ -629,7 +607,7 @@ void Z3DImgSliceRenderer::finishVulkanDiscovery(Z3DEye eye,
   CHECK_EQ(m_round[eye], 0);
   if (!blockIds.empty()) {
     ZBenchTimer timer(fmt::format("vulkan_slice_channel_{}", channelIndex));
-    fillSlicePages(*m_img, channelIndex, blockIds, cancellationToken, timer);
+    m_img->fillSlicePages(blockIds, channelIndex, cancellationToken, timer);
   }
   m_round[eye] = 1;
 }
@@ -928,7 +906,7 @@ double Z3DImgSliceRenderer::renderSlice(Z3DEye eye, bool progressive)
 
     maybeCancel(cancellationToken);
 
-    fillSlicePages(*m_img, i, missingBlockIDs, cancellationToken, bt);
+    m_img->fillSlicePages(missingBlockIDs, i, cancellationToken, bt);
     auto& shader = m_img->bindFullResRenderShader(*m_image3DSliceWithColorMapShader, i);
     auto shaderGuard = folly::makeGuard([&shader]() {
       shader.release();

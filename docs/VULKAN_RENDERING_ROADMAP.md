@@ -505,8 +505,8 @@ changes.
   peak on both visits. See `paged_image_sample.glslinc` and the paging tests above.
   - With the original shaders the 1,024-slot pan changed 578 pixels on Radeon, 690 on Intel and 287 on
     M5 Pro. On Radeon and Intel the corrected shaders reproduced A byte for byte under automatic,
-    constrained and over-capacity budgets with both upload modes. Preview fallback still applies when
-    the slice exceeds capacity.
+    constrained and over-capacity budgets with both upload modes. Those exports allowed preview
+    samples when a slice exceeded capacity. See the later slice retry checks below.
 - [x] Verify the Vulkan sampling correction on Apple Silicon. The M5 Pro reproduced the initial view after
   eviction and reversed discovery. Reusing the logical brick origin reduced the corrected MoltenVK draw
   batch from 8.139 to 4.504 ms on the 30 GiB volume with unchanged images.
@@ -764,10 +764,20 @@ changes.
   completion to publication fell by about 0.15 ms. Whole-frame timing varied between runs.
   Weighted average, dual depth peeling, puncta and both short animation ranges matched exactly. PPLL differed
   by one level at a few pixels, also seen between repeats of either build.
-- [ ] **Check still-export tile sizing under pressure.** At 4K with a 1,680 MiB cap, both builds hit the limit
-  before final readback in dual depth peeling and PPLL. Both succeeded with a 1,080-pixel interior and the same
-  128-pixel border. Compare against automatic budgeting and check tile seams, picking and overlays before
-  changing defaults. Keep the animation and still-image settings distinct.
+- [x] **Check still-export tile sizing under pressure.** Before adaptive subdivision, on the M5 Pro with
+  a 1,680 MiB Vulkan cap and a 128-pixel border, 4K dual depth peeling and PPLL failed at 2,048 and finished at 1,080.
+  At 8K, PPLL still failed at 1,080 and finished at 768. With automatic budgeting the smaller tiles
+  reduced peak memory at 4K but added work on some scenes. Keep the existing defaults.
+  At 4K both layouts matched the untiled axis and tile-spanning geometry on both APIs. The isolated
+  Vulkan SWC and puncta layers also matched. On the isolated mesh, 32 pixels differed by more than
+  one level between tile sizes. Only one lay within two pixels of a tile boundary.
+- [x] **Preserve slice detail during export when the working set exceeds capacity.** On the M5 Pro
+  at 4K and 1,680 MiB, preview substitution on the 30 GiB volume changed 1,896,509 Vulkan pixels
+  with the default still layout. The maximum difference from automatic budgeting fell from 224
+  to one level after subdividing only incomplete regions. At matching tile boundaries the synthetic
+  colormap and planar captures reproduced the larger-cache reference exactly on both APIs.
+  See the `RetriesOverCapacitySliceCaptures` tests for worker readback, current-view capture,
+  interactive fallback and failure without overwriting an existing image.
 - [x] **Keep sphere and cone shading stable across tiles.** A segment covering an entire tile
   could disappear. Interpolation across the proxy also changed the ray as the tile moved. Both
   backends now evaluate the same full-frame ray per eye. The proxy bounds cover the silhouette
@@ -778,8 +788,7 @@ changes.
   and 419,607 OpenGL pixels. Both APIs missed the same two of 468,778 pixels in an independent
   double-precision diagonal reference at every layout. Both centers were within 0.0001 pixel of
   the mathematical silhouette. At 1,680 MiB, Vulkan matched the automatic budget on both layers
-  and on the SWCs from `testscene3.scene` at 1,080. Keep the export border unchanged pending
-  the broader checks above.
+  and on the SWCs from `testscene3.scene` at 1,080.
   In opposite-order stationary 4K comparisons on those two `testscene5.scene` layers, Vulkan GPU
   time fell 3.1% for SWCs and 3.7% for puncta. OpenGL frame rendering took 2.1% longer for SWCs
   and 1.7% less time for puncta. These compare each backend against its own previous shaders.
