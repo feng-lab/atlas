@@ -290,7 +290,7 @@ Block pushBlock(std::string_view block, std::string_view file)
     using Host = BackgroundPushConstants;
     return {
       .bytes = sizeof(Host),
-      .fields = {FIELD(screen_dim_RCP), ALIAS(pad0, _pad0), FIELD(color1), FIELD(color2), FIELD(region)}
+      .fields = {FIELD(color1), FIELD(color2), FIELD(gradientPixels)}
     };
   }
   if (block == "BlurPC") {

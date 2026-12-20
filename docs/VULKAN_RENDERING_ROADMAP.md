@@ -769,11 +769,12 @@ changes.
   In opposite-order stationary 4K comparisons on those two `testscene5.scene` layers, Vulkan GPU
   time fell 3.1% for SWCs and 3.7% for puncta. OpenGL frame rendering took 2.1% longer for SWCs
   and 1.7% less time for puncta. These compare each backend against its own previous shaders.
-- [ ] **Isolate the OpenGL gradient background difference.** With the SWCs from `testscene3.scene`,
-  weighted average and 2×2 supersampling, red at (1925, 1099) changed from 129 to 128 between
-  untiled and 1,080-pixel tiles at 4K. Both execution orders reproduced it. Hiding the background
-  restored exact agreement with transparency enabled or disabled. Check gradient coordinates and
-  composition before attributing the difference to either stage.
+- [x] **Keep gradients stable across tiles.** Normalizing within each tile shifted the midpoint of a
+  113 × 113 ramp by one color level on OpenGL and on Vulkan without supersampling. Using the full
+  pixel position first restored all 20 gradient and solid-color comparisons on the M5 Pro and kept
+  the untiled references unchanged. It also restored red at (1925, 1099) from 128 to 129 in the
+  4K OpenGL SWC export from `testscene3.scene` with weighted average and 2×2 supersampling.
+  See `Z3DGeometryTest.*TiledGradientBackground`.
 - [ ] Revisit readback allocation and ownership if traces show a bottleneck. In the M5 runs, Qt conversion
   typically took about half a millisecond and lock waits were small. If needed, grow only the selected idle
   readback slot and test an immutable canvas lease. Preserve both GPU and consumer retirement.

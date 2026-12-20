@@ -33,9 +33,12 @@ void Z3DBackgroundRenderer::setGradientOrientation(BackgroundGradientOrientation
   compile();
 }
 
-void Z3DBackgroundRenderer::setRenderingRegion(double left, double right, double bottom, double top)
+glm::vec4 Z3DBackgroundRenderer::gradientPixels() const
 {
-  m_region = glm::vec4(left, right - left, bottom, top - bottom);
+  const auto& vp = m_rendererBase.frameState().viewport;
+  const auto full = m_rendererBase.viewState().fullViewport(glm::vec2(vp), glm::vec2(vp.z, vp.w));
+  CHECK(full.extent.x > 0.f && full.extent.y > 0.f) << "Gradient background requires a nonempty viewport";
+  return glm::vec4(full.origin, 1.f / full.extent);
 }
 
 void Z3DBackgroundRenderer::compile()
@@ -137,7 +140,7 @@ void Z3DBackgroundRenderer::render(Z3DEye eye)
   shader.setColor1Uniform(m_firstColorValue);
   if (m_modeValue != BackgroundMode::Uniform) {
     shader.setColor2Uniform(m_secondColorValue);
-    shader.setRegionUniform(m_region);
+    shader.setUniform("gradient_pixels", gradientPixels());
   }
 
   if (m_useVAO) {
@@ -179,7 +182,9 @@ BackgroundPayload Z3DBackgroundRenderer::buildBackgroundPayload() const
   BackgroundPayload payload;
   payload.color1 = m_firstColorValue;
   payload.color2 = m_secondColorValue;
-  payload.region = m_region;
+  if (m_modeValue == BackgroundMode::Gradient) {
+    payload.gradientPixels = gradientPixels();
+  }
   payload.mode = m_modeValue;
   payload.orientation = m_orientationValue;
   payload.params = m_rendererBase.parameterState();

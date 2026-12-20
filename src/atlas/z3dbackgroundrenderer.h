@@ -26,8 +26,6 @@ public:
 
   void setGradientOrientation(BackgroundGradientOrientation orientation);
 
-  void setRenderingRegion(double left = 0., double right = 1., double bottom = 0., double top = 1.);
-
   void compile() override;
 
   [[nodiscard]] std::string generateHeader();
@@ -53,7 +51,7 @@ protected:
 
   std::unique_ptr<Z3DShaderGroup> m_backgroundShaderGrp;
 
-  glm::vec4 m_region{0.f, 1.f, 0.f, 1.f};
+  [[nodiscard]] glm::vec4 gradientPixels() const;
 
   BackgroundMode m_modeValue = BackgroundMode::Gradient;
   BackgroundGradientOrientation m_orientationValue = BackgroundGradientOrientation::BottomToTop;

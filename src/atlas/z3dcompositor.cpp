@@ -869,11 +869,6 @@ void Z3DCompositor::saveOutputDepthToImage(const QString& filename, Z3DEye eye)
   ready->renderTarget->saveAsDepthImage(filename);
 }
 
-void Z3DCompositor::setRenderingRegion(double left, double right, double bottom, double top)
-{
-  m_backgroundRenderer.setRenderingRegion(left, right, bottom, top);
-}
-
 uint32_t Z3DCompositor::requiredScreenSpaceGuardPixels() const
 {
   const auto geometryAAMode = static_cast<GeometryAAMode>(m_globalParameters.geometriesAAMode.associatedData());

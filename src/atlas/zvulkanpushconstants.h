@@ -10,11 +10,9 @@ namespace nim {
 // Host layouts for the push-constant blocks in Resources/shader/vulkan.
 struct BackgroundPushConstants
 {
-  glm::vec2 screen_dim_RCP{0.0f};
-  glm::vec2 pad0{0.0f};
   glm::vec4 color1{1.0f};
   glm::vec4 color2{0.0f};
-  glm::vec4 region{0.0f, 1.0f, 0.0f, 1.0f};
+  glm::vec4 gradientPixels{0.f};
 };
 
 // Matches layout(push_constant) in Resources/shader/vulkan/almag.vert/frag

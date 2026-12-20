@@ -92,17 +92,23 @@ struct RendererViewState
   std::array<EyeState, 3> eyes{};
   std::optional<Z3DTileDescriptor> tile;
 
-  // The full-frame center in this draw's window coordinates, and pixel to
-  // NDC scale. Preserve half-pixel centers and signed offsets through SSAA.
-  [[nodiscard]] glm::vec4 geometryPixels(glm::vec2 origin, glm::vec2 extent) const
+  // Express the full viewport in this draw's window coordinates. A guard
+  // can put the first fragment outside the output. Use the actual draw
+  // extent since passes on either side of the SSAA resolve differ in size.
+  [[nodiscard]] ViewportDesc fullViewport(glm::vec2 origin, glm::vec2 extent) const
   {
     if (!tile) {
-      return glm::vec4(origin + 0.5f * extent, 2.f / extent);
+      return {.origin = origin, .extent = extent};
     }
     const glm::vec2 scale = extent / glm::vec2(tile->attachmentExtent());
     const glm::vec2 offset = glm::vec2(tile->validOutputOrigin()) - glm::vec2(tile->validAttachmentOrigin());
-    const glm::vec2 full(tile->fullOutputExtent());
-    return glm::vec4(origin + (0.5f * full - offset) * scale, 2.f / (full * scale));
+    return {.origin = origin - offset * scale, .extent = glm::vec2(tile->fullOutputExtent()) * scale};
+  }
+
+  [[nodiscard]] glm::vec4 geometryPixels(glm::vec2 origin, glm::vec2 extent) const
+  {
+    const auto full = fullViewport(origin, extent);
+    return glm::vec4(full.origin + 0.5f * full.extent, 2.f / full.extent);
   }
 
   float nearClip = 0.f;

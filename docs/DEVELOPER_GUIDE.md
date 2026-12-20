@@ -1947,8 +1947,10 @@ Stereo and Screenshots
   output rectangle, and guard width, and derives attachment geometry, normalized frustum bounds, and top-left assembly
   origin. Guard regions may extend outside the full output; assembly copies only the valid rectangle. Descriptors are
   traversed bottom-row-first in serpentine order. Direct export and worker rendering use the same descriptor geometry.
-- `Z3DRenderingEngine::setRenderingRegion()` updates the shared tile descriptor, camera frustum and background
-  together. Clearing the region restores the full frame. The axis square uses the shorter full output edge.
+- `Z3DRenderingEngine::setRenderingRegion()` updates the shared tile descriptor and camera frustum.
+  Geometry and gradient backgrounds share `RendererViewState::fullViewport()`. Compute the full-image
+  pixel center before normalizing so rounding stays independent of tile placement and supersampling.
+  Clearing the region restores the full frame. The axis square uses the shorter full output edge.
   Each intersecting tile draws its portion with a cropped copy of the axis camera at the integer guard offset.
   This also covers an axis that spans multiple tiles or interactive regions.
 - Sphere and cone intersections use the full projection for each eye and the actual draw viewport.

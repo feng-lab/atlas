@@ -876,13 +876,6 @@ public:
     }
   }
 
-  void setRegionUniform(const glm::vec4& value)
-  {
-    if (m_regionUniform) {
-      setUniform(m_regionUniform->location, value);
-    }
-  }
-
   GLint vertexAttributeLocation() const
   {
     return m_vertexAttribute ? m_vertexAttribute->location : -1;
@@ -1034,7 +1027,6 @@ protected:
   const Uniform* m_lineWidthUniform;
   const Uniform* m_customColorUniform;
   const Uniform* m_useCustomColorUniform;
-  const Uniform* m_regionUniform;
 
   const Attribute* m_vertexAttribute;
   const Attribute* m_normalAttribute;

@@ -65,8 +65,6 @@ public:
   void saveOutputColorToImage(const QString& filename, Z3DEye eye = MonoEye);
   void saveOutputDepthToImage(const QString& filename, Z3DEye eye = MonoEye);
 
-  void setRenderingRegion(double left = 0., double right = 1., double bottom = 0., double top = 1.);
-
   [[nodiscard]] uint32_t requiredScreenSpaceGuardPixels() const;
 
   Z3DRenderTarget* monoReadyTarget() const

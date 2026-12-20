@@ -1600,15 +1600,12 @@ void Z3DRenderingEngine::setRenderingRegion(std::optional<Z3DTileDescriptor> til
 {
   m_globalParas->renderingTile = tile;
   if (tile) {
-    const double left = tile->normalizedLeft();
-    const double right = tile->normalizedRight();
-    const double bottom = tile->normalizedBottom();
-    const double top = tile->normalizedTop();
-    m_globalParas->camera.setTileFrustum(left, right, bottom, top);
-    m_compositor->setRenderingRegion(left, right, bottom, top);
+    m_globalParas->camera.setTileFrustum(tile->normalizedLeft(),
+                                         tile->normalizedRight(),
+                                         tile->normalizedBottom(),
+                                         tile->normalizedTop());
   } else {
     m_globalParas->camera.setTileFrustum();
-    m_compositor->setRenderingRegion();
   }
 }
 

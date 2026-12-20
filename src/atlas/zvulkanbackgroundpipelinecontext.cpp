@@ -53,10 +53,9 @@ void ZVulkanBackgroundPipelineContext::record(Z3DRendererBase& renderer,
   CHECK(extent.x > 0.0f && extent.y > 0.0f) << "Vulkan background pass requires a valid viewport extent";
 
   BackgroundPushConstants constants;
-  constants.screen_dim_RCP = glm::vec2(1.0f / extent.x, 1.0f / extent.y);
   constants.color1 = payload.color1;
   constants.color2 = payload.color2;
-  constants.region = payload.region;
+  constants.gradientPixels = payload.gradientPixels;
 
   ZVulkanPipelineCommandRecorder::GraphicsDrawSpec drawSpec{};
   drawSpec.viewports = std::span<const vk::Viewport>(&viewport, 1);

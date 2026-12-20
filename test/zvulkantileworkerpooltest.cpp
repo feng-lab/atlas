@@ -1622,6 +1622,68 @@ TEST(Z3DGeometryTest, VulkanTiledSphereAndConeShading)
   runTiledGeometryShadingSmoke(RenderBackend::Vulkan);
 }
 
+void runTiledBackgroundSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+
+  // The middle pixel lies exactly halfway along the ramp. Normalizing
+  // within a guarded tile first can round an entire row or column down.
+  constexpr int size = 113;
+  constexpr int tile = 45;
+  constexpr int border = 8;
+  const auto full = directory.filePath(QStringLiteral("full.png"));
+  const auto tiled = directory.filePath(QStringLiteral("tiled.png"));
+  auto check = [&](const char* direction, const QString& aa, QPoint red, QPoint blue) {
+    SCOPED_TRACE(direction);
+    engine.setOutputSize(glm::uvec2(size));
+    engine.read(json::object{
+      {"Compositor",
+       json::object{{"Show Axis Bool", false},
+                    {"Show Background Bool", true},
+                    {"Background Mode StringIntOption", "Gradient"},
+                    {"Gradient Orientation StringIntOption", direction},
+                    {"First Color Vec4", json::array{1., 0., 0., 1.}},
+                    {"Second Color Vec4", json::array{0., 0., 1., 1.}}}}
+    });
+    engine.globalParas().geometriesAAMode.select(aa);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(full, size, size));
+    const QImage reference(full);
+    ASSERT_EQ(reference.size(), QSize(size, size));
+    EXPECT_GT(qRed(reference.pixel(red)), 250);
+    EXPECT_GT(qBlue(reference.pixel(blue)), 250);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, Z3DScreenShotType::MonoView, tile, border));
+    EXPECT_TRUE(QImage(tiled) == reference);
+  };
+  check("LeftToRight", QStringLiteral("None"), {0, 0}, {size - 1, 0});
+  check("RightToLeft", QStringLiteral("2x2"), {size - 1, 0}, {0, 0});
+  check("TopToBottom", QStringLiteral("None"), {0, 0}, {0, size - 1});
+  check("BottomToTop", QStringLiteral("2x2"), {0, size - 1}, {0, 0});
+}
+
+TEST(Z3DGeometryTest, OpenGLTiledGradientBackground)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the tiled background smoke";
+  }
+  runTiledBackgroundSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanTiledGradientBackground)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the tiled background smoke";
+  }
+  runTiledBackgroundSmoke(RenderBackend::Vulkan);
+}
+
 void expectVisibleMipAndSlice(const QImage& pixels)
 {
   // View A alternates between the gray MIP and the opaque green slice.
