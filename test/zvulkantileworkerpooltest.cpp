@@ -1640,6 +1640,64 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
   check(QStringLiteral("stereo"), Projection::Perspective, true, QStringLiteral("2x2"));
 }
 
+TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the transparency export smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(256u * 1024 * 1024)));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+
+  // Four overlapping spheres make fragment storage dominate the PPLL count buffers.
+  ZDoc doc;
+  ZSwc swc;
+  for (int i = 0; i < 4; ++i) {
+    swc.appendRoot(SwcNode(i + 1, 3, 0., 0., 2. * i, 48., -1));
+  }
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("transparent.swc"));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Rendering Mode StringIntOption"] = "Normal";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Opacity Float"] = 0.5;
+  engine.read(id, state);
+  constexpr int size = 1024;
+  constexpr int border = 16;
+  engine.setOutputSize(glm::uvec2(size));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("2x2"));
+  auto camera = engine.camera().get();
+  camera.setFieldOfView(glm::radians(45.f));
+  camera.setCamera({0.f, 0.f, 128.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+  engine.camera().set(camera);
+
+  for (const auto& mode :
+       {QStringLiteral("Dual Depth Peeling"), QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")}) {
+    SCOPED_TRACE(mode.toStdString());
+    engine.globalParas().transparencyMethod.select(mode);
+    const auto output = directory.filePath(mode + QStringLiteral(".png"));
+    const auto reference = directory.filePath(mode + QStringLiteral("-reference.png"));
+    constexpr auto mono = Z3DScreenShotType::MonoView;
+    const ScopedLogCapture retries("ATLAS_EXPORT_REGION_RETRY", absl::LogSeverity::kInfo);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size, mono, size, border));
+    ASSERT_GT(retries.count(), 0u);
+    const QImage image(output);
+    ASSERT_EQ(image.size(), QSize(size, size));
+    EXPECT_GT(image.pixelColor(size / 2, size / 2).alpha(), 0);
+    // Same device, same child projections, now directly requested by the caller.
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(reference, size, size, mono, size / 2, border));
+    EXPECT_EQ(QImage(reference), image);
+  }
+}
+
 TEST(Z3DGeometryTest, OpenGLTiledSphereAndConeShading)
 {
   if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {

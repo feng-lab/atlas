@@ -216,6 +216,7 @@ private:
                                    AttachmentHandle depthAttachmentHandle,
                                    const std::vector<Z3DCompositorImageLayer>& imageLayers,
                                    bool clearResolveTarget,
+                                   bool waitForReuse,
                                    ZVulkanLinearScript& script);
 
   void renderTransparentWAVulkan(const std::vector<Z3DBoundedFilter*>& filters,

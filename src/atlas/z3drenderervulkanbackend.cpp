@@ -42,6 +42,7 @@
 #include "z3drenderglobalstate.h"
 #include "z3dscratchresourcepool.h"
 #include "zvulkanbuffer.h"
+#include "zvulkanppllstorage.h"
 #include "z3dperfcollector.h"
 #include "zvulkanbindings.h"
 #include "zvulkanbindlessdescriptorset.h"
@@ -3953,9 +3954,6 @@ struct PPLLParamsStd430
 
 static_assert(sizeof(PPLLParamsStd430) == 32, "PPLL params must match std430 layout (32B)");
 
-// vec4 + float + a resolve-only uint index; std430 rounds the record to 32 bytes.
-constexpr size_t kPPLLFragmentStrideBytes = 32;
-
 void dispatchPPLLScanChunks(vk::raii::CommandBuffer& cmd,
                             vk::PipelineLayout layout,
                             uint32_t blockCount,
@@ -3992,16 +3990,14 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport, u
     << fmt::format("PPLL viewport pixel count overflow: {}x{} = {}", viewport.z, viewport.w, pixelCount64);
 
   ppll.pixelCount = static_cast<uint32_t>(pixelCount64);
-  ppll.blockCount =
-    pixelCount64 == 0u
-      ? 0u
-      : static_cast<uint32_t>((pixelCount64 + PPLLResources::kBlockSize - 1u) / PPLLResources::kBlockSize);
+  const ZVulkanPPLLStorage storage{pixelCount64, requestedFragments};
+  ppll.blockCount = static_cast<uint32_t>(storage.blocks());
   ppll.requestedFragmentCount = requestedFragments;
   const uint64_t fragCount = std::max<uint64_t>(requestedFragments, 1u);
   CHECK(fragCount <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
     << fmt::format("PPLL fragment capacity overflow: fragments={}", fragCount);
 
-  // Params SSBO (host-visible). Keep mapped across frames.
+  // Params SSBO (host-visible).
   const size_t paramsBytes = sizeof(PPLLParamsStd430);
   if (!ppll.params || ppll.paramsCapacity < paramsBytes) {
     if (ppll.params) {
@@ -4010,22 +4006,21 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport, u
       ++m_oitResourcesRevision;
     }
     ppll.params.reset();
-    ppll.paramsMapped = nullptr;
     ppll.params = m_sharedDevice->createBuffer(paramsBytes,
                                                vk::BufferUsageFlagBits::eStorageBuffer,
                                                vk::MemoryPropertyFlagBits::eHostVisible |
                                                  vk::MemoryPropertyFlagBits::eHostCoherent);
     ppll.paramsCapacity = paramsBytes;
-    ppll.paramsMapped = ppll.params->map(0, paramsBytes);
   }
-  if (ppll.paramsMapped) {
+  {
     PPLLParamsStd430 params{};
     params.viewport = viewport;
     params.pixelCount = ppll.pixelCount;
     params.blockCount = ppll.blockCount;
-    params.blockSize = PPLLResources::kBlockSize;
+    params.blockSize = ZVulkanPPLLStorage::kBlockSize;
     params.fragmentCapacity = static_cast<uint32_t>(fragCount);
-    std::memcpy(ppll.paramsMapped, &params, sizeof(params));
+    auto mapped = ppll.params->mapRange(0, paramsBytes);
+    std::memcpy(mapped.data(), &params, sizeof(params));
   }
 
   auto ensureDeviceLocal =
@@ -4043,7 +4038,7 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport, u
       }
     };
 
-  const size_t perPixelBytes = static_cast<size_t>(ppll.pixelCount) * sizeof(uint32_t);
+  const size_t perPixelBytes = static_cast<size_t>(storage.pixelBufferBytes());
   ensureDeviceLocal(ppll.counts,
                     ppll.countsCapacityBytes,
                     perPixelBytes,
@@ -4066,21 +4061,19 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport, u
       ++m_oitResourcesRevision;
     }
     ppll.blockPrefixes.reset();
-    ppll.blockPrefixesMapped = nullptr;
     ppll.blockPrefixes = m_sharedDevice->createBuffer(prefixesBytes,
                                                       vk::BufferUsageFlagBits::eStorageBuffer,
                                                       vk::MemoryPropertyFlagBits::eHostVisible |
                                                         vk::MemoryPropertyFlagBits::eHostCoherent);
     ppll.blockPrefixesCapacityBytes = prefixesBytes;
-    ppll.blockPrefixesMapped = ppll.blockPrefixes->map(0, prefixesBytes);
   }
 
   // Fragment storage: grow to requestedFragments (in elements), but never shrink.
-  const uint64_t fragBytes64 = fragCount * static_cast<uint64_t>(kPPLLFragmentStrideBytes);
+  const uint64_t fragBytes64 = storage.fragmentBytes();
   CHECK(fragBytes64 <= static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
     << fmt::format("PPLL fragment buffer size overflow: fragments={} stride={}B bytes={}",
                    fragCount,
-                   kPPLLFragmentStrideBytes,
+                   ZVulkanPPLLStorage::kFragmentStride,
                    fragBytes64);
   ensureDeviceLocal(ppll.fragments,
                     ppll.fragmentsCapacityBytes,
@@ -4243,6 +4236,21 @@ bool Z3DRendererVulkanBackend::ddpIndirectCountEnabled() const
 {
   return absl::GetFlag(FLAGS_atlas_vk_ddp_indirect_count) && m_supportsDrawIndirectCount &&
          m_supportsFragStoresAndAtomics;
+}
+
+void Z3DRendererVulkanBackend::releaseCompletedStrictPPLLStorage()
+{
+  CHECK(device().residencyManager().strictBudgetActive());
+  // Cancellation can precede count priming, or reach us after either fence.
+  // Never release a slot with uncertain submission ownership on a device error.
+  if (!m_ppllRingIndex || m_ppllRingFrameToken != Z3DRenderGlobalState::instance().currentRenderFrameToken() ||
+      m_activeFrame || inFlightCount() != 0u) {
+    return;
+  }
+  // The count readback or the explicit resolve wait has retired this slot.
+  // A dense tile must not reserve its peak fragment storage for the next one.
+  m_ppllFrameRing[*m_ppllRingIndex] = PPLLResources{};
+  ++m_oitResourcesRevision;
 }
 
 void Z3DRendererVulkanBackend::primePPLLForCountPass(const glm::uvec4& viewport)
@@ -4417,7 +4425,6 @@ void Z3DRendererVulkanBackend::ppllWriteBlockPrefixes(const uint32_t* prefixes, 
   CHECK(m_activePPLLIndex.has_value()) << "ppllWriteBlockPrefixes called without active PPLL resources";
   CHECK(*m_activePPLLIndex < m_ppllFrameRing.size());
   auto& ppll = m_ppllFrameRing[*m_activePPLLIndex];
-  CHECK(ppll.blockPrefixesMapped != nullptr) << "PPLL blockPrefixes buffer is not mapped";
 
   if (count == 0u) {
     return;
@@ -4430,7 +4437,8 @@ void Z3DRendererVulkanBackend::ppllWriteBlockPrefixes(const uint32_t* prefixes, 
                    count,
                    bytes,
                    ppll.blockPrefixesCapacityBytes);
-  std::memcpy(ppll.blockPrefixesMapped, prefixes, bytes);
+  auto mapped = ppll.blockPrefixes->mapRange(0, bytes);
+  std::memcpy(mapped.data(), prefixes, bytes);
 }
 
 void Z3DRendererVulkanBackend::primeOITDescriptorSet(ZVulkanDescriptorSet& set)
@@ -5534,6 +5542,32 @@ void Z3DRendererVulkanBackend::installMemoryBrokerProviders()
         report.pinnedObjects =
           scratchReport.releasePendingSlots + scratchReport.protectedSlots + (inFlight ? scratchReport.inUseSlots : 0u);
         report.residentBytes = scratchReport.residentBytes;
+        return report;
+      },
+  });
+
+  registerProvider(ZVulkanResidencyManager::ResourceProvider{
+    .resourceClass = ZVulkanResidencyManager::ResourceClass::PersistentCompositorTarget,
+    .label = "renderer_ppll",
+    .report =
+      [this]() {
+        ZVulkanResidencyManager::ResourceReport report{};
+        report.resourceClass = ZVulkanResidencyManager::ResourceClass::PersistentCompositorTarget;
+        report.label = "renderer_ppll";
+        // Use the live buffers, not capacity fields that persist during replacement.
+        for (const auto& slot : m_ppllFrameRing) {
+          for (const auto* buffer : {slot.counts.get(),
+                                     slot.offsets.get(),
+                                     slot.cursors.get(),
+                                     slot.blockSums.get(),
+                                     slot.fragments.get()}) {
+            if (buffer) {
+              ++report.residentObjects;
+              report.residentBytes += buffer->size();
+            }
+          }
+        }
+        report.pinnedObjects = report.residentObjects;
         return report;
       },
   });

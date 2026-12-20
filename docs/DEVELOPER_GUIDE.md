@@ -902,7 +902,10 @@ Vulkan Notes
   - By default, the broker budget comes from `VK_EXT_memory_budget` (queried via VMA) when available; otherwise eviction is driven by allocation failures. Pre-allocation reclaim targets the projected over-budget bytes plus a small bounded hysteresis margin. Managed textures only pre-reclaim when a residency transition will actually allocate/recreate a `VkImage`; lookup of an already-resident texture must not perturb the broker. Host-visible readback/staging and transient-upload allocations remain broker-accounted and reclaimable, but normal pre-allocation budget walks skip them so small transfer buffers do not evict sampled images before every upload/download; allocation-failure retry still invokes the broker.
   - Upload and readback staging use separate VMA pools because their CPU access patterns differ. Upload staging uses host-visible coherent memory for CPU writes into GPU transfer sources. Readback staging prefers host-visible coherent cached memory for CPU reads after the submission fence signals, and falls back to coherent-only memory on devices that do not expose a cached coherent host type.
   - Immediate texture uploads reuse a device-owned upload staging buffer. `executeImmediate()` waits for its transfer fence before returning, so dense texture restores can copy through one grow-only staging allocation instead of creating a large VMA buffer for every restored channel.
-  - Budget controls (Abseil flags): `--atlas_vk_residency_budget_bytes`, `--atlas_vk_residency_budget_ratio`, and `--atlas_vk_residency_budget_reserve_bytes`. Leaving all three at defaults keeps the device-reported budget as a reclaim signal. Setting any explicit cap/reserve/reduced ratio turns the effective budget into a strict limit for Atlas-owned explicit device-local VMA allocations. Allocation and re-residency paths reclaim first; if VMA device-local usage would still exceed the effective budget, Atlas throws a clear `ZException` with memory-by-class and memory-by-label diagnostics instead of allocating past the cap. Strict mode also checks the scratch pass working set before recording; if a single pass hot set (for example one full-resolution DDP bundle) is larger than `--atlas_vk_residency_budget_bytes=1GiB`, the export must fail just like it would on a real 1 GiB VRAM device unless the render plan is changed to use less simultaneous device-local memory. Driver/internal Vulkan allocations outside VMA are not directly controllable by Atlas, so the cap is a hard limit for Atlas-owned device-local resources rather than a promise about every byte the driver may reserve internally. Optional Vulkan GPU timestamp writes are disabled in strict mode because they are instrumentation and may allocate driver-private query backing outside the residency broker.
+  - The automatic Vulkan budget guides reclamation. An explicit [device memory limit](USER_GUIDE.md#122-command-line-flags)
+    applies to Atlas-managed device-local resources. Driver-private allocations and host staging are outside this
+    accounting. Strict mode also disables GPU timestamp queries. Check the working set before submission when
+    a smaller region can help. Once command recording has started, submission failures must propagate.
   - `Z3DImgFilter` snapshots the owning device’s effective broker budget at image creation and backend
     switches. `Z3DPagingCacheBudget` selects the tier from the lower of canonical physical capacity and that
     budget, then limits each grid independently by `maxMemoryAllocationSize`. `ZVulkanTexture` checks padded
@@ -1283,11 +1286,15 @@ primaryRecorder.endRenderingSegment(backgroundSegment);
   Each backend advances its PPLL resource ring exactly once when it observes a new lane-local render-frame token; tokens
   consumed by other rendering lanes do not select that backend's ring slot. PPLL parameters and buffers are reused within
   one render-frame token, so a second invocation must not prime them while the previous store/resolve is pending. The
-  compositor uses an explicit completion-safe-point boundary only for actual reuse (normal then stay-on-top PPLL, or left
-  then right eye); the common mono/single-PPLL path remains asynchronous.
+  compositor waits before reuse by another layer or eye. Under a strict limit it also waits before releasing
+  the current slot. The residency manager accounts for live device-local buffers across every slot.
   Scan dispatches whose block count exceeds `maxComputeWorkGroupCount[0]` remain inside those submissions and are split
   into complete ordered chunks. A push-constant base block makes each shader chunk address its original global range, so
   large outputs are neither capped nor truncated.
+- Blocking Vulkan exports check the cost of dual depth peeling and PPLL before submitting each expensive
+  pass. Include live allocations and missing scratch backing. For PPLL use the completed count readback
+  to size fragment storage and enforce the device's storage-buffer limit. Only a capacity refusal at a safe
+  boundary can request a smaller region through `renderZ3DExportTile`. Keep the original projection and border.
 
 Vulkan Entry Points (explicit)
 

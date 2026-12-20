@@ -778,6 +778,14 @@ changes.
   colormap and planar captures reproduced the larger-cache reference exactly on both APIs.
   See the `RetriesOverCapacitySliceCaptures` tests for worker readback, current-view capture,
   interactive fallback and failure without overwriting an existing image.
+- [x] **Check transparency memory before submitting a Vulkan export pass.** Subdivide a region when
+  depth peeling or the PPLL count or store pass cannot fit. The count readback gives the storage
+  requirement for that view. Track all device-local PPLL buffers and retire them after completion
+  under a strict budget. Descriptor caches must distinguish buffers even when Vulkan reuses a handle.
+  On the M5 Pro at 1,680 MiB, both modes completed 4K and 8K exports with the original border.
+  Replaying the same subdivisions with automatic budgeting matched exactly for depth peeling and
+  within one level for PPLL. Different region boundaries still produce small rasterization differences.
+  Starting at 1,080 saved 13–15% of the 8K tile phase under pressure but cost 16% on automatic PPLL.
 - [x] **Keep sphere and cone shading stable across tiles.** A segment covering an entire tile
   could disappear. Interpolation across the proxy also changed the ray as the tile moved. Both
   backends now evaluate the same full-frame ray per eye. The proxy bounds cover the silhouette

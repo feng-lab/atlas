@@ -13,7 +13,11 @@
 #include "zlog.h"
 #include "zimg.h"
 #include "zimgformat.h"
+#include "z3dexportcapacityerror.h"
 #include "zvulkandevice.h"
+#include "zvulkancontext.h"
+#include "zvulkanppllstorage.h"
+#include "zvulkanresidencymanager.h"
 #include "zvulkantexture.h"
 #include "z3drenderervulkanbackend.h"
 #include "zvulkanlinearscript.h"
@@ -47,6 +51,56 @@ ABSL_FLAG(int32_t,
 
 namespace {
 using namespace nim;
+
+// Called only between submissions. A refusal here can safely subdivide the
+// export. Once a Vulkan frame is open, a failed submission is never retried.
+void checkTransparencyExportBudget(Z3DRendererVulkanBackend& backend,
+                                   std::string_view stage,
+                                   const Z3DScratchResourcePool::RenderTargetLease& target,
+                                   AttachmentHandle depth,
+                                   const std::vector<Z3DCompositorImageLayer>& layers,
+                                   uint64_t additionalBytes)
+{
+  const auto& residency = backend.device().residencyManager();
+  if (!residency.strictBudgetActive()) {
+    return;
+  }
+
+  // One reference brings the entire backing slot into the pass. Count shared
+  // attachments once, and leave unrelated cold scratch available for reclaim.
+  std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> uses{{target.colorAttachment(0)}};
+  auto add = [&](AttachmentHandle handle) {
+    if (handle.valid() && handle.backend == RenderBackend::Vulkan) {
+      uses.push_back({reinterpret_cast<ZVulkanTexture*>(handle.id)});
+    }
+  };
+  add(depth);
+  for (const auto& layer : layers) {
+    add(layer.colorAttachment.handle);
+    add(layer.depthAttachment.handle);
+  }
+  const auto scratch = backend.scratchPool().estimateVulkanScratchTexturesForPass(uses);
+  // Descriptor priming allocates buffers before the scratch pass can
+  // reclaim other leased targets. Include those live allocations too.
+  const uint64_t incoming = scratch.missingBytes + additionalBytes;
+  auto pressure = residency.allocationPressureFor(incoming);
+  if (pressure.needsReclaim()) {
+    (void)backend.scratchPool().reclaimFreeVulkanScratchBacking(stage, pressure.reclaimBytes);
+    pressure = residency.allocationPressureFor(incoming);
+  }
+  VLOG(1) << fmt::format("VK export budget: pass={} resident={}B missing={}B additional={}B budget={}B",
+                         stage,
+                         pressure.usageBytes,
+                         scratch.missingBytes,
+                         additionalBytes,
+                         pressure.budgetBytes);
+  if (pressure.needsReclaim()) {
+    throw Z3DExportCapacityError(fmt::format("Vulkan {} needs {} bytes with a budget of {} bytes.",
+                                             stage,
+                                             pressure.usageBytes + incoming,
+                                             pressure.budgetBytes));
+  }
+}
 
 inline uint8_t to_u8_from_unorm16(uint16_t v)
 {
@@ -1782,6 +1836,12 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   // and the final resolve would appear scaled down in the corner.
   const bool supersample2x2 = (m_rendererBase.sceneState().geometryAAMode == GeometryAAMode::Supersample2x2);
   const glm::uvec4 prevViewport = m_rendererBase.frameState().viewport;
+  // A capacity refusal can exit before the normal downsample pass.
+  auto restoreViewport = folly::makeGuard([&]() {
+    if (supersample2x2) {
+      m_rendererBase.frameState().updateViewportData(prevViewport);
+    }
+  });
 
   auto& pool = m_rendererBase.scratchPool();
   Z3DScratchResourcePool::RenderTargetLease sceneLease;
@@ -1968,13 +2028,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                       depthHandle,
                                       nonOpaqueLayers,
                                       clearResolve,
+                                      onTopHasTrans || eye == LeftEye,
                                       script);
-          // PPLL buffers and host-visible parameters are selected by render
-          // token. Finish this invocation before a stay-on-top invocation or
-          // the right eye can reuse the same mutable resource set.
-          if (onTopHasTrans || eye == LeftEye) {
-            script.flushAndWaitForCompletion("transparency_ppll_resource_reuse");
-          }
           break;
         case TransparencyMode::WeightedAverage:
           renderTransparentWAVulkan(transparentFilters, lease, eye, depthHandle, nonOpaqueLayers, clearResolve, script);
@@ -2478,10 +2533,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                         depthHandle,
                                         onTopImageLayers,
                                         /*clearResolveTarget=*/true,
+                                        /*waitForReuse=*/eye == LeftEye,
                                         script);
-            if (eye == LeftEye) {
-              script.flushAndWaitForCompletion("transparency_ppll_stereo_resource_reuse");
-            }
             break;
           case TransparencyMode::WeightedAverage:
             renderTransparentWAVulkan(onTopTransparentFilters,
@@ -2560,6 +2613,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   if (supersample2x2) {
     // Restore viewport to the output size for the resolve + overlay passes.
     m_rendererBase.frameState().updateViewportData(prevViewport);
+    restoreViewport.dismiss();
     auto* resolveDst = needResolvedLeaseForHandles ? &resolvedLease : outLease;
     script.raster("supersample_resolve", {}, [&]() {
       m_rendererBase.setActiveSurfaceWithLoadStore(*resolveDst,
@@ -4544,6 +4598,18 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
   auto& ddpLease = ensureDDPRenderTarget(targetSize);
   CHECK(ddpLease.backend == RenderBackend::Vulkan);
 
+  auto* vulkanBackend = dynamic_cast<Z3DRendererVulkanBackend*>(m_rendererBase.backend());
+  CHECK(vulkanBackend != nullptr) << "renderTransparentDDPVulkan requires Vulkan backend";
+  if (!m_progressiveRendering) {
+    // The depth source (or the resolve target without opaque geometry)
+    // and the peeling attachments must be resident together.
+    const auto source =
+      depthAttachmentHandle.valid()
+        ? depthAttachmentHandle
+        : AttachmentHandle{reinterpret_cast<uint64_t>(targetLease.colorAttachment(0)), 0, RenderBackend::Vulkan};
+    checkTransparencyExportBudget(*vulkanBackend, "dual depth peeling", ddpLease, source, imageLayers, 0);
+  }
+
   auto ddpBindings = m_rendererBase.prepareVulkanSurface(ddpLease);
   CHECK(ddpBindings.colorHandles.size() >= 8 && ddpBindings.surface.colorAttachments.size() >= 8)
     << "Dual depth peeling Vulkan target incomplete.";
@@ -4657,9 +4723,6 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
   applyDepthAttachment(initSurface, LoadOp::Load);
 
   // Use unified helper for DDP (propagate hook params for sampler bindings)
-
-  auto* vulkanBackend = dynamic_cast<Z3DRendererVulkanBackend*>(m_rendererBase.backend());
-  CHECK(vulkanBackend != nullptr) << "renderTransparentDDPVulkan requires Vulkan backend";
 
   constexpr auto ddpGatingRequirement =
     Z3DRendererVulkanBackend::requirementMask(Z3DRendererVulkanBackend::SubmissionRequirement::DDPGating);
@@ -5025,6 +5088,7 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
                                                 AttachmentHandle depthAttachmentHandle,
                                                 const std::vector<Z3DCompositorImageLayer>& imageLayers,
                                                 bool clearResolveTarget,
+                                                bool waitForReuse,
                                                 ZVulkanLinearScript& script)
 {
   auto* vulkanBackend = dynamic_cast<Z3DRendererVulkanBackend*>(m_rendererBase.backend());
@@ -5035,6 +5099,22 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   CHECK_GT(targetSize.x, 0u);
   CHECK_GT(targetSize.y, 0u);
   const glm::uvec4 ppllViewport(0u, 0u, targetSize.x, targetSize.y);
+  const ZVulkanPPLLStorage countStorage{uint64_t{targetSize.x} * targetSize.y, 0};
+  const bool strict = vulkanBackend->device().residencyManager().strictBudgetActive();
+  const auto& limits = vulkanBackend->device().context().selectedDeviceSupport();
+  const auto maxBuffer =
+    std::min<uint64_t>({limits.maxStorageBufferRange, limits.maxBufferSize, limits.maxMemoryAllocationSize});
+  if (!m_progressiveRendering) {
+    if (countStorage.pixelBufferBytes() > maxBuffer) {
+      throw Z3DExportCapacityError("Vulkan PPLL pixel buffers exceed the device storage buffer limit.");
+    }
+    checkTransparencyExportBudget(*vulkanBackend,
+                                  "PPLL count",
+                                  targetLease,
+                                  depthAttachmentHandle,
+                                  imageLayers,
+                                  countStorage.deviceBytes());
+  }
   CHECK(m_rendererBase.frameState().viewport.z == targetSize.x &&
         m_rendererBase.frameState().viewport.w == targetSize.y)
     << fmt::format("PPLL expected compositor viewport to match target surface size (viewport={}x{} target={}x{})",
@@ -5144,6 +5224,12 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
     }
   }
 
+  auto retireStrictStorage = folly::makeGuard([&]() {
+    if (strict) {
+      vulkanBackend->releaseCompletedStrictPPLLStorage();
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // Submission A: count fragments + scan_local + readback block sums
   // ---------------------------------------------------------------------------
@@ -5186,10 +5272,7 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
         });
     }
 
-    const uint64_t pixelCount64 = static_cast<uint64_t>(ppllViewport.z) * static_cast<uint64_t>(ppllViewport.w);
-    CHECK(pixelCount64 <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
-      << fmt::format("PPLL pixel count overflow: {}x{} = {}", ppllViewport.z, ppllViewport.w, pixelCount64);
-    blockCount = pixelCount64 == 0u ? 0u : static_cast<uint32_t>((pixelCount64 + 256u - 1u) / 256u);
+    blockCount = static_cast<uint32_t>(countStorage.blocks());
 
     if (blockCount > 0u) {
       blockSums.resize(blockCount, 0u);
@@ -5221,6 +5304,20 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
       maxBlockIdx = i;
     }
     totalFragments64 += static_cast<uint64_t>(sum);
+    if (!m_progressiveRendering && totalFragments64 > maxBuffer / ZVulkanPPLLStorage::kFragmentStride) {
+      throw Z3DExportCapacityError("Vulkan PPLL fragments exceed the device storage buffer limit.");
+    }
+  }
+  if (!m_progressiveRendering) {
+    // Readback fenced the count pass. Its allocations are now reported by
+    // the broker, so only charge the growth of the placeholder fragment buffer.
+    const ZVulkanPPLLStorage storage{countStorage.pixels, totalFragments64};
+    checkTransparencyExportBudget(*vulkanBackend,
+                                  "PPLL store",
+                                  targetLease,
+                                  depthAttachmentHandle,
+                                  imageLayers,
+                                  storage.fragmentBytes() - countStorage.fragmentBytes());
   }
   CHECK(totalFragments64 <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
     << fmt::format("PPLL fragment count overflow: totalFragments={}", totalFragments64);
@@ -5340,6 +5437,11 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   }
 
   resetHooks();
+  // PPLL is indexed by render token. Stay-on-top and stereo can reuse the
+  // same slot. Under a strict budget retire it before the next blend or tile.
+  if (strict || waitForReuse) {
+    script.flushAndWaitForCompletion("transparency_ppll_resource_reuse");
+  }
 }
 
 void Z3DCompositor::renderTransparentWAVulkan(const std::vector<Z3DBoundedFilter*>& filters,

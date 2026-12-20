@@ -1458,6 +1458,8 @@ public:
   {
     return m_supportsFragStoresAndAtomics;
   }
+  // Strict PPLL has synchronous count and store boundaries, including cancellation.
+  void releaseCompletedStrictPPLLStorage();
   // Explicit PPLL priming for a submission. Intended to be called from a
   // beginRender pre-record action so the required buffers (and ring slot) are
   // established before descriptor sets are primed and before recording begins.
@@ -1790,7 +1792,6 @@ public:
   // even when the frame executor advances its command-buffer slot.
   struct PPLLResources
   {
-    static constexpr uint32_t kBlockSize = 256u;
     glm::uvec4 viewport{0u}; // x,y,w,h
     uint32_t pixelCount = 0;
     uint32_t blockCount = 0;
@@ -1798,7 +1799,6 @@ public:
 
     // SSBO: viewport + pixelCount + scan metadata (host-visible, host-coherent)
     std::unique_ptr<class ZVulkanBuffer> params;
-    void* paramsMapped = nullptr;
     size_t paramsCapacity = 0;
 
     // SSBO: per-pixel arrays (device-local)
@@ -1817,7 +1817,6 @@ public:
     std::unique_ptr<class ZVulkanBuffer> blockSums; // device-local, transfer-src for readback
     size_t blockSumsCapacityBytes = 0;
     std::unique_ptr<class ZVulkanBuffer> blockPrefixes; // host-visible, host-coherent (CPU writes)
-    void* blockPrefixesMapped = nullptr;
     size_t blockPrefixesCapacityBytes = 0;
   };
   std::vector<PPLLResources> m_ppllFrameRing;

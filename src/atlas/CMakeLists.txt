@@ -893,6 +893,7 @@ set(SOURCES
     zvulkanmemoryutils.h
     zvulkandevicesupport.h
     zvulkanblockidplan.h
+    zvulkanppllstorage.h
     zvulkancontext.h
     zvulkancontext.cpp
     zvulkandevice.h
