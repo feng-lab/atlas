@@ -1,3 +1,4 @@
+#include "z3danimation.h"
 #include "z3dcanvas.h"
 #include "z3dcompositor.h"
 #include "z3dgpuinfo.h"
@@ -66,6 +67,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -2044,6 +2046,61 @@ TEST(ZVulkanImagePagingTest, CanvasMotionCanRefineImmediately)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the canvas smoke";
   }
   runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan, NavigationMode::Immediate);
+}
+
+void checkAnimationExportSize(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ZDoc doc;
+  Z3DCanvas canvas(QString(), 320, 180);
+  canvas.setDoc(&doc);
+  Z3DRenderingEngine engine(doc);
+  const auto initial = canvas.physicalSize();
+  engine.initAndAttachToCanvas(&canvas, initial.x, initial.y, 320, 180, canvas.devicePixelRatio());
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  Z3DAnimation animation(doc);
+  animation.bindView(&engine);
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+
+  // Simulate a fractional-scale resize followed by one participant's guarded render target.
+  const glm::uvec2 fullSize(513, 321);
+  canvas.canvasSizeChanged(fullSize.x, fullSize.y, 342, 214, 1.5);
+  const auto region = makeZ3DFixedRegionDescriptors(fullSize, 2, 16).front().attachmentExtent();
+  const auto checkFrame = [&](std::optional<glm::ivec2> customSize, QSize expected) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto folder = directory.path();
+    engine.setOutputSize(region);
+    ASSERT_NE(engine.outputSize(), fullSize);
+    engine.export3DAnimation(&animation, {}, 24, 0, 1, customSize, true, Z3DScreenShotType::MonoView, &folder, true);
+    ASSERT_TRUE(errors.isEmpty());
+    EXPECT_EQ(engine.outputSize(), fullSize);
+    const auto frames = QDir(folder).entryList({QStringLiteral("*.png")}, QDir::Files);
+    ASSERT_EQ(frames.size(), 1);
+    EXPECT_EQ(QImage(directory.filePath(frames.front())).size(), expected);
+  };
+
+  // Video dimensions round up to even pixels for either size choice.
+  ASSERT_NO_FATAL_FAILURE(checkFrame(std::nullopt, QSize(514, 322)));
+  ASSERT_NO_FATAL_FAILURE(checkFrame(glm::ivec2(321, 157), QSize(322, 158)));
+}
+
+TEST(Z3DAnimationExportTest, OpenGLUsesFullCanvasOrCustomSize)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to test animation export";
+  }
+  checkAnimationExportSize(RenderBackend::OpenGL);
+}
+
+TEST(Z3DAnimationExportTest, VulkanUsesFullCanvasOrCustomSize)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to test animation export";
+  }
+  checkAnimationExportSize(RenderBackend::Vulkan);
 }
 
 void runPagedCameraReturnSmoke(RenderBackend backend)

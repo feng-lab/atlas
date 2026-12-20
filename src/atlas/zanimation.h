@@ -1,6 +1,7 @@
 #pragma once
 
 #include "z3dtypes.h"
+#include "zglmutils.h"
 #include "zparameteranimation.h"
 #include "zviewsettinginterface.h"
 #include "zjson.h"
@@ -9,6 +10,7 @@
 #include <QUndoStack>
 #include <QTemporaryDir>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace nim {
@@ -160,17 +162,14 @@ public:
 
   void releaseView();
 
-  void exportFixedSize3DAnimation(const QString& fn,
-                                  int framePerSecond,
-                                  int startFrame,
-                                  int endFrame,
-                                  int width,
-                                  int height,
-                                  Z3DScreenShotType sst,
-                                  int tileSize = 0,
-                                  int tileBorder = 0);
-
-  void export3DAnimation(const QString& fn, int framePerSecond, int startFrame, int endFrame, Z3DScreenShotType sst);
+  void export3DAnimation(const QString& filename,
+                         int framePerSecond,
+                         int startFrame,
+                         int endFrame,
+                         std::optional<glm::ivec2> customSize,
+                         Z3DScreenShotType sst,
+                         int tileSize,
+                         int tileBorder);
 
   void exportFixedSize2DAnimation(const QString& fn,
                                   int framePerSecond,
@@ -200,20 +199,6 @@ Q_SIGNALS:
   void keyAboutToDelete(ZParameterKey* key);
 
   void colorChanged(ZParameterAnimation* pa);
-
-  void exportFixedSize3DAnimationInEngine(const ZAnimation* animation,
-                                          const QString& fn,
-                                          int framePerSecond,
-                                          int startFrame,
-                                          int endFrame,
-                                          int width,
-                                          int height,
-                                          bool overwriteFileIfExist,
-                                          Z3DScreenShotType sst,
-                                          const QString* imageOuputFolder,
-                                          bool skipVideoCompression,
-                                          int tileSize,
-                                          int tileBorder);
 
 protected:
   static constexpr double kDefaultDuration = 10.0;

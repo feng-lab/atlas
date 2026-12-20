@@ -94,24 +94,15 @@ void ZAnimationExportWidget::captureButtonPressed()
       sst = Z3DScreenShotType::MonoView;
     }
 
-    if (m_useWindowSize.get()) {
-      Q_EMIT export3DAnimation(m_filenameWidget->getSelectedSaveFile(),
-                               m_framePerSecond.get(),
-                               m_startFrame.get(),
-                               m_endFrame.get(),
-                               sst);
-    } else {
-      glm::ivec2 size = m_customSize.get();
-      Q_EMIT exportFixedSize3DAnimation(m_filenameWidget->getSelectedSaveFile(),
-                                        m_framePerSecond.get(),
-                                        m_startFrame.get(),
-                                        m_endFrame.get(),
-                                        size.x,
-                                        size.y,
-                                        sst,
-                                        m_tileSize.get(),
-                                        m_tileBorder.get());
-    }
+    const bool useWindowSize = m_useWindowSize.get();
+    Q_EMIT export3DAnimation(m_filenameWidget->getSelectedSaveFile(),
+                             m_framePerSecond.get(),
+                             m_startFrame.get(),
+                             m_endFrame.get(),
+                             useWindowSize ? std::nullopt : std::optional{m_customSize.get()},
+                             sst,
+                             useWindowSize ? 0 : m_tileSize.get(),
+                             useWindowSize ? 0 : m_tileBorder.get());
   }
 }
 

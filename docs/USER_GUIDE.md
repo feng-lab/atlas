@@ -1391,7 +1391,8 @@ shared-memory resources. Validate image quality and measure the complete device 
    - **Stereo** (optional) and **Stereo Type**:
      - Half side-by-side (default)
      - Full side-by-side
-   - **Use Window Size** or set a **Custom Image Size**.
+   - Choose **Use Window Size** to match the full 3D view in physical pixels when export starts, or set a
+     **Custom Image Size**. Atlas rounds each odd dimension up by one pixel for video.
    - **Frames per Second**, **Start Frame**, **End Frame** (set `-1` to export until the end).
    - Optional: **Tile Size** and **Tile Border** for very large outputs (reduces GPU texture pressure).
    - **Output filename** (`*.mp4` / `*.mov`).

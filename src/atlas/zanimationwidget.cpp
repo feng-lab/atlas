@@ -277,10 +277,6 @@ void ZAnimationWidget::createWidget()
             &ZAnimation::exportFixedSize2DAnimation);
     connect(m_exportWidget, &ZAnimationExportWidget::export2DAnimation, &m_animation, &ZAnimation::export2DAnimation);
   } else {
-    connect(m_exportWidget,
-            &ZAnimationExportWidget::exportFixedSize3DAnimation,
-            &m_animation,
-            &ZAnimation::exportFixedSize3DAnimation);
     connect(m_exportWidget, &ZAnimationExportWidget::export3DAnimation, &m_animation, &ZAnimation::export3DAnimation);
   }
 

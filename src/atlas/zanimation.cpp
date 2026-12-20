@@ -728,23 +728,15 @@ void ZAnimation::releaseView()
   }
 }
 
-void ZAnimation::exportFixedSize3DAnimation(const QString& fn,
-                                            int framePerSecond,
-                                            int startFrame,
-                                            int endFrame,
-                                            int width,
-                                            int height,
-                                            Z3DScreenShotType sst,
-                                            int tileSize,
-                                            int tileBorder)
+void ZAnimation::export3DAnimation(const QString& fn,
+                                   int framePerSecond,
+                                   int startFrame,
+                                   int endFrame,
+                                   std::optional<glm::ivec2> customSize,
+                                   Z3DScreenShotType sst,
+                                   int tileSize,
+                                   int tileBorder)
 {
-  if (!m_engine) {
-    QMessageBox::critical(QApplication::activeWindow(), QApplication::applicationName(), QString("View not ready"));
-    return;
-  }
-  auto engine = dynamic_cast<Z3DRenderingEngine*>(m_engine);
-  CHECK(engine);
-
   QDir dir(QFileInfo(fn).absolutePath());
   if (!dir.exists()) {
     if (!dir.mkpath(".")) {
@@ -767,6 +759,13 @@ void ZAnimation::exportFixedSize3DAnimation(const QString& fn,
     }
     // The engine replaces the video only after all frames have rendered successfully.
   }
+
+  if (!m_engine) {
+    QMessageBox::critical(QApplication::activeWindow(), QApplication::applicationName(), QString("View not ready"));
+    return;
+  }
+  auto engine = dynamic_cast<Z3DRenderingEngine*>(m_engine);
+  CHECK(engine);
 
   // todo: remove these and correctly handle these in Z3DRenderingEngine
   m_doc.hideAnimation3DView();
@@ -796,58 +795,29 @@ void ZAnimation::exportFixedSize3DAnimation(const QString& fn,
   });
   connect(progress, &QProgressDialog::canceled, this, &ZAnimation::cancelButtonPressed);
 
-  QObject::disconnect(this,
-                      &ZAnimation::exportFixedSize3DAnimationInEngine,
-                      engine,
-                      &Z3DRenderingEngine::exportFixedSize3DAnimation);
-  connect(this,
-          &ZAnimation::exportFixedSize3DAnimationInEngine,
-          engine,
-          &Z3DRenderingEngine::exportFixedSize3DAnimation);
-
   engine->cancelLongRendering();
-  Q_EMIT exportFixedSize3DAnimationInEngine(this,
-                                            fn,
-                                            framePerSecond,
-                                            startFrame,
-                                            endFrame,
-                                            width,
-                                            height,
-                                            true,
-                                            sst,
-                                            nullptr,
-                                            false,
-                                            tileSize,
-                                            tileBorder);
+  const bool queued = QMetaObject::invokeMethod(
+    engine,
+    [this, engine, fn, framePerSecond, startFrame, endFrame, customSize, sst, tileSize, tileBorder]() {
+      engine->export3DAnimation(this,
+                                fn,
+                                framePerSecond,
+                                startFrame,
+                                endFrame,
+                                customSize,
+                                true,
+                                sst,
+                                nullptr,
+                                false,
+                                tileSize,
+                                tileBorder);
+    },
+    Qt::QueuedConnection);
+  CHECK(queued);
   progress->exec();
   if (*exportFinished) {
     videoEncoderFinished();
   }
-}
-
-void ZAnimation::export3DAnimation(const QString& fn,
-                                   int framePerSecond,
-                                   int startFrame,
-                                   int endFrame,
-                                   Z3DScreenShotType sst)
-{
-  if (!m_engine) {
-    QMessageBox::critical(QApplication::activeWindow(), QApplication::applicationName(), QString("View not ready"));
-    return;
-  }
-  auto engine = dynamic_cast<Z3DRenderingEngine*>(m_engine);
-  CHECK(engine);
-
-  auto engineOutputSize = engine->outputSize();
-  exportFixedSize3DAnimation(fn,
-                             framePerSecond,
-                             startFrame,
-                             endFrame,
-                             engineOutputSize.x,
-                             engineOutputSize.y,
-                             sst,
-                             0,
-                             0);
 }
 
 void ZAnimation::exportFixedSize2DAnimation(const QString& fn,

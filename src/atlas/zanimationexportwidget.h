@@ -7,6 +7,7 @@
 #include "zstringparameter.h"
 #include <QScrollArea>
 #include <QDir>
+#include <optional>
 
 class QPushButton;
 
@@ -39,18 +40,14 @@ public:
   QSize sizeHint() const override;
 
 Q_SIGNALS:
-  void exportFixedSize3DAnimation(const QString& filename,
-                                  int framePerSecond,
-                                  int startFrame,
-                                  int endFrame,
-                                  int width,
-                                  int height,
-                                  Z3DScreenShotType sst,
-                                  int tileSize,
-                                  int tileBorder);
-
-  void
-  export3DAnimation(const QString& filename, int framePerSecond, int startFrame, int endFrame, Z3DScreenShotType sst);
+  void export3DAnimation(const QString& filename,
+                         int framePerSecond,
+                         int startFrame,
+                         int endFrame,
+                         std::optional<glm::ivec2> customSize,
+                         Z3DScreenShotType sst,
+                         int tileSize,
+                         int tileBorder);
 
   void exportFixedSize2DAnimation(const QString& filename,
                                   int framePerSecond,

@@ -1846,25 +1846,25 @@ void Z3DRenderingEngine::takeScreenShot(const QString& filename, Z3DScreenShotTy
   }
 }
 
-void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
-                                                    const QString& fn,
-                                                    int framePerSecond,
-                                                    int startFrame,
-                                                    int endFrame,
-                                                    int width,
-                                                    int height,
-                                                    bool overwriteFileIfExist,
-                                                    Z3DScreenShotType sst,
-                                                    const QString* imageOuputFolder,
-                                                    bool skipVideoCompression,
-                                                    int tileSize,
-                                                    int tileBorder)
+void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
+                                           const QString& fn,
+                                           int framePerSecond,
+                                           int startFrame,
+                                           int endFrame,
+                                           std::optional<glm::ivec2> customSize,
+                                           bool overwriteFileIfExist,
+                                           Z3DScreenShotType sst,
+                                           const QString* imageOuputFolder,
+                                           bool skipVideoCompression,
+                                           int tileSize,
+                                           int tileBorder)
 {
   LOG(INFO) << "start exporting video";
   auto logGuard = folly::makeGuard([]() {
     LOG(INFO) << "end exporting video";
   });
 
+  CHECK(QThread::currentThread() == thread());
   CHECK(animation);
   int totalNumFrames = std::max(1, static_cast<int>(std::ceil(animation->duration() * framePerSecond)));
   if (startFrame < 0 || startFrame >= totalNumFrames) {
@@ -1878,6 +1878,15 @@ void Z3DRenderingEngine::exportFixedSize3DAnimation(const ZAnimation* animation,
   if (endFrame < 0 || endFrame > totalNumFrames) {
     endFrame = totalNumFrames;
   }
+  // Resolve window size after queued resizes. The active render target can be
+  // a single GPU's region, including its guard pixels.
+  if (!customSize && !m_canvas) {
+    reportRenderingError("Window-size animation export requires an attached 3D view");
+    return;
+  }
+  const auto size = customSize.value_or(glm::ivec2(m_canvasOutputSize));
+  int width = size.x;
+  int height = size.y;
   if (width <= 0 || height <= 0) {
     reportRenderingError(fmt::format("Invalid width {} or height {}", width, height));
     return;
@@ -2772,6 +2781,7 @@ bool Z3DRenderingEngine::screenSpaceSufficiencyAuditForObject(size_t id,
 
 glm::uvec2 Z3DRenderingEngine::outputSize() const
 {
+  CHECK(QThread::currentThread() == thread());
   return m_outputSize;
 }
 

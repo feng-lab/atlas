@@ -541,7 +541,8 @@ Architecture Overview
   until the next frame arrives. Finish pending Vulkan previews before replacing their targets and invalidate
   the old picking map until the compositor draws at the new size. Use Qt's nearest-pixel rounding for
   canvas dimensions. Keep pointer positions in logical coordinates until picking, and explicit export
-  dimensions in physical pixels.
+  dimensions in physical pixels. Resolve **Use Window Size** on the rendering thread when animation
+  export starts. Use the full canvas extent even when the current render target covers only one region.
 - Rendering engine (`Z3DRenderingEngine`) — owns one complete GL or Vulkan rendering pipeline, including its context or
   device, scratch pool, global parameters, compositor, network evaluator, and per-object 3D views. Each active Vulkan
   pipeline uses one logical device; a Vulkan worker has immutable backend and exact-device-selection affinity.

@@ -676,19 +676,18 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
   Z3DAnimation& animation = doc.animation3DDoc().animation(id);
   const auto exportStart =
     workerReportingEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  engine.exportFixedSize3DAnimation(&animation,
-                                    outputFilename,
-                                    absl::GetFlag(FLAGS_output_fps),
-                                    absl::GetFlag(FLAGS_output_start_frame),
-                                    absl::GetFlag(FLAGS_output_end_frame),
-                                    absl::GetFlag(FLAGS_output_width),
-                                    absl::GetFlag(FLAGS_output_height),
-                                    absl::GetFlag(FLAGS_overwrite),
-                                    Z3DScreenShotType::MonoView,
-                                    outputImageFolderName.isEmpty() ? nullptr : &outputImageFolderName,
-                                    absl::GetFlag(FLAGS_skip_video_compression),
-                                    absl::GetFlag(FLAGS_output_tile_size),
-                                    absl::GetFlag(FLAGS_output_tile_border));
+  engine.export3DAnimation(&animation,
+                           outputFilename,
+                           absl::GetFlag(FLAGS_output_fps),
+                           absl::GetFlag(FLAGS_output_start_frame),
+                           absl::GetFlag(FLAGS_output_end_frame),
+                           glm::ivec2(absl::GetFlag(FLAGS_output_width), absl::GetFlag(FLAGS_output_height)),
+                           absl::GetFlag(FLAGS_overwrite),
+                           Z3DScreenShotType::MonoView,
+                           outputImageFolderName.isEmpty() ? nullptr : &outputImageFolderName,
+                           absl::GetFlag(FLAGS_skip_video_compression),
+                           absl::GetFlag(FLAGS_output_tile_size),
+                           absl::GetFlag(FLAGS_output_tile_border));
 
   if (m_hasError) {
     return 1;
