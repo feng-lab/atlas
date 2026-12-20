@@ -822,8 +822,12 @@ changes.
 
 ## 5. Profile other workloads before specializing
 
-- [ ] Check required geometry upload failures under pressure. An accepted export must include every required draw.
-  For streamed meshes, separate immutable row payload identity from the visibility and picking lists. Measure
+- [x] **Reject incomplete Vulkan geometry uploads.** On the M5 Pro, failing one required upload page
+  previously produced a successful export with missing geometry. At 1280 × 720 the isolated mesh
+  differed at 341,934 pixels. With failure injection, all five stills and the animation reported failure
+  before saving the affected frame. Failing only a reservation preserved the images within one level.
+  See `ZVulkanLinearScriptTest.RequiredGeometryUploadFailureAbortsRecording`.
+- [ ] For streamed meshes, separate immutable row payload identity from the visibility and picking lists. Measure
   re-upload bytes after a localized edit. Compare dual depth peeling chunk sizes by depth complexity and profile
   the PPLL prefix-sum readback. Preserve exact transparency and allocation checks.
 - [ ] Compare compute-based discovery against the specialized raster path. Preserve ray setup, clipping, sampling

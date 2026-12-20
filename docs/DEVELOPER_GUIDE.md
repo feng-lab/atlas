@@ -929,12 +929,13 @@ Vulkan Pipeline Invariants
 - Texture-copy passes that do not propagate depth (for example the final RGBA8 readback copy) must use the no-depth copy variant: no destination depth attachment, no source depth descriptor lookup, `VK_FORMAT_UNDEFINED` depth pipeline format, depth test/write disabled, and a fragment shader with no `FragDepth` output.
 - Pool-backed descriptor-set writes during command-buffer recording are forbidden. Ordinary descriptor sets must be primed before recording begins; per-draw variation normally uses dynamic offsets and bindless indices. Explicitly documented push-descriptor layouts record command-buffer-local state instead.
 - Dynamic UBO arena (Vulkan): all per‑draw UBOs are suballocated from a per‑frame, host‑visible "uniform arena" buffer. Capacity is fixed for the frame; exceeding it is a hard CHECK. The backend provisions a baseline capacity (default 256 KiB) and will pre‑size above it when needed (based on a cheap pre‑record estimate). Growth within a frame is not supported (would invalidate already‑bound descriptors).
-- Dynamic upload arena (Vulkan): transient vertex/index staging uses a per-frame paged linear allocator over one or more persistently mapped host-visible upload buffers. Atlas rewinds page cursors only after the frame-completion safe point, so mapped pointers handed to a submission remain valid for that submission without retiring/replacing buffers mid-frame.
-  - Upload pages are reused across later submissions on the same frame slot via a compact active prefix, and unused tail pages are trimmed at the next safe slot reuse so one pathological peak frame does not keep gigabytes of mapped staging buffers alive forever.
-  - Completed upload pages are registered as a broker resource class. Under explicit memory pressure after all in-flight work has drained, the backend can drop the completed pages entirely; no restore is needed because upload slices are transient by contract.
-  - Page capacity is chosen with awareness of `VkPhysicalDeviceMaintenance3Properties::maxMemoryAllocationSize`; Atlas must not grow a single staging allocation past the device's per-allocation limit just because one frame briefly needs more upload space.
-  - `reserveUploadSlices(...)` may prepare a fresh page so a known sequence of suballocations can stay contiguous within one page, but very large sequences are still allowed to span pages rather than forcing a monolithic growth step.
-  - Upload-page creation failure is treated as an external resource failure. `reserveUploadSlices(...)` degrades to a no-op hint, and actual geometry upload paths receive empty upload slices so they can skip the affected batch cleanly instead of crashing mid-recording.
+- Vulkan geometry uploads use mapped pages owned by each frame slot. Keep active pages alive until the
+  submission completes. Reclamation during an allocation retry may release unused pages. Release mappings
+  before replacing or destroying their buffers, including uniform buffers.
+  - Segmentation and upload pages share the device's buffer and allocation limits. A reservation is a hint.
+    A group that cannot fit on one page can still upload its individual streams across several pages.
+  - A required nonempty upload must succeed during recording. Propagate failure through the unsubmitted-frame
+    abort path so a capture cannot report success with missing geometry. Do not retry a partially recorded frame.
 - Renderer-owned geometry segmentation: large geometry payloads should be segmented at the renderer / `RenderBatch` level.
   - Backends publish a hard `maxMonolithicGeometryStreamBytes()` limit. This is a correctness guard.
   - Renderers should own a lazy segmentation plan per active backend capability set. The canonical source data stays untouched; backend switch invalidates only the derived plan and rebuilds it on first use for the new backend.

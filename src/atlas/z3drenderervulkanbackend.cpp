@@ -126,49 +126,35 @@ namespace nim {
 
 namespace {
 
-size_t uploadArenaMaxPageBytes(const ZVulkanDevice& device)
+size_t uploadArenaMaxPageBytes(ZVulkanDevice& device)
 {
-  const vk::DeviceSize limit = device.maxMemoryAllocationSize();
-  if (limit == 0 || limit >= static_cast<vk::DeviceSize>(std::numeric_limits<size_t>::max())) {
-    return std::numeric_limits<size_t>::max();
+  const auto& limits = device.context().selectedDeviceSupport();
+  vk::DeviceSize limit = std::numeric_limits<size_t>::max();
+  for (const auto bytes : {limits.maxMemoryAllocationSize, limits.maxBufferSize}) {
+    if (bytes != 0) {
+      limit = std::min(limit, bytes);
+    }
   }
   return static_cast<size_t>(limit);
 }
 
-size_t roundUpToMultiple(size_t value, size_t multiple)
-{
-  CHECK_GT(multiple, 0u) << "roundUpToMultiple requires a non-zero multiple";
-  const size_t remainder = value % multiple;
-  if (remainder == 0u) {
-    return value;
-  }
-  const size_t delta = multiple - remainder;
-  CHECK_LE(value, std::numeric_limits<size_t>::max() - delta) << "roundUpToMultiple overflow";
-  return value + delta;
-}
-
-size_t chooseUploadArenaPageCapacity(const ZVulkanDevice& device, size_t minCapacity)
+size_t chooseUploadArenaPageCapacity(ZVulkanDevice& device, size_t minCapacity)
 {
   const size_t limit = uploadArenaMaxPageBytes(device);
   if (minCapacity > limit) {
-    return 0;
+    throw ZException(
+      fmt::format("Vulkan geometry upload needs {} bytes, exceeding the device buffer limit of {} bytes.",
+                  minCapacity,
+                  limit));
   }
 
   if (device.residencyManager().strictBudgetActive()) {
-    size_t capacity = std::max(minCapacity, kUploadArenaMinPageBytes);
-    capacity = roundUpToMultiple(capacity, kUploadArenaStrictPageGranularityBytes);
-    if (capacity > limit) {
-      capacity = minCapacity;
-    }
-    return capacity;
+    const size_t capacity = std::max(minCapacity, kUploadArenaMinPageBytes);
+    const size_t rounded = vulkan::alignUp(capacity, kUploadArenaStrictPageGranularityBytes);
+    return rounded >= capacity && rounded <= limit ? rounded : minCapacity;
   }
 
-  const size_t preferred = std::max<size_t>(kUploadArenaMinPageBytes, std::min(kUploadArenaPreferredPageBytes, limit));
-  size_t capacity = std::max(minCapacity, preferred);
-  if (capacity > limit) {
-    capacity = minCapacity;
-  }
-  return capacity;
+  return std::max(minCapacity, std::min(kUploadArenaPreferredPageBytes, limit));
 }
 
 std::string_view staticCacheOwnerName(Z3DRendererVulkanBackend::StaticCacheOwner owner)
@@ -3432,7 +3418,7 @@ void Z3DRendererVulkanBackend::bindlessPrePrimeImgSliceBlockIdCompaction(
   m_imgSliceContext->preRecordPrimeBlockIdCompaction(blockIdLease, sliceCount, sliceIndex, maxBlockId);
 }
 
-Z3DRendererVulkanBackend::FrameResources::UploadArena::Page*
+Z3DRendererVulkanBackend::FrameResources::UploadArena::Page&
 Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
                                              size_t minCapacity,
                                              std::string_view debugLabel)
@@ -3440,13 +3426,6 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
   CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in activateUploadPage";
 
   const size_t pageCapacity = chooseUploadArenaPageCapacity(*m_sharedDevice, minCapacity);
-  if (pageCapacity == 0) {
-    LOG(ERROR) << fmt::format("Upload arena request exceeds Vulkan maxMemoryAllocationSize: need={}B max={}B",
-                              minCapacity,
-                              static_cast<uint64_t>(uploadArenaMaxPageBytes(*m_sharedDevice)));
-    return nullptr;
-  }
-
   const size_t targetIndex = arena.usedPageCount;
   CHECK_LE(targetIndex, arena.pages.size())
     << fmt::format("Upload arena usedPageCount exceeds page count: used={} pages={} ({})",
@@ -3477,10 +3456,9 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
                            minCapacity,
                            arena.pages.size() - arena.usedPageCount,
                            debugLabel);
-    return &page;
+    return page;
   }
 
-  const size_t newIndex = arena.pages.size();
   FrameResources::UploadArena::Page newPage{};
   try {
     newPage.buffer = m_sharedDevice->createBufferInPool(
@@ -3491,35 +3469,20 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
       m_sharedDevice->uploadTransientPool());
     CHECK(newPage.buffer != nullptr) << "Upload arena page allocation returned null buffer";
     newPage.capacity = pageCapacity;
-    newPage.mapped = newPage.buffer->map(0, pageCapacity);
-    newPage.cursor = 0;
+    newPage.mapped = newPage.buffer->mapRange(0, pageCapacity);
   }
   catch (const std::exception& e) {
-    if (m_sharedDevice->residencyManager().strictBudgetActive()) {
-      throw;
-    }
-    LOG(ERROR) << fmt::format("Upload arena page allocation failed: request={}B size={}B ({}) error={}",
-                              minCapacity,
-                              pageCapacity,
-                              debugLabel,
-                              e.what());
-    return nullptr;
+    throw ZException(fmt::format("Vulkan geometry upload failed for {} bytes ({} byte page): {}",
+                                 minCapacity,
+                                 pageCapacity,
+                                 e.what()));
   }
-  catch (...) {
-    if (m_sharedDevice->residencyManager().strictBudgetActive()) {
-      throw;
-    }
-    LOG(ERROR) << fmt::format("Upload arena page allocation failed: request={}B size={}B ({}) error=<unknown>",
-                              minCapacity,
-                              pageCapacity,
-                              debugLabel);
-    return nullptr;
-  }
-  CHECK_EQ(arena.pages.size(), newIndex) << fmt::format(
-    "Upload arena page count changed during allocation: before={} after={} ({})",
-    newIndex,
-    arena.pages.size(),
-    debugLabel);
+
+  // A retry may have reclaimed unused pages in this arena. The active
+  // prefix must survive, but the insertion index can change.
+  CHECK_EQ(arena.usedPageCount, targetIndex);
+  const size_t newIndex = arena.pages.size();
+  CHECK_LE(targetIndex, newIndex);
   arena.pages.emplace_back(std::move(newPage));
   if (newIndex != targetIndex) {
     std::swap(arena.pages[targetIndex], arena.pages.back());
@@ -3533,7 +3496,7 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
                          minCapacity,
                          arena.pages.size(),
                          debugLabel);
-  return &page;
+  return page;
 }
 
 void Z3DRendererVulkanBackend::trimUnusedUploadPages(FrameResources::UploadArena& arena)
@@ -3569,44 +3532,35 @@ Z3DRendererVulkanBackend::UploadSlice Z3DRendererVulkanBackend::suballocateUploa
 
   auto& arena = m_activeFrame->uploadArena;
 
-  auto ensureActivePage = [&](size_t minBytes,
-                              size_t align) -> Z3DRendererVulkanBackend::FrameResources::UploadArena::Page* {
-    if (arena.usedPageCount > 0 && arena.activePageIndex < arena.usedPageCount) {
+  auto ensureActivePage = [&]() -> FrameResources::UploadArena::Page& {
+    if (arena.usedPageCount > 0) {
+      CHECK_LT(arena.activePageIndex, arena.usedPageCount);
       auto& page = arena.pages[arena.activePageIndex];
-      const size_t alignedCursor = vulkan::alignUp(page.cursor, std::max<size_t>(align, 1));
-      if (alignedCursor + minBytes <= page.capacity) {
-        return &page;
+      const size_t offset = vulkan::alignUp(page.cursor, alignment);
+      if (offset >= page.cursor && offset <= page.capacity && bytes <= page.capacity - offset) {
+        return page;
       }
     }
-    return activateUploadPage(arena, minBytes, "suballocateUpload");
+    return activateUploadPage(arena, bytes, "suballocateUpload");
   };
 
-  auto* page = ensureActivePage(bytes, alignment);
-  if (page == nullptr) {
-    return slice;
-  }
-
-  const size_t alignedCursor = vulkan::alignUp(page->cursor, std::max<size_t>(alignment, 1));
-  CHECK(alignedCursor + bytes <= page->capacity)
-    << fmt::format("Upload arena page overflow: need={}B have={}B page={} cursor={}B align={}B",
-                   bytes,
-                   page->capacity,
-                   arena.activePageIndex,
-                   page->cursor,
-                   alignment);
-
-  const size_t consumed = (alignedCursor - page->cursor) + bytes;
-  page->cursor = alignedCursor + bytes;
+  auto& page = ensureActivePage();
+  const size_t alignedCursor = vulkan::alignUp(page.cursor, alignment);
+  CHECK_GE(alignedCursor, page.cursor);
+  CHECK_LE(alignedCursor, page.capacity);
+  CHECK_LE(bytes, page.capacity - alignedCursor);
+  const size_t consumed = (alignedCursor - page.cursor) + bytes;
+  page.cursor = alignedCursor + bytes;
   arena.usedBytes += consumed;
   arena.highWatermark = std::max(arena.highWatermark, arena.usedBytes);
 
-  slice.buffer = page->buffer->buffer();
+  slice.buffer = page.buffer->buffer();
   slice.offset = static_cast<vk::DeviceSize>(alignedCursor);
-  slice.mapped = page->mapped ? static_cast<uint8_t*>(page->mapped) + alignedCursor : nullptr;
+  slice.mapped = page.mapped.as<uint8_t>() + alignedCursor;
   slice.size = bytes;
   VLOG(2) << "suballocateUpload: request bytes=" << bytes << " align=" << alignment << " page=" << arena.activePageIndex
-          << " pageCap=" << page->capacity << " off=" << slice.offset << " size=" << slice.size
-          << " mapped=" << (slice.mapped != nullptr) << " used=" << arena.usedBytes;
+          << " pageCap=" << page.capacity << " off=" << slice.offset << " size=" << slice.size
+          << " used=" << arena.usedBytes;
   return slice;
 }
 
@@ -3620,57 +3574,40 @@ void Z3DRendererVulkanBackend::reserveUploadSlices(std::initializer_list<std::pa
   }
   CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in reserveUploadSlices";
   auto& arena = m_activeFrame->uploadArena;
-  size_t cursor = 0;
-  for (const auto& s : slices) {
-    const size_t bytes = s.first;
-    const size_t align = s.second ? s.second : 1;
-    if (bytes == 0) {
-      continue;
-    }
-    const size_t aligned = vulkan::alignUp(cursor, align);
-    cursor = aligned + bytes;
-  }
-  const size_t required = cursor;
-  if (required == 0) {
-    return;
-  }
-
-  const size_t maxPageBytes = uploadArenaMaxPageBytes(*m_sharedDevice);
-  if (required > maxPageBytes) {
-    VLOG(1) << fmt::format(
-      "reserveUploadSlices: sequence {}B exceeds max page {}B; suballocations may span multiple pages",
-      required,
-      maxPageBytes);
-    return;
-  }
-
-  if (arena.usedPageCount > 0 && arena.activePageIndex < arena.usedPageCount) {
-    const auto& page = arena.pages[arena.activePageIndex];
-    size_t pageCursor = page.cursor;
-    for (const auto& s : slices) {
-      const size_t bytes = s.first;
-      const size_t align = s.second ? s.second : 1;
+  // A grouped reservation is only a hint. Reject sums that exceed one
+  // buffer without overflowing, then let each required slice choose a page.
+  auto endOfSequence = [&](size_t cursor, size_t capacity) -> std::optional<size_t> {
+    for (const auto& [bytes, alignment] : slices) {
       if (bytes == 0) {
         continue;
       }
-      const size_t aligned = vulkan::alignUp(pageCursor, align);
-      pageCursor = aligned + bytes;
+      const size_t offset = vulkan::alignUp(cursor, alignment);
+      if (offset < cursor || offset > capacity || bytes > capacity - offset) {
+        return std::nullopt;
+      }
+      cursor = offset + bytes;
     }
-    if (pageCursor <= page.capacity) {
+    return cursor;
+  };
+
+  if (arena.usedPageCount > 0) {
+    CHECK_LT(arena.activePageIndex, arena.usedPageCount);
+    const auto& page = arena.pages[arena.activePageIndex];
+    if (endOfSequence(page.cursor, page.capacity)) {
       return;
     }
   }
 
-  auto* page = activateUploadPage(arena, required, "reserveUploadSlices");
-  if (page == nullptr) {
-    VLOG(1) << fmt::format("reserveUploadSlices: failed to prepare page for {} slices ({}B)", slices.size(), required);
+  const auto required = endOfSequence(0, uploadArenaMaxPageBytes(*m_sharedDevice));
+  if (!required || *required == 0) {
     return;
   }
-  VLOG(2) << fmt::format("reserveUploadSlices: prepared page={} size={}B for {} slices ({}B)",
-                         arena.activePageIndex,
-                         page->capacity,
-                         slices.size(),
-                         required);
+  try {
+    activateUploadPage(arena, *required, "reserveUploadSlices");
+  }
+  catch (const ZException& e) {
+    VLOG(1) << "Skipping optional Vulkan upload reservation: " << e.what();
+  }
 }
 
 Z3DRendererVulkanBackend::StaticArena::Segment::~Segment()
@@ -3842,35 +3779,21 @@ void Z3DRendererVulkanBackend::ensureUniformArena(FrameResources& frame)
   // endRender(). This captures the caller's request before base/carry capacity
   // heuristics are applied.
   frame.uniformArena.minCapacityHint = m_nextUniformMinCapacity;
-  // Create if missing
   const size_t baseRequested = static_cast<size_t>(std::max(64, kUniformArenaBaseKiB)) * 1024ull;
-  size_t requested = std::max({baseRequested, m_nextUniformMinCapacity, m_uniformMinCapacityCarry});
-  if (!frame.uniformArena.buffer) {
-    const size_t cap = requested;
-    frame.uniformArena.buffer = m_sharedDevice->createBuffer(cap,
-                                                             vk::BufferUsageFlagBits::eUniformBuffer,
-                                                             vk::MemoryPropertyFlagBits::eHostVisible |
-                                                               vk::MemoryPropertyFlagBits::eHostCoherent);
-    frame.uniformArena.capacity = cap;
-    frame.uniformArena.cursor = 0;
-    frame.uniformArena.highWatermark = 0;
-    frame.uniformArena.mapped = frame.uniformArena.buffer->map(0, cap);
-  } else {
-    // If an existing arena is smaller than the requested capacity, recreate it now (safe point).
-    if (frame.uniformArena.capacity < requested) {
-      // Keep the old buffer alive until creation succeeds. Descriptor caches
-      // compare raw handles, so a recycled handle would hide the replacement.
-      frame.uniformArena.buffer = m_sharedDevice->createBuffer(requested,
-                                                               vk::BufferUsageFlagBits::eUniformBuffer,
-                                                               vk::MemoryPropertyFlagBits::eHostVisible |
-                                                                 vk::MemoryPropertyFlagBits::eHostCoherent);
-      frame.uniformArena.capacity = requested;
-      frame.uniformArena.mapped = frame.uniformArena.buffer->map(0, requested);
-    }
-    // Reset bump pointer for new frame
-    frame.uniformArena.cursor = 0;
-    frame.uniformArena.highWatermark = 0;
+  const size_t requested = std::max({baseRequested, m_nextUniformMinCapacity, m_uniformMinCapacityCarry});
+  auto& arena = frame.uniformArena;
+  if (!arena.buffer || arena.capacity < requested) {
+    auto replacement = m_sharedDevice->createBuffer(requested,
+                                                    vk::BufferUsageFlagBits::eUniformBuffer,
+                                                    vk::MemoryPropertyFlagBits::eHostVisible |
+                                                      vk::MemoryPropertyFlagBits::eHostCoherent);
+    // Map first, then release the old mapping while its buffer is still alive.
+    arena.mapped = replacement->mapRange(0, requested);
+    arena.buffer = std::move(replacement);
+    arena.capacity = requested;
   }
+  arena.cursor = 0;
+  arena.highWatermark = 0;
   // Consume the hint once
   m_nextUniformMinCapacity = 0;
 }
@@ -3900,7 +3823,7 @@ void Z3DRendererVulkanBackend::ensurePersistentUniformArena(FrameResources& fram
     frame.persistentUniformArena.capacity = requested;
     frame.persistentUniformArena.cursor = 0;
     frame.persistentUniformArena.highWatermark = 0;
-    frame.persistentUniformArena.mapped = frame.persistentUniformArena.buffer->map(0, requested);
+    frame.persistentUniformArena.mapped = frame.persistentUniformArena.buffer->mapRange(0, requested);
     return;
   }
 
@@ -4794,7 +4717,7 @@ Z3DRendererVulkanBackend::UniformSlice Z3DRendererVulkanBackend::suballocateUnif
   const size_t off = vulkan::alignUp(arena.cursor, align);
   slice.buffer = arena.buffer->buffer();
   slice.offset = static_cast<vk::DeviceSize>(off);
-  slice.mapped = static_cast<char*>(arena.mapped) + off;
+  slice.mapped = arena.mapped.as<char>() + off;
   slice.size = bytes;
   arena.cursor = off + bytes;
   arena.highWatermark = std::max(arena.highWatermark, arena.cursor);
@@ -4821,7 +4744,7 @@ Z3DRendererVulkanBackend::UniformSlice Z3DRendererVulkanBackend::suballocatePers
   const size_t off = vulkan::alignUp(arena.cursor, align);
   slice.buffer = arena.buffer->buffer();
   slice.offset = static_cast<vk::DeviceSize>(off);
-  slice.mapped = static_cast<char*>(arena.mapped) + off;
+  slice.mapped = arena.mapped.as<char>() + off;
   slice.size = bytes;
   arena.cursor = off + bytes;
   arena.highWatermark = std::max(arena.highWatermark, arena.cursor);
@@ -4844,11 +4767,11 @@ void* Z3DRendererVulkanBackend::persistentUniformMappedAt(vk::DeviceSize offset,
 {
   CHECK(m_activeFrame && m_activeFrame->persistentUniformArena.buffer) << "Persistent uniform arena not initialised";
   auto& arena = m_activeFrame->persistentUniformArena;
-  CHECK(arena.mapped != nullptr) << "Persistent uniform arena missing mapped pointer";
+  CHECK(arena.mapped) << "Persistent uniform arena missing mapped pointer";
   const size_t off = static_cast<size_t>(offset);
   CHECK(off + bytes <= arena.capacity)
     << fmt::format("Persistent uniform arena mappedAt OOB: off={}B bytes={}B cap={}B", off, bytes, arena.capacity);
-  return static_cast<char*>(arena.mapped) + off;
+  return arena.mapped.as<char>() + off;
 }
 
 uint64_t Z3DRendererVulkanBackend::activeUniformCacheGeneration() const
@@ -6141,20 +6064,8 @@ uint32_t Z3DRendererVulkanBackend::maxFramesInFlight() const
 
 size_t Z3DRendererVulkanBackend::maxMonolithicGeometryStreamBytes() const
 {
-  // Mesh/geometry segmentation can query this before beginRender() has latched
-  // m_sharedDevice on the backend instance. The constructor-bound device is
-  // always available before the first frame.
-  auto* dev = m_sharedDevice;
-  if (dev == nullptr) {
-    dev = &m_boundDevice;
-  }
-  CHECK(dev != nullptr) << "Shared Vulkan device missing in maxMonolithicGeometryStreamBytes";
-
-  const vk::DeviceSize limit = dev->maxMemoryAllocationSize();
-  if (limit == 0 || limit >= static_cast<vk::DeviceSize>(std::numeric_limits<size_t>::max())) {
-    return std::numeric_limits<size_t>::max();
-  }
-  return static_cast<size_t>(limit);
+  // Segmentation is queried before the first frame and must agree with page allocation.
+  return uploadArenaMaxPageBytes(m_boundDevice);
 }
 
 Z3DRendererVulkanBackend::ActiveSubmissionFenceAwaiter

@@ -19,6 +19,7 @@
 #include "zcolormap.h"
 #include "zcommandlineflags.h"
 #include "zdoc.h"
+#include "zexception.h"
 #include "zimgdoc.h"
 #include "zimgpack.h"
 #include "zimgreadstats.h"
@@ -67,6 +68,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -245,6 +247,50 @@ TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWa
   releaseCancellationSource.dismiss();
   canonical.reset();
   EXPECT_EQ(currentRenderThreadExecutorOrNull(), nullptr);
+}
+
+TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the geometry upload smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "off"));
+  ASSERT_TRUE(setCommandLineOption("vk_reserve_upload_slices", "true"));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  const size_t limit = backend->maxMonolithicGeometryStreamBytes();
+  if (limit == std::numeric_limits<size_t>::max()) {
+    GTEST_SKIP() << "No representable request exceeds the reported device buffer limit";
+  }
+
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  ZVulkanLinearScript script(renderer, *backend, "geometry_upload_test");
+  bool reachedRequiredUpload = false;
+  auto record = [&](Z3DRendererVulkanBackend& active) {
+    // A group can span pages. An oversized hint must leave the frame usable.
+    active.reserveUploadSlices({
+      {limit, 1},
+      {1,     1}
+    });
+    const auto first = active.suballocateUpload(16);
+    ASSERT_NE(first.mapped, nullptr);
+    EXPECT_EQ(first.size, 16u);
+    EXPECT_EQ(active.suballocateUpload(0).size, 0u);
+    // Force a real page refusal without trying to exhaust host or GPU memory.
+    reachedRequiredUpload = true;
+    active.suballocateUpload(limit + 1);
+  };
+  EXPECT_THROW(script.commands("required_geometry", {}, record), ZException);
+  EXPECT_TRUE(reachedRequiredUpload);
+  EXPECT_FALSE(renderer.isVulkanFrameActive());
+  EXPECT_THROW(backend->device().ensureSubmissionUsable(), ZException);
 }
 
 TEST(ZVulkanDescriptorSetTest, RecreatedStorageBufferRefreshesBinding)

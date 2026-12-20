@@ -3,6 +3,7 @@
 #include "z3drendererbackend.h"
 #include "zglmutils.h"
 #include "zvulkan.h"
+#include "zvulkanbuffer.h"
 #include "zvulkandevice.h"
 #include "zvulkanframeexecutor.h"
 #include "zcoro_spothooks.h"
@@ -54,7 +55,6 @@ class ZVulkanTextureGlowPipelineContext;
 class ZVulkanImgSlicePipelineContext;
 class ZVulkanImgRaycasterPipelineContext;
 class ZVulkanFontPipelineContext;
-class ZVulkanBuffer;
 class ZVulkanBindlessDescriptorSet;
 class Z3DImg;
 class Z3DTransferFunction;
@@ -502,15 +502,16 @@ public:
   // Obtain a suballocation in the current frame's upload arena. The arena is a
   // paged linear allocator over one or more persistently mapped host-visible
   // buffers; when the current page fills, the backend reuses a later page from
-  // the frame-slot pool or allocates a new one as needed. Returns an empty
-  // slice when no active frame is recording.
+  // the frame-slot pool or allocates a new one as needed. A nonempty request
+  // during recording either succeeds or aborts the submission. Empty requests
+  // and calls outside a frame return an empty slice.
   UploadSlice suballocateUpload(size_t bytes, size_t alignment = 16);
 
   // Precisely reserve space in the current upload page for a sequence of slices,
   // each given as {bytes, alignment}. When the active page lacks enough room,
   // this activates a reusable later page (or allocates a fresh one) so the
-  // subsequent sequence can suballocate without mid-batch rollover. No-op if
-  // not recording or disabled.
+  // subsequent sequence can suballocate without mid-batch rollover. This
+  // hint is optional. The sequence can still use multiple pages.
   void reserveUploadSlices(std::initializer_list<std::pair<size_t, size_t>> slices);
 
   // Device-local static buffer arena (lifetime: backend)
@@ -1310,7 +1311,7 @@ private:
       struct Page
       {
         std::unique_ptr<class ZVulkanBuffer> buffer;
-        void* mapped = nullptr; // persistent mapping
+        ZVulkanBuffer::ScopedMap mapped; // unmap before releasing the page buffer
         size_t capacity = 0; // bytes
         size_t cursor = 0; // linear bump pointer for this frame
       };
@@ -1327,7 +1328,7 @@ private:
     struct UniformArena
     {
       std::unique_ptr<class ZVulkanBuffer> buffer; // host-visible, host-coherent
-      void* mapped = nullptr; // persistent mapping
+      ZVulkanBuffer::ScopedMap mapped;
       size_t capacity = 0; // bytes
       size_t cursor = 0; // bump pointer
       size_t highWatermark = 0; // debug
@@ -1344,7 +1345,7 @@ private:
     struct PersistentUniformArena
     {
       std::unique_ptr<class ZVulkanBuffer> buffer; // host-visible, host-coherent
-      void* mapped = nullptr; // persistent mapping
+      ZVulkanBuffer::ScopedMap mapped;
       size_t capacity = 0; // bytes
       size_t cursor = 0; // bump pointer (never reset while buffer remains valid)
       size_t highWatermark = 0; // debug
@@ -1420,7 +1421,7 @@ private:
   void ensureStaticArenas();
   void ensureUniformArena(FrameResources& frame);
   void ensurePersistentUniformArena(FrameResources& frame);
-  FrameResources::UploadArena::Page*
+  FrameResources::UploadArena::Page&
   activateUploadPage(FrameResources::UploadArena& arena, size_t minCapacity, std::string_view debugLabel);
   void trimUnusedUploadPages(FrameResources::UploadArena& arena);
   // DDP indirect-count: ensure per-frame buffers exist
