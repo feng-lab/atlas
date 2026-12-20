@@ -14,8 +14,10 @@
 #extension GL_ARB_texture_rectangle : enable
 #endif
 uniform sampler2DRect TempTex;
+uniform sampler2DRect RemainingDepthTex;
 #else
 uniform sampler2D TempTex;
+uniform sampler2D RemainingDepthTex;
 uniform vec2 screen_dim_RCP;
 #endif
 
@@ -35,9 +37,16 @@ void main(void)
 {
 	#ifdef USE_RECT_TEX
 	FragData0 = texture2DRect(TempTex, gl_FragCoord.xy);
+	float remainingDepth = texture2DRect(RemainingDepthTex, gl_FragCoord.xy).y;
 	#else
-	FragData0 = texture(TempTex, gl_FragCoord.xy * screen_dim_RCP);
+	vec2 uv = gl_FragCoord.xy * screen_dim_RCP;
+	FragData0 = texture(TempTex, uv);
+	float remainingDepth = texture(RemainingDepthTex, uv).y;
 	#endif
-	// for occlusion query
-	if (FragData0.a == 0) discard;
+	// Keep the occlusion query alive while the new depth interval contains
+	// interior fragments, even if this pass has no back color to blend.
+	if (FragData0.a == 0.0) {
+		if (remainingDepth < 0.0) discard;
+		FragData0 = vec4(0.0);
+	}
 }

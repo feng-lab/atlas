@@ -1913,7 +1913,11 @@ Transparency Methods
   - Dual Depth Peeling (multiple layers with depth/alpha peeling)
     - Vulkan has two implementations for DDP-quality transparency: classic multi-pass DDP and exact OIT via a per-pixel fragment list (PPLL).
       The selection is controlled by the `Transparency` parameter (`Dual Depth Peeling` vs `Per-Pixel Fragment List (PPLL Exact)`).
-    - Vulkan DDP records bounded CPU chunks controlled by `--atlas_vk_ddp_cpu_chunk_passes` (default 4) and reads back the changed flag between chunks so it can stop recording later chunks after convergence. When `drawIndirectCount` is available and `--atlas_vk_ddp_indirect_count=true`, the first peel in each chunk guarantees the per-submission indirect draw arguments exist, then later peels in that same chunk use device-side count gating to skip geometry after convergence. Setting `--atlas_vk_ddp_cpu_chunk_passes<=0` is a compatibility/debug path that records the full peel loop in one submission.
+    - Dual depth peeling must continue while a depth interval still contains interior fragments, even when
+      the rear layer is transparent. Test opaque depth on the geometry, never on the fullscreen back-color blend.
+    - Vulkan DDP reads the remaining-work flag between chunks of `--atlas_vk_ddp_cpu_chunk_passes` passes.
+      With `drawIndirectCount` enabled, later passes in each chunk can skip geometry after convergence.
+      A nonpositive chunk size records the full loop in one submission for diagnostics.
     - DDP gating resources are a typed per-submission requirement. Non-DDP frames bind a valid placeholder for the shared
       OIT DDP binding and do not allocate/prime the changed flag, indirect-count buffer, device-args arena, or DDP count
       descriptor set.

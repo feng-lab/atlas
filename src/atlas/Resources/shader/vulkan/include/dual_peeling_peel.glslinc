@@ -1,0 +1,31 @@
+layout(location = 0) out vec4 FragData0; // next depth interval
+layout(location = 1) out vec4 FragData1; // accumulated front
+layout(location = 2) out vec4 FragData2; // current back
+
+layout(set = 3, binding = 1) buffer DDPFlag { uint changed; } ddp_flag;
+
+void atlasPeelFragment(vec4 color, float depth, uint depthBlender, uint frontBlender)
+{
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec2 interval = texelFetch(atlas_bindlessSampler2DNearest(depthBlender), p, 0).xy;
+  vec4 front = texelFetch(atlas_bindlessSampler2DNearest(frontBlender), p, 0);
+  float nearestDepth = -interval.x;
+  float farthestDepth = interval.y;
+
+  FragData0.xy = vec2(-1.0);
+  FragData1 = front;
+  FragData2 = vec4(0.0);
+  if (depth < nearestDepth || depth > farthestDepth) {
+    return;
+  }
+  if (depth > nearestDepth && depth < farthestDepth) {
+    // Only a surviving interior depth needs another peel. A transparent
+    // back boundary says nothing about the layers still inside the interval.
+    FragData0.xy = vec2(-depth, depth);
+    atomicOr(ddp_flag.changed, 1u);
+  } else if (depth == nearestDepth) {
+    FragData1 = front + (1.0 - front.a) * color;
+  } else {
+    FragData2 = color;
+  }
+}

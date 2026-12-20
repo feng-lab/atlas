@@ -841,8 +841,12 @@ changes.
   282 to 254 ms. GPU time alone was less conclusive.
 - [ ] Profile remaining uploads when only part of one mesh changes LOD. Measure the cost of
   retaining individual rows against extra draws, cache entries and device memory.
-- [ ] Compare dual depth peeling chunk sizes by depth complexity and profile the PPLL prefix-sum
-  readback. Preserve exact transparency and allocation checks.
+- [x] **Check depth peeling convergence and submission cost.** A zero-alpha rear surface could
+  hide interior layers on both backends. OpenGL also needed the previous peel's textures for image
+  layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on
+  three multiscale mesh views but added redundant passes on the 15- and 32-layer controls.
+  Keep the existing default and repeat on a device with indirect draw counts.
+- [ ] Profile the PPLL prefix-sum readback. Preserve exact transparency and allocation checks.
 - [ ] Compare compute-based discovery against the specialized raster path. Preserve ray setup, clipping, sampling
   phase, depth, level selection and resume position. Test conservative empty-space skipping at brick boundaries
   and after transfer-function edits. Evaluate prefetch only when demand work and eviction safety are protected.

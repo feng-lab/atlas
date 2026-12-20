@@ -3060,6 +3060,9 @@ void runTwoVolumeTransparencySmoke(RenderBackend backend)
       EXPECT_NEAR(reverse ? color.red() : color.blue(), farValue, 3);
       EXPECT_NEAR(color.green(), 12, 2);
     };
+    // Dual peeling must preserve the front-to-back order of the two image layers.
+    parameters.transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+    checkLayers(128, 64);
     // Two half-transparent layers cover 75% of the green slice.
     parameters.transparencyMethod.select(QStringLiteral("Weighted Average"));
     parameters.weightedBlendedDepthScale.set(1.f);
@@ -3298,6 +3301,97 @@ TEST(Z3DGeometryTest, OpenGLMeshReplacementRefreshesVertexColors)
     GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the OpenGL mesh replacement smoke";
   }
   runMeshReplacementSmoke(RenderBackend::OpenGL);
+}
+
+void runTransparentRearPeelingSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+
+  // Four transparent back layers leave a fifth visible layer inside the
+  // depth interval after the first four peels. Every triangle covers the center.
+  constexpr int visibleLayers = 5;
+  constexpr double opacity = 0.45;
+  std::vector<glm::vec3> vertices;
+  std::vector<glm::vec4> colors;
+  std::vector<uint32_t> indices;
+  for (int layer = 0; layer < visibleLayers + 4; ++layer) {
+    const float z = 8.f * (layer + 1);
+    const auto first = static_cast<uint32_t>(vertices.size());
+    vertices.emplace_back(8.f, 8.f, z);
+    vertices.emplace_back(64.f, 88.f, z);
+    vertices.emplace_back(120.f, 8.f, z);
+    const glm::vec4 red(1.f, 0.f, 0.f, layer < visibleLayers ? 1.f : 0.f);
+    colors.insert(colors.end(), 3, layer == 1 ? glm::vec4(0.f, 1.f, 0.f, 1.f) : red);
+    indices.insert(indices.end(), {first, first + 1, first + 2});
+  }
+  ZMesh mesh;
+  mesh.setVertices(vertices);
+  mesh.setColors(colors);
+  mesh.setIndices(indices);
+  mesh.generateNormals();
+  ZDoc doc;
+  const auto id = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("layers"), {}, json::object{});
+  // At the right probe an opaque blue triangle leaves just red and green
+  // in front. The distant triangle puts the blue one in front of the blend
+  // quad's depth, which must have no effect on the green back contribution.
+  ZMesh opaque;
+  opaque.setVertices(std::vector<glm::vec3>{
+    {68,  8,  20 },
+    {68,  88, 20 },
+    {120, 48, 20 },
+    {68,  8,  550},
+    {68,  88, 550},
+    {120, 48, 550}
+  });
+  opaque.setIndices({0, 1, 2, 3, 4, 5});
+  opaque.setColors(std::vector<glm::vec4>(6, glm::vec4(0.f, 0.f, 1.f, 1.f)));
+  opaque.generateNormals();
+  const auto opaqueId = doc.meshDoc().addMeshFromExternalSource(opaque, QStringLiteral("opaque"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  for (auto meshId : {id, opaqueId}) {
+    json::object state;
+    engine.write(meshId, state);
+    state["Color Mode StringIntOption"] = "Mesh Color";
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    state["Opacity Float"] = meshId == id ? opacity : 1.;
+    engine.read(meshId, state);
+  }
+  setOrthographicTestView(engine, -134.f);
+  engine.globalParas().fogMode.select(QStringLiteral("None"));
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+  const auto path = directory.filePath(QStringLiteral("layers.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  const QImage image(path);
+  ASSERT_EQ(image.size(), QSize(320, 240));
+  const double expectedAlpha = 1. - std::pow(1. - opacity, visibleLayers);
+  EXPECT_NEAR(image.pixelColor(160, 120).alpha(), 255. * expectedAlpha, 2.);
+  const auto overOpaque = image.pixelColor(200, 120);
+  EXPECT_EQ(overOpaque.alpha(), 255);
+  EXPECT_GT(overOpaque.green(), 40);
+}
+
+TEST(Z3DGeometryTest, OpenGLPeelsPastTransparentBackLayers)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the OpenGL peeling smoke";
+  }
+  runTransparentRearPeelingSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanPeelsPastTransparentBackLayers)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan peeling smoke";
+  }
+  runTransparentRearPeelingSmoke(RenderBackend::Vulkan);
 }
 
 void runSquaredExponentialFogSmoke(RenderBackend backend)

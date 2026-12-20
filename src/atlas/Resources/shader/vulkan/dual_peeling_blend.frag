@@ -12,5 +12,5 @@ layout(location = 0) out vec4 FragData0;
 void main()
 {
   FragData0 = texelFetch(atlas_bindlessSampler2DNearest(ddppc.temp_tex), ivec2(gl_FragCoord.xy), 0);
-  if (FragData0.a == 0.0) discard; // for occlusion query
+  if (FragData0.a == 0.0) discard;
 }

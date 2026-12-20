@@ -4072,8 +4072,7 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
 
   const GLenum minMaxDepthDrawBuffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT7};
 
-  bool useOcclusionQuery = true;
-  size_t maxPeelPasses = static_cast<size_t>(std::max(1, absl::GetFlag(FLAGS_atlas_ddp_max_passes)));
+  const size_t maxPeelPasses = static_cast<size_t>(std::max(1, absl::GetFlag(FLAGS_atlas_ddp_max_passes)));
 
 #define MAX_DEPTH 1.0
 
@@ -4131,7 +4130,7 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
 
   size_t currId = 0;
   size_t executedPasses = 0;
-  for (size_t pass = 1; useOcclusionQuery && pass < maxPeelPasses; pass++) {
+  for (size_t pass = 1; pass < maxPeelPasses; pass++) {
     currId = pass % 2;
     auto prevId = 1 - currId;
     auto bufId = currId * 3;
@@ -4160,6 +4159,8 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
     if (!imageColorTexList.empty()) {
       setViewport(ddpRT.size());
       m_rendererBase.setShaderHookType(Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
+      m_rendererBase.setShaderHookParaDDPDepthBlenderTexture(dualDepthTex[prevId]);
+      m_rendererBase.setShaderHookParaDDPFrontBlenderTexture(dualFrontBlenderTex[prevId]);
       size_t n = std::min(imageColorTexList.size(), imageDepthTexList.size());
       for (size_t i = 0; i < n; ++i) {
         m_textureCopyRenderer.setColorTexture(imageColorTexList[i]);
@@ -4174,34 +4175,39 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-    GLuint queryId;
-    if (useOcclusionQuery) {
-      glGenQueries(1, &queryId);
-      glBeginQuery(GL_SAMPLES_PASSED, queryId);
+    // The geometry pass already tested opaque depth. The fullscreen quad's
+    // own depth must not reject back colors or hide work from the query.
+    if (depthTexture) {
+      glDisable(GL_DEPTH_TEST);
     }
+    GLuint queryId;
+    glGenQueries(1, &queryId);
+    glBeginQuery(GL_SAMPLES_PASSED, queryId);
 
+    CHECK(m_ddpBlendShader != nullptr);
     m_ddpBlendShader->bind();
     m_ddpBlendShader->bindTexture("TempTex", dualBackTempTex[currId]);
+    m_ddpBlendShader->bindTexture("RemainingDepthTex", dualDepthTex[currId]);
     const glm::uvec2 ddpBlendSize = ddpRT.size();
     const glm::vec2 ddpBlendScreenDimRcp(ddpBlendSize.x > 0u ? 1.f / static_cast<float>(ddpBlendSize.x) : 0.f,
                                          ddpBlendSize.y > 0u ? 1.f / static_cast<float>(ddpBlendSize.y) : 0.f);
     m_ddpBlendShader->setScreenDimRCPUniform(ddpBlendScreenDimRcp);
 
     CHECK(m_screenQuadVAO != nullptr);
-    CHECK(m_ddpBlendShader != nullptr);
     Z3DPrimitiveRenderer::renderScreenQuad(*m_screenQuadVAO, *m_ddpBlendShader);
     m_ddpBlendShader->release();
 
-    if (useOcclusionQuery) {
-      glEndQuery(GL_SAMPLES_PASSED);
-      GLuint sample_count;
-      glGetQueryObjectuiv(queryId, GL_QUERY_RESULT, &sample_count);
-      glDeleteQueries(1, &queryId);
-      if (sample_count == 0) {
-        break;
-      }
+    glEndQuery(GL_SAMPLES_PASSED);
+    if (depthTexture) {
+      glEnable(GL_DEPTH_TEST);
     }
+    GLuint sampleCount;
+    glGetQueryObjectuiv(queryId, GL_QUERY_RESULT, &sampleCount);
+    glDeleteQueries(1, &queryId);
     executedPasses++;
+    if (sampleCount == 0) {
+      break;
+    }
   }
   VLOG(1) << fmt::format("DDP GL executed {} peel passes", executedPasses);
 
@@ -4221,9 +4227,13 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
 
   for (auto filter : filters) {
     filter->setShaderHookType(Z3DRendererBase::ShaderHookType::Normal);
+    filter->setShaderHookParaDDPDepthBlenderTexture(nullptr);
+    filter->setShaderHookParaDDPFrontBlenderTexture(nullptr);
   }
   if (!imageColorTexList.empty()) {
     m_rendererBase.setShaderHookType(Z3DRendererBase::ShaderHookType::Normal);
+    m_rendererBase.setShaderHookParaDDPDepthBlenderTexture(nullptr);
+    m_rendererBase.setShaderHookParaDDPFrontBlenderTexture(nullptr);
   }
 
   // ---------------------------------------------------------------------
@@ -4764,10 +4774,9 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
   resetHooks();
 
   const size_t kMaxPasses = static_cast<size_t>(std::max(1, absl::GetFlag(FLAGS_atlas_ddp_max_passes)));
-  // Track the last ping buffer written by the orchestrated peel to feed the
-  // final composite pass. Initialize to the same parity as the first peel
-  // (pass=1 -> currId=1), and update inside the drawPass.
-  size_t finalPingIdx = 1;
+  // Initialization clears front ping 0. It remains the final ping if the
+  // configured pass limit leaves no peel passes after initialization.
+  size_t finalPingIdx = 0;
 
   const bool useIndirectCount = vulkanBackend->ddpIndirectCountEnabled();
 
