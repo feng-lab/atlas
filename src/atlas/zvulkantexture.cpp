@@ -394,7 +394,7 @@ ZVulkanTexture::CreateInfo ZVulkanTexture::CreateInfo::makeCube(uint32_t edgeLen
 
 ZVulkanTexture::ZVulkanTexture(ZVulkanDevice& device, const CreateInfo& createInfo)
   : m_device(device)
-  , m_descriptorIdentity(device.allocateTextureDescriptorIdentity())
+  , m_descriptorIdentity(device.allocateDescriptorIdentity())
   , m_createInfo(createInfo)
   , m_extent(createInfo.extent)
   , m_format(createInfo.format)

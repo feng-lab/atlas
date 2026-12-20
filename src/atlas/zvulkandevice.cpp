@@ -735,12 +735,12 @@ bool ZVulkanDevice::descriptorSetWritesAllowed() const
   return m_descriptorSetRecordingOwner == nullptr;
 }
 
-uint64_t ZVulkanDevice::allocateTextureDescriptorIdentity()
+uint64_t ZVulkanDevice::allocateDescriptorIdentity()
 {
-  checkOwnerThread("allocate texture descriptor identity");
-  const uint64_t identity = m_nextTextureDescriptorIdentity++;
-  CHECK_NE(identity, 0u) << "Vulkan texture descriptor identity wrapped";
-  CHECK_NE(identity, std::numeric_limits<uint64_t>::max()) << "Vulkan texture descriptor identity exhausted";
+  checkOwnerThread("allocate descriptor identity");
+  const uint64_t identity = m_nextDescriptorIdentity++;
+  CHECK_NE(identity, 0u) << "Vulkan descriptor identity wrapped";
+  CHECK_NE(identity, std::numeric_limits<uint64_t>::max()) << "Vulkan descriptor identity exhausted";
   return identity;
 }
 

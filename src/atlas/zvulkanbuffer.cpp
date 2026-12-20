@@ -43,6 +43,7 @@ ZVulkanBuffer::ZVulkanBuffer(ZVulkanDevice& device,
                              vk::BufferUsageFlags usage,
                              vk::MemoryPropertyFlags properties)
   : m_device(device)
+  , m_descriptorIdentity(device.allocateDescriptorIdentity())
   , m_size(size)
   , m_usage(usage)
   , m_memoryProperties(properties)
@@ -57,6 +58,7 @@ ZVulkanBuffer::ZVulkanBuffer(ZVulkanDevice& device,
                              vk::MemoryPropertyFlags properties,
                              VmaPool poolOverride)
   : m_device(device)
+  , m_descriptorIdentity(device.allocateDescriptorIdentity())
   , m_poolOverride(poolOverride)
   , m_size(size)
   , m_usage(usage)

@@ -55,7 +55,9 @@ private:
 
     Kind kind = Kind::None;
     vk::DescriptorType type = vk::DescriptorType::eUniformBuffer;
-    vk::DescriptorBufferInfo bufferInfo{};
+    uint64_t bufferIdentity = 0;
+    vk::DeviceSize bufferOffset = 0;
+    vk::DeviceSize bufferRange = 0;
     vk::DescriptorImageInfo imageInfo{};
   };
 

@@ -614,6 +614,7 @@ Lookup Tables (LUTs)
   - Tiled export also calls the Vulkan scratch reclaim path at tile boundaries. This waits for in-flight tile work to reach completion safe points so released scratch slots can be reused across tiles; active/current-tile resources remain protected.
   - Shared fullscreen quad: use `Z3DRendererVulkanBackend::fullscreenQuadVertexBuffer()` in full-screen passes (background, copy, blend, glow) instead of creating per-context VBOs.
   - Vulkan descriptor guardrails:
+    - Cache buffer bindings by allocation identity and range. A replacement can reuse the same Vulkan handle.
     - No `vkUpdateDescriptorSets` during command-buffer recording. All pool-backed descriptor writes happen in the `beginRender()` pre-record phase (after the frame-slot completion safe point, before `vk::CommandBuffer::begin()`).
     - `vkCmdPushDescriptorSetKHR` is permitted only for an explicitly documented push-descriptor layout. It records command-buffer-local descriptor state and does not mutate a pool-backed descriptor set.
     - Sampled-image inputs are normally bindless (set=0). Register textures into the device-owned table for the current executor slot

@@ -115,10 +115,9 @@ public:
   void endDescriptorSetRecording(const void* owner);
   [[nodiscard]] bool descriptorSetWritesAllowed() const;
 
-  // Stable object identity for descriptor caches. Image generations cover
-  // resource recreation; this identity additionally distinguishes a new
-  // texture object allocated at a reused CPU address.
-  [[nodiscard]] uint64_t allocateTextureDescriptorIdentity();
+  // Distinguish new buffers and textures even when handles or CPU addresses
+  // are reused. Textures also track backing changes within the same object.
+  [[nodiscard]] uint64_t allocateDescriptorIdentity();
 
   ZVulkanFrameExecutor& frameExecutor();
   const ZVulkanFrameExecutor& frameExecutor() const;
@@ -217,7 +216,7 @@ private:
 
   uint64_t m_updateAfterBindDescriptorsReserved = 0u;
   const void* m_descriptorSetRecordingOwner = nullptr;
-  uint64_t m_nextTextureDescriptorIdentity = 1u;
+  uint64_t m_nextDescriptorIdentity = 1u;
   std::optional<SubmissionFailure> m_submissionFailure;
   std::unique_ptr<ZVulkanTexture> m_bindlessPlaceholder2D;
   std::unique_ptr<ZVulkanTexture> m_bindlessPlaceholder2DArray;

@@ -18,6 +18,14 @@ public:
                 vk::MemoryPropertyFlags properties,
                 VmaPool poolOverride);
   ~ZVulkanBuffer();
+  ZVulkanBuffer(const ZVulkanBuffer&) = delete;
+  ZVulkanBuffer& operator=(const ZVulkanBuffer&) = delete;
+
+  // VkBuffer values can be recycled immediately after destruction.
+  [[nodiscard]] uint64_t descriptorIdentity() const
+  {
+    return m_descriptorIdentity;
+  }
 
   // RAII view over a mapped buffer range; automatically unmaps in its destructor and
   // follows move-only semantics so mappings cannot be double-unmapped accidentally.
@@ -89,6 +97,7 @@ private:
   void createBuffer();
 
   ZVulkanDevice& m_device;
+  const uint64_t m_descriptorIdentity;
   vk::Buffer m_buffer{};
   VmaAllocation m_allocation = VK_NULL_HANDLE;
   VmaPool m_poolOverride = VK_NULL_HANDLE;

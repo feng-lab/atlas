@@ -246,6 +246,35 @@ TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWa
   EXPECT_EQ(currentRenderThreadExecutorOrNull(), nullptr);
 }
 
+TEST(ZVulkanDescriptorSetTest, RecreatedStorageBufferRefreshesBinding)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the buffer lifetime smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  const vk::DescriptorSetLayoutBinding binding{0u,
+                                               vk::DescriptorType::eStorageBuffer,
+                                               1u,
+                                               vk::ShaderStageFlagBits::eCompute};
+  vk::raii::DescriptorSetLayout layout(context.device(),
+                                       vk::DescriptorSetLayoutCreateInfo{.bindingCount = 1u, .pBindings = &binding});
+  auto pool = device->createTransientDescriptorPool();
+  auto set = device->createDescriptorSet(*pool, *layout);
+
+  // Reuse the descriptor across equal-sized allocations, as in successive
+  // transparency passes. The driver is free to recycle VkBuffer values.
+  for (uint64_t iteration = 1; iteration <= 32; ++iteration) {
+    auto buffer =
+      device->createBuffer(4096, vk::BufferUsageFlagBits::eStorageBuffer, vk::MemoryPropertyFlagBits::eDeviceLocal);
+    set->updateStorageBuffer(0u, *buffer);
+    EXPECT_EQ(set->generation(), iteration);
+    set->updateStorageBuffer(0u, *buffer);
+    EXPECT_EQ(set->generation(), iteration);
+  }
+}
+
 TEST(ZVulkanBlockIdCompactionTest, ScratchResidencyTracksActiveOutputsAcrossCaptureAndRefinement)
 {
   if (!vulkanSmokeEnabled()) {

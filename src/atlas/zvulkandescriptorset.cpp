@@ -32,8 +32,8 @@ void ZVulkanDescriptorSet::updateUniformBuffer(uint32_t binding, ZVulkanBuffer& 
   if ((m_initializedMask & bit) != 0ull) {
     const BindingState& state = m_bindingStates[binding];
     if (state.kind == BindingState::Kind::Buffer && state.type == vk::DescriptorType::eUniformBuffer &&
-        state.bufferInfo.buffer == bufferInfo.buffer && state.bufferInfo.offset == bufferInfo.offset &&
-        state.bufferInfo.range == bufferInfo.range) {
+        state.bufferIdentity == buffer.descriptorIdentity() && state.bufferOffset == bufferInfo.offset &&
+        state.bufferRange == bufferInfo.range) {
       return;
     }
   }
@@ -52,7 +52,9 @@ void ZVulkanDescriptorSet::updateUniformBuffer(uint32_t binding, ZVulkanBuffer& 
   BindingState& state = m_bindingStates[binding];
   state.kind = BindingState::Kind::Buffer;
   state.type = vk::DescriptorType::eUniformBuffer;
-  state.bufferInfo = bufferInfo;
+  state.bufferIdentity = buffer.descriptorIdentity();
+  state.bufferOffset = bufferInfo.offset;
+  state.bufferRange = bufferInfo.range;
   m_generation++;
   VLOG(3) << "Updated uniform buffer descriptor at binding " << binding;
 }
@@ -75,8 +77,8 @@ void ZVulkanDescriptorSet::updateUniformBufferDynamic(uint32_t binding, ZVulkanB
   if ((m_initializedMask & bit) != 0ull) {
     const BindingState& state = m_bindingStates[binding];
     if (state.kind == BindingState::Kind::Buffer && state.type == vk::DescriptorType::eUniformBufferDynamic &&
-        state.bufferInfo.buffer == bufferInfo.buffer && state.bufferInfo.offset == bufferInfo.offset &&
-        state.bufferInfo.range == bufferInfo.range) {
+        state.bufferIdentity == buffer.descriptorIdentity() && state.bufferOffset == bufferInfo.offset &&
+        state.bufferRange == bufferInfo.range) {
       return;
     }
   }
@@ -95,7 +97,9 @@ void ZVulkanDescriptorSet::updateUniformBufferDynamic(uint32_t binding, ZVulkanB
   BindingState& state = m_bindingStates[binding];
   state.kind = BindingState::Kind::Buffer;
   state.type = vk::DescriptorType::eUniformBufferDynamic;
-  state.bufferInfo = bufferInfo;
+  state.bufferIdentity = buffer.descriptorIdentity();
+  state.bufferOffset = bufferInfo.offset;
+  state.bufferRange = bufferInfo.range;
   m_generation++;
   VLOG(2) << "Updated uniform buffer dynamic descriptor (range) at binding " << binding;
 }
@@ -149,8 +153,8 @@ void ZVulkanDescriptorSet::updateStorageBuffer(uint32_t binding, ZVulkanBuffer& 
   if ((m_initializedMask & bit) != 0ull) {
     const BindingState& state = m_bindingStates[binding];
     if (state.kind == BindingState::Kind::Buffer && state.type == vk::DescriptorType::eStorageBuffer &&
-        state.bufferInfo.buffer == bufferInfo.buffer && state.bufferInfo.offset == bufferInfo.offset &&
-        state.bufferInfo.range == bufferInfo.range) {
+        state.bufferIdentity == buffer.descriptorIdentity() && state.bufferOffset == bufferInfo.offset &&
+        state.bufferRange == bufferInfo.range) {
       return;
     }
   }
@@ -169,7 +173,9 @@ void ZVulkanDescriptorSet::updateStorageBuffer(uint32_t binding, ZVulkanBuffer& 
   BindingState& state = m_bindingStates[binding];
   state.kind = BindingState::Kind::Buffer;
   state.type = vk::DescriptorType::eStorageBuffer;
-  state.bufferInfo = bufferInfo;
+  state.bufferIdentity = buffer.descriptorIdentity();
+  state.bufferOffset = bufferInfo.offset;
+  state.bufferRange = bufferInfo.range;
   m_generation++;
   VLOG(2) << "Updated storage buffer descriptor at binding " << binding;
 }
