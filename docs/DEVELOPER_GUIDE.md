@@ -958,6 +958,8 @@ Vulkan Pipeline Invariants
 - Mesh static promotion cache (Vulkan): promoted mesh SoA buffers are keyed by immutable stream identity (`streamKey`) plus vertex payload layout (`colorSource`).
   - Replacing a mesh invalidates its vertex colors and texture coordinates along with its positions, normals and
     indices. Single-color and picking values belong to the draw and can change without a geometry upload.
+  - Only vertex-colored meshes need a color per vertex. Uniform and textured meshes use one placeholder
+    for the declared color input. Keep its instance rate consistent with single-instance draws starting at zero.
   - When one pass in the current submission has already staged upload slices for a promoted mesh stream, later passes with the same immutable stream reuse those upload slices until the deferred upload->static copies flush at submission end. This avoids double-staging the same mesh stream before the static buffers become bindable on the next submission.
   - Size-changing mesh streams keep their old static buffers alive instead of tearing them down immediately. Atlas renders the latest geometry from upload slices while a replacement static version is copied in under a bounded per-submission budget, then swaps to that replacement only after the deferred copy completes. This avoids repeated whole-stream rebuild spikes while progressive mesh content is still converging.
 - Line/cone/sphere/ellipsoid static promotion caches (Vulkan): these SoA pipelines split promoted state into a geometry cache and an appearance cache.

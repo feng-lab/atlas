@@ -53,7 +53,7 @@ struct MeshVertex
   glm::vec3 tex3d{0.0f};
 };
 
-vk::PipelineVertexInputStateCreateInfo makeSoAMeshVertexInput(MeshPayload::ColorSource /*colorSource*/)
+vk::PipelineVertexInputStateCreateInfo makeSoAMeshVertexInput(MeshPayload::ColorSource colorSource)
 {
   // Always declare bindings/attributes for all shader-declared locations.
   // mesh.vert (Vulkan) declares locations 0..5 unconditionally; specialization
@@ -86,6 +86,14 @@ vk::PipelineVertexInputStateCreateInfo makeSoAMeshVertexInput(MeshPayload::Color
                                       .inputRate = vk::VertexInputRate::eVertex}
   };
 
+  // Uniform and textured meshes still need a valid color binding. All mesh
+  // draws use one instance starting at zero, so one placeholder covers them.
+  static const auto constantColorBindings = [] {
+    auto result = bindings;
+    result[2].inputRate = vk::VertexInputRate::eInstance;
+    return result;
+  }();
+
   static const std::array<vk::VertexInputAttributeDescription, 6> attrs{
     vk::VertexInputAttributeDescription{.location = 0,
                                         .binding = 0,
@@ -115,7 +123,8 @@ vk::PipelineVertexInputStateCreateInfo makeSoAMeshVertexInput(MeshPayload::Color
 
   vk::PipelineVertexInputStateCreateInfo info{};
   info.vertexBindingDescriptionCount = bindingCount;
-  info.pVertexBindingDescriptions = bindings.data();
+  info.pVertexBindingDescriptions =
+    colorSource == MeshPayload::ColorSource::MeshColor ? bindings.data() : constantColorBindings.data();
   info.vertexAttributeDescriptionCount = attrCount;
   info.pVertexAttributeDescriptions = attrs.data();
   return info;
@@ -1789,7 +1798,8 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
   // Allocate SoA streams in the per-frame upload arena
   const size_t posBytes = totalVertices * sizeof(glm::vec3);
   const size_t normBytes = totalVertices * sizeof(glm::vec3);
-  const size_t colorBytes = totalVertices * sizeof(glm::vec4);
+  const bool perVertexColor = payload.colorSource == MeshPayload::ColorSource::MeshColor;
+  const size_t colorBytes = (perVertexColor ? totalVertices : 1) * sizeof(glm::vec4);
   size_t texBytes = 0;
   switch (payload.colorSource) {
     case MeshPayload::ColorSource::Mesh1DTexture:
@@ -1852,6 +1862,9 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
   auto* posOut = static_cast<glm::vec3*>(posSlice.mapped);
   auto* normOut = static_cast<glm::vec3*>(normSlice.mapped);
   auto* colorOut = static_cast<glm::vec4*>(colorSlice.mapped);
+  if (!perVertexColor) {
+    *colorOut = glm::vec4(1.f);
+  }
 
   size_t vertexCursor = 0;
   size_t indexCursor = 0;
@@ -1875,9 +1888,8 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
     const auto& tex2D = mesh->textureCoordinates2D();
     const auto& tex3D = mesh->textureCoordinates3D();
 
-    const bool hasVertexColors =
-      payload.colorSource == MeshPayload::ColorSource::MeshColor && colors.size() >= mesh->numVertices();
-    const bool fallbackColorNeeded = payload.colorSource == MeshPayload::ColorSource::MeshColor && !hasVertexColors;
+    const bool hasVertexColors = perVertexColor && colors.size() >= mesh->numVertices();
+    const bool fallbackColorNeeded = perVertexColor && !hasVertexColors;
 
     // Positions
     std::memcpy(posOut + vertexCursor, positions.data(), positions.size() * sizeof(glm::vec3));
@@ -1892,10 +1904,8 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
     // Colors
     if (hasVertexColors) {
       std::memcpy(colorOut + vertexCursor, colors.data(), positions.size() * sizeof(glm::vec4));
-    } else {
-      for (size_t v = 0; v < positions.size(); ++v) {
-        colorOut[vertexCursor + v] = glm::vec4(1.0f);
-      }
+    } else if (fallbackColorNeeded) {
+      std::fill_n(colorOut + vertexCursor, positions.size(), glm::vec4(1.f));
     }
     // Texture coordinates (one active binding only)
     if (m_texBinding == TexBinding::Tex1D) {

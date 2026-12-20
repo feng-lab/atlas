@@ -3349,6 +3349,20 @@ void runMeshReplacementSmoke(RenderBackend backend)
   doc.meshDoc().replaceMeshGeometry(id, replacement);
   EXPECT_EQ(capture(5), first);
   EXPECT_EQ(capture(6), first);
+
+  // A uniform color uses a different vertex layout on Vulkan. Switch back
+  // after both layouts have been cached, checking picking on every capture.
+  state["Color Mode StringIntOption"] = "Single Color";
+  state["Mesh Color Vec4"] = json::array{0., 1., 0., 1.};
+  engine.read(id, state);
+  const auto uniform = capture(7);
+  ASSERT_FALSE(uniform.isNull());
+  EXPECT_GT(uniform.pixelColor(200, 150).green(), 40);
+  EXPECT_NE(uniform, first);
+  EXPECT_EQ(capture(8), uniform);
+  state["Color Mode StringIntOption"] = "Mesh Color";
+  engine.read(id, state);
+  EXPECT_EQ(capture(9), first);
 }
 
 TEST(Z3DGeometryTest, VulkanMeshReplacementRefreshesVertexColors)

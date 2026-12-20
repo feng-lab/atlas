@@ -839,8 +839,16 @@ changes.
   Device-local copies rose from 11 to 68 MB as stable selections entered the static cache. Across
   four alternating pairs, median time in the rendering network summed over frames 1–33 fell from
   282 to 254 ms. GPU time alone was less conclusive.
-- [ ] Profile remaining uploads when only part of one mesh changes LOD. Measure the cost of
-  retaining individual rows against extra draws, cache entries and device memory.
+- [x] **Profile partial mesh LOD changes.** On the M5 Pro, avoiding repeated white vertex colors
+  reduced mesh uploads by about a quarter on all three zoom paths. Earlier promotion and caching
+  individual submeshes did not consistently improve frame time. Grouping by source chunk helped
+  close views but slowed the wider zoom. Keep the existing batch and cache policy for now.
+- [ ] Preserve shared vertices when splitting large indexed meshes. Check attribute seams, normals,
+  triangle order, picking and hard stream limits on both backends.
+- [ ] Test bounded reuse of whole mesh batches across animation tiles. With indexed splits and reuse,
+  a six-frame 4K zoom on the M5 Pro rendered in 1.1 s versus 2.5 s with compact colors alone.
+  The prototype retained every batch identity. Measure long exports, memory pressure and invalidation
+  before adopting it.
 - [x] **Check depth peeling convergence and submission cost.** A zero-alpha rear surface could
   hide interior layers on both backends. OpenGL also needed the previous peel's textures for image
   layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on
