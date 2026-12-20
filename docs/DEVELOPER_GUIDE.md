@@ -402,13 +402,9 @@ Neuroglancer Precomputed (HTTP)
     - Runtime LOD selection uses the stable engine output size (propagated to filters via `updateSize()`) as its screen-space input. It must not depend on the filter's transient per-pass viewport, because compositor passes temporarily override that state (and the Vulkan path restores it after recording), which can otherwise stall async refinement until another camera move re-dirties the filter.
     - The runtime LOD scheduler keeps the current desired row frontier separate from async dispatch. Selection updates the stored frontier, and row completion only frees capacity plus re-pumps that frontier; cancellation never chooses retry rows on its own. This prevents backend switches or rapid view changes from leaving desired rows stranded in a "not loaded, not in flight" gap once cancelled work drains.
     - Interaction is intentionally biased toward responsiveness: while the camera is moving, Atlas uses a looser detail cutoff; after a short idle debounce it requests finer visible chunks. Non-multiscale mesh sources stay on the static import path.
-    - 3D screenshots and exports use the runtime LOD source. Before capture, each rendering engine participating in the
-      output synchronously preloads fine visible rows for the full export view with a bounded asynchronous row window and
-      freezes that working set for the capture. Direct captures prepare the canonical engine; Vulkan tile-worker-pool
-      captures prepare every participating engine before its first tile and retain the prepared LOD until the frame is
-      complete. Mesh filters are processed sequentially, and each filter uses a `threads * 8` preload window. The frozen
-      working set keeps tiled output independent of incidental interactive refinement state while bounding per-filter
-      fan-out.
+    - Resolve all visible mesh manifests before selecting export detail or sharing the camera with tile workers.
+      Each engine freezes its visible chunks for the full frame. Missing required data aborts the frame and releases
+      the selection. Keep the manifest and its fragment offsets alive together throughout row loading.
     - Saving/exporting an external-source Neuroglancer mesh materializes the finest mesh into the document before writing, clears the external-source JSON, and emits `meshChanged` so 3D views drop runtime LOD and treat the mesh as an ordinary local object.
   - Precomputed skeletons (`skeletons/`) are supported via `ZNeuroglancerPrecomputedSkeletonSource` (`src/atlas/zneuroglancerprecomputedskeleton.*`) and are imported into `ZSkeletonDoc` for SWC-like rendering.
   - Precomputed annotations collections are supported via `ZNeuroglancerPrecomputedAnnotationsSource` (`src/atlas/zneuroglancerprecomputedannotations.*`):
@@ -957,7 +953,8 @@ Vulkan Pipeline Invariants
   - Cone, sphere, ellipsoid, and line contexts use the same shared utilities directly for their geometry/appearance cache families. Keep new Vulkan geometry upload/promotion policy in the shared coordinators instead of reintroducing per-context ad hoc maps.
   - Static cache eviction is a broker resource class. Eviction only changes cache/promote state; source geometry remains owned by documents/renderers, so rendering correctness must not depend on a stream staying promoted.
 - Mesh static promotion cache (Vulkan): promoted mesh SoA buffers are keyed by immutable stream identity (`streamKey`) plus vertex payload layout (`colorSource`).
-  - Picking changes per-draw material/fallback colors only. It must not duplicate device-local mesh vertex/index buffers or re-stage the same immutable geometry a second time in the same submission.
+  - Replacing a mesh invalidates its vertex colors and texture coordinates along with its positions, normals and
+    indices. Single-color and picking values belong to the draw and can change without a geometry upload.
   - When one pass in the current submission has already staged upload slices for a promoted mesh stream, later passes with the same immutable stream reuse those upload slices until the deferred upload->static copies flush at submission end. This avoids double-staging the same mesh stream before the static buffers become bindable on the next submission.
   - Size-changing mesh streams keep their old static buffers alive instead of tearing them down immediately. Atlas renders the latest geometry from upload slices while a replacement static version is copied in under a bounded per-submission budget, then swaps to that replacement only after the deferred copy completes. This avoids repeated whole-stream rebuild spikes while progressive mesh content is still converging.
 - Line/cone/sphere/ellipsoid static promotion caches (Vulkan): these SoA pipelines split promoted state into a geometry cache and an appearance cache.

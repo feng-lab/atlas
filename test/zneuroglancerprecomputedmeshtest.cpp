@@ -347,6 +347,9 @@ TEST(ZNeuroglancerPrecomputedMeshTest, ParsesMultiLodManifestVectorsInStorageOrd
   EXPECT_FLOAT_EQ(manifest->clipUpperBound.y, 143.0F);
   EXPECT_FLOAT_EQ(manifest->clipUpperBound.z, 231.0F);
 
+  // The retained manifest must also serve row lookups. This empty row needs no fragment request.
+  ASSERT_TRUE(source->loadChunkMeshBlocking(42U, 0U));
+  EXPECT_EQ(source->loadManifestBlocking(42U), manifest);
   ASSERT_EQ(store->requests.size(), 2U);
   EXPECT_EQ(store->requests[0].url, "https://example.com/mesh_order/info");
   EXPECT_EQ(store->requests[1].url, "https://example.com/mesh_order/42.index");

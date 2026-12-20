@@ -529,6 +529,8 @@ private:
   // towards sources, using the engine's output size as the global target.
   void updateAllFilterSizes();
 
+  std::vector<Z3DMeshFilter*> resolveMeshBoundsForExport(folly::CancellationToken cancellationToken);
+
   void prepareMeshFiltersForExport(const glm::uvec2& exportSize, folly::CancellationToken cancellationToken = {});
   void finishMeshFiltersForExport();
 

@@ -26,6 +26,8 @@
 #include "zjson.h"
 #include "zlog.h"
 #include "zmeshdoc.h"
+#include "zneuroglancerexternalsource.h"
+#include "zneuroglancerremotecontext.h"
 #include "zparameter.h"
 #include "zrenderthreadexecutor_tls.h"
 #include "zswc.h"
@@ -64,6 +66,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -3084,6 +3087,217 @@ TEST(ZVulkanImageDepthTest, TwoVolumesRespectDepthAndBlendScale)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the two-volume smoke";
   }
   runTwoVolumeTransparencySmoke(RenderBackend::Vulkan);
+}
+
+class MeshLodTestStore final : public ZRemoteObjectStore
+{
+public:
+  std::atomic<bool> fragmentAvailable = false;
+
+  folly::coro::Task<std::optional<ZHttpGetBytesResult>> getBytes(ZHttpGetRequest request) const override
+  {
+    // Sequential Draco triangle with 10-bit positions (0,0,512), (512,1023,512), (1023,0,512).
+    static const auto triangle = QByteArray::fromHex(
+      "445241434f0202010000000103010001020101000503000001000101000b27014001000000f0ffff0100e0bf00000000000000ff030000");
+    ZHttpGetBytesResult response;
+    response.status = 200;
+    response.source = ZHttpGetBytesSource::Network;
+    if (request.url.ends_with("/info")) {
+      constexpr std::string_view info =
+        R"({"@type":"neuroglancer_multilod_draco","lod_scale_multiplier":1,"vertex_quantization_bits":10})";
+      response.body.assign(info.begin(), info.end());
+    } else if (request.url.ends_with("/42.index")) {
+      // One LOD, one row at the origin spanning the test view.
+      const auto bits = [](float f) {
+        return std::bit_cast<uint32_t>(f);
+      };
+      const auto bytes = static_cast<uint32_t>(triangle.size());
+      const std::array<uint32_t, 16>
+        words{bits(128), bits(96), bits(96), 0, 0, 0, 1, bits(1), 0, 0, 0, 1, 0, 0, 0, bytes};
+      for (const auto word : words) {
+        for (unsigned shift = 0; shift < 32; shift += 8) {
+          response.body.push_back(static_cast<uint8_t>(word >> shift));
+        }
+      }
+    } else if (request.url.ends_with("/42") && fragmentAvailable) {
+      response.status = 206;
+      response.body.assign(triangle.begin(), triangle.end());
+    } else {
+      co_return std::nullopt;
+    }
+    response.encodedBodyBytes = response.body.size();
+    co_return response;
+  }
+};
+
+void runMeshLodExportSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  ZMesh placeholder;
+  const QString root = QStringLiteral("https://example.invalid/lod-test/");
+  auto store = std::make_shared<MeshLodTestStore>();
+  auto remote = ZNeuroglancerRemoteContext::create(std::chrono::seconds(1), store);
+  const auto source = makeNeuroglancerMeshExternalSourceJson(root,
+                                                             root + "mesh/",
+                                                             42,
+                                                             std::array<double, 3>{1, 1, 1},
+                                                             std::array<int64_t, 3>{});
+  const auto id = doc.meshDoc().addMeshFromExternalSource(placeholder, QStringLiteral("missing"), {}, source, remote);
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  setOrthographicTestView(engine, -134.f);
+  const QString output = directory.filePath("mesh.png");
+  EXPECT_FALSE(engine.takeFixedSizeScreenShot(output, 320, 240));
+  EXPECT_FALSE(QFileInfo::exists(output));
+  // A deferred manifest must contribute its full Z bounds to camera clipping
+  // even before a fragment has been decoded or callbacks have run.
+  EXPECT_GE(engine.camera().get().farDist(), 134.f + 96.f);
+  json::object state;
+  engine.write(id, state);
+  state["Visible Bool"] = false;
+  engine.read(id, state);
+  const QString hidden = directory.filePath("hidden.png");
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(hidden, 320, 240));
+
+  state["Visible Bool"] = true;
+  state["Mesh Color Vec4"] = json::array{1., 0., 0., 1.};
+  engine.read(id, state);
+  auto camera = engine.camera().get();
+  camera.setCamera({1064, 48, -134}, {1064, 48, 48}, {0, -1, 0});
+  engine.camera().set(camera);
+  const QString away = directory.filePath("away.png");
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(away, 320, 240));
+  EXPECT_EQ(QImage(away), QImage(hidden));
+
+  store->fragmentAvailable = true;
+  setOrthographicTestView(engine, -134.f);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+  EXPECT_NE(QImage(output), QImage(hidden));
+  EXPECT_EQ(engine.globalParas().pickingManager.pickingObjectAtWidgetPos({160, 120}).objectId, id);
+  engine.compositor().invalidateResult();
+  const QString repeat = directory.filePath("repeat.png");
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(repeat, 320, 240));
+  EXPECT_EQ(QImage(repeat), QImage(output));
+  EXPECT_EQ(engine.globalParas().pickingManager.pickingObjectAtWidgetPos({160, 120}).objectId, id);
+  state["Mesh Color Vec4"] = json::array{0., 0., 1., 1.};
+  engine.read(id, state);
+  const QString recolored = directory.filePath("recolored.png");
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(recolored, 320, 240));
+  EXPECT_GT(QImage(output).pixelColor(160, 120).red(), QImage(recolored).pixelColor(160, 120).red());
+  EXPECT_GT(QImage(recolored).pixelColor(160, 120).blue(), QImage(output).pixelColor(160, 120).blue());
+}
+
+TEST(Z3DGeometryTest, VulkanMeshLodExportRequiresVisibleRows)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the mesh LOD export smoke";
+  }
+  runMeshLodExportSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, OpenGLMeshLodExportRequiresVisibleRows)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the mesh LOD export smoke";
+  }
+  runMeshLodExportSmoke(RenderBackend::OpenGL);
+}
+
+void runMeshReplacementSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto plane = [](glm::vec4 color) {
+    ZMesh mesh;
+    mesh.setVertices(std::vector<glm::vec3>{
+      {0,   48, 48},
+      {128, 48, 48},
+      {128, 96, 48},
+      {0,   96, 48}
+    });
+    mesh.setIndices({2, 1, 0, 3, 2, 0});
+    mesh.generateNormals();
+    mesh.setColors(std::vector<glm::vec4>(4, color));
+    return mesh;
+  };
+  auto red = plane({1, 0, 0, 1});
+  auto replacement = plane({0, 0, 1, 1});
+  ZDoc doc;
+  const auto id = doc.meshDoc().addMeshFromExternalSource(red, QStringLiteral("plane"), {}, json::object{});
+  ZMesh neighbor;
+  neighbor.setVertices(std::vector<glm::vec3>{
+    {0,   0,  48},
+    {128, 0,  48},
+    {64,  47, 48}
+  });
+  neighbor.setIndices({2, 1, 0});
+  neighbor.generateNormals();
+  const auto neighborId =
+    doc.meshDoc().addMeshFromExternalSource(neighbor, QStringLiteral("neighbor"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  json::object state;
+  engine.write(id, state);
+  state["Color Mode StringIntOption"] = "Mesh Color";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+  setOrthographicTestView(engine, -134.f);
+  auto& params = engine.globalParas();
+  params.fogMode.select(QStringLiteral("None"));
+  const auto capture = [&](int index) {
+    // Repaint the same view instead of returning a cached screenshot.
+    engine.compositor().invalidateResult();
+    const QString path = directory.filePath(QString::number(index) + ".png");
+    EXPECT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    QImage image(path);
+    EXPECT_EQ(image.size(), QSize(320, 240));
+    EXPECT_EQ(params.pickingManager.pickingObjectAtWidgetPos({200, 150}).objectId, id);
+    EXPECT_EQ(params.pickingManager.pickingObjectAtWidgetPos({160, 60}).objectId, neighborId);
+    return image;
+  };
+  // Bind the promoted geometry before swapping the mesh in place. A first
+  // frame can use transient data even when later frames use cached attributes.
+  const auto first = capture(0);
+  ASSERT_FALSE(first.isNull());
+  ASSERT_GT(first.pixelColor(200, 150).red(), 40);
+  EXPECT_EQ(capture(1), first);
+  doc.meshDoc().replaceMeshGeometry(id, replacement);
+  const auto changed = capture(2);
+  ASSERT_FALSE(changed.isNull());
+  EXPECT_GT(changed.pixelColor(200, 150).blue(), 40);
+  EXPECT_NE(changed, first);
+  EXPECT_EQ(capture(3), changed);
+  EXPECT_EQ(capture(4), changed);
+  doc.meshDoc().replaceMeshGeometry(id, replacement);
+  EXPECT_EQ(capture(5), first);
+  EXPECT_EQ(capture(6), first);
+}
+
+TEST(Z3DGeometryTest, VulkanMeshReplacementRefreshesVertexColors)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan mesh replacement smoke";
+  }
+  runMeshReplacementSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, OpenGLMeshReplacementRefreshesVertexColors)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the OpenGL mesh replacement smoke";
+  }
+  runMeshReplacementSmoke(RenderBackend::OpenGL);
 }
 
 void runSquaredExponentialFogSmoke(RenderBackend backend)

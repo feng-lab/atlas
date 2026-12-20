@@ -559,6 +559,8 @@ Z3DRenderedFrame Z3DRenderingEngine::ZVulkanTileWorkerPool::renderFrame(std::spa
   const size_t workerParticipantCount = participantCount() - static_cast<size_t>(canonicalParticipates());
   std::shared_ptr<const VulkanTileRenderState> publishedState;
   if (workerParticipantCount > 0u) {
+    // Workers use the canonical camera, including its clipping range.
+    m_canonicalEngine.resolveMeshBoundsForExport(cancellationToken);
     publishedState = m_canonicalEngine.publishVulkanTileRenderState();
     CHECK(publishedState != nullptr);
   }

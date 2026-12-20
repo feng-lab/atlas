@@ -69,6 +69,7 @@ public:
   void setExternalSourceState(json::value sourceJson, std::shared_ptr<const ZNeuroglancerRemoteContext> remoteContext);
   void setViewport(glm::uvec2 viewport) override;
   void setViewport(glm::uvec4 viewport) override;
+  [[nodiscard]] bool resolveExportMeshLodBounds(folly::CancellationToken cancellationToken);
   void beginExportMeshLod(const glm::uvec2& fullViewport, folly::CancellationToken cancellationToken = {});
   void endExportMeshLod();
 
@@ -99,14 +100,14 @@ public:
 
   [[nodiscard]] bool hasOpaque(Z3DEye eye) const override
   {
-    return Z3DGeometryFilter::hasOpaque(eye) && !m_glow.get();
+    return Z3DGeometryFilter::hasOpaque(eye) && !m_glow.get() && hasDrawableGeometry();
   }
 
   void renderOpaque(Z3DEye eye) override;
 
   [[nodiscard]] bool hasTransparent(Z3DEye eye) const override
   {
-    return Z3DGeometryFilter::hasTransparent(eye) || m_glow.get();
+    return (Z3DGeometryFilter::hasTransparent(eye) || m_glow.get()) && hasDrawableGeometry();
   }
 
   void renderTransparent(Z3DEye eye) override;
@@ -148,6 +149,8 @@ protected:
   void updateMeshVisibleState();
 
 private:
+  [[nodiscard]] bool hasDrawableGeometry() const;
+
   [[nodiscard]] bool isObjectLevelPickingObject(/*nullable*/ const void* object) const noexcept;
   [[nodiscard]] ZMesh* resolveExactMeshPickingObject(/*nullable*/ const void* object) const noexcept;
 
@@ -290,9 +293,6 @@ private:
   std::vector<ZMesh*> m_runtimeNgVisibleMeshes;
   std::vector<glm::mat4> m_runtimeNgVisiblePosTransforms;
   std::vector<glm::mat3> m_runtimeNgVisiblePosTransformNormalMatrices;
-  std::vector<ZMesh*> m_runtimeNgFrozenVisibleMeshes;
-  std::vector<glm::mat4> m_runtimeNgFrozenVisiblePosTransforms;
-  std::vector<glm::mat3> m_runtimeNgFrozenVisiblePosTransformNormalMatrices;
   QTimer m_runtimeNgIdleTimer;
   uint64_t m_runtimeNgEpoch = 0;
   bool m_runtimeNgBaseReady = false;

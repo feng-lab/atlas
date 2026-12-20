@@ -1891,7 +1891,7 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
     }
     // Colors
     if (hasVertexColors) {
-      std::memcpy(colorOut + vertexCursor, colors.data(), colors.size() * sizeof(glm::vec4));
+      std::memcpy(colorOut + vertexCursor, colors.data(), positions.size() * sizeof(glm::vec4));
     } else {
       for (size_t v = 0; v < positions.size(); ++v) {
         colorOut[vertexCursor + v] = glm::vec4(1.0f);

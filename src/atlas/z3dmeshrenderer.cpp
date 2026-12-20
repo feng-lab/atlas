@@ -92,10 +92,7 @@ void Z3DMeshRenderer::setData(std::vector<ZMesh*>* meshInput)
 #endif
   m_dataChanged = true;
   m_pickingDataChanged = true;
-  // Bump geometry-related generations (positions/normals/indices)
-  m_posGen++;
-  m_normGen++;
-  m_indexGen++;
+  ++m_meshGeneration;
 }
 
 void Z3DMeshRenderer::setDataColors(std::vector<glm::vec4>* meshColorsInput)
@@ -106,9 +103,6 @@ void Z3DMeshRenderer::setDataColors(std::vector<glm::vec4>* meshColorsInput)
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglRenderer();
 #endif
-  m_dataChanged = true;
-  // Only colors stream changed
-  m_colorGen++;
 }
 
 void Z3DMeshRenderer::setTexture(Z3DTexture* tex)
@@ -160,7 +154,6 @@ void Z3DMeshRenderer::setColorSource(MeshColorSource source)
   }
   m_colorSource = source;
   invalidateMeshSegmentationPlan();
-  m_texGen++;
   compile();
 }
 
@@ -533,12 +526,13 @@ MeshPayload Z3DMeshRenderer::buildMeshPayload(size_t meshStart, size_t meshCount
 
   payload.wireframeColor = m_wireframeColorValue;
 
-  // Per-stream generation counters (coarse-grained)
-  payload.posGen = m_posGen;
-  payload.normGen = m_normGen;
-  payload.colorGen = m_colorGen;
-  payload.texGen = m_texGen;   // Note: texcoords live on meshes; renderer cannot always detect
-  payload.indexGen = m_indexGen;
+  // A mesh can be replaced in place, including its texture coordinates and
+  // vertex colors. Custom and picking colors are per-draw material values.
+  payload.posGen = m_meshGeneration;
+  payload.normGen = m_meshGeneration;
+  payload.colorGen = m_colorSource == MeshColorSource::MeshColor ? m_meshGeneration : 0;
+  payload.texGen = m_meshGeneration;
+  payload.indexGen = m_meshGeneration;
 
   payload.params = m_rendererBase.parameterState();
   payload.paramsCaptured = true;

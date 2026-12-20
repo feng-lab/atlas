@@ -3,6 +3,7 @@
 #include "z3dmeshrenderer.h"
 #include "z3dtextureglowrenderer.h"
 #include "zcancellation.h"
+#include "zexception.h"
 #include "zlog.h"
 #include "zmesh.h"
 #include "zneuroglancerremotecontext.h"
@@ -201,7 +202,7 @@ collectRuntimeNeuroglancerBaseRows(const ZNeuroglancerPrecomputedMeshSource::Mul
   return end > begin ? (end - begin) : 0;
 }
 
-[[nodiscard]] bool hasImportedMeshGeometry(const std::vector<ZMesh*>& meshes)
+[[nodiscard]] bool hasMeshGeometry(const std::vector<ZMesh*>& meshes)
 {
   for (const ZMesh* mesh : meshes) {
     if (mesh != nullptr && !mesh->empty()) {
@@ -239,12 +240,12 @@ openRuntimeNeuroglancerSourceAsync(uint64_t epoch,
                                                                             nullptr));
     maybeCancel(cancellationToken);
     CHECK(source);
+    out.source = source;
     if (!source->supportsRuntimeLod()) {
       out.error = QStringLiteral("dataset does not support multiscale mesh LOD");
       co_return out;
     }
 
-    out.source = source;
     out.manifest =
       co_await folly::coro::co_withCancellation(cancellationToken, source->loadManifestAsync(key.segmentId));
     maybeCancel(cancellationToken);
@@ -476,36 +477,43 @@ void Z3DMeshFilter::spawnRuntimeNeuroglancerTask(folly::coro::Task<void> task, s
                                  wrapRuntimeNeuroglancerTask(std::move(task), std::string(debugLabel))));
 }
 
+bool Z3DMeshFilter::resolveExportMeshLodBounds(folly::CancellationToken cancellationToken)
+{
+  if (!m_visible.get() || !m_runtimeNgSourceKey) {
+    return false;
+  }
+  if (m_runtimeNgManifest) {
+    return true;
+  }
+
+  auto result = folly::coro::blockingWait(openRuntimeNeuroglancerSourceAsync(m_runtimeNgEpoch,
+                                                                             *m_runtimeNgSourceKey,
+                                                                             m_runtimeNgRemoteContext,
+                                                                             cancellationToken));
+  maybeCancel(cancellationToken);
+  if (!result.error.isEmpty()) {
+    if (result.source && !result.source->supportsRuntimeLod() && hasMeshGeometry(m_origMeshList)) {
+      return false;
+    }
+    throw ZException(
+      fmt::format("Cannot open mesh LOD for segment {}: {}", m_runtimeNgSourceKey->segmentId, result.error));
+  }
+  m_runtimeNgSource = std::move(result.source);
+  m_runtimeNgManifest = std::move(result.manifest);
+  m_runtimeNgBaseRows = std::move(result.baseRows);
+  m_runtimeNgBaseReady = m_runtimeNgBaseRows.empty();
+  m_runtimeNgSelectionDirty = true;
+  updateBoundBox();
+  initializeRotationCenterIfDefault();
+  return true;
+}
+
 void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport, folly::CancellationToken cancellationToken)
 {
-  if (!m_runtimeNgSourceKey || fullViewport.x == 0U || fullViewport.y == 0U) {
-    return;
-  }
-
+  CHECK(m_runtimeNgSourceKey && m_runtimeNgSource && m_runtimeNgManifest);
   maybeCancel(cancellationToken);
-
   m_runtimeNgIdleTimer.stop();
   m_runtimeNgInteractionActive = false;
-
-  if (!m_runtimeNgSource || !m_runtimeNgManifest) {
-    const RuntimeNeuroglancerOpenResult openResult =
-      folly::coro::blockingWait(openRuntimeNeuroglancerSourceAsync(m_runtimeNgEpoch,
-                                                                   *m_runtimeNgSourceKey,
-                                                                   m_runtimeNgRemoteContext,
-                                                                   cancellationToken));
-    maybeCancel(cancellationToken);
-    if (!openResult.error.isEmpty()) {
-      LOG(WARNING) << fmt::format("Mesh export LOD preload skipped: {}", openResult.error);
-      return;
-    }
-    m_runtimeNgSource = openResult.source;
-    m_runtimeNgManifest = openResult.manifest;
-    m_runtimeNgBaseRows = openResult.baseRows;
-    m_runtimeNgBaseReady = m_runtimeNgBaseRows.empty();
-  }
-
-  CHECK(m_runtimeNgSource);
-  CHECK(m_runtimeNgManifest);
 
   // Export owns the full-view preload barrier. Cancel any stale view-driven
   // refinement so it does not compete with export chunk loads for the same
@@ -513,6 +521,9 @@ void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport, folly::Ca
   clearRuntimeNeuroglancerRequestFrontier();
   (void)cancelRuntimeNeuroglancerInFlightRows();
 
+  // Resume interactive selection even if export is cancelled or a required row fails.
+  m_runtimeNgSelectionDirty = true;
+  invalidateResult();
   m_runtimeNgFailedRows.clear();
 
   const glm::mat4 modelViewProjection = m_globalParameters.camera.get().projectionViewMatrix(MonoEye) *
@@ -525,74 +536,62 @@ void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport, folly::Ca
                                                                                     fullViewport.x,
                                                                                     fullViewport.y);
 
-  std::vector<uint32_t> rowsToLoad = m_runtimeNgBaseRows;
-  rowsToLoad.reserve(rowsToLoad.size() + desiredRows.size());
+  // The full viewport selects the visible parents and children. Interactive
+  // base warmup can also contain unrelated rows outside the export frustum.
+  std::vector<uint32_t> missingRows;
+  missingRows.reserve(desiredRows.size());
   for (const auto& desired : desiredRows) {
-    if (desired.empty) {
-      continue;
+    if (!desired.empty && !m_runtimeNgLoadedRows.contains(desired.row)) {
+      missingRows.push_back(desired.row);
     }
-    rowsToLoad.push_back(desired.row);
   }
-  std::ranges::sort(rowsToLoad);
-  rowsToLoad.erase(std::unique(rowsToLoad.begin(), rowsToLoad.end()), rowsToLoad.end());
+  std::ranges::sort(missingRows);
 
-  QString firstError;
   const auto vertexSpace = absl::GetFlag(FLAGS_atlas_ng_mesh_runtime_lod_gpu_transform)
                              ? ZNeuroglancerPrecomputedMeshSource::ChunkVertexSpace::Quantized
                              : ZNeuroglancerPrecomputedMeshSource::ChunkVertexSpace::LocalVoxel;
-  std::vector<uint32_t> missingRows;
-  missingRows.reserve(rowsToLoad.size());
-  for (const uint32_t row : rowsToLoad) {
-    if (!m_runtimeNgLoadedRows.contains(row)) {
-      missingRows.push_back(row);
-    }
-  }
-
-  if (!missingRows.empty() && m_runtimeNgSourceKey) {
+  if (!missingRows.empty()) {
     VLOG(1) << fmt::format(
       "Mesh export LOD preload start: segment={} mesh='{}' rows={} missingRows={} backgroundThreads={} "
       "dispatchPolicy=windowed_rows window={}",
       m_runtimeNgSourceKey->segmentId,
       m_runtimeNgSourceKey->meshSourceDirUrl,
-      rowsToLoad.size(),
+      desiredRows.size(),
       missingRows.size(),
       runtimeNgWorkerThreadCount(),
       runtimeNgMaxTasksInFlight(false));
   }
 
-  const std::vector<RuntimeNeuroglancerChunkLoadResult> preloadResults =
-    loadRuntimeNeuroglancerRowsBlockingForExport(m_runtimeNgSource,
-                                                 m_runtimeNgSourceKey->segmentId,
-                                                 vertexSpace,
-                                                 missingRows,
-                                                 cancellationToken);
+  auto preloadResults = loadRuntimeNeuroglancerRowsBlockingForExport(m_runtimeNgSource,
+                                                                     m_runtimeNgSourceKey->segmentId,
+                                                                     vertexSpace,
+                                                                     missingRows,
+                                                                     cancellationToken);
   maybeCancel(cancellationToken);
-  for (auto result : preloadResults) {
+  // Keep every successful row for the next attempt, including those after a failure.
+  const RuntimeNeuroglancerChunkLoadResult* failure = nullptr;
+  for (auto& result : preloadResults) {
     if (result.chunk) {
-      m_runtimeNgLoadedRows[result.row] = std::move(result.chunk);
-      continue;
-    }
-    m_runtimeNgFailedRows.insert(result.row);
-    if (firstError.isEmpty() && !result.error.isEmpty()) {
-      firstError = std::move(result.error);
+      m_runtimeNgLoadedRows.try_emplace(result.row, std::move(result.chunk));
+    } else if (!failure) {
+      failure = &result;
     }
   }
-
-  if (!missingRows.empty() && m_runtimeNgSourceKey) {
-    VLOG(1) << fmt::format("Mesh export LOD preload complete: segment={} mesh='{}' loadedRows={} failedRows={}",
-                           m_runtimeNgSourceKey->segmentId,
-                           m_runtimeNgSourceKey->meshSourceDirUrl,
-                           m_runtimeNgLoadedRows.size(),
-                           m_runtimeNgFailedRows.size());
-  }
-
-  if (!firstError.isEmpty()) {
-    LOG(WARNING) << fmt::format("Mesh export LOD preload had failures: {}", firstError);
-  }
-
   m_runtimeNgBaseReady = std::ranges::all_of(m_runtimeNgBaseRows, [this](uint32_t row) {
     return m_runtimeNgLoadedRows.contains(row);
   });
+  if (failure) {
+    throw ZException(fmt::format("Cannot export mesh segment {} LOD row {}: {}",
+                                 m_runtimeNgSourceKey->segmentId,
+                                 failure->row,
+                                 failure->error.isEmpty() ? QStringLiteral("missing fragment") : failure->error));
+  }
+  if (!missingRows.empty()) {
+    VLOG(1) << fmt::format("Mesh export LOD preload complete: segment={} mesh='{}' loadedRows={}",
+                           m_runtimeNgSourceKey->segmentId,
+                           m_runtimeNgSourceKey->meshSourceDirUrl,
+                           m_runtimeNgLoadedRows.size());
+  }
 
   const auto drawChunks = ZNeuroglancerPrecomputedMeshSource::chunksToDrawForView(
     *m_runtimeNgManifest,
@@ -636,11 +635,10 @@ void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport, folly::Ca
     }
   }
 
-  m_runtimeNgFrozenVisibleMeshes = std::move(frozenVisibleMeshes);
-  m_runtimeNgFrozenVisiblePosTransforms = std::move(frozenVisiblePosTransforms);
-  m_runtimeNgFrozenVisiblePosTransformNormalMatrices = std::move(frozenVisiblePosTransformNormalMatrices);
+  m_meshList = std::move(frozenVisibleMeshes);
+  m_meshPosTransforms = std::move(frozenVisiblePosTransforms);
+  m_meshPosTransformNormalMatrices = std::move(frozenVisiblePosTransformNormalMatrices);
   m_runtimeNgExportActive = true;
-  getVisibleData();
   m_dataIsInvalid = true;
   invalidateResult();
 }
@@ -652,9 +650,6 @@ void Z3DMeshFilter::endExportMeshLod()
   }
 
   m_runtimeNgExportActive = false;
-  m_runtimeNgFrozenVisibleMeshes.clear();
-  m_runtimeNgFrozenVisiblePosTransforms.clear();
-  m_runtimeNgFrozenVisiblePosTransformNormalMatrices.clear();
   m_runtimeNgSelectionDirty = true;
   getVisibleData();
   m_dataIsInvalid = true;
@@ -723,6 +718,14 @@ bool Z3DMeshFilter::isReady(Z3DEye eye) const
   }
 
   return !m_meshList.empty();
+}
+
+bool Z3DMeshFilter::hasDrawableGeometry() const
+{
+  // A streaming filter must keep processing while empty. Only advertise a
+  // geometry pass if it will populate the target, including visible bounds.
+  return hasMeshGeometry(m_meshList) ||
+         (!m_boundBoxMode.isSelected("No Bound Box") && !notTransformedBoundBox().empty());
 }
 
 std::shared_ptr<ZWidgetsGroup> Z3DMeshFilter::widgetsGroup()
@@ -1145,9 +1148,6 @@ void Z3DMeshFilter::resetRuntimeNeuroglancerLodState()
   m_runtimeNgVisibleMeshes.clear();
   m_runtimeNgVisiblePosTransforms.clear();
   m_runtimeNgVisiblePosTransformNormalMatrices.clear();
-  m_runtimeNgFrozenVisibleMeshes.clear();
-  m_runtimeNgFrozenVisiblePosTransforms.clear();
-  m_runtimeNgFrozenVisiblePosTransformNormalMatrices.clear();
   m_runtimeNgBaseReady = false;
   m_runtimeNgInteractionActive = false;
   m_runtimeNgSelectionDirty = false;
@@ -1486,7 +1486,8 @@ void Z3DMeshFilter::applyRuntimeNeuroglancerOpenResult(
   std::shared_ptr<const ZNeuroglancerPrecomputedMeshSource::MultiLodManifest> manifest,
   std::vector<uint32_t> baseRows)
 {
-  if (epoch != m_runtimeNgEpoch) {
+  // Export may have resolved this source and loaded rows before this queued completion.
+  if (epoch != m_runtimeNgEpoch || m_runtimeNgManifest) {
     return;
   }
   if (!error.isEmpty()) {
@@ -1568,7 +1569,7 @@ void Z3DMeshFilter::applyRuntimeNeuroglancerChunkLoadResult(
     }
     return;
   } else if (chunk) {
-    m_runtimeNgLoadedRows[row] = std::move(chunk);
+    m_runtimeNgLoadedRows.try_emplace(row, std::move(chunk));
   } else {
     m_runtimeNgFailedRows.insert(row);
     if (!error.isEmpty()) {
@@ -1593,7 +1594,7 @@ void Z3DMeshFilter::applyRuntimeNeuroglancerChunkLoadResult(
     // is still visible. If the mesh was deferred (no imported geometry),
     // we still need to repaint as chunks arrive so the user can see
     // progressive fill.
-    if (!hasImportedMeshGeometry(m_origMeshList)) {
+    if (!hasMeshGeometry(m_origMeshList)) {
       m_runtimeNgSelectionDirty = true;
       invalidateResult();
     }
@@ -1661,7 +1662,7 @@ void Z3DMeshFilter::applyRuntimeNeuroglancerSelection()
   if (!m_runtimeNgBaseReady) {
     setRuntimeNeuroglancerRequestFrontier(RuntimeNeuroglancerRequestFrontierMode::BaseWarmup, m_runtimeNgBaseRows);
     (void)pumpRuntimeNeuroglancerRequests();
-    if (hasImportedMeshGeometry(m_origMeshList)) {
+    if (hasMeshGeometry(m_origMeshList)) {
       return;
     }
 
@@ -1887,7 +1888,7 @@ bool Z3DMeshFilter::hasRuntimeNeuroglancerLod() const
 
   // When there is no imported coarse mesh (deferred scene-load), show partial
   // runtime chunks immediately instead of waiting for the full base working set.
-  return !hasImportedMeshGeometry(m_origMeshList);
+  return !hasMeshGeometry(m_origMeshList);
 }
 
 void Z3DMeshFilter::logRuntimeNeuroglancerRefinementStarted(size_t remainingDesiredRows)
@@ -1937,15 +1938,11 @@ bool Z3DMeshFilter::isSameRuntimeNeuroglancerSource(const ZNeuroglancerMeshExter
 
 void Z3DMeshFilter::getVisibleData()
 {
-  m_meshPosTransforms.clear();
-  m_meshPosTransformNormalMatrices.clear();
-
   if (m_runtimeNgExportActive) {
-    m_meshList = m_runtimeNgFrozenVisibleMeshes;
-    m_meshPosTransforms = m_runtimeNgFrozenVisiblePosTransforms;
-    m_meshPosTransformNormalMatrices = m_runtimeNgFrozenVisiblePosTransformNormalMatrices;
     return;
   }
+  m_meshPosTransforms.clear();
+  m_meshPosTransformNormalMatrices.clear();
   if (hasRuntimeNeuroglancerLod()) {
     m_meshList = m_runtimeNgVisibleMeshes;
     m_meshPosTransforms = m_runtimeNgVisiblePosTransforms;

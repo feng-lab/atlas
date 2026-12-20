@@ -3002,19 +3002,36 @@ ZImg Z3DRenderingEngine::localColorBufferToRGBAImg(const Z3DLocalColorBuffer& bu
   return res;
 }
 
+std::vector<Z3DMeshFilter*> Z3DRenderingEngine::resolveMeshBoundsForExport(folly::CancellationToken cancellationToken)
+{
+  // A deferred mesh starts with empty bounds. Resolve every visible manifest
+  // before any filter uses the camera clipping planes to select its LOD.
+  std::vector<Z3DMeshFilter*> meshes;
+  for (auto* filter : m_pipeline) {
+    maybeCancel(cancellationToken);
+    if (auto* mesh = dynamic_cast<Z3DMeshFilter*>(filter);
+        mesh && mesh->resolveExportMeshLodBounds(cancellationToken)) {
+      meshes.push_back(mesh);
+    }
+  }
+  return meshes;
+}
+
 void Z3DRenderingEngine::prepareMeshFiltersForExport(const glm::uvec2& exportSize,
                                                      folly::CancellationToken cancellationToken)
 {
   finishMeshFiltersForExport();
-  for (auto* filter : m_pipeline) {
-    maybeCancel(cancellationToken);
-    auto* meshFilter = dynamic_cast<Z3DMeshFilter*>(filter);
-    if (!meshFilter) {
-      continue;
-    }
-    meshFilter->beginExportMeshLod(exportSize, cancellationToken);
-    m_exportPreparedMeshFilters.push_back(meshFilter);
+  if (exportSize.x == 0u || exportSize.y == 0u) {
+    return;
   }
+  m_exportPreparedMeshFilters = resolveMeshBoundsForExport(cancellationToken);
+  auto rollback = folly::makeGuard([this]() {
+    finishMeshFiltersForExport();
+  });
+  for (auto* mesh : m_exportPreparedMeshFilters) {
+    mesh->beginExportMeshLod(exportSize, cancellationToken);
+  }
+  rollback.dismiss();
 }
 
 void Z3DRenderingEngine::finishMeshFiltersForExport()

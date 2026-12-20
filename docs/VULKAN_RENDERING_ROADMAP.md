@@ -827,9 +827,17 @@ changes.
   differed at 341,934 pixels. With failure injection, all five stills and the animation reported failure
   before saving the affected frame. Failing only a reservation preserved the images within one level.
   See `ZVulkanLinearScriptTest.RequiredGeometryUploadFailureAbortsRecording`.
-- [ ] For streamed meshes, separate immutable row payload identity from the visibility and picking lists. Measure
-  re-upload bytes after a localized edit. Compare dual depth peeling chunk sizes by depth complexity and profile
-  the PPLL prefix-sum readback. Preserve exact transparency and allocation checks.
+- [x] **Keep mesh data and export detail consistent.** On the M5 Pro, the mesh-only view of
+  `testsene7.scene` differed at 40,619 pixels between cold and warm 960 × 720 exports. Resolving all
+  visible manifests before camera clipping and LOD selection made both match the warm reference.
+  Full-scene stills matched the prior build for both APIs with one and four tiles. The mesh tests in
+  `Z3DGeometryTest` cover required-fragment failure, retry, empty views, picking and in-place replacement.
+  Replacing a 184-byte mesh beside a 132-byte mesh staged only the changed mesh.
+- [ ] Measure repeated geometry staging and reuse unchanged streamed mesh selections.
+- [ ] Profile remaining uploads when only part of one mesh changes LOD. Measure the cost of
+  retaining individual rows against extra draws, cache entries and device memory.
+- [ ] Compare dual depth peeling chunk sizes by depth complexity and profile the PPLL prefix-sum
+  readback. Preserve exact transparency and allocation checks.
 - [ ] Compare compute-based discovery against the specialized raster path. Preserve ray setup, clipping, sampling
   phase, depth, level selection and resume position. Test conservative empty-space skipping at brick boundaries
   and after transfer-function edits. Evaluate prefetch only when demand work and eviction safety are protected.

@@ -922,7 +922,9 @@ ZNeuroglancerPrecomputedMeshSource::loadManifestAsync(uint64_t segmentId) const
   const std::shared_ptr<const CachedMultiLodManifest> cached = co_await loadCachedManifestAsync(segmentId);
   CHECK(cached);
   CHECK(cached->manifest);
-  co_return cached->manifest;
+  // Keep the weak cache entry (including sharded fragment offsets) alive for
+  // as long as a caller is selecting and loading rows from this manifest.
+  co_return std::shared_ptr<const MultiLodManifest>(cached, cached->manifest.get());
 }
 
 std::shared_ptr<const ZNeuroglancerPrecomputedMeshSource::MultiLodManifest>
