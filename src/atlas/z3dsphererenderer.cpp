@@ -208,17 +208,8 @@ void Z3DSphereRenderer::render(Z3DEye eye)
   Z3DShaderProgram& shader = m_sphereShaderGrp->get();
 
   m_rendererBase.setGlobalShaderParameters(shader, eye);
+  m_rendererBase.setGeometryRayParameters(shader, eye);
   setShaderParameters(shader);
-
-  const auto& eyeState = m_rendererBase.viewState().eyes[static_cast<size_t>(eye)];
-  float fovy = glm::degrees(eyeState.fieldOfView);
-  float adj;
-  if (fovy <= 90.f) {
-    adj = 1.0027 + 0.000111 * fovy + 0.000098 * fovy * fovy;
-  } else {
-    adj = 2.02082 - 0.033935 * fovy + 0.00037854 * fovy * fovy;
-  }
-  shader.setBoxCorrectionUniform(adj);
 
   const size_t batchVertexBudget =
     std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_sphere_preferred_instance_budget_per_segment))) *
@@ -391,17 +382,8 @@ void Z3DSphereRenderer::renderPicking(Z3DEye eye)
   Z3DShaderProgram& shader = m_sphereShaderGrp->get();
 
   m_rendererBase.setGlobalShaderParameters(shader, eye);
+  m_rendererBase.setGeometryRayParameters(shader, eye);
   setPickingShaderParameters(shader);
-
-  const auto& eyeState = m_rendererBase.viewState().eyes[static_cast<size_t>(eye)];
-  float fovy = glm::degrees(eyeState.fieldOfView);
-  float adj;
-  if (fovy <= 90.f) {
-    adj = 1.0027 + 0.000111 * fovy + 0.000098 * fovy * fovy;
-  } else {
-    adj = 2.02082 - 0.033935 * fovy + 0.00037854 * fovy * fovy;
-  }
-  shader.setBoxCorrectionUniform(adj);
 
   const size_t batchVertexBudget =
     std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_sphere_preferred_instance_budget_per_segment))) *

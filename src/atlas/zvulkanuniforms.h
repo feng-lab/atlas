@@ -92,8 +92,8 @@ struct FrameTransformsUBOStd140
   glm::mat4 projection_matrix{1.0f};
   glm::mat4 inverse_projection_matrix{1.0f};
   // parameters.y = ortho flag (0 perspective, 1 ortho)
-  // parameters.z = sphere boxCorrection (used by sphere shaders; 0 for most pipelines)
   glm::vec4 parameters{0.0f, 0.0f, 0.0f, 0.0f};
+  glm::vec4 geometry_projection{};
 };
 
 // Per-object transform UBO (std140). This carries state that is expected to
@@ -115,6 +115,7 @@ struct ObjectTransformsUBOStd140
   // x = enabled (0/1), y = planeCount, z/w reserved
   glm::ivec4 clip_params{0, 0, 0, 0};
   std::array<glm::vec4, kVulkanMaxClipPlanes> clip_planes{};
+  glm::vec4 geometry_pixels{};
 };
 
 struct MaterialUBOStd140

@@ -2,6 +2,7 @@
 
 #include "zglmutils.h"
 #include "z3drendercommands.h"
+#include "z3dtiledescriptor.h"
 
 #include <array>
 #include <optional>
@@ -83,11 +84,27 @@ struct RendererViewState
     glm::mat3 normalMatrix{1.f};
     glm::vec3 eyePosition{0.f};
     glm::vec2 frustumNearPlaneSize{0.f};
-    float fieldOfView = 0.f;
+    // Full-frame NDC to eye-space XY at z = -1 (scale, stereo/ortho offset).
+    glm::vec4 geometryProjection{1.f, 1.f, 0.f, 0.f};
     bool isPerspective = true;
   };
 
   std::array<EyeState, 3> eyes{};
+  std::optional<Z3DTileDescriptor> tile;
+
+  // The full-frame center in this draw's window coordinates, and pixel to
+  // NDC scale. Preserve half-pixel centers and signed offsets through SSAA.
+  [[nodiscard]] glm::vec4 geometryPixels(glm::vec2 origin, glm::vec2 extent) const
+  {
+    if (!tile) {
+      return glm::vec4(origin + 0.5f * extent, 2.f / extent);
+    }
+    const glm::vec2 scale = extent / glm::vec2(tile->attachmentExtent());
+    const glm::vec2 offset = glm::vec2(tile->validOutputOrigin()) - glm::vec2(tile->validAttachmentOrigin());
+    const glm::vec2 full(tile->fullOutputExtent());
+    return glm::vec4(origin + (0.5f * full - offset) * scale, 2.f / (full * scale));
+  }
+
   float nearClip = 0.f;
   float farClip = 0.f;
 };

@@ -1685,10 +1685,10 @@ void ZVulkanContext::logBindlessSampledImageCapacities() const
 
   if (support.bindlessCapacitiesClamped) {
     CHECK(!support.bindlessClampReason.empty());
-    LOG(WARNING) << fmt::format("VK bindless sampled-image capacity reduced from {} to {} to fit {}",
-                                reqTotal,
-                                effTotal,
-                                support.bindlessClampReason);
+    LOG(INFO) << fmt::format("VK bindless sampled-image capacity reduced from {} to {} to fit {}",
+                             reqTotal,
+                             effTotal,
+                             support.bindlessClampReason);
   }
 }
 

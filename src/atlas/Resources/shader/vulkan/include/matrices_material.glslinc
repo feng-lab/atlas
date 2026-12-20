@@ -14,8 +14,8 @@ layout(set = 2, binding = 0) uniform FrameTransforms {
   mat4 projection_matrix;
   mat4 inverse_projection_matrix;
   // parameters.y = ortho flag (0 perspective, 1 ortho)
-  // parameters.z = sphere boxCorrection (0 for most pipelines)
   vec4 parameters;
+  vec4 geometry_projection;
 } xf;
 
 mat3 compute_view_normal_matrix()
@@ -35,6 +35,7 @@ layout(set = 2, binding = 1) uniform ObjectTransforms {
   vec4 parameters;
   ivec4 clip_params; // x=enabled, y=planeCount
   vec4 clip_planes[ATLAS_MAX_CLIP_PLANES];
+  vec4 geometry_pixels;
 } xo;
 
 layout(set = 2, binding = 2) uniform MaterialUBO {

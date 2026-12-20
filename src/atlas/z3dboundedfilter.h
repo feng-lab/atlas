@@ -403,12 +403,12 @@ protected:
   }
 
   template<typename... Args>
-  void renderWithStateAndCameraAndCoordTransform(Z3DEye eye,
-                                                 const Z3DCamera& camera,
-                                                 const glm::mat4& transform,
-                                                 Args&... args)
+  void renderWithViewStateAndCoordTransform(Z3DEye eye,
+                                            const RendererViewState& viewState,
+                                            const glm::mat4& transform,
+                                            Args&... args)
   {
-    static_assert(sizeof...(Args) > 0, "renderWithStateAndCameraAndCoordTransform requires at least one renderer");
+    static_assert(sizeof...(Args) > 0, "renderWithViewStateAndCoordTransform requires at least one renderer");
 
     std::array<Z3DPrimitiveRenderer*, sizeof...(Args)> rendererArray{std::addressof(args)...};
     std::span<Z3DPrimitiveRenderer*> rendererSpan(rendererArray.data(), rendererArray.size());
@@ -418,10 +418,11 @@ protected:
     });
     m_rendererParameterState.coordTransform = transform;
 
-    auto previousState = m_rendererBase.pushViewStateFromCamera(camera);
-    auto stateGuard = folly::makeGuard([this, previousState]() {
+    const auto previousState = m_rendererBase.viewState();
+    auto stateGuard = folly::makeGuard([this, &previousState]() {
       m_rendererBase.restoreViewState(previousState);
     });
+    m_rendererBase.restoreViewState(viewState);
 
     if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
       m_rendererBase.renderVulkan(eye, rendererSpan);

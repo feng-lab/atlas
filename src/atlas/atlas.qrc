@@ -152,6 +152,8 @@
         <file>Resources/shader/image3d_raycaster.frag</file>
         <file>Resources/shader/paged_image_sample.glslinc</file>
         <file>Resources/shader/analytic_ray_segment.glslinc</file>
+        <file>Resources/shader/cone_hit.glslinc</file>
+        <file>Resources/shader/geometry_ray.glslinc</file>
         <file>Resources/shader/paged_lod_transition.glslinc</file>
         <file>Resources/shader/paged_ray_traversal.glslinc</file>
         <file>Resources/shader/slice_depth.glslinc</file>

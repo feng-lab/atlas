@@ -282,7 +282,9 @@ public:
     return m_scratchPool;
   }
 
-  static RendererViewState buildViewStateFromCamera(const Z3DCamera& camera);
+  static RendererViewState buildViewStateFromCamera(const Z3DCamera& camera,
+                                                    const std::optional<Z3DTileDescriptor>& tile = std::nullopt);
+  void setGeometryRayParameters(Z3DShaderProgram& shader, Z3DEye eye) const;
 
   void markRenderDataDirty()
   {

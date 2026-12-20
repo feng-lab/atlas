@@ -4,6 +4,7 @@
 #include "z3dgpuinfo.h"
 #include "z3dcameracontrolwidget.h"
 #include "z3dscratchresourcepool.h"
+#include "z3drendererbase.h"
 #include <QThread>
 #include <algorithm>
 #include <utility>
@@ -64,35 +65,6 @@ RendererSceneState buildSceneState(const Z3DGlobalParameters& params)
   const glm::ivec2 fogRange = params.fogRange.get();
   state.fog.range = glm::vec2(fogRange);
   state.fog.density = params.fogDensity.get();
-
-  return state;
-}
-
-RendererViewState buildViewState(const Z3DCamera& camera)
-{
-  RendererViewState state;
-  state.nearClip = camera.nearDist();
-  state.farClip = camera.farDist();
-
-  const auto eyePosition = camera.eye();
-  const auto isPerspective = camera.isPerspectiveProjection();
-  const auto frustumNearPlaneSize = camera.frustumNearPlaneSize();
-  const auto fieldOfView = camera.fieldOfView();
-
-  for (int eyeValue = LeftEye; eyeValue <= RightEye; ++eyeValue) {
-    auto eye = static_cast<Z3DEye>(eyeValue);
-    auto& eyeState = state.eyes[static_cast<size_t>(eye)];
-    eyeState.viewMatrix = camera.viewMatrix(eye);
-    eyeState.projectionMatrix = camera.projectionMatrix(eye);
-    eyeState.projectionViewMatrix = camera.projectionViewMatrix(eye);
-    eyeState.inverseViewMatrix = camera.inverseViewMatrix(eye);
-    eyeState.inverseProjectionMatrix = camera.inverseProjectionMatrix(eye);
-    eyeState.normalMatrix = camera.normalMatrix(eye);
-    eyeState.eyePosition = eyePosition;
-    eyeState.isPerspective = isPerspective;
-    eyeState.frustumNearPlaneSize = frustumNearPlaneSize;
-    eyeState.fieldOfView = fieldOfView;
-  }
 
   return state;
 }
@@ -429,8 +401,8 @@ void Z3DGlobalParameters::ensureRendererState()
     m_rendererSceneState = buildSceneState(*this);
     m_rendererSceneStateDirty = false;
   }
-  if (m_rendererViewStateDirty) {
-    m_rendererViewState = buildViewState(camera.get());
+  if (m_rendererViewStateDirty || m_rendererViewState.tile != renderingTile) {
+    m_rendererViewState = Z3DRendererBase::buildViewStateFromCamera(camera.get(), renderingTile);
     m_rendererViewStateDirty = false;
   }
 }

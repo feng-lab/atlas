@@ -77,7 +77,6 @@ void Z3DCanvasPainter::syncRendererState(const glm::uvec2& size)
     eyeState.normalMatrix = glm::mat3(1.f);
     eyeState.eyePosition = glm::vec3(0.f);
     eyeState.frustumNearPlaneSize = glm::vec2(0.f);
-    eyeState.fieldOfView = 0.f;
     eyeState.isPerspective = false;
   }
 

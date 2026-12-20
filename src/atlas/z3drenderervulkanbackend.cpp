@@ -57,7 +57,6 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 #include <cstring>
@@ -298,16 +297,6 @@ size_t UniformArenaBudgetTraits<ImgSlicePayload>::estimateAdditionalBytes(const 
 namespace {
 constexpr uint32_t kMaxTimestampQueries = 64u;
 
-float computeSphereBoxCorrection(float fovyDegrees)
-{
-  // Match the legacy sphere pipeline behaviour. This factor expands the
-  // billboard quad slightly so the raycast sphere does not clip at the corners
-  // under wide FOV. (Empirical fit preserved for GL parity.)
-  if (fovyDegrees <= 90.0f) {
-    return 1.0027f + 0.000111f * fovyDegrees + 0.000098f * fovyDegrees * fovyDegrees;
-  }
-  return 2.02082f - 0.033935f * fovyDegrees + 0.00037854f * fovyDegrees * fovyDegrees;
-}
 } // namespace
 
 thread_local Z3DRendererVulkanBackend* Z3DRendererVulkanBackend::s_currentBackend = nullptr;
@@ -898,8 +887,8 @@ try {
       xf.inverse_projection_matrix = eyeState.inverseProjectionMatrix;
 
       const float orthoFlag = eyeState.isPerspective ? 0.0f : 1.0f;
-      const float boxCorrection = computeSphereBoxCorrection(glm::degrees(eyeState.fieldOfView));
-      xf.parameters = glm::vec4(0.0f, orthoFlag, boxCorrection, 0.0f);
+      xf.parameters.y = orthoFlag;
+      xf.geometry_projection = eyeState.geometryProjection;
 
       auto slice = suballocateUniform(sizeof(FrameTransformsUBOStd140), align);
       if (slice.mapped) {
@@ -1673,7 +1662,9 @@ void Z3DRendererVulkanBackend::endRender(Z3DRendererBase& renderer)
           ++frame.fenceWaits;
           countedBlockingWait = true;
         }
-        std::this_thread::sleep_for(kPollInterval);
+        // Wake as soon as this submission finishes, but keep polling other
+        // slots and cancellation while it runs. Only the poll above retires it.
+        device().frameExecutor().waitForFenceOrTimeout(frameHandle, kPollInterval);
       }
     }
 

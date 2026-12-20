@@ -332,6 +332,9 @@ void Z3DConeRenderer::render(Z3DEye eye)
   Z3DShaderProgram& shader = m_coneShaderGrp->get();
 
   m_rendererBase.setGlobalShaderParameters(shader, eye);
+  if (m_useConeShader2) {
+    m_rendererBase.setGeometryRayParameters(shader, eye);
+  }
   setShaderParameters(shader);
 
   const size_t preferredInstanceBudget =
@@ -540,6 +543,9 @@ void Z3DConeRenderer::renderPicking(Z3DEye eye)
   Z3DShaderProgram& shader = m_coneShaderGrp->get();
 
   m_rendererBase.setGlobalShaderParameters(shader, eye);
+  if (m_useConeShader2) {
+    m_rendererBase.setGeometryRayParameters(shader, eye);
+  }
   setPickingShaderParameters(shader);
 
   const size_t preferredInstanceBudget =

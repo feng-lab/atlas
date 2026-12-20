@@ -1,6 +1,7 @@
 #pragma once
 
 #include "zvulkan.h"
+#include <chrono>
 #include <exception>
 #include <functional>
 #include <string_view>
@@ -88,6 +89,9 @@ public:
   // Releasing a definitely-unsubmitted acquisition discards these callbacks
   // because no submission fence can complete.
   void scheduleAfterCompletion(ActiveFrame& frame, std::function<void()> fn);
+  // Wait only for a signal or the next poll deadline. Leave the slot in flight
+  // so pollCompletions() still delivers its callbacks and key exactly once.
+  void waitForFenceOrTimeout(const ActiveFrame& frame, std::chrono::nanoseconds timeout);
   void waitForCompletion(ActiveFrame& frame);
   // Wait for all in-flight frames managed by this executor. This is intended
   // for teardown paths that need to guarantee GPU-idle with respect to all
@@ -133,7 +137,7 @@ private:
 
   Frame& acquireFrame();
   void releaseFrameLease(ActiveFrame& frame) noexcept;
-  [[nodiscard]] bool observeFenceCompletion(Frame& frame, bool wait);
+  [[nodiscard]] bool observeFenceCompletion(Frame& frame, uint64_t timeoutNs);
   [[nodiscard]] std::exception_ptr runCompletionCallbacks(Frame& frame) noexcept;
   void discardCompletionCallbacks(Frame& frame) noexcept;
   void ensureFrames();

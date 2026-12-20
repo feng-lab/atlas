@@ -466,8 +466,10 @@ Testing (Linking Atlas Code)
   Both must be visible so a change of layer is detectable even at equal grayscale intensity. The test checks
   the allocated grid and the two uploads on return to A with eight slots. It also compares A after reversing
   discovery order with a 5 × 3 × 1 grid. Compare images within each grid and device.
-  For depth and fog, enable both smoke variables and run
-  `build/Release/zvulkantileworkerpooltest --gtest_filter='*ImageDepthTest.*'`.
+  For depth, fog and tiled geometry, enable both smoke variables and run
+  `build/Release/zvulkantileworkerpooltest --gtest_filter='*ImageDepthTest.*:Z3DGeometryTest.*'`.
+  The geometry cases compare tiled and untiled shading and check picking and depth. Include end-on
+  cylinders, segments crossing the eye plane and objects spanning a whole tile when changing bounds.
   The `*AnalyticSilhouetteKeepsDiagonalEdge` cases roll an orthographic view by 45 degrees and
   check 24 equally inset edge pixels along with their inner and outer neighbors on each backend.
   The two-volume test reverses the viewing direction while preserving object order, then changes
@@ -531,6 +533,10 @@ Architecture Overview
 
 - Main window (`ZMainWindow`) — 2D UI; hosts object manager, docks, menus.
 - 3D window (`Z3DMainWindow`) — spawns a rendering thread and owns a `Z3DRenderingEngine` (moved to the rendering thread), and a `Z3DCanvas` on the UI thread.
+- With [smooth navigation](USER_GUIDE.md#62-camera-navigation) on a direct canvas, refinement resumes on mouse release
+  or a brief pause. A new move must request a fresh preview even when the compositor is already invalid.
+  Keep the idle interval separate from the time allowed for a slow preview. Release can cancel a superseded
+  preview immediately. Both that request and any delayed cancellation must target only the original preview.
 - Rendering engine (`Z3DRenderingEngine`) — owns one complete GL or Vulkan rendering pipeline, including its context or
   device, scratch pool, global parameters, compositor, network evaluator, and per-object 3D views. Each active Vulkan
   pipeline uses one logical device; a Vulkan worker has immutable backend and exact-device-selection affinity.
@@ -1241,9 +1247,13 @@ primaryRecorder.endRenderingSegment(backgroundSegment);
 - Vulkan frame: one GPU submission slot managed by `ZVulkanFrameExecutor` (primary command buffer + fence/semaphores). A Vulkan frame may stay open across multiple passes to reduce submission overhead.
 - Preferred callsite abstraction for orchestration (compositor + image filter pipelines such as raycaster/slice): `ZVulkanLinearScript` (`src/atlas/zvulkanlinearscript.h`).
   - Call sites should express logic linearly as segments + explicit CPU readback boundaries (for branching/loop control flow), without directly managing `beginVulkanFrame/endVulkanFrame` or toggling global readback wait policy.
-  - CPU readback and explicitly requested completion-safe-point boundaries are the only places the script forces a fence
-    wait for that submission; interactive presentation stays non-blocking by default. There is no special first-submit
-    wait after backend startup. Frame-ring reuse may still wait when all configured slots are genuinely in flight.
+  - The script waits for CPU readback, explicit completion boundaries and individual nodes under strict residency
+    outside a submission group. Ordinary interactive presentation stays asynchronous, including the first submit.
+    Frame-ring reuse can still block when all slots are in flight.
+  - A bounded fence wait can wake the renderer early. The completion poll still retires slots and runs readback
+    callbacks before cancellation can unwind the caller.
+  - The final RGBA8 conversion and its readback share a submission. End the conversion's submission group
+    before enqueuing readback so strict residency still waits at the command boundary.
   - A command node may carry a typed `SubmissionRequirement` bitset. DDP reset/count nodes request `DDPGating`, and
     captured DDP shader hooks infer the same requirement; ordinary submissions therefore skip DDP buffers, compute
     pipeline setup, and descriptor priming.
@@ -1393,8 +1403,8 @@ Policy:
   - `ZVulkanDevice` owns the reservation counter, validates pool creation against
     `maxUpdateAfterBindDescriptorsInAllPools`, and releases the reservation only after the bindless pool is destroyed.
     Backend instance count therefore cannot multiply or bypass the device-global limit.
-  - If the requested capacities exceed the device’s limits, Atlas clamps them downward and logs a warning with the
-    requested vs effective values and the limiting constraint.
+  - Atlas logs the requested and effective capacities at INFO, including the limiting constraint when a device
+    requires a smaller table.
   - If the device cannot satisfy the minimum bindless contract (at least 1 entry in each table so index 0 can be the
     reserved placeholder), Atlas fails fast during Vulkan device creation with a clear error.
 - Effective capacities are treated as immutable for the device lifetime because pipeline layouts depend on them. To
@@ -1941,6 +1951,10 @@ Stereo and Screenshots
   together. Clearing the region restores the full frame. The axis square uses the shorter full output edge.
   Each intersecting tile draws its portion with a cropped copy of the axis camera at the integer guard offset.
   This also covers an axis that spans multiple tiles or interactive regions.
+- Sphere and cone intersections use the full projection for each eye and the actual draw viewport.
+  Keep the signed tile offset and supersampling scale in the pixel mapping, including for picking and
+  axis overlays. The rasterized bounds must cover every possible hit. The intersection determines the
+  final silhouette and depth. Both backends share this math in `geometry_ray.glslinc` and `cone_hit.glslinc`.
 - `makeZ3DFixedRegionDescriptors()` creates one stable, left-to-right, full-height physical-pixel region per interactive
   participant. It distributes remainder columns to the first regions and covers the output exactly once. Interactive region
   guards derive from the active supersampling and glow screen-space support and are cropped before presentation. Before a

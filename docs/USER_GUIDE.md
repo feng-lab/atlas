@@ -1096,6 +1096,11 @@ Notes:
 
 ### 6.2 Camera Navigation
 
+**Smooth 3D navigation** is on by default for single-device views. Atlas keeps previews updating as you
+move or resize the view and refines the image when you release the mouse or pause. If you prefer full
+detail sooner, turn it off in **Settings → Rendering** and restart Atlas, or launch with
+`--atlas_3d_smooth_navigation=false`. Movement may feel less smooth. Export quality is unchanged.
+
 Atlas uses a classical **trackball/orbit** camera controller centered on the camera’s focal point (“Center”).
 
 **Mouse (trackball)**

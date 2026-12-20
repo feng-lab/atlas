@@ -710,11 +710,73 @@ changes.
 
 ## 4. Reduce interaction latency and clarify ownership
 
-- [ ] Follow one revision from input through submission, fence, accepted readback, Qt conversion and first paint.
-  Record actual monotonic timestamps, stream trace records and keep uncalibrated GPU clocks separate. Track
-  superseded work. In `Z3DRendererVulkanBackend`, grow only the chosen idle readback slot. Retire it after both
-  GPU and consumer completion. In `Z3DCanvas`, test taking an immutable lease under a short lock and converting
-  outside it on the UI thread.
+- [x] **Trace direct canvas interaction through Qt paint.** On the M5 Pro, a diagnostic Release build paired
+  each input with the frame token actually painted. It recorded monotonic times at dispatch, Vulkan submission,
+  fence observation, accepted publication, Qt conversion and paint completion. This excludes display scanout.
+  The main stalls came from starting refinement between moves and repeatedly cancelling slow previews.
+- [x] **Keep previews moving during navigation and resize.** [Smooth navigation](USER_GUIDE.md#62-camera-navigation)
+  is the default for single-device views. Two opposite-order runs on the M5 Pro used a 30 GiB volume at
+  1280 × 960 with input about every 16 ms. With the bounded Vulkan wait below, Qt painted 51 → 104 of 104
+  camera positions during motion under automatic budgeting and 55 → 104 at 1,680 MiB. Median time from the
+  end of motion to full detail rose by 25 and 18 ms respectively. All 20 settled-image pairs matched, including
+  resize. Immediate refinement sometimes began paging before cancellation, so intermediate work varied.
+  The earlier OpenGL comparison improved from 96 to 104 positions. Repeat on slower devices and longer gestures.
+- [x] **Let slower geometry previews reach the screen.** Sharing the 32 ms idle interval with the preview
+  deadline cancelled every rotation and pan preview on the 201-SWC dual-depth-peeling scene. Giving a
+  preview up to 100 ms before requesting cancellation and cancelling outdated work on release restored
+  13 updates across two runs at 1,680 MiB and 14 with automatic budgeting. The longest camera gap fell
+  from 322 ms to 136–141 ms. Full detail after motion took another 10–17 ms. Expensive resizes can still
+  stall. A 200 ms limit delayed the settled resize without consistently improving feedback.
+- [x] **Recheck volume navigation with the longer preview deadline.** Varying only that deadline in
+  opposite orders on the M5 Pro preserved all 104 camera positions at 16 ms input spacing on the
+  1,280 × 960 volume view under both Vulkan budgets and OpenGL. Neither deadline fired at this size.
+  At 2,560 × 1,920 the shorter timer fired mostly during resize. All 80 paired settled captures matched
+  across the 32 runs. The idle interval before refinement stays at 32 ms.
+- [ ] **Keep large Vulkan resizes responsive.** With automatic budgeting, 42 readbacks completed during
+  four rapid resizes starting at 2,560 × 1,920. None reached the canvas before release under either
+  deadline. A separate trace confirmed that newer sizes invalidated the pending readbacks. Try coalescing
+  size changes while presenting the last valid image. Preserve revision checks and picking coordinates.
+- [x] **Wake on mandatory Vulkan fence completion.** Strict residency split each painted volume preview into
+  nine synchronous submissions. Sleeping after each unsuccessful poll delayed even short passes. Enabling
+  strict scheduling with the original 32,768 slots reproduced the delay. A bounded fence wait preserves every
+  submission and completion boundary. On the M5 Pro with smooth navigation and a 1,680 MiB budget, median
+  input-to-Qt-paint time fell from 23.77 to 8.13 ms across opposite execution orders. With automatic budgeting
+  the preview had two asynchronous submissions and the median stayed near 8.4 ms. All 40 settled-image pairs
+  matched across the wait comparisons, including rapid input, resize, one frame in flight and a mesh with slices.
+- [x] **Submit the final RGBA8 conversion and readback together.** The readback uses the conversion's output
+  and requires no intervening CPU decision. Across 56 completed strict-budget export passes on the M5 Pro,
+  submissions and waits fell from 520 to 464. Staging bytes, readback bytes and reclaim counts matched.
+  Automatic scheduling already combined these passes. In moving previews the interval from the preceding
+  completion to publication fell by about 0.15 ms. Whole-frame timing varied between runs.
+  Weighted average, dual depth peeling, puncta and both short animation ranges matched exactly. PPLL differed
+  by one level at a few pixels, also seen between repeats of either build.
+- [ ] **Check still-export tile sizing under pressure.** At 4K with a 1,680 MiB cap, both builds hit the limit
+  before final readback in dual depth peeling and PPLL. Both succeeded with a 1,080-pixel interior and the same
+  128-pixel border. Compare against automatic budgeting and check tile seams, picking and overlays before
+  changing defaults. Keep the animation and still-image settings distinct.
+- [x] **Keep sphere and cone shading stable across tiles.** A segment covering an entire tile
+  could disappear. Interpolation across the proxy also changed the ray as the tile moved. Both
+  backends now evaluate the same full-frame ray per eye. The proxy bounds cover the silhouette
+  even when a segment crosses the eye plane. See `Z3DGeometryTest` for picking, depth, end-on caps,
+  orthographic, stereo and supersampling checks.
+  On the M5 Pro, the isolated 4K SWC and puncta layers of `testscene5.scene` matched each backend's
+  untiled image at both 1,080 and 2,048. Previously the 1,080 SWC comparison differed at 577,093 Vulkan
+  and 419,607 OpenGL pixels. Both APIs missed the same two of 468,778 pixels in an independent
+  double-precision diagonal reference at every layout. Both centers were within 0.0001 pixel of
+  the mathematical silhouette. At 1,680 MiB, Vulkan matched the automatic budget on both layers
+  and on the SWCs from `testscene3.scene` at 1,080. Keep the export border unchanged pending
+  the broader checks above.
+  In opposite-order stationary 4K comparisons on those two `testscene5.scene` layers, Vulkan GPU
+  time fell 3.1% for SWCs and 3.7% for puncta. OpenGL frame rendering took 2.1% longer for SWCs
+  and 1.7% less time for puncta. These compare each backend against its own previous shaders.
+- [ ] **Isolate the OpenGL gradient background difference.** With the SWCs from `testscene3.scene`,
+  weighted average and 2×2 supersampling, red at (1925, 1099) changed from 129 to 128 between
+  untiled and 1,080-pixel tiles at 4K. Both execution orders reproduced it. Hiding the background
+  restored exact agreement with transparency enabled or disabled. Check gradient coordinates and
+  composition before attributing the difference to either stage.
+- [ ] Revisit readback allocation and ownership if traces show a bottleneck. In the M5 runs, Qt conversion
+  typically took about half a millisecond and lock waits were small. If needed, grow only the selected idle
+  readback slot and test an immutable canvas lease. Preserve both GPU and consumer retirement.
 - [ ] Keep `ZVulkanLinearScript` ordered. Describe node reads, writes, attachment load/store operations, lifetimes,
   pre-record needs and host dependencies. Dump submission boundaries and their reasons before coalescing compatible
   work. Preserve descriptor safety, cancellation, secondary-buffer retirement and device failure handling.

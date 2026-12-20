@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -496,6 +497,44 @@ TEST(ZVulkanDeviceSupportTest, DeviceRejectsTeardownWithLiveActiveFrameLease)
       (void)frame;
     },
     "live ActiveFrame leases");
+}
+
+TEST(ZVulkanDeviceSupportTest, BoundedFenceWaitLeavesCallbacksAndKeyForPoll)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to test fence completion";
+  }
+
+  unsigned callbacks = 0;
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  auto& executor = device->frameExecutor();
+  auto frame = executor.beginFrame();
+  auto& commandBuffer = frame.commandBuffer();
+  commandBuffer.begin(vk::CommandBufferBeginInfo{});
+  commandBuffer.end();
+  executor.scheduleAfterCompletion(frame, [&callbacks]() {
+    ++callbacks;
+  });
+  const vk::CommandBuffer raw = *commandBuffer;
+  const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &raw};
+  context.graphicsQueue().submit(submit, *frame.fence());
+  executor.markSubmitted(frame);
+
+  executor.waitForFenceOrTimeout(frame, std::chrono::seconds(5));
+  EXPECT_EQ(callbacks, 0u);
+  EXPECT_EQ(executor.inFlightCount(), 1u);
+  EXPECT_FALSE(executor.allFrameSlotsDescriptorMutationSafe());
+
+  std::vector<void*> completed;
+  executor.pollCompletions(&completed);
+  EXPECT_EQ(callbacks, 1u);
+  EXPECT_EQ(completed, std::vector<void*>{frame.key()});
+  EXPECT_TRUE(executor.allFrameSlotsDescriptorMutationSafe());
+  completed.clear();
+  executor.pollCompletions(&completed);
+  EXPECT_TRUE(completed.empty());
+  EXPECT_EQ(callbacks, 1u);
 }
 
 TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)

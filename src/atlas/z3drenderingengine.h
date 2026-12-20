@@ -16,6 +16,7 @@
 #include <QPoint>
 #include <QPointer>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -296,6 +297,8 @@ public:
   void cancelActiveRender();
   void cancelCapture();
   void cancelLongRendering();
+  void cancelForCanvasMotion();
+  void cancelSupersededCanvasPreview();
 
   // Teardown helper: drain Vulkan frame-executor fences and execute any
   // fence-gated completion callbacks. This is intended to be invoked on the
@@ -410,6 +413,9 @@ private:
                      QObject* parent);
 
   void resetCameraCenter();
+
+  void onCanvasMotion();
+  void resumeCanvasRefinement();
 
   void resetCameraClippingRange(); // Reset the camera clipping range to include this entire bounding box
 
@@ -607,6 +613,16 @@ private:
   ZDoc& m_doc;
 
   QPointer<Z3DCanvas> m_canvas;
+  const bool m_smoothNavigation;
+  // Direct canvas only. The render thread owns refinement scheduling.
+  QTimer* m_motionTimer = nullptr;
+  bool m_refinementPending = false;
+
+  // The UI can interrupt a render before the engine consumes the next input.
+  std::mutex m_previewMutex;
+  std::weak_ptr<folly::CancellationSource> m_motionPreview;
+  std::chrono::steady_clock::time_point m_previewDeadline{};
+  bool m_previewCancellationScheduled = false;
   glm::uvec2 m_canvasOutputSize{0u, 0u};
   glm::uvec2 m_canvasLogicalSize{0u, 0u};
   qreal m_canvasDevicePixelRatio = 1.0;

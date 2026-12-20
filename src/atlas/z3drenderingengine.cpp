@@ -116,6 +116,12 @@ ABSL_FLAG(nim::RenderBackend,
           "or an animation may change it later.");
 
 ABSL_FLAG(bool,
+          atlas_3d_smooth_navigation,
+          true,
+          "Favor smooth camera movement and resizing in single-device 3D views. Disable to start refining "
+          "each preview immediately, which can show full detail sooner after movement stops.");
+
+ABSL_FLAG(bool,
           atlas_log_benchmark_render_timings,
           false,
           "Log simple deterministic benchmark timings at fast-preview and final-render completion.");
@@ -269,6 +275,12 @@ int numDigits(int32_t x)
 namespace nim {
 
 namespace {
+
+// Resume refinement after about two missed 60 Hz input events. Independently,
+// give a busy preview enough time to finish a depth-peeling pass during a drag.
+// Cancelling every 32 ms can otherwise prevent any camera updates reaching Qt.
+constexpr auto kMotionIdleInterval = std::chrono::milliseconds(32);
+constexpr auto kMotionPreviewLimit = std::chrono::milliseconds(100);
 
 bool shouldFlipYWhenSaving(RenderBackend backend)
 {
@@ -677,6 +689,7 @@ Z3DRenderingEngine::Z3DRenderingEngine(ZDoc& doc,
   , m_exactVulkanSelection(std::move(exactVulkanSelection))
   , m_ownedRenderThreadExecutor(std::make_unique<ZQtExecutor>(this, "Z3DRenderingEngine"))
   , m_doc(doc)
+  , m_smoothNavigation(absl::GetFlag(FLAGS_atlas_3d_smooth_navigation))
   , m_numObjsBefore(m_doc.numObjs())
 {
   CHECK(m_ownedRenderThreadExecutor != nullptr);
@@ -968,6 +981,54 @@ void Z3DRenderingEngine::cancelLongRendering()
   cancelActiveRender();
   if (m_globalParas) {
     m_globalParas->requestMeshLodViewCancellation();
+  }
+}
+
+void Z3DRenderingEngine::cancelForCanvasMotion()
+{
+  if (!m_smoothNavigation) {
+    cancelLongRendering();
+    return;
+  }
+
+  // A slow preview can otherwise be cancelled on every move, leaving the
+  // canvas frozen until release. Bound the grace period from the start of
+  // the pass. Further input cannot extend it or cancel a later render.
+  if (m_globalParas) {
+    m_globalParas->requestMeshLodViewCancellation();
+  }
+  {
+    const std::scoped_lock lock(m_previewMutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (now < m_previewDeadline && !m_motionPreview.expired()) {
+      if (!std::exchange(m_previewCancellationScheduled, true)) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(m_previewDeadline - now);
+        QTimer::singleShot(remaining, Qt::PreciseTimer, [preview = m_motionPreview]() {
+          if (auto source = preview.lock()) {
+            source->requestCancellation();
+          }
+        });
+      }
+      return;
+    }
+  }
+  cancelActiveRender();
+}
+
+void Z3DRenderingEngine::cancelSupersededCanvasPreview()
+{
+  // Only a move during this preview could have scheduled its cancellation.
+  // On release, let the final camera position through without cancelling a
+  // preview that already represents it.
+  std::shared_ptr<folly::CancellationSource> preview;
+  {
+    const std::scoped_lock lock(m_previewMutex);
+    if (m_previewCancellationScheduled) {
+      preview = m_motionPreview.lock();
+    }
+  }
+  if (preview) {
+    preview->requestCancellation();
   }
 }
 
@@ -2433,6 +2494,38 @@ void Z3DRenderingEngine::initAndAttachToCanvas(Z3DCanvas* canvas,
   if (static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData()) == RenderBackend::Vulkan) {
     configureCanvasVulkanTileWorkersFromFlags();
   }
+  if (m_smoothNavigation && !m_vulkanTileWorkerPool) {
+    m_motionTimer = new QTimer(this);
+    m_motionTimer->setSingleShot(true);
+    m_motionTimer->setTimerType(Qt::PreciseTimer);
+    m_motionTimer->setInterval(kMotionIdleInterval);
+    connect(m_motionTimer, &QTimer::timeout, this, &Z3DRenderingEngine::resumeCanvasRefinement);
+    connect(&m_globalParas->interactionHandler,
+            &Z3DInteractionHandler::cameraMoved,
+            this,
+            &Z3DRenderingEngine::onCanvasMotion);
+  }
+}
+
+void Z3DRenderingEngine::onCanvasMotion()
+{
+  if (!m_motionTimer || m_vulkanTileWorkerPool) {
+    return;
+  }
+  m_motionTimer->start();
+  // The compositor stays invalid between preview and refinement. It won't
+  // emit another sceneParaUpdated for a move during that interval.
+  if (std::exchange(m_refinementPending, false)) {
+    QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
+  }
+}
+
+void Z3DRenderingEngine::resumeCanvasRefinement()
+{
+  m_motionTimer->stop();
+  if (m_refinementPending) {
+    QCoreApplication::postEvent(this, new QEvent(QEvent::LayoutRequest), Qt::LowEventPriority - 1);
+  }
 }
 
 void Z3DRenderingEngine::drainVulkanFrameExecutorForTeardown()
@@ -2490,6 +2583,9 @@ void Z3DRenderingEngine::drainVulkanFrameExecutorForTeardown()
 
 void Z3DRenderingEngine::detachCanvas()
 {
+  delete m_motionTimer;
+  m_motionTimer = nullptr;
+  m_refinementPending = false;
   // Disconnect UI first to avoid any queued signal posting back to engine/canvas during teardown
   if (m_canvas) {
     const QPointer<Z3DCanvas> detachedCanvas = m_canvas;
@@ -3045,6 +3141,7 @@ void Z3DRenderingEngine::onCanvasResized(size_t physicalWidth,
   m_canvasDevicePixelRatio = devicePixelRatio;
   m_globalParas->setDevicePixelRatio(static_cast<float>(devicePixelRatio));
   if (m_vulkanTileWorkerPool == nullptr) {
+    onCanvasMotion();
     setOutputSize(m_canvasOutputSize);
     return;
   }
@@ -3213,13 +3310,22 @@ bool Z3DRenderingEngine::event(QEvent* e)
   }
   if (m_eventTypes.contains(e->type())) {
     if (e->type() == QEvent::UpdateRequest) {
+      m_refinementPending = false;
       renderFast();
       e->accept();
       return true;
     } else if (e->type() == QEvent::LayoutRequest) {
-      render();
+      // An older queued refinement may have been superseded by new input.
+      if (!m_motionTimer || m_vulkanTileWorkerPool ||
+          (!m_motionTimer->isActive() && std::exchange(m_refinementPending, false))) {
+        render();
+      }
       e->accept();
       return true;
+    }
+
+    if (e->type() == QEvent::MouseButtonRelease && m_motionTimer && m_motionTimer->isActive()) {
+      resumeCanvasRefinement();
     }
 
     auto outputSize = m_outputSize;
@@ -3521,6 +3627,12 @@ void Z3DRenderingEngine::renderFast(bool stereo)
   });
   try {
     const auto token = cancellationSource->getToken();
+    if (m_motionTimer && m_motionTimer->isActive()) {
+      const std::scoped_lock lock(m_previewMutex);
+      m_motionPreview = cancellationSource;
+      m_previewDeadline = std::chrono::steady_clock::now() + kMotionPreviewLimit;
+      m_previewCancellationScheduled = false;
+    }
     m_progress = processFrame(stereo, true, token);
     maybeStartVulkanCompletionPolling();
   }
@@ -3561,7 +3673,10 @@ void Z3DRenderingEngine::renderFast(bool stereo)
 
   Q_EMIT progressChanged(std::clamp<int>(m_progress * 100., 0, 100));
   if (m_progress < 1.) {
-    QCoreApplication::postEvent(this, new QEvent(QEvent::LayoutRequest), Qt::LowEventPriority - 1);
+    m_refinementPending = m_motionTimer != nullptr;
+    if (!m_motionTimer || !m_motionTimer->isActive()) {
+      QCoreApplication::postEvent(this, new QEvent(QEvent::LayoutRequest), Qt::LowEventPriority - 1);
+    }
   } else {
     Q_EMIT progressChanged(100);
   }

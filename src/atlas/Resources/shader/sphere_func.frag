@@ -1,3 +1,6 @@
+#include "geometry_ray.glslinc"
+uniform vec4 geometry_pixels;
+uniform vec4 geometry_projection;
 uniform float ortho;
 
 uniform vec4 scene_ambient;
@@ -8,22 +11,20 @@ uniform float alpha;
 uniform mat4 projection_matrix;
 
 #if GLSL_VERSION >= 130
-in vec4 color;
-in vec3 sphere_center;
-in float radius2;
-in vec3 point;
+flat in vec4 color;
+flat in vec3 sphere_center;
+flat in float radius2;
 #if defined(HAS_CLIP_PLANE) && EXTRA_CLIP_PLANE_COUNT > 0
 in float atlas_extra_clip_distance[EXTRA_CLIP_PLANE_COUNT];
 #endif
 #ifdef DYNAMIC_MATERIAL_PROPERTY
-in float va_material_shininess;
-in vec4 va_material_specular;
+flat in float va_material_shininess;
+flat in vec4 va_material_specular;
 #endif
 #else
 varying vec4 color;
 varying vec3 sphere_center;
 varying float radius2;
-varying vec3 point;
 #ifdef DYNAMIC_MATERIAL_PROPERTY
 varying float va_material_shininess;
 varying vec4 va_material_specular;
@@ -44,8 +45,9 @@ void fragment_func(out vec4 fragColor, out float fragDepth)
     }
   }
 #endif
-  vec3 rayOrigin = point;
-  vec3 rayDirection = mix(normalize(point), vec3(0.0, 0.0, -1.0), ortho);
+  vec3 rayDirection;
+  vec3 rayOrigin = atlasGeometryRay(gl_FragCoord.xy, geometry_pixels, geometry_projection,
+                                    ortho, sphere_center.z, rayDirection);
 
   vec3 sphereVector = sphere_center - rayOrigin;
   float b = dot(sphereVector, rayDirection);

@@ -862,13 +862,6 @@ public:
     }
   }
 
-  void setBoxCorrectionUniform(float value)
-  {
-    if (m_boxCorrectionUniform) {
-      setUniform(m_boxCorrectionUniform->location, value);
-    }
-  }
-
   void setCustomColorUniform(const glm::vec4& value)
   {
     if (m_customColorUniform) {
@@ -1039,7 +1032,6 @@ protected:
   const Uniform* m_color1Uniform;
   const Uniform* m_color2Uniform;
   const Uniform* m_lineWidthUniform;
-  const Uniform* m_boxCorrectionUniform;
   const Uniform* m_customColorUniform;
   const Uniform* m_useCustomColorUniform;
   const Uniform* m_regionUniform;

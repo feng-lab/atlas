@@ -431,8 +431,6 @@ void Z3DShaderProgram::storeUniformLocations()
   m_color2Uniform = (it == m_uniforms.end()) ? nullptr : &(it->second);
   it = m_uniforms.find("line_width");
   m_lineWidthUniform = (it == m_uniforms.end()) ? nullptr : &(it->second);
-  it = m_uniforms.find("box_correction");
-  m_boxCorrectionUniform = (it == m_uniforms.end()) ? nullptr : &(it->second);
   it = m_uniforms.find("custom_color");
   m_customColorUniform = (it == m_uniforms.end()) ? nullptr : &(it->second);
   it = m_uniforms.find("use_custom_color");

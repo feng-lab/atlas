@@ -141,8 +141,9 @@ void Z3DSwcFilter::registerPickingObjects()
       m_linePickingColors.push_back(swcPickingColor);
       m_linePickingColors.push_back(swcPickingColor);
     }
-    m_sphereForConePickingColors = m_swcPickingColors;
-    m_sphereForConePickingColors.push_back(swcPickingColor);
+    // A forest can have multiple roots, including isolated nodes. Picking
+    // needs one color per sphere even when there is no corresponding edge.
+    m_sphereForConePickingColors.assign(m_swcPack->decomposedNodes().size(), swcPickingColor);
     for (auto& tn : m_swcPack->decomposedNodes()) {
       const glm::col4 nodeToken = pickingManager().registerObject(&tn, m_objectId);
       m_swcPickingTokens.push_back(nodeToken);
@@ -307,11 +308,11 @@ void Z3DSwcFilter::renderPicking(Z3DEye eye)
   }
 
   if (m_renderingPrimitive.isSelected("Normal")) {
-  if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-    m_rendererBase.renderPickingVulkan(eye, m_coneRenderer, m_sphereRendererForCone);
-  } else {
-    m_rendererBase.renderPicking(eye, m_coneRenderer, m_sphereRendererForCone);
-  }
+    if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
+      m_rendererBase.renderPickingVulkan(eye, m_coneRenderer, m_sphereRendererForCone);
+    } else {
+      m_rendererBase.renderPicking(eye, m_coneRenderer, m_sphereRendererForCone);
+    }
   } else if (m_renderingPrimitive.isSelected("Cylinder")) {
     if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
       m_rendererBase.renderPickingVulkan(eye, m_coneRenderer);

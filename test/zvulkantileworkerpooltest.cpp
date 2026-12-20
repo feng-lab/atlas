@@ -1,3 +1,4 @@
+#include "z3dcanvas.h"
 #include "z3dcompositor.h"
 #include "z3dgpuinfo.h"
 #include "z3dimg.h"
@@ -49,9 +50,11 @@
 #include <QApplication>
 #include <QEvent>
 #include <QImage>
+#include <QMouseEvent>
 #include <QSignalSpy>
 #include <QSurfaceFormat>
 #include <QTemporaryDir>
+#include <QTest>
 
 #include <algorithm>
 #include <array>
@@ -1406,6 +1409,219 @@ TEST(ZVulkanImageDepthTest, AnalyticSilhouetteKeepsDiagonalEdge)
   runAnalyticSilhouetteSmoke(RenderBackend::Vulkan);
 }
 
+void runTileSpanningConeSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  ZSwc swc;
+  swc.addLine({glm::dvec3(-30., -30., 0.), glm::dvec3(30., 30., 0.)}, 4.);
+  constexpr float capZ = 8.f;
+  swc.addLine({glm::dvec3(-20., 20., -capZ), glm::dvec3(-20., 20., capZ)}, 2.);
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("diagonal.swc"));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  constexpr int tile = 33;
+  constexpr int size = 3 * tile;
+  engine.setOutputSize(glm::uvec2(size));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Rendering Mode StringIntOption"] = "Cylinder";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+  engine.resetCamera();
+
+  const QString full = directory.filePath(QStringLiteral("full.png"));
+  const QString tiled = directory.filePath(QStringLiteral("tiled.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(full, size, size));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, Z3DScreenShotType::MonoView, tile, 4));
+  const QImage reference(full);
+  const QImage result(tiled);
+  ASSERT_EQ(reference.size(), QSize(size, size));
+  ASSERT_EQ(result.size(), reference.size());
+  // The projected bounds span the entire center tile including its border.
+  // The diagonal covers the center while leaving the sides transparent.
+  constexpr int center = size / 2;
+  ASSERT_GT(qAlpha(reference.pixel(center, center)), 0);
+  ASSERT_EQ(qAlpha(reference.pixel(tile, center)), 0);
+  for (int y = tile; y < 2 * tile; ++y) {
+    for (int x = tile; x < 2 * tile; ++x) {
+      ASSERT_EQ(qAlpha(result.pixel(x, y)), qAlpha(reference.pixel(x, y))) << x << ", " << y;
+    }
+  }
+
+  // A ray parallel to the second cylinder has no side intersection. Its
+  // front cap must still produce a visible surface at the correct depth.
+  engine.setOutputSize(glm::uvec2(size));
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setFieldOfView(glm::radians(45.f));
+  camera.setCamera({-20.f, 20.f, 80.f}, {-20.f, 20.f, 0.f}, {0.f, 1.f, 0.f});
+  engine.camera().set(camera);
+  const auto capFile = directory.filePath(QStringLiteral("cap.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(capFile, size, size));
+  const QImage cap(capFile);
+  ASSERT_EQ(cap.size(), QSize(size, size));
+  EXPECT_GT(qAlpha(cap.pixel(center, center)), 0);
+  EXPECT_EQ(qAlpha(cap.pixel(center + 8, center)), 0);
+  auto& picking = engine.globalParas().pickingManager;
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({center, center}).objectId, id);
+  const auto& view = engine.camera().get();
+  const float depth = (view.eye().z - capZ - view.nearDist()) / (view.farDist() - view.nearDist());
+  EXPECT_NEAR(picking.depthAtWidgetPos({center, center}), depth, 1e-5f);
+
+  // The upper end now lies behind the eye, but the ray through the center
+  // still hits the cylinder wall. Its proxy must survive near-plane clipping.
+  camera.setProjectionType(Z3DCamera::ProjectionType::Perspective);
+  camera.setCamera({-15.f, 20.f, 4.f}, {-20.f, 20.f, 0.f}, {0.f, 1.f, 0.f});
+  engine.camera().set(camera);
+  const auto closeFile = directory.filePath(QStringLiteral("close.png"));
+  const auto closeTiles = directory.filePath(QStringLiteral("close-tiles.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(closeFile, size, size));
+  const QImage closeView(closeFile);
+  ASSERT_EQ(closeView.size(), QSize(size, size));
+  EXPECT_GT(qAlpha(closeView.pixel(center, center)), 0);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({center, center}).objectId, id);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(closeTiles, size, size, Z3DScreenShotType::MonoView, tile, 4));
+  EXPECT_TRUE(QImage(closeTiles) == closeView);
+}
+
+TEST(Z3DGeometryTest, OpenGLConeSpanningTileRemainsVisible)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the tiled cone smoke";
+  }
+  runTileSpanningConeSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanConeSpanningTileRemainsVisible)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the tiled cone smoke";
+  }
+  runTileSpanningConeSmoke(RenderBackend::Vulkan);
+}
+
+void runTiledGeometryShadingSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+
+  // Large world coordinates expose errors from projecting the proxy corners.
+  // Keep an isolated node so a missing sphere cannot be hidden by the cone.
+  const glm::vec3 center(35000.f);
+  const glm::vec3 sphere = center + glm::vec3(24.f, -16.f, 11.f);
+  ZDoc doc;
+  ZSwc swc;
+  auto root = swc.appendRoot(SwcNode(1, 3, center.x - 36., center.y - 22., center.z - 7., 3., -1));
+  swc.appendChild(root, SwcNode(2, 3, center.x + 36., center.y + 22., center.z + 7., 7., 1));
+  swc.appendRoot(SwcNode(3, 3, sphere.x, sphere.y, sphere.z, 9., -1));
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("taper.swc"));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.globalParas().setDevicePixelRatio(1.f);
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Rendering Mode StringIntOption"] = "Normal";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+
+  // Odd dimensions, partial tiles on both axes and a guard outside the image.
+  constexpr int width = 173;
+  constexpr int height = 113;
+  constexpr int tile = 59;
+  constexpr int border = 7;
+  using Projection = Z3DCamera::ProjectionType;
+  auto check = [&](const QString& name, Projection projection, bool stereo, const QString& aa) {
+    SCOPED_TRACE(name.toStdString());
+    engine.setOutputSize(glm::uvec2(width, height));
+    engine.globalParas().geometriesAAMode.select(aa);
+    auto camera = engine.camera().get();
+    camera.setProjectionType(projection);
+    camera.setFieldOfView(glm::radians(45.f));
+    camera.setCamera(center + glm::vec3(0.f, 0.f, 128.f), center, {0.f, 1.f, 0.f});
+    engine.camera().set(camera);
+    const auto type = stereo ? Z3DScreenShotType::FullSideBySideStereoView : Z3DScreenShotType::MonoView;
+    const auto full = directory.filePath(name + QStringLiteral("-full.png"));
+    const auto tiled = directory.filePath(name + QStringLiteral("-tiled.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(full, width, height, type));
+    const QImage reference(full);
+    ASSERT_EQ(reference.size(), QSize(stereo ? 2 * width : width, height));
+    // Query on the rendering thread while the full-frame targets are still current.
+    // Picking uses output pixels even when the color pass is supersampled.
+    auto& picking = engine.globalParas().pickingManager;
+    if (stereo) {
+      ASSERT_NE(reference.copy(0, 0, width, height), reference.copy(width, 0, width, height));
+    } else {
+      ASSERT_TRUE(backend == RenderBackend::Vulkan ? picking.hasVulkanTarget() : picking.hasGlTarget());
+      const glm::ivec2 background(width / 2, height / 4);
+      ASSERT_EQ(qAlpha(reference.pixel(background.x, background.y)), 0);
+      EXPECT_EQ(picking.pickingObjectAtWidgetPos(background), Z3DPickingManager::PickingObject{});
+      EXPECT_FLOAT_EQ(picking.depthAtWidgetPos(background), 1.f);
+    }
+    for (int i = 0; i < (stereo ? 2 : 1); ++i) {
+      const auto eye = stereo ? (i == 0 ? LeftEye : RightEye) : MonoEye;
+      for (const auto& point : {center, sphere}) {
+        const auto p = engine.camera().get().worldToScreen(point, {0, 0, width, height}, eye);
+        const glm::ivec2 pixel(static_cast<int>(p.x), height - 1 - static_cast<int>(p.y));
+        ASSERT_GT(qAlpha(reference.pixel(i * width + pixel.x, pixel.y)), 0);
+        if (!stereo) {
+          SCOPED_TRACE(pixel.x);
+          const auto hit = picking.pickingObjectAtWidgetPos(pixel);
+          EXPECT_EQ(hit.objectId, id);
+          EXPECT_EQ(hit.object, &doc.swcDoc().swcPack(id));
+          const auto depth = picking.depthAtWidgetPos(pixel);
+          EXPECT_GT(depth, 0.f);
+          EXPECT_LT(depth, 1.f);
+        }
+      }
+    }
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, width, height, type, tile, border));
+    const QImage result(tiled);
+    ASSERT_EQ(result.size(), reference.size());
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < result.width(); ++x) {
+        ASSERT_EQ(result.pixel(x, y), reference.pixel(x, y)) << x << ", " << y;
+      }
+    }
+  };
+  check(QStringLiteral("perspective"), Projection::Perspective, false, QStringLiteral("None"));
+  check(QStringLiteral("supersampled"), Projection::Perspective, false, QStringLiteral("2x2"));
+  check(QStringLiteral("orthographic"), Projection::Orthographic, false, QStringLiteral("None"));
+  check(QStringLiteral("stereo"), Projection::Perspective, true, QStringLiteral("2x2"));
+}
+
+TEST(Z3DGeometryTest, OpenGLTiledSphereAndConeShading)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the tiled geometry smoke";
+  }
+  runTiledGeometryShadingSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanTiledSphereAndConeShading)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the tiled geometry smoke";
+  }
+  runTiledGeometryShadingSmoke(RenderBackend::Vulkan);
+}
+
 void expectVisibleMipAndSlice(const QImage& pixels)
 {
   // View A alternates between the gray MIP and the opaque green slice.
@@ -1482,11 +1698,90 @@ void copyReadyMonoFrame(const Z3DRenderingEngine& engine, RenderBackend backend,
   ASSERT_FALSE(frame.isNull());
 }
 
-void runAnalyticInteractiveCameraSmoke(RenderBackend backend)
+enum class NavigationMode
+{
+  Headless,
+  Immediate,
+  Smooth
+};
+
+void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, RenderBackend backend, NavigationMode mode)
+{
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+  QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
+  QSignalSpy frames(&engine, &Z3DRenderingEngine::renderingFinished);
+  const auto complete = [&]() {
+    // The final pass must itself report completion before render() closes the indicator.
+    return !frames.isEmpty() && progress.size() >= 2 && progress.at(progress.size() - 2).at(0).toInt() == 100 &&
+           progress.last().at(0).toInt() == 100;
+  };
+  QCoreApplication::sendPostedEvents(&canvas, QEvent::MetaCall);
+  ASSERT_TRUE(QTest::qWaitFor(complete, 10000));
+  ASSERT_TRUE(errors.isEmpty());
+
+  const auto mouse = [&](QEvent::Type type, int x) {
+    const QPoint position(x, 40);
+    QMouseEvent event(type,
+                      position,
+                      canvas.viewport()->mapToGlobal(position),
+                      type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                      type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                      Qt::ShiftModifier);
+    QApplication::sendEvent(canvas.viewport(), &event);
+    QCoreApplication::sendPostedEvents(&engine, type);
+  };
+  const auto preview = [&](QImage& image) {
+    frames.clear();
+    progress.clear();
+    QCoreApplication::sendPostedEvents(&engine, QEvent::UpdateRequest);
+    ASSERT_FALSE(frames.isEmpty());
+    ASSERT_FALSE(progress.isEmpty());
+    ASSERT_LT(progress.last().at(0).toInt(), 100);
+    copyReadyMonoFrame(engine, backend, image);
+    if (mode == NavigationMode::Immediate) {
+      return;
+    }
+    // Deliver an older refinement request without running timers. It must
+    // leave the moving view alone and preserve its pending refinement.
+    frames.clear();
+    QEvent stale(QEvent::LayoutRequest);
+    QCoreApplication::sendEvent(&engine, &stale);
+    EXPECT_TRUE(frames.isEmpty());
+  };
+  QImage first, second, resized;
+  mouse(QEvent::MouseButtonPress, 120);
+  mouse(QEvent::MouseMove, 128);
+  ASSERT_NO_FATAL_FAILURE(preview(first));
+  if (mode == NavigationMode::Immediate) {
+    QCoreApplication::sendPostedEvents(&engine, QEvent::LayoutRequest);
+    EXPECT_TRUE(complete()) << "With smoothing off, refine before release without a timer";
+    mouse(QEvent::MouseButtonRelease, 128);
+    EXPECT_TRUE(errors.isEmpty());
+    return;
+  }
+  mouse(QEvent::MouseMove, 144);
+  ASSERT_NO_FATAL_FAILURE(preview(second));
+  EXPECT_NE(first, second);
+  mouse(QEvent::MouseButtonRelease, 144);
+  QCoreApplication::sendPostedEvents(&engine, QEvent::LayoutRequest);
+  ASSERT_TRUE(complete()) << "Release must resume refinement without waiting for the timer";
+
+  // Resize has no mouse release. Let the actual event loop resume refinement.
+  canvas.canvasSizeChanged(640, 128, 640, 128, 1.);
+  ASSERT_NO_FATAL_FAILURE(preview(resized));
+  EXPECT_EQ(resized.size(), QSize(640, 128));
+  EXPECT_TRUE(QTest::qWaitFor(complete, 10000));
+  EXPECT_TRUE(errors.isEmpty());
+}
+
+void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mode = NavigationMode::Headless)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  if (mode != NavigationMode::Headless) {
+    ASSERT_TRUE(setCommandLineOption("atlas_3d_smooth_navigation", mode == NavigationMode::Smooth ? "true" : "false"));
+  }
   ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
   ASSERT_TRUE(setCommandLineOption("atlas_log_benchmark_render_timings", "true"));
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
@@ -1502,8 +1797,16 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend)
   ASSERT_NE(id, 0u) << error.toStdString();
   doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
 
+  std::unique_ptr<Z3DCanvas> canvas;
   Z3DRenderingEngine engine(doc);
-  engine.init();
+  if (mode != NavigationMode::Headless) {
+    canvas = std::make_unique<Z3DCanvas>(QString(), 384, 96);
+    canvas->setDoc(&doc);
+    const auto size = canvas->physicalSize();
+    engine.initAndAttachToCanvas(canvas.get(), size.x, size.y, 384, 96, canvas->devicePixelRatio());
+  } else {
+    engine.init();
+  }
   ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
   engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
   engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
@@ -1515,6 +1818,14 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend)
   const auto moveTo = [&](float x) {
     engine.camera().setCamera({x, 80.f, -768.f}, {x, 80.f, 32.f}, {0.f, -1.f, 0.f});
   };
+
+  if (canvas) {
+    // Keep the boundary between the two halves visible. Inside the left
+    // half the fine checkerboard averages to a spatially uniform preview.
+    moveTo(1260.f);
+    checkCanvasRefinement(engine, *canvas, backend, mode);
+    return;
+  }
 
   QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
   QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
@@ -1579,6 +1890,38 @@ TEST(ZVulkanImagePagingTest, AnalyticInteractiveCameraMoveAndResize)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the interactive camera smoke";
   }
   runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DImagePagingTest, OpenGLCanvasMotionRefinesOnReleaseAndIdle)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the canvas smoke";
+  }
+  runAnalyticInteractiveCameraSmoke(RenderBackend::OpenGL, NavigationMode::Smooth);
+}
+
+TEST(ZVulkanImagePagingTest, CanvasMotionRefinesOnReleaseAndIdle)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the canvas smoke";
+  }
+  runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan, NavigationMode::Smooth);
+}
+
+TEST(Z3DImagePagingTest, OpenGLCanvasMotionCanRefineImmediately)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the canvas smoke";
+  }
+  runAnalyticInteractiveCameraSmoke(RenderBackend::OpenGL, NavigationMode::Immediate);
+}
+
+TEST(ZVulkanImagePagingTest, CanvasMotionCanRefineImmediately)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the canvas smoke";
+  }
+  runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan, NavigationMode::Immediate);
 }
 
 void runPagedCameraReturnSmoke(RenderBackend backend)

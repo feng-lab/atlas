@@ -474,6 +474,8 @@ set(ATLAS_VK_SPV_OUTPUTS)
 file(GLOB ATLAS_VK_SHADER_INCLUDES CONFIGURE_DEPENDS ${ATLAS_VULKAN_SHADER_DIR}/include/*.glslinc)
 list(APPEND ATLAS_VK_SHADER_INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/analytic_ray_segment.glslinc
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/cone_hit.glslinc
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/geometry_ray.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/paged_lod_transition.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/paged_ray_traversal.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/slice_depth.glslinc

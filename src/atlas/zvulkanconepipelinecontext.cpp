@@ -688,7 +688,6 @@ void ZVulkanConePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
                                                     bool pickingPass)
 {
   CHECK(batch.shaderHook.captured) << "Cone batch missing shader hook snapshot";
-  (void)renderer;
   CHECK(payload.paramsCaptured) << "Cone payload missing params";
 
   // Frame transforms are shared per eye and updated once per submission in beginRender().
@@ -704,6 +703,7 @@ void ZVulkanConePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
     xf.inverse_projection_matrix = eyeState.inverseProjectionMatrix;
     const float orthoFlag = eyeState.isPerspective ? 0.0f : 1.0f;
     xf.parameters = glm::vec4(0.0f, orthoFlag, 0.0f, 0.0f);
+    xf.geometry_projection = eyeState.geometryProjection;
     auto slice = m_backend.suballocateUniformFor(payload, sizeof(FrameTransformsUBOStd140));
     std::memcpy(slice.mapped, &xf, sizeof(xf));
     m_dynFrameTransformsOffset = slice.offset;
@@ -719,6 +719,8 @@ void ZVulkanConePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
   objectTransforms.pos_transform_normal_matrix = encodeMat3ToStd140(glm::mat3(1.0f));
   const float sizeScale = payload.followSizeScale ? payload.params.sizeScale : 1.0f;
   objectTransforms.parameters = glm::vec4(sizeScale, 0.0f, 0.0f, 0.0f);
+  const auto& view = batch.viewStateOverride ? *batch.viewStateOverride : renderer.viewState();
+  objectTransforms.geometry_pixels = view.geometryPixels(batch.pass.viewport.origin, batch.pass.viewport.extent);
   vulkan::applyBatchClipPlanesToTransforms(batch, objectTransforms);
 
   MaterialUBOStd140 material{};
@@ -742,7 +744,8 @@ void ZVulkanConePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
         continue;
       }
 
-      if (cached.params == payload.params && cached.followCoordTransform == payload.followCoordTransform &&
+      if (cached.geometryPixels == objectTransforms.geometry_pixels && cached.params == payload.params &&
+          cached.followCoordTransform == payload.followCoordTransform &&
           cached.followSizeScale == payload.followSizeScale && cached.followOpacity == payload.followOpacity &&
           clipPlanesEqual(cached.clipPlanes, batch.clipPlanes)) {
         cached.lastUniformCacheGeneration = cacheGeneration;
@@ -766,6 +769,7 @@ void ZVulkanConePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
                   sizeof(material));
 
       reusableEntry->params = payload.params;
+      reusableEntry->geometryPixels = objectTransforms.geometry_pixels;
       reusableEntry->followCoordTransform = payload.followCoordTransform;
       reusableEntry->followSizeScale = payload.followSizeScale;
       reusableEntry->followOpacity = payload.followOpacity;
@@ -787,6 +791,7 @@ void ZVulkanConePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
     UboCacheEntry entry{};
     entry.pickingPass = pickingPass;
     entry.params = payload.params;
+    entry.geometryPixels = objectTransforms.geometry_pixels;
     entry.followCoordTransform = payload.followCoordTransform;
     entry.followSizeScale = payload.followSizeScale;
     entry.followOpacity = payload.followOpacity;
@@ -855,12 +860,14 @@ ZVulkanConePipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     vk::SpecializationMapEntry{.constantID = 90, .offset = 0, .size = sizeof(int)}
   };
   std::array<int, 1> specData{key.capsMode};
-  // Apply CAPS_MODE to both vertex and fragment (cone_2.vert depends on it)
+  // Only the legacy vertex shader constructs different proxies for each cap style.
   {
     auto entries = std::vector<vk::SpecializationMapEntry>(specEntries.begin(), specEntries.end());
     auto dataVec = std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(specData.data()),
                                         reinterpret_cast<const uint8_t*>(specData.data()) + sizeof(specData));
-    instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eVertex, entries, dataVec);
+    if (!key.useConeShader2) {
+      instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eVertex, entries, dataVec);
+    }
     instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment, entries, dataVec);
   }
 

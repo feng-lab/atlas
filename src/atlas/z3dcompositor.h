@@ -256,7 +256,7 @@ private:
   void
   renderAxisVulkan(Z3DEye eye, Z3DScratchResourcePool::RenderTargetLease& sceneOutLease, ZVulkanLinearScript& script);
 
-  [[nodiscard]] glm::uvec4 axisViewportFor(const glm::uvec4& baseViewport, Z3DCamera& camera) const;
+  [[nodiscard]] glm::uvec4 axisViewportFor(const glm::uvec4& baseViewport, RendererViewState& axisState) const;
 
   void ensureAxisCameraBackend(RenderBackend backend);
 

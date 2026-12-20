@@ -1241,6 +1241,7 @@ void Z3DCanvas::mousePressEvent(QMouseEvent* e)
 void Z3DCanvas::mouseReleaseEvent(QMouseEvent* e)
 {
   if (m_engine) {
+    m_engine->cancelSupersededCanvasPreview();
     QCoreApplication::postEvent(m_engine, e->clone());
   }
 }
@@ -1249,7 +1250,7 @@ void Z3DCanvas::mouseMoveEvent(QMouseEvent* e)
 {
   // VLOG(1) << "mousemoveevent";
   if (m_engine) {
-    m_engine->cancelLongRendering();
+    m_engine->cancelForCanvasMotion();
     QCoreApplication::postEvent(m_engine, e->clone());
   }
 }
@@ -1266,7 +1267,7 @@ void Z3DCanvas::wheelEvent(QWheelEvent* e)
 {
   // VLOG(1) << "wheelevent";
   if (m_engine && e->angleDelta().y() != 0) {
-    m_engine->cancelLongRendering();
+    m_engine->cancelForCanvasMotion();
     QCoreApplication::postEvent(m_engine, e->clone());
   }
 }
@@ -1309,7 +1310,7 @@ void Z3DCanvas::publishCanvasGeometry(const QSize& logicalSize)
   CHECK_GT(logicalSize.width(), 0);
   CHECK_GT(logicalSize.height(), 0);
   if (m_engine) {
-    m_engine->cancelLongRendering();
+    m_engine->cancelForCanvasMotion();
   }
   const qreal dpr = devicePixelRatio();
   CHECK(std::isfinite(dpr));

@@ -642,7 +642,6 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
 {
   CHECK(batch.shaderHook.captured) << "Sphere batch missing shader hook snapshot";
   CHECK(payload.paramsCaptured) << "Sphere payload missing params";
-  (void)renderer;
 
   // Frame transforms are shared per eye and updated once per submission in beginRender().
   m_dynFrameTransformsOffset = m_backend.frameTransformsOffset(batch.eye);
@@ -655,6 +654,9 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
   objectTransforms.pos_transform_normal_matrix = encodeMat3ToStd140(glm::mat3(1.0f));
   const float sizeScale = payload.followSizeScale ? payload.params.sizeScale : 1.0f;
   objectTransforms.parameters = glm::vec4(sizeScale, 0.0f, 0.0f, 0.0f);
+  CHECK(!batch.viewStateOverride) << "Sphere draws use the shared per-eye frame transforms";
+  objectTransforms.geometry_pixels =
+    renderer.viewState().geometryPixels(batch.pass.viewport.origin, batch.pass.viewport.extent);
   vulkan::applyBatchClipPlanesToTransforms(batch, objectTransforms);
 
   MaterialUBOStd140 material{};
@@ -683,7 +685,8 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
         continue;
       }
 
-      if (cached.params == payload.params && cached.followCoordTransform == payload.followCoordTransform &&
+      if (cached.geometryPixels == objectTransforms.geometry_pixels && cached.params == payload.params &&
+          cached.followCoordTransform == payload.followCoordTransform &&
           cached.followSizeScale == payload.followSizeScale && cached.followOpacity == payload.followOpacity &&
           clipPlanesEqual(cached.clipPlanes, batch.clipPlanes)) {
         cached.lastUniformCacheGeneration = cacheGeneration;
@@ -707,6 +710,7 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
                   sizeof(material));
 
       reusableEntry->params = payload.params;
+      reusableEntry->geometryPixels = objectTransforms.geometry_pixels;
       reusableEntry->followCoordTransform = payload.followCoordTransform;
       reusableEntry->followSizeScale = payload.followSizeScale;
       reusableEntry->followOpacity = payload.followOpacity;
@@ -728,6 +732,7 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
     UboCacheEntry entry{};
     entry.pickingPass = pickingPass;
     entry.params = payload.params;
+    entry.geometryPixels = objectTransforms.geometry_pixels;
     entry.followCoordTransform = payload.followCoordTransform;
     entry.followSizeScale = payload.followSizeScale;
     entry.followOpacity = payload.followOpacity;

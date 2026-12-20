@@ -1,0 +1,80 @@
+// The local Z axis points from the smaller end to the larger end. Use the
+// radius at the ray anchor to avoid constructing a distant (or infinite)
+// cone tip for nearly cylindrical segments. Cap modes match toCapsMode().
+bool atlasConeHit(vec3 point, vec3 ray, vec3 base, vec3 top, mat3 basis, vec3 shape,
+                  vec4 baseColor, vec4 topColor, int caps, out vec3 hit, out vec3 normal,
+                  out vec4 color, out float edgeAlpha)
+{
+  vec3 p = (point - base) * basis;
+  vec3 v = ray * basis;
+  float height = shape.z;
+  if (height <= 0.0)
+    return false;
+
+  float slope = (shape.y - shape.x) / height;
+  float radius = shape.x + p.z * slope;
+  float dr = v.z * slope;
+  float a = dot(v.xy, v.xy) - dr * dr;
+  float b = dot(p.xy, v.xy) - radius * dr;
+  float c = dot(p.xy, p.xy) - radius * radius;
+  // Expand b² - a*c in terms of perpendicular distances. For a long
+  // oblique cylinder the two original terms can dwarf the radius.
+  vec2 transverse = radius * v.xy - dr * p.xy;
+  float area = p.x * v.y - p.y * v.x;
+  float d = dot(transverse, transverse) - area * area;
+  edgeAlpha = 1.0;
+#ifdef ANTI_ALIASING
+  float delta = fwidth(d);
+  if (delta > 0.0)
+    edgeAlpha = smoothstep(0.0, delta, d);
+#endif
+  // When looking down the cone inside its opening angle, the large
+  // end hides the side. An axial cylinder ray can only hit a cap.
+  bool throughTop = caps != 0 && a <= 0.0 && v.z < 0.0;
+  if (!throughTop && (a != 0.0 || b != 0.0)) {
+    if (d < 0.0)
+      return false;
+    // Use the product of the roots to avoid subtracting nearly equal
+    // terms. A ray parallel to a generator leaves a linear equation.
+    float root = sqrt(d);
+    float t = a == 0.0 ? -0.5 * c / b : (b < 0.0 ? c / (-b + root) : (-b - root) / a);
+    float z = p.z + t * v.z;
+    if (caps == 0 && a != 0.0 && (z < 0.0 || z > height)) {
+      t = b > 0.0 ? c / (-b - root) : (-b + root) / a;
+      z = p.z + t * v.z;
+    }
+    if (z >= 0.0 && z <= height && (caps == 0 || a != 0.0 || b < 0.0)) {
+      hit = point + t * ray;
+      vec2 radial = p.xy + t * v.xy;
+      vec3 gradient = vec3(radial, -slope * (shape.x + slope * z));
+      normal = dot(gradient, gradient) > 0.0 ? normalize(basis * gradient) : -basis[2];
+      color = mix(baseColor, topColor, z / height);
+      return true;
+    }
+  }
+
+  if (caps == 0 || v.z == 0.0)
+    return false;
+
+  bool atTop = v.z < 0.0;
+  vec3 center = atTop ? top : base;
+  float r = atTop ? shape.y : shape.x;
+  color = atTop ? topColor : baseColor;
+  if (caps == 2 || (atTop ? caps == 3 : caps == 4)) {
+    vec3 offset = center - point;
+    float along = dot(offset, ray);
+    vec3 closest = along * ray - offset;
+    float remaining = r * r - dot(closest, closest);
+    if (remaining < 0.0)
+      return false;
+    hit = point + (along - sqrt(remaining)) * ray;
+    normal = normalize(hit - center);
+  } else {
+    normal = atTop ? basis[2] : -basis[2];
+    hit = point + ray * (dot(center - point, basis[2]) / v.z);
+    vec3 offset = hit - center;
+    if (dot(offset, offset) > r * r)
+      return false;
+  }
+  return true;
+}

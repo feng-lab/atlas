@@ -154,8 +154,9 @@ private:
   struct UboCacheEntry
   {
     bool pickingPass = false;
-    // Cache signatures: only rewrite persistent UBOs when the originating
-    // renderer state or captured clip planes change.
+    // Picking, supersampling and tile changes can alter the pixel mapping
+    // independently of the object's parameters.
+    glm::vec4 geometryPixels{};
     RendererParameterState params{};
     bool followCoordTransform = true;
     bool followSizeScale = true;

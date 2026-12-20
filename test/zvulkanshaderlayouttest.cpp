@@ -147,7 +147,8 @@ Block uniformBlock(std::string_view block, std::string_view file)
                  FIELD(view_matrix),
                  FIELD(projection_matrix),
                  FIELD(inverse_projection_matrix),
-                 FIELD(parameters)},
+                 FIELD(parameters),
+                 FIELD(geometry_projection)},
       .set = 2,
       .binding = 0
     };
@@ -167,7 +168,8 @@ Block uniformBlock(std::string_view block, std::string_view file)
                   sizeof(Columns::value_type)},
                  FIELD(parameters),
                  FIELD(clip_params),
-                 FIELD(clip_planes)},
+                 FIELD(clip_planes),
+                 FIELD(geometry_pixels)},
       .set = 2,
       .binding = 1
     };

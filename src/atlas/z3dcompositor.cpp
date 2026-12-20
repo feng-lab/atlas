@@ -3092,24 +3092,31 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                        RenderBackend::Vulkan));
       script.keepAlive(rgba8Lease);
       if (*rgba8Lease && rgba8Lease->backend == RenderBackend::Vulkan) {
-        const auto segCopy = script.raster("final_rgba8_copy", {}, [&]() {
-          m_rendererBase.setActiveSurfaceWithLoadStore(*rgba8Lease,
-                                                       LoadOp::Clear,
-                                                       StoreOp::Store,
-                                                       LoadOp::Clear,
-                                                       StoreOp::Store);
-          const auto [srcColor, srcDepth] = handlesFromLease(*outLease);
-          VLOG(1) << fmt::format("VK final_rgba8_copy srcColor=0x{:x} srcDepth=0x{:x}",
-                                 static_cast<uint64_t>(srcColor.id),
-                                 static_cast<uint64_t>(srcDepth.id));
-          m_textureCopyRenderer.setCopyDepth(false);
-          auto copyDepthGuard = folly::makeGuard([&]() {
-            m_textureCopyRenderer.setCopyDepth(true);
+        ZVulkanLinearScript::SegmentHandle segCopy;
+        {
+          // The readback consumes this same RGBA8 surface. Defer the strict
+          // residency flush until commands() below, outside the group, so the
+          // combined submission still waits for its completion hooks.
+          [[maybe_unused]] auto group = script.scopedSubmissionGroup();
+          segCopy = script.raster("final_rgba8_copy", {}, [&]() {
+            m_rendererBase.setActiveSurfaceWithLoadStore(*rgba8Lease,
+                                                         LoadOp::Clear,
+                                                         StoreOp::Store,
+                                                         LoadOp::Clear,
+                                                         StoreOp::Store);
+            const auto [srcColor, srcDepth] = handlesFromLease(*outLease);
+            VLOG(1) << fmt::format("VK final_rgba8_copy srcColor=0x{:x} srcDepth=0x{:x}",
+                                   static_cast<uint64_t>(srcColor.id),
+                                   static_cast<uint64_t>(srcDepth.id));
+            m_textureCopyRenderer.setCopyDepth(false);
+            auto copyDepthGuard = folly::makeGuard([&]() {
+              m_textureCopyRenderer.setCopyDepth(true);
+            });
+            m_textureCopyRenderer.setFlipY(absl::GetFlag(FLAGS_atlas_vk_copy_yflip_in_shader));
+            m_textureCopyRenderer.setSourceAttachments(srcColor, srcDepth);
+            m_rendererBase.renderVulkan(eye, m_textureCopyRenderer);
           });
-          m_textureCopyRenderer.setFlipY(absl::GetFlag(FLAGS_atlas_vk_copy_yflip_in_shader));
-          m_textureCopyRenderer.setSourceAttachments(srcColor, srcDepth);
-          m_rendererBase.renderVulkan(eye, m_textureCopyRenderer);
-        });
+        }
 
         const Z3DEye eyeCopy = eye;
         script.commands("final_rgba8_readback_enqueue",
@@ -5629,7 +5636,7 @@ void Z3DCompositor::renderTransparentWBVulkan(const std::vector<Z3DBoundedFilter
   resetHooks();
 }
 
-glm::uvec4 Z3DCompositor::axisViewportFor(const glm::uvec4& baseViewport, Z3DCamera& camera) const
+glm::uvec4 Z3DCompositor::axisViewportFor(const glm::uvec4& baseViewport, RendererViewState& axisState) const
 {
   const glm::uvec2 size(baseViewport.z, baseViewport.w);
   const auto tile = m_globalParameters.renderingTile.value_or(Z3DTileDescriptor(size, glm::uvec2(0u), size, 0u));
@@ -5640,12 +5647,14 @@ glm::uvec4 Z3DCompositor::axisViewportFor(const glm::uvec4& baseViewport, Z3DCam
 
   // Project the same axis into each intersecting tile. Only the camera copy
   // is cropped, so the following tile or full-frame draw starts uncropped.
+  auto camera = m_axisCamera;
   if (inset->validOutputExtent() != inset->fullOutputExtent()) {
     camera.setTileFrustum(inset->normalizedLeft(),
                           inset->normalizedRight(),
                           inset->normalizedBottom(),
                           inset->normalizedTop());
   }
+  axisState = Z3DRendererBase::buildViewStateFromCamera(camera, inset);
   return glm::uvec4(glm::uvec2(baseViewport) + tile.validAttachmentOrigin(), inset->validOutputExtent());
 }
 
@@ -5669,8 +5678,8 @@ void Z3DCompositor::renderAxisVulkan(Z3DEye eye,
 
   const glm::mat4 axisTransform = glm::mat4(m_globalParameters.camera.get().rotateMatrix(eye));
   const glm::uvec4 baseViewport = viewport();
-  auto axisCamera = m_axisCamera;
-  const glm::uvec4 axisViewport = axisViewportFor(baseViewport, axisCamera);
+  RendererViewState axisState;
+  const glm::uvec4 axisViewport = axisViewportFor(baseViewport, axisState);
   if (axisViewport.z == 0u || axisViewport.w == 0u) {
     return;
   }
@@ -5696,7 +5705,7 @@ void Z3DCompositor::renderAxisVulkan(Z3DEye eye,
   });
 
   params.coordTransform = axisTransform;
-  auto axisViewState = std::make_shared<RendererViewState>(Z3DRendererBase::buildViewStateFromCamera(axisCamera));
+  auto axisViewState = std::make_shared<RendererViewState>(std::move(axisState));
   m_rendererBase.restoreViewState(*axisViewState);
   m_rendererBase.frameState().updateViewportData(axisViewport);
   m_rendererBase.setShaderHookType(Z3DRendererBase::ShaderHookType::Normal);
@@ -5734,8 +5743,8 @@ void Z3DCompositor::renderAxis(Z3DEye eye)
   {
     const glm::mat4 axisTransform = glm::mat4(m_globalParameters.camera.get().rotateMatrix(eye));
     const glm::uvec4 baseViewport = viewport();
-    auto axisCamera = m_axisCamera;
-    const glm::uvec4 axisViewport = axisViewportFor(baseViewport, axisCamera);
+    RendererViewState axisState;
+    const glm::uvec4 axisViewport = axisViewportFor(baseViewport, axisState);
     if (axisViewport.z == 0u || axisViewport.w == 0u) {
       return;
     }
@@ -5758,9 +5767,9 @@ void Z3DCompositor::renderAxis(Z3DEye eye)
     glClear(GL_DEPTH_BUFFER_BIT);
 
     if (m_axisMode.get() == "Arrow") {
-      renderWithStateAndCameraAndCoordTransform(eye, axisCamera, axisTransform, m_arrowRenderer, m_fontRenderer);
+      renderWithViewStateAndCoordTransform(eye, axisState, axisTransform, m_arrowRenderer, m_fontRenderer);
     } else {
-      renderWithStateAndCameraAndCoordTransform(eye, axisCamera, axisTransform, m_lineRenderer, m_fontRenderer);
+      renderWithViewStateAndCoordTransform(eye, axisState, axisTransform, m_lineRenderer, m_fontRenderer);
     }
 
     glViewport(static_cast<GLint>(baseViewport.x),

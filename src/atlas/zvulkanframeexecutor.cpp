@@ -20,7 +20,7 @@ void rememberFirstException(std::exception_ptr& firstException) noexcept
     firstException = std::current_exception();
   }
 }
-}
+} // namespace
 
 ZVulkanFrameExecutor::ActiveFrame::ActiveFrame(Frame* frame, ZVulkanFrameExecutor* executor)
   : m_frame(frame)
@@ -224,6 +224,14 @@ void ZVulkanFrameExecutor::scheduleAfterCompletion(ActiveFrame& frame, std::func
   frame.m_frame->completionCallbacks.push_back(std::move(fn));
 }
 
+void ZVulkanFrameExecutor::waitForFenceOrTimeout(const ActiveFrame& frame, std::chrono::nanoseconds timeout)
+{
+  CHECK(owns(frame)) << "Fence wait requires the current frame acquisition";
+  CHECK_GT(timeout.count(), 0);
+  // The caller must poll in either case, including other slots that became ready.
+  static_cast<void>(observeFenceCompletion(*frame.m_frame, static_cast<uint64_t>(timeout.count())));
+}
+
 void ZVulkanFrameExecutor::waitForCompletion(ActiveFrame& frame)
 {
   checkOwnerThread("wait for frame completion");
@@ -234,7 +242,7 @@ void ZVulkanFrameExecutor::waitForCompletion(ActiveFrame& frame)
     return;
   }
 
-  CHECK(observeFenceCompletion(*frame.m_frame, true));
+  CHECK(observeFenceCompletion(*frame.m_frame, kFenceTimeoutNs));
   frame.m_frame->inFlight = false;
   frame.m_frame->phase = Frame::Phase::FenceSafe;
   if (auto callbackFailure = runCompletionCallbacks(*frame.m_frame)) {
@@ -254,7 +262,7 @@ void ZVulkanFrameExecutor::waitForAllInFlight()
     if (!frame.inFlight) {
       continue;
     }
-    CHECK(observeFenceCompletion(frame, true));
+    CHECK(observeFenceCompletion(frame, kFenceTimeoutNs));
     frame.inFlight = false;
     frame.phase = Frame::Phase::FenceSafe;
   }
@@ -310,7 +318,7 @@ void ZVulkanFrameExecutor::pollCompletions(std::vector<void*>* completedKeys)
     if (!frame.inFlight) {
       continue;
     }
-    if (!observeFenceCompletion(frame, false)) {
+    if (!observeFenceCompletion(frame, 0u)) {
       continue;
     }
     frame.inFlight = false;
@@ -382,9 +390,9 @@ ZVulkanFrameExecutor::Frame& ZVulkanFrameExecutor::acquireFrame()
   frame.waitedForReuse = false;
 
   if (frame.inFlight) {
-    if (!observeFenceCompletion(frame, false)) {
+    if (!observeFenceCompletion(frame, 0u)) {
       frame.waitedForReuse = true;
-      CHECK(observeFenceCompletion(frame, true));
+      CHECK(observeFenceCompletion(frame, kFenceTimeoutNs));
       // Debug note: with frames_in_flight=1, acquiring this slot means the
       // previous submission finished (fence signaled) before we start
       // recording the next frame. This does NOT imply the next submit is done
@@ -428,14 +436,14 @@ void ZVulkanFrameExecutor::releaseFrameLease(ActiveFrame& frame) noexcept
   --m_activeLeaseCount;
 }
 
-bool ZVulkanFrameExecutor::observeFenceCompletion(Frame& frame, bool wait)
+bool ZVulkanFrameExecutor::observeFenceCompletion(Frame& frame, uint64_t timeoutNs)
 {
   CHECK(frame.inFlight) << "Fence observation requires an in-flight Vulkan frame";
   CHECK(frame.phase == Frame::Phase::Submitted) << "Fence observation requires a submitted Vulkan frame";
 
   vk::Result result = vk::Result::eErrorUnknown;
   try {
-    result = m_device.context().device().waitForFences({*frame.fence}, true, wait ? kFenceTimeoutNs : 0u);
+    result = m_device.context().device().waitForFences({*frame.fence}, true, timeoutNs);
   }
   catch (const std::exception& e) {
     LOG(FATAL) << "Vulkan fence observation failed; physical submission failures are fatal: " << e.what();
@@ -448,7 +456,7 @@ bool ZVulkanFrameExecutor::observeFenceCompletion(Frame& frame, bool wait)
   if (result == vk::Result::eSuccess) {
     return true;
   }
-  if (!wait && result == vk::Result::eTimeout) {
+  if (timeoutNs != kFenceTimeoutNs && result == vk::Result::eTimeout) {
     return false;
   }
 

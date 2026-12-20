@@ -1,0 +1,58 @@
+// Shared OpenGL/Vulkan sphere and cone impostors. pixels.xy is the full image
+// center in this viewport (possibly outside the tile), pixels.zw is the NDC
+// step. lens maps full-frame NDC to eye XY at z = -1, including stereo shift.
+vec3 atlasGeometryRay(vec2 pixel, vec4 pixels, vec4 lens, float orthographic,
+                      float anchorZ, out vec3 direction)
+{
+  vec2 xy = (pixel - pixels.xy) * (pixels.zw * lens.xy) + lens.zw;
+  // Start the intersection near the primitive to avoid subtracting squared
+  // camera distances to resolve a small radius.
+  direction = normalize(vec3(xy * (1.0 - orthographic), -1.0));
+  return vec3(xy * mix(-anchorZ, 1.0, orthographic), anchorZ);
+}
+
+// Extremal slopes of rays tangent to a sphere in the XZ and YZ planes.
+// The caller handles spheres that intersect the near plane.
+vec2 atlasSphereCorner(vec3 center, float radius, vec2 side, float orthographic)
+{
+  if (orthographic != 0.0)
+    return center.xy + side * radius;
+  float d = -center.z;
+  float k = (d - radius) * (d + radius);
+  return (center.xy * d + side * radius * sqrt(center.xy * center.xy + k)) / k;
+}
+
+// The hull of the endpoint balls encloses the cone and all cap styles. A
+// sphere uses the same endpoint twice. A legitimate proxy can cover a whole
+// tile. Its depth is only for clipping, the fragment supplies the hit depth.
+vec4 atlasGeometryCorner(vec3 a, float ra, vec3 b, float rb, vec2 side,
+                         float orthographic, vec4 pixels, vec4 lens, mat4 projection)
+{
+  vec2 q;
+#ifdef VULKAN
+  float nearDistance = projection[3].z / projection[2].z;
+#else
+  float nearDistance = projection[3].z / (projection[2].z - 1.0);
+#endif
+  if (orthographic == 0.0 && max(a.z + ra, b.z + rb) >= -nearDistance) {
+    // Tangents become ill-conditioned close to the eye. Project the
+    // enclosing box over just the visible positive depth interval.
+    // A full-screen fallback here is very expensive for off-screen neurons.
+    float farthest = max(ra - a.z, rb - b.z);
+    if (farthest <= nearDistance)
+      return vec4(0.0, 0.0, 2.0, 1.0);
+    vec2 extent = max(side * a.xy + ra, side * b.xy + rb);
+    q = side * max(extent / nearDistance, extent / farthest);
+  } else {
+    vec2 qa = atlasSphereCorner(a, ra, side, orthographic);
+    vec2 qb = atlasSphereCorner(b, rb, side, orthographic);
+    q = side * max(side * qa, side * qb);
+  }
+  // Round outward to pixel edges in the same grid as the intersection.
+  // Only the proxy expands. The analytic silhouette stays unchanged.
+  vec2 stepXY = pixels.zw * lens.xy;
+  vec2 window = (q - lens.zw) / stepXY + pixels.xy;
+  vec2 bound = (side * ceil(side * window) - pixels.xy) * stepXY + lens.zw;
+  vec4 clip = projection * vec4(bound, -1.0, 1.0);
+  return vec4(clamp(clip.xy, vec2(-1.0), vec2(1.0)), 0.5, 1.0);
+}

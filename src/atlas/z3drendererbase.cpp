@@ -8,6 +8,7 @@
 #include "zvulkanuniforms.h"
 #include "z3dscratchresourcepool.h"
 #include "z3dcamera.h"
+#include "z3dshaderprogram.h"
 #include "zexception.h"
 #include "zlog.h"
 #include <folly/ScopeGuard.h>
@@ -585,9 +586,22 @@ bool Z3DRendererBase::supportsCommandLists() const
   return m_backend != nullptr && m_backend->supportsCommandLists();
 }
 
-RendererViewState Z3DRendererBase::buildViewStateFromCamera(const Z3DCamera& camera)
+void Z3DRendererBase::setGeometryRayParameters(Z3DShaderProgram& shader, Z3DEye eye) const
+{
+  const auto& vp = m_frameState.viewport;
+  shader.setUniform("geometry_pixels", m_viewState.geometryPixels(glm::vec2(vp), glm::vec2(vp.z, vp.w)));
+  shader.setUniform("geometry_projection", m_viewState.eyes[eye].geometryProjection);
+}
+
+RendererViewState Z3DRendererBase::buildViewStateFromCamera(const Z3DCamera& camera,
+                                                            const std::optional<Z3DTileDescriptor>& tile)
 {
   RendererViewState state;
+  state.tile = tile;
+  auto fullCamera = camera;
+  if (tile) {
+    fullCamera.setTileFrustum();
+  }
   state.nearClip = camera.nearDist();
   state.farClip = camera.farDist();
 
@@ -603,7 +617,10 @@ RendererViewState Z3DRendererBase::buildViewStateFromCamera(const Z3DCamera& cam
     eyeState.eyePosition = camera.eye();
     eyeState.isPerspective = camera.isPerspectiveProjection();
     eyeState.frustumNearPlaneSize = camera.frustumNearPlaneSize();
-    eyeState.fieldOfView = camera.fieldOfView();
+    const auto& projection = fullCamera.projectionMatrix(eye);
+    const glm::vec2 inverseDiagonal = 1.f / glm::vec2(projection[0].x, projection[1].y);
+    const auto offset = eyeState.isPerspective ? glm::vec2(projection[2]) : -glm::vec2(projection[3]);
+    eyeState.geometryProjection = glm::vec4(inverseDiagonal, offset * inverseDiagonal);
   }
 
   return state;

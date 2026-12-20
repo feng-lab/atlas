@@ -169,6 +169,7 @@ const std::vector<ZFlagSettingSpec>& atlasFlagSettingSpecs()
                                 "Default 3D render backend",
                                 ZFlagSettingEditorKind::Choice,
                                 {"opengl", "vulkan"}));
+    allSpecs.push_back(makeSpec("atlas_3d_smooth_navigation", "Rendering", "Smooth 3D navigation"));
     allSpecs.push_back(
       makeSpec("atlas_volume_rendering_maximum_round", "Rendering", "Maximum volume rendering rounds"));
     allSpecs.push_back(makeSpec("atlas_image_block_size",
