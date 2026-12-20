@@ -133,6 +133,12 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   fill in the direct export. The resulting per-fill read and upload counts matched Vulkan.
   On the stationary first frame, Vulkan GPU time fell from 513.7 to 471.3 ms across two opposite
   execution orders. OpenGL frame time moved in opposite directions between orders.
+  Replaying the December 19 sampling qualification with the archived Vulkan shaders reproduced all
+  41 earlier images. Accumulating XY before translation reproduced all 41 later images, even without
+  fused multiply-add. Pinning the faces alone left the earlier results intact. Of 787 changed pixels
+  across 16 frames, 732 moved by one level and 55 switched layers at 11 distinct positions. All 11
+  now agree with OpenGL. In the 73,728-ray checkerboard view, disagreements with an ideal camera
+  went from 166 to 171 in normal mode and stayed at five in high precision.
 - [x] **Test resolution changes within a brick independently of ray setup.** On 128,275 sampled volume
   hits, the first L3 index differed from a double-precision per-sample model on 90,581 rasterized rays
   at 2× sampling. Testing the projected footprint crossing reduced that to 165. Combining the crossing
