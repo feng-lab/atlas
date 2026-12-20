@@ -105,9 +105,16 @@ void ZCameraParameterAnimation::updateParaToTime(double secs, ZParameter* para) 
   glm::quat rot;
   for (size_t i = 1; i < m_keys.size(); ++i) {
     if (secs < m_keys[i]->time()) {
-      double progress = m_keys[i]->timeToProgress(*m_keys[i - 1], secs);
       auto key1 = static_cast<ZCameraParameterKey*>(m_keys[i - 1].get());
       auto key2 = static_cast<ZCameraParameterKey*>(m_keys[i].get());
+      // Reconstructing the eye from a quaternion and distance can move even a stationary camera.
+      // A spline can travel between identical poses, so only shortcut holds in Center mode.
+      if (secs == key1->time() ||
+          (m_interpolationMethod.isSelected("Center") && key1->para()->get() == key2->para()->get())) {
+        para->setValueSameAs(key1->value());
+        return;
+      }
+      double progress = key2->timeToProgress(*key1, secs);
       centerDist = glm::mix(key1->para()->get().centerDist(), key2->para()->get().centerDist(), progress);
       center = glm::mix(key1->para()->get().center(), key2->para()->get().center(), progress);
       Z3DCamera::ProjectionType pt = key1->para()->get().projectionType();

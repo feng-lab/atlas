@@ -786,6 +786,10 @@ changes.
   Replaying the same subdivisions with automatic budgeting matched exactly for depth peeling and
   within one level for PPLL. Different region boundaries still produce small rasterization differences.
   Starting at 1,080 saved 13–15% of the 8K tile phase under pressure but cost 16% on automatic PPLL.
+- [x] **Preserve saved camera poses at interior keys and during stationary Center segments.**
+  Reconstructing the eye from the rotation and distance shifted a held 4K view even without subdivision.
+  Restoring the key directly kept repeated poses identical for depth peeling and within one level for
+  PPLL. Spline motion between keys remains unchanged.
 - [x] **Keep sphere and cone shading stable across tiles.** A segment covering an entire tile
   could disappear. Interpolation across the proxy also changed the ray as the tile moved. Both
   backends now evaluate the same full-frame ray per eye. The proxy bounds cover the silhouette

@@ -212,6 +212,38 @@ TEST(ZCameraParameterAnimationTest, KeyEndpointsRestoreFieldOfViewAndPreserveTar
   checkFrame(2.0, 70.f);
 }
 
+TEST(ZCameraParameterAnimationTest, InteriorKeysAndCenterHoldsPreserveExactCameraPose)
+{
+  TestAnim anim("Camera");
+  Z3DCameraParameter source("Camera");
+  const glm::vec3 eye(40647.48f, 11796.262f, 35014.01f);
+  const glm::vec3 center(37917.426f, 25810.326f, -5900.379f);
+  const glm::vec3 up(-0.0579064f, -0.94563395f, -0.3200362f);
+  for (int i = 0; i < 4; ++i) {
+    const glm::vec3 offset(i == 2 ? 900.f : 0.f, 0.f, 0.f);
+    source.setCamera(eye + offset, center + offset, up);
+    anim.addKey(std::make_unique<ZCameraParameterKey>(i, source), /*keepRedundant=*/true);
+  }
+
+  Z3DCameraParameter target("Camera");
+  target.viewportChanged(glm::uvec2(3840, 2160));
+  anim.updateParaToTime(0.0, &target);
+  const auto first = target.get();
+  for (const auto* method : {"Center", "Position Spline", "Position Rotation Spline"}) {
+    SCOPED_TRACE(method);
+    anim.interpolationMethodPara().select(method);
+    anim.buildSpline();
+    anim.updateParaToTime(1.5, &target);
+    EXPECT_FALSE(target.get() == first);
+    anim.updateParaToTime(1.0, &target);
+    EXPECT_TRUE(target.get() == first);
+  }
+  anim.interpolationMethodPara().select("Center");
+  anim.updateParaToTime(2.0, &target);
+  anim.updateParaToTime(0.5, &target);
+  EXPECT_TRUE(target.get() == first);
+}
+
 TEST(ZCameraParameterAnimationTest, RotationSplineUsesSignConsistentQuaternions)
 {
   // Construct a sequence of camera rotations that crosses 180° so that the raw
