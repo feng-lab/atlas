@@ -1927,9 +1927,8 @@ Transparency Methods
       sort so high depth complexity remains O(n log n). The threshold is only an algorithm crossover: every valid visible
       fragment remains represented exactly once, with no cap, drop, or truncation.
       Exact equal-depth fragments have no scene-order key in the PPLL record, so their compositing order is intentionally
-      unspecified. Do not add depth-bit or color-bit tie-breaks solely to force identical output hashes. The scalar index
-      workspace reuses existing `std430` padding, keeps the record stride at 32 bytes, and limits sorting writes to scalar
-      indices while the semantic color/depth records remain unchanged.
+      unspecified. Do not add depth-bit or color-bit tie-breaks solely to force identical output hashes.
+      Keep the compiled fragment array stride in sync with `ZVulkanPPLLStorage` for allocation and export budgeting.
     - PPLL resolve selects its opaque-depth binding from logical-device capabilities. When `VK_KHR_push_descriptor` is
       enabled and `maxPushDescriptors >= 1`, resolve pushes one samplerless sampled-image descriptor at set 1, binding 0;
       otherwise it uses the set-0 bindless sampled-image index and push constant. Both variants keep the PPLL buffers at

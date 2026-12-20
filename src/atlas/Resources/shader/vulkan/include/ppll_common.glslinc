@@ -41,12 +41,12 @@ layout(set = 3, binding = 4, std430) buffer PPLLCursors
 
 struct PPLLFragment
 {
-  vec4 color;
+  // Two vec2s keep the full RGBA precision with 8-byte std430 alignment.
+  // A vec4 would pad each array element from 24 to 32 bytes.
+  vec2 rg;
+  vec2 ba;
   float depth;
-  // std430 rounds this struct to a 32-byte stride because of color's 16-byte
-  // alignment. Reuse the existing padding as resolve-only sort workspace so
-  // record indices can be sorted without rewriting color/depth data or
-  // increasing PPLL memory consumption.
+  // Resolve sorts only indices, leaving color and depth immutable.
   uint sortIndex;
 };
 
@@ -91,7 +91,8 @@ void ppllStoreFragment(vec4 fragColor, float fragDepth)
   if (writeIndex >= ppll_params.fragmentCapacity) {
     return;
   }
-  ppll_fragments.fragments[writeIndex].color = fragColor;
+  ppll_fragments.fragments[writeIndex].rg = fragColor.rg;
+  ppll_fragments.fragments[writeIndex].ba = fragColor.ba;
   ppll_fragments.fragments[writeIndex].depth = fragDepth;
 }
 

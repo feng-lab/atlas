@@ -628,13 +628,13 @@ TEST(Z3DTileDescriptorTest, PpllStorageCountsAllDeviceArraysAndTheLastScanBlock)
 {
   const ZVulkanPPLLStorage count{257, 0};
   EXPECT_EQ(count.blocks(), 2u);
-  EXPECT_EQ(count.fragmentBytes(), 32u);
-  EXPECT_EQ(count.deviceBytes(), 3u * 257 * 4 + 2 * 4 + 32);
+  EXPECT_EQ(count.fragmentBytes(), 24u);
+  EXPECT_EQ(count.deviceBytes(), 3u * 257 * 4 + 2 * 4 + 24);
   const ZVulkanPPLLStorage store{257, 42};
-  EXPECT_EQ(store.deviceBytes() - count.deviceBytes(), 41u * 32);
+  EXPECT_EQ(store.deviceBytes() - count.deviceBytes(), 41u * 24);
   const ZVulkanPPLLStorage large{4608u * 4608, 1u << 28};
   EXPECT_EQ(large.blocks(), 82944u);
-  EXPECT_EQ(large.fragmentBytes(), 1ull << 33);
+  EXPECT_EQ(large.fragmentBytes(), 6ull << 30);
 }
 
 TEST(Z3DTileDescriptorTest, SliceRetryStopsAtOnePixelAndPropagatesOtherFailures)

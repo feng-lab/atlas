@@ -190,10 +190,9 @@ void main()
   vec3 accumRgb = vec3(0.0);
   float accumAlpha = 0.0;
   for (uint slot = 0u; slot < visibleCount; ++slot) {
-    const uint recordIndex = ppllLoadSortIndex(base, slot);
-    ppllCompositeFragment(ppll_fragments.fragments[base + recordIndex].color,
-                          accumRgb,
-                          accumAlpha);
+    const uint index = base + ppllLoadSortIndex(base, slot);
+    vec4 color = vec4(ppll_fragments.fragments[index].rg, ppll_fragments.fragments[index].ba);
+    ppllCompositeFragment(color, accumRgb, accumAlpha);
   }
 
   FragData0 = vec4(accumRgb, accumAlpha);

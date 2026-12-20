@@ -846,7 +846,12 @@ changes.
   layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on
   three multiscale mesh views but added redundant passes on the 15- and 32-layer controls.
   Keep the existing default and repeat on a device with indirect draw counts.
-- [ ] Profile the PPLL prefix-sum readback. Preserve exact transparency and allocation checks.
+- [x] **Profile PPLL readback and reduce storage.** At 1920 × 1440 the median CPU prefix sum took
+  7 µs on the M5 Pro. The wait included the preceding GPU work and supplied the exact allocation
+  size. Keep that check. Removing record padding saved a quarter of fragment storage at full
+  precision. The 32-layer stress scene needed fewer subdivisions under memory pressure.
+- [ ] Repeat the compact PPLL comparison on a discrete GPU. Measure transparency and picking
+  separately and warm every frame in flight before comparing timings.
 - [ ] Compare compute-based discovery against the specialized raster path. Preserve ray setup, clipping, sampling
   phase, depth, level selection and resume position. Test conservative empty-space skipping at brick boundaries
   and after transfer-function edits. Evaluate prefetch only when demand work and eviction safety are protected.

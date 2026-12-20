@@ -1,3 +1,5 @@
+#include "zvulkanbindings.h"
+#include "zvulkanppllstorage.h"
 #include "zvulkanpushconstants.h"
 #include "zvulkanuniforms.h"
 
@@ -693,6 +695,26 @@ TEST(ZVulkanShaderLayoutTest, CompiledUniformsAndPushConstantsMatchHost)
   RecordProperty("shader_modules", shaders.size());
   RecordProperty("uniform_blocks", uniformCount);
   RecordProperty("push_constant_blocks", pushCount);
+}
+
+TEST(ZVulkanShaderLayoutTest, PPLLFragmentStrideMatchesAllocation)
+{
+  const QString root = QStringLiteral(ATLAS_VULKAN_SHADER_DIR);
+  for (const auto* shader : {"ppll_store_mesh.frag", "ppll_resolve.frag", "ppll_resolve_push.frag"}) {
+    SCOPED_TRACE(shader);
+    const auto module = reflect(root + "/spv/" + shader + ".spv");
+    const auto buffers = module["ssbos"].toArray();
+    const auto found = std::find_if(buffers.begin(), buffers.end(), [](const QJsonValue& entry) {
+      return entry["set"].toInteger(-1) == vkbind::kSetOIT &&
+             entry["binding"].toInteger(-1) == vkbind::kBindingOITPPLLFragments;
+    });
+    ASSERT_NE(found, buffers.end()) << "Missing PPLL fragment storage";
+    const QJsonValue buffer = *found;
+    const auto members = module["types"][buffer["type"].toString()]["members"].toArray();
+    ASSERT_EQ(members.size(), 1);
+    EXPECT_EQ(members.first()["offset"].toInt(-1), 0);
+    EXPECT_EQ(members.first()["array_stride"].toInt(), ZVulkanPPLLStorage::kFragmentStride);
+  }
 }
 
 TEST(ZVulkanShaderLayoutTest, BlockIdOutputsMatchAttachmentCount)

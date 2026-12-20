@@ -10,8 +10,8 @@ namespace nim {
 struct ZVulkanPPLLStorage
 {
   static constexpr uint32_t kBlockSize = 256u;
-  // vec4, float and resolve index, rounded up to std430 array stride.
-  static constexpr uint64_t kFragmentStride = 32u;
+  // std430 PPLLFragment: two vec2 color pairs, float depth and uint sort index.
+  static constexpr uint64_t kFragmentStride = 24u;
 
   uint64_t pixels;
   uint64_t fragments;
