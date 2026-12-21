@@ -789,6 +789,23 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     return;
   }
 
+  // The preview uses a negative channel. For each real channel round zero
+  // only discovers pages. Finalize once the direct draw or layer merge has
+  // actually written the output.
+  const bool progressive = usePaging && payload.streamKey != 0u;
+  const bool pagingDraw = progressive && payload.channelIndexRaw >= 0;
+  if (pagingDraw) {
+    CHECK_GT(payload.roundIndexRaw, 0);
+  }
+  const auto finalizeOutput = [&]() {
+    if (progressive && !m_pendingFinalization) {
+      m_pendingFinalization = Finalization{.streamKey = payload.streamKey,
+                                           .eye = batch.eye,
+                                           .lastRound = pagingDraw,
+                                           .channelCount = static_cast<uint32_t>(channelCount)};
+    }
+  };
+
   // ---------------------------------------------------------------------------
   // Slice draw (fast or paged).
   // ---------------------------------------------------------------------------
@@ -810,47 +827,8 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     const bool layered = (payload.layerLease != nullptr);
     const size_t channelIndex = layered ? channelIndexFromLayerAttachment() : 0u;
 
-    bool pagingDraw = false;
-    bool setFinalization = false;
-    bool finalizationLastRound = false;
-
-    if (usePaging && payload.streamKey != 0u) {
-      const int32_t rawIdx = payload.channelIndexRaw;
-      const int32_t rawRound = payload.roundIndexRaw;
-      CHECK_GE(rawRound, 0);
-
-      if (channelCount == 1u) {
-        if (rawIdx < 0) {
-          // Preview: render fast slice, then request renderer to flip channelIdx from -1 -> 0.
-          pagingDraw = false;
-          setFinalization = true;
-          finalizationLastRound = false;
-        } else {
-          CHECK_EQ(rawIdx, 0) << "Slice single-channel paging expects channelIndexRaw==0";
-          if (rawRound == 0) {
-            // Round 0: cache discovery/upload happens in BlockIdDiscovery; keep presenting fast preview here.
-            pagingDraw = false;
-          } else {
-            // Round 1+: paged draw using the current cache state, then complete.
-            pagingDraw = true;
-            setFinalization = true;
-            finalizationLastRound = true;
-          }
-        }
-      } else {
-        if (rawIdx < 0) {
-          // Preview: draw all channels via fast path (the stage recorder emits one batch per layer).
-          pagingDraw = false;
-        } else {
-          // Round 0 should not emit DrawLayers (renderer emits BlockIdDiscovery+MergeLayers).
-          if (rawRound == 0) {
-            return;
-          }
-          pagingDraw = true;
-          CHECK_EQ(static_cast<uint32_t>(rawIdx), batch.pass.colorAttachments.front().handle.index)
-            << "Slice paging stage mismatch: payload.channelIndexRaw != batch layer index";
-        }
-      }
+    if (pagingDraw) {
+      CHECK_EQ(static_cast<size_t>(payload.channelIndexRaw), channelIndex) << "Slice paging stage/channel mismatch";
     }
 
     ChannelInputs inputs = ensureChannelInputs(channelIndex);
@@ -1006,11 +984,8 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       }
     }
 
-    if (setFinalization && payload.streamKey != 0u) {
-      m_pendingFinalization = Finalization{.streamKey = payload.streamKey,
-                                           .eye = batch.eye,
-                                           .lastRound = finalizationLastRound,
-                                           .channelCount = static_cast<uint32_t>(channelCount)};
+    if (!layered) {
+      finalizeOutput();
     }
     return;
   }
@@ -1172,27 +1147,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     }
   }
 
-  if (usePaging && payload.streamKey != 0u) {
-    const int32_t rawIdx = payload.channelIndexRaw;
-    const int32_t rawRound = payload.roundIndexRaw;
-    CHECK_GE(rawRound, 0);
-
-    if (rawIdx < 0) {
-      if (!m_pendingFinalization) {
-        m_pendingFinalization = Finalization{.streamKey = payload.streamKey,
-                                             .eye = batch.eye,
-                                             .lastRound = false,
-                                             .channelCount = static_cast<uint32_t>(channelCount)};
-      }
-    } else if (rawRound > 0) {
-      if (!m_pendingFinalization) {
-        m_pendingFinalization = Finalization{.streamKey = payload.streamKey,
-                                             .eye = batch.eye,
-                                             .lastRound = true,
-                                             .channelCount = static_cast<uint32_t>(channelCount)};
-      }
-    }
-  }
+  finalizeOutput();
 
   if (absl::GetFlag(FLAGS_atlas_debug_save_slice_merge_out)) {
     std::vector<AttachmentHandle> colorHandles;

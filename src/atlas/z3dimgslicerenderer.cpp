@@ -187,6 +187,16 @@ std::vector<ImgSlicePayload> Z3DImgSliceRenderer::buildVulkanStagePayloads(Z3DEy
     common.roundIndexRaw = m_round[eye];
   }
 
+  if (usePaging && common.channelIndexRaw >= 0 && common.roundIndexRaw == 0) {
+    // Discovery completes the upload at its fence. Leave the preview intact
+    // until the filter protects this channel for the matching draw.
+    auto lease = scratchPool.acquireBlockIdRenderTarget(common.outputSize, 1, 1.0, RenderBackend::Vulkan);
+    common.blockIdLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(std::move(lease));
+    common.stage = ImgSlicePayload::Stage::BlockIdDiscovery;
+    stages.push_back(std::move(common));
+    return stages;
+  }
+
   const uint32_t channelCount = static_cast<uint32_t>(m_img->numChannels());
   if (channelCount > 1u) {
     if (usePaging) {
@@ -215,64 +225,13 @@ std::vector<ImgSlicePayload> Z3DImgSliceRenderer::buildVulkanStagePayloads(Z3DEy
     }
   }
 
-  auto attachBlockIdLeaseIfNeeded = [&](ImgSlicePayload& payload) {
-    const bool usePagingLocal = !payload.fastPathOnly && payload.image && payload.image->isVolumeDownsampled();
-    if (!usePagingLocal) {
-      return;
-    }
-    if (payload.stage != ImgSlicePayload::Stage::BlockIdDiscovery) {
-      return;
-    }
-    if (payload.channelIndexRaw < 0 || payload.roundIndexRaw != 0) {
-      return;
-    }
-    auto lease = scratchPool.acquireBlockIdRenderTarget(payload.outputSize, 1, 1.0, RenderBackend::Vulkan);
-    payload.blockIdLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(std::move(lease));
-  };
-
-  stages.reserve(4);
-  if (channelCount <= 1u || !common.layerLease) {
-    if (usePaging && common.channelIndexRaw >= 0 && common.roundIndexRaw == 0) {
-      // Single-channel paging round 0: split block-ID discovery from the
-      // output-writing draw so linear scripts can keep raster() callbacks
-      // focused on one logical pass / render target.
-      ImgSlicePayload blockId = common;
-      blockId.stage = ImgSlicePayload::Stage::BlockIdDiscovery;
-      attachBlockIdLeaseIfNeeded(blockId);
-      stages.push_back(std::move(blockId));
-
-      ImgSlicePayload draw = common;
-      draw.stage = ImgSlicePayload::Stage::DrawLayers;
-      stages.push_back(std::move(draw));
-      return stages;
-    }
-
-    ImgSlicePayload draw = common;
-    draw.stage = ImgSlicePayload::Stage::DrawLayers;
-    stages.push_back(std::move(draw));
-    return stages;
+  common.stage = ImgSlicePayload::Stage::DrawLayers;
+  if (common.layerLease) {
+    stages.reserve(2);
+    stages.push_back(common);
+    common.stage = ImgSlicePayload::Stage::MergeLayers;
   }
-
-  if (usePaging && common.channelIndexRaw >= 0 && common.roundIndexRaw == 0) {
-    ImgSlicePayload blockId = common;
-    blockId.stage = ImgSlicePayload::Stage::BlockIdDiscovery;
-    attachBlockIdLeaseIfNeeded(blockId);
-    stages.push_back(std::move(blockId));
-
-    ImgSlicePayload merge = common;
-    merge.stage = ImgSlicePayload::Stage::MergeLayers;
-    stages.push_back(std::move(merge));
-    return stages;
-  }
-
-  ImgSlicePayload draw = common;
-  draw.stage = ImgSlicePayload::Stage::DrawLayers;
-  stages.push_back(std::move(draw));
-
-  ImgSlicePayload merge = common;
-  merge.stage = ImgSlicePayload::Stage::MergeLayers;
-  stages.push_back(std::move(merge));
-
+  stages.push_back(std::move(common));
   return stages;
 }
 

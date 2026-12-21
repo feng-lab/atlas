@@ -501,8 +501,8 @@ public:
 
   // Obtain a suballocation in the current frame's upload arena. The arena is a
   // paged linear allocator over one or more persistently mapped host-visible
-  // buffers; when the current page fills, the backend reuses a later page from
-  // the frame-slot pool or allocates a new one as needed. A nonempty request
+  // buffers. A slot owns its pages until completion. When submissions are
+  // serialized, an empty slot can reuse a completed pool. A nonempty request
   // during recording either succeeds or aborts the submission. Empty requests
   // and calls outside a frame return an empty slice.
   UploadSlice suballocateUpload(size_t bytes, size_t alignment = 16);
@@ -1418,12 +1418,12 @@ private:
   void
   enterCompletionSafePointForKeyIfMatches(void* key, uint64_t expectedRealFrameToken, uint32_t expectedSubmissionId);
   void flushScheduledCopies(vk::raii::CommandBuffer& cmd);
-  void ensureStaticArenas();
+  void prewarmStaticArenas(StaticPressureDomain domain, size_t bytes);
   void ensureUniformArena(FrameResources& frame);
   void ensurePersistentUniformArena(FrameResources& frame);
   FrameResources::UploadArena::Page&
   activateUploadPage(FrameResources::UploadArena& arena, size_t minCapacity, std::string_view debugLabel);
-  void trimUnusedUploadPages(FrameResources::UploadArena& arena);
+  void rewindUploadArena(FrameResources::UploadArena& arena);
   // DDP indirect-count: ensure per-frame buffers exist
   void ensureDDPGatingResources(FrameResources& frame);
   // PPLL (exact OIT): ensure per-frame buffers exist

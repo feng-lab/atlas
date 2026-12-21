@@ -952,17 +952,7 @@ try {
   // Reset DDP device-args arena for this submission.
   frameResources.ddpArgsDevice.cursor = 0;
   frameResources.ddpArgsDevice.retiredBuffers.clear();
-  trimUnusedUploadPages(frameResources.uploadArena);
-  // Reset per-frame upload pages. Pages are kept per frame-slot so upload
-  // slices remain valid until submission completion, then reused by rewinding
-  // the compact active prefix at the next safe point.
-  for (auto& page : frameResources.uploadArena.pages) {
-    page.cursor = 0;
-  }
-  frameResources.uploadArena.activePageIndex = 0;
-  frameResources.uploadArena.usedPageCount = 0;
-  frameResources.uploadArena.usedBytes = 0;
-  frameResources.uploadArena.highWatermark = 0;
+  rewindUploadArena(frameResources.uploadArena);
   // Run any pending "pre-record" actions now that the frame slot, descriptor
   // arena, and thread-local renderer state are established, but before descriptor
   // priming and command-buffer recording begins.
@@ -3425,6 +3415,20 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
 {
   CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in activateUploadPage";
 
+  // Wait for an actual upload request before adopting pages. Empty passes
+  // must not take the pool and then discard it as unused on their next turn.
+  if (arena.pages.empty() && !inCompletionSafePoint() && !hasInFlightFrames()) {
+    for (auto& slot : m_frames) {
+      auto& donor = slot.uploadArena;
+      if (&slot == m_activeFrame || slot.arenaResetScheduled || donor.usedPageCount == 0) {
+        continue;
+      }
+      std::swap(arena, donor);
+      rewindUploadArena(arena);
+      break;
+    }
+  }
+
   const size_t pageCapacity = chooseUploadArenaPageCapacity(*m_sharedDevice, minCapacity);
   const size_t targetIndex = arena.usedPageCount;
   CHECK_LE(targetIndex, arena.pages.size())
@@ -3499,23 +3503,28 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
   return page;
 }
 
-void Z3DRendererVulkanBackend::trimUnusedUploadPages(FrameResources::UploadArena& arena)
+void Z3DRendererVulkanBackend::rewindUploadArena(FrameResources::UploadArena& arena)
 {
-  if (arena.pages.size() <= arena.usedPageCount) {
-    return;
+  if (arena.pages.size() > arena.usedPageCount) {
+    size_t trimmedBytes = 0;
+    for (size_t i = arena.usedPageCount; i < arena.pages.size(); ++i) {
+      trimmedBytes += arena.pages[i].capacity;
+    }
+    const size_t keptPages = arena.usedPageCount;
+    const size_t trimmedPages = arena.pages.size() - keptPages;
+    arena.pages.resize(keptPages);
+    VLOG(1) << fmt::format("Upload arena trimmed unused tail: kept_pages={} trimmed_pages={} trimmed_bytes={}B",
+                           keptPages,
+                           trimmedPages,
+                           trimmedBytes);
   }
-
-  size_t trimmedBytes = 0;
-  for (size_t i = arena.usedPageCount; i < arena.pages.size(); ++i) {
-    trimmedBytes += arena.pages[i].capacity;
+  for (auto& page : arena.pages) {
+    page.cursor = 0;
   }
-  const size_t keptPages = arena.usedPageCount;
-  const size_t trimmedPages = arena.pages.size() - keptPages;
-  arena.pages.resize(keptPages);
-  VLOG(1) << fmt::format("Upload arena trimmed unused tail: kept_pages={} trimmed_pages={} trimmed_bytes={}B",
-                         keptPages,
-                         trimmedPages,
-                         trimmedBytes);
+  arena.activePageIndex = 0;
+  arena.usedPageCount = 0;
+  arena.usedBytes = 0;
+  arena.highWatermark = 0;
 }
 
 Z3DRendererVulkanBackend::UploadSlice Z3DRendererVulkanBackend::suballocateUpload(size_t bytes, size_t alignment)
@@ -3735,15 +3744,21 @@ void Z3DRendererVulkanBackend::flushPendingFreesAndMaybeTrimStaticSegment(Static
                          vec.size());
 }
 
-void Z3DRendererVulkanBackend::ensureStaticArenas()
+void Z3DRendererVulkanBackend::prewarmStaticArenas(StaticPressureDomain domain, size_t bytes)
 {
-  CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in ensureStaticArenas";
+  CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in prewarmStaticArenas";
   // Under a strict cap, let allocateStaticVB/IB grow only the requested arena.
   // Their growth paths check the entire segment against the promotion budget.
-  // Eagerly creating both here would bypass that check for the first segments.
+  // An existing range is already charged, even when there is no headroom
+  // for another buffer. Try those ranges before requesting any reclamation.
   if (m_sharedDevice->residencyManager().strictBudgetActive()) {
     return;
   }
+
+  (void)prepareStaticPromotionBudget(domain,
+                                     bytes,
+                                     domain == StaticPressureDomain::Vertex ? "static_vb_promotion_preallocate"
+                                                                            : "static_ib_promotion_preallocate");
 
   // Create on first use with conservative capacities. We grow by appending
   // additional segments (never reallocating in place) so previously returned
@@ -4839,10 +4854,7 @@ Z3DRendererVulkanBackend::StaticSlice Z3DRendererVulkanBackend::allocateStaticVB
   if (bytes == 0) {
     return slice;
   }
-  if (!prepareStaticPromotionBudget(StaticPressureDomain::Vertex, bytes, "static_vb_promotion_preallocate")) {
-    return {};
-  }
-  ensureStaticArenas();
+  prewarmStaticArenas(StaticPressureDomain::Vertex, bytes);
 
   const size_t align = std::max<size_t>(1, alignment);
   VmaVirtualAllocationCreateInfo ainfo{};
@@ -4950,10 +4962,7 @@ Z3DRendererVulkanBackend::StaticSlice Z3DRendererVulkanBackend::allocateStaticIB
   if (bytes == 0) {
     return slice;
   }
-  if (!prepareStaticPromotionBudget(StaticPressureDomain::Index, bytes, "static_ib_promotion_preallocate")) {
-    return {};
-  }
-  ensureStaticArenas();
+  prewarmStaticArenas(StaticPressureDomain::Index, bytes);
 
   const size_t align = std::max<size_t>(1, alignment);
   VmaVirtualAllocationCreateInfo ainfo{};

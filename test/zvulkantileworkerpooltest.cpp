@@ -39,6 +39,7 @@
 #include "zvulkandescriptorpool.h"
 #include "zvulkandescriptorset.h"
 #include "zvulkandevice.h"
+#include "zvulkanframeexecutor.h"
 #include "zvulkanlinearscript.h"
 #include "zvulkanpagedimageblockuploader.h"
 #include "zvulkanpipelinecontext_raii.h"
@@ -312,16 +313,94 @@ TEST(ZVulkanStaticStreamTest, StrictBudgetAllocatesOnlyTheRequestedArena)
     return count;
   };
 
-  // Give both segments room so an accidental eager allocation is observable.
+  // A tiny vertex request still needs a complete segment. Leave enough room
+  // for the smaller index segment only, without sacrificing scratch targets.
   ASSERT_EQ(segmentCount(), 0u);
-  auto vertices = backend->allocateStaticVB(3 * sizeof(glm::vec3));
-  EXPECT_TRUE(vertices);
-  EXPECT_EQ(segmentCount(), 1u);
+  constexpr uint64_t mib = 1024u * 1024u;
+  const auto initial = residency.allocationPressureFor(0).usageBytes;
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(initial + 16 * mib)));
+  EXPECT_FALSE(backend->allocateStaticVB(3 * sizeof(glm::vec3)));
+  EXPECT_EQ(segmentCount(), 0u);
   auto indices = backend->allocateStaticIB(3 * sizeof(uint32_t));
-  EXPECT_TRUE(indices);
+  ASSERT_TRUE(indices);
+  EXPECT_EQ(segmentCount(), 1u);
+
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(initial + 256 * mib)));
+  auto vertices = backend->allocateStaticVB(3 * sizeof(glm::vec3));
+  ASSERT_TRUE(vertices);
   EXPECT_EQ(segmentCount(), 2u);
+
+  // Both existing segments have spare space. Suballocation needs no additional
+  // physical memory even when the budget has no headroom for new buffers.
+  const auto used = residency.allocationPressureFor(0).usageBytes;
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(used)));
+  ASSERT_TRUE(residency.allocationPressureFor(1).needsReclaim());
+  auto moreVertices = backend->allocateStaticVB(3 * sizeof(glm::vec3));
+  auto moreIndices = backend->allocateStaticIB(3 * sizeof(uint32_t));
+  EXPECT_TRUE(moreVertices);
+  EXPECT_TRUE(moreIndices);
+  EXPECT_EQ(residency.allocationPressureFor(0).usageBytes, used);
+  EXPECT_EQ(segmentCount(), 2u);
+  backend->releaseStaticSlice(moreIndices);
+  backend->releaseStaticSlice(moreVertices);
   backend->releaseStaticSlice(indices);
   backend->releaseStaticSlice(vertices);
+}
+
+TEST(ZVulkanLinearScriptTest, CompletedUploadPagesCanFollowSynchronousWorkAcrossSlots)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the upload reuse smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_frames_in_flight", "2"));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  ZVulkanLinearScript script(renderer, *backend, "upload_reuse_test");
+  std::array<void*, 2> slotsUsed{};
+  std::array<vk::Buffer, 2> buffers{};
+  for (size_t i = 0; i < slotsUsed.size(); ++i) {
+    script.commands("upload", {}, [&](Z3DRendererVulkanBackend& active) {
+      slotsUsed[i] = active.activeFrameKey();
+      active.requireCompletionSafePointWaitForActiveSubmission();
+      const auto first = active.suballocateUpload(16);
+      ASSERT_NE(first.mapped, nullptr);
+      EXPECT_EQ(first.offset, 0u);
+      buffers[i] = first.buffer;
+      const auto second = active.suballocateUpload(16);
+      EXPECT_TRUE(first.buffer == second.buffer);
+      EXPECT_GE(second.offset, first.offset + first.size);
+    });
+    ASSERT_FALSE(backend->hasInFlightFrames());
+  }
+  EXPECT_NE(slotsUsed[0], slotsUsed[1]);
+  EXPECT_TRUE(buffers[0] == buffers[1]);
+
+  // Hold the other slot in flight until the allocation decision is made.
+  // The executor keeps the marker even if the GPU finishes immediately.
+  script.commands("overlap", {}, [&](Z3DRendererVulkanBackend& active) {
+    active.requireCompletionSafePointWaitForActiveSubmission();
+    auto& executor = active.device().frameExecutor();
+    auto frame = executor.beginFrame();
+    auto& cmd = frame.commandBuffer();
+    cmd.begin(vk::CommandBufferBeginInfo{});
+    cmd.end();
+    const vk::CommandBuffer raw = *cmd;
+    const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &raw};
+    active.device().context().graphicsQueue().submit(submit, *frame.fence());
+    executor.markSubmitted(frame);
+    EXPECT_EQ(executor.inFlightCount(), 1u);
+    const auto separate = active.suballocateUpload(16);
+    EXPECT_TRUE(separate.buffer != buffers[1]);
+    executor.waitForCompletion(frame);
+  });
 }
 
 TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)
@@ -332,6 +411,7 @@ TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)
   auto ownedApplication = makeSmokeTestApplicationIfNeeded();
   absl::FlagSaver flags;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_frames_in_flight", "2"));
   ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "off"));
   ASSERT_TRUE(setCommandLineOption("vk_reserve_upload_slices", "true"));
   ZDoc doc;
@@ -347,6 +427,11 @@ TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)
 
   Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
   ZVulkanLinearScript script(renderer, *backend, "geometry_upload_test");
+  vk::Buffer completed;
+  script.commands("prime_upload", {}, [&](Z3DRendererVulkanBackend& active) {
+    active.requireCompletionSafePointWaitForActiveSubmission();
+    completed = active.suballocateUpload(16).buffer;
+  });
   bool reachedRequiredUpload = false;
   auto record = [&](Z3DRendererVulkanBackend& active) {
     // A group can span pages. An oversized hint must leave the frame usable.
@@ -356,6 +441,7 @@ TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)
     });
     const auto first = active.suballocateUpload(16);
     ASSERT_NE(first.mapped, nullptr);
+    EXPECT_TRUE(first.buffer == completed);
     EXPECT_EQ(first.size, 16u);
     EXPECT_EQ(active.suballocateUpload(0).size, 0u);
     // Force a real page refusal without trying to exhaust host or GPU memory.
@@ -1913,14 +1999,15 @@ void expectVisibleMipAndSlice(const QImage& pixels)
   EXPECT_TRUE(greenSlice);
 }
 
-void savePagedMipAndSliceFixture(const QString& path)
+void savePagedMipAndSliceFixture(const QString& path, bool hiddenFirstChannel = false)
 {
   // Two disjoint views each span five 252-voxel brick interiors along X.
-  ZImg volume(ZImgInfo(2520, 160, 64));
+  const size_t channel = hiddenFirstChannel ? 1u : 0u;
+  ZImg volume(ZImgInfo(2520, 160, 64, channel + 1));
   volume.fill(1);
   for (size_t y = 0; y < volume.height(); ++y) {
     for (size_t z = 0; z < volume.depth(); ++z) {
-      auto* row = volume.data<uint8_t>(0, y, z);
+      auto* row = volume.data<uint8_t>(0, y, z, channel);
       std::fill_n(row + 1260, 1260, 48);
       if (z >= 30 && z <= 34) {
         std::fill_n(row, 1260, 24);
@@ -1934,7 +2021,7 @@ void savePagedMipAndSliceFixture(const QString& path)
       }
     }
   }
-  volume.save(path, FileFormat::Tiff);
+  volume.save(path, hiddenFirstChannel ? FileFormat::HDF5Img : FileFormat::Tiff);
 }
 
 void configureMipAndSlice(json::object& state, int sliceZ = 32, double samplingRate = 1.0)
@@ -2118,7 +2205,9 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
   EXPECT_TRUE(errors.isEmpty());
 }
 
-void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mode = NavigationMode::Headless)
+void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
+                                       NavigationMode mode = NavigationMode::Headless,
+                                       bool hiddenFirstChannel = false)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
@@ -2136,13 +2225,14 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mod
   ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(budgetBytes)));
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
-  const QString path = directory.filePath(QStringLiteral("interactive.tif"));
-  savePagedMipAndSliceFixture(path);
+  const QString path =
+    directory.filePath(hiddenFirstChannel ? QStringLiteral("interactive.nim") : QStringLiteral("interactive.tif"));
+  savePagedMipAndSliceFixture(path, hiddenFirstChannel);
   ZDoc doc;
   QString error;
   const size_t id = doc.imgDoc().loadFile(path, error);
   ASSERT_NE(id, 0u) << error.toStdString();
-  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+  doc.imgDoc().setImgChannelColor(id, hiddenFirstChannel ? 1 : 0, col4(255, 255, 255));
 
   std::unique_ptr<Z3DCanvas> canvas;
   Z3DRenderingEngine engine(doc);
@@ -2160,6 +2250,13 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mod
   json::object state;
   engine.write(id, state);
   configureMipAndSlice(state);
+  if (hiddenFirstChannel) {
+    // Volume layer zero now samples source channel one. Slices still use both.
+    state["Show Channel 1 Bool"] = false;
+    state["Show Channel 2 Bool"] = true;
+    state["Channel 2 Display Range DoubleSpan"] = json::array{0.0, 255.0};
+    state["Slice Channel 2 Colormap ColorMap"] = state.at("Slice Channel 1 Colormap ColorMap");
+  }
   engine.read(id, state);
   engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
   const auto moveTo = [&](float x) {
@@ -2225,17 +2322,17 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mod
   if (backend == RenderBackend::Vulkan) {
     // Repeat the resize at the same camera. Step one interactive frame at a
     // time so a discovery-only pass cannot hide inside render()'s retry loop.
-    // This view fits in one round each for the MIP and the single Z slice.
+    // This view fits in one round for the MIP and one per Z slice layer.
     using Manager = ZVulkanResidencyManager;
     auto& residency = engine.globalParas().scratchPool().ensureVulkanDevice().residencyManager();
-    const auto evictPages = [&]() {
+    const auto evictPages = [&](size_t expectedCaches = 1) {
       const auto reclaimed = residency.reclaimMemory({
         .requestClass = Manager::ResourceClass::PagedImageCacheR8,
         .force = true,
         .reason = "interactive_resize_test",
         .scope = Manager::ReclaimScope::RequestedClassOnly,
       });
-      ASSERT_EQ(reclaimed.resourcesReleased, 1u);
+      ASSERT_EQ(reclaimed.resourcesReleased, expectedCaches);
       ASSERT_EQ(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
     };
     const auto step = [&](QImage& frame) {
@@ -2256,11 +2353,17 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mod
 
     // Discard the warm cache after preview, then reclaim every unpinned
     // page again at the compositor boundary between the two consumers.
-    ASSERT_NO_FATAL_FAILURE(evictPages());
+    ASSERT_NO_FATAL_FAILURE(evictPages(hiddenFirstChannel ? 2u : 1u));
     ASSERT_NO_FATAL_FAILURE(step(volume));
     ASSERT_LT(progress.last().at(0).toInt(), 100);
     ASSERT_NE(volume, preview) << "The volume discovery must publish its draw in the same frame";
     ASSERT_NO_FATAL_FAILURE(evictPages());
+    if (hiddenFirstChannel) {
+      QImage firstLayer;
+      ASSERT_NO_FATAL_FAILURE(step(firstLayer));
+      ASSERT_LT(progress.last().at(0).toInt(), 100);
+      ASSERT_NO_FATAL_FAILURE(evictPages());
+    }
     ASSERT_NO_FATAL_FAILURE(step(complete));
     ASSERT_EQ(progress.at(progress.size() - 2).at(0).toInt(), 100);
     ASSERT_EQ(progress.last().at(0).toInt(), 100);
@@ -2283,6 +2386,14 @@ TEST(ZVulkanImagePagingTest, AnalyticInteractiveCameraMoveAndResize)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the interactive camera smoke";
   }
   runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan);
+}
+
+TEST(ZVulkanImagePagingTest, HiddenFirstChannelSurvivesEvictionBetweenSliceLayers)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the multi-channel paging smoke";
+  }
+  runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan, NavigationMode::Headless, /*hiddenFirstChannel=*/true);
 }
 
 TEST(Z3DImagePagingTest, OpenGLCanvasMotionRefinesOnReleaseAndIdle)
@@ -3393,10 +3504,19 @@ void runMeshLodExportSmoke(RenderBackend backend)
   ASSERT_EQ(files.size(), 2);
   EXPECT_EQ(QImage(frames.filePath(files[0])), QImage(frames.filePath(files[1])));
 
-  render(Z3DScreenShotType::FullSideBySideStereoView);
-  ASSERT_TRUE(errors.isEmpty());
-  EXPECT_EQ(visits, (std::vector<int>{1, 1, 1, 1, 2, 2, 2, 2}));
-  EXPECT_EQ(QImage(frames.filePath(files[0])).size(), QSize(640, 240));
+  // Still export assembles each eye separately. Check that pasting animation
+  // tiles directly into a shared image preserves eye order and the half-size filter.
+  for (const auto mode : {Z3DScreenShotType::FullSideBySideStereoView, Z3DScreenShotType::HalfSideBySideStereoView}) {
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, mode, 160, 16));
+    const QImage reference(output);
+    ASSERT_EQ(reference.size(), QSize(mode == Z3DScreenShotType::FullSideBySideStereoView ? 640 : 320, 240));
+    render(mode);
+    ASSERT_TRUE(errors.isEmpty());
+    EXPECT_EQ(visits, (std::vector<int>{1, 1, 1, 1, 2, 2, 2, 2}));
+    for (const auto& file : files) {
+      EXPECT_EQ(QImage(frames.filePath(file)), reference);
+    }
+  }
 }
 
 TEST(Z3DGeometryTest, VulkanMeshLodExportRequiresVisibleRows)

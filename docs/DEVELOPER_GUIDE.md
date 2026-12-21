@@ -901,7 +901,7 @@ Vulkan Notes
     A mismatch goes through the normal `ZImgPack` read path and the next upload replaces that copy.
   - Any texture/buffer used by a submitted command buffer must be pinned or otherwise protected until the submission fence reaches the backend completion safe point. Dense volumes and paged image caches are pinned by the image pipeline contexts; paged-image metadata is pinned during beginRender pre-record warmup as well as command recording; static arena segments are pinned by static slices; scratch backings are protected by pass hot-set residency and may be evicted only after the safe point.
   - Command-line 3D export drains the completion safe point after each Vulkan image-filter submission and trims free scratch backing only when device remains over budget, while preserving the asynchronous scheduling used by interactive rendering.
-  - Static geometry promotion is optional. With the default advisory budget, Atlas can reclaim cold resources before growing the static arena. Under a strict residency budget, grow the vertex and index arenas independently on demand. Check the full segment size even for the first allocation. Optional promotion can reclaim other static geometry only. If it cannot fit, draw from the upload buffers.
+  - Static geometry promotion is optional. With the default advisory budget, Atlas can reclaim cold resources before growing the static arena. Under a strict budget, reuse space in resident segments first. Grow the vertex and index arenas independently and charge the full size of each new segment, including the first. Optional promotion can reclaim other static geometry only. If it cannot fit, draw from the upload buffers.
   - By default, the broker budget comes from `VK_EXT_memory_budget` (queried via VMA) when available; otherwise eviction is driven by allocation failures. Pre-allocation reclaim targets the projected over-budget bytes plus a small bounded hysteresis margin. Managed textures only pre-reclaim when a residency transition will actually allocate/recreate a `VkImage`; lookup of an already-resident texture must not perturb the broker. Host-visible readback/staging and transient-upload allocations remain broker-accounted and reclaimable, but normal pre-allocation budget walks skip them so small transfer buffers do not evict sampled images before every upload/download; allocation-failure retry still invokes the broker.
   - Upload and readback staging use separate VMA pools because their CPU access patterns differ. Upload staging uses host-visible coherent memory for CPU writes into GPU transfer sources. Readback staging prefers host-visible coherent cached memory for CPU reads after the submission fence signals, and falls back to coherent-only memory on devices that do not expose a cached coherent host type.
   - Immediate texture uploads reuse a device-owned upload staging buffer. `executeImmediate()` waits for its transfer fence before returning, so dense texture restores can copy through one grow-only staging allocation instead of creating a large VMA buffer for every restored channel.
@@ -933,7 +933,8 @@ Vulkan Pipeline Invariants
 - Pool-backed descriptor-set writes during command-buffer recording are forbidden. Ordinary descriptor sets must be primed before recording begins; per-draw variation normally uses dynamic offsets and bindless indices. Explicitly documented push-descriptor layouts record command-buffer-local state instead.
 - Dynamic UBO arena (Vulkan): all per‑draw UBOs are suballocated from a per‑frame, host‑visible "uniform arena" buffer. Capacity is fixed for the frame; exceeding it is a hard CHECK. The backend provisions a baseline capacity (default 256 KiB) and will pre‑size above it when needed (based on a cheap pre‑record estimate). Growth within a frame is not supported (would invalidate already‑bound descriptors).
 - Vulkan geometry uploads use mapped pages owned by each frame slot. Keep active pages alive until the
-  submission completes. Reclamation during an allocation retry may release unused pages. Release mappings
+  submission completes. An empty slot can take a completed pool on its first upload when no submissions
+  are in flight. Never wait for this reuse. Allocation retries may reclaim spare pages. Release mappings
   before replacing or destroying their buffers, including uniform buffers.
   - Segmentation and upload pages share the device's buffer and allocation limits. A reservation is a hint.
     A group that cannot fit on one page can still upload its individual streams across several pages.
@@ -1687,8 +1688,9 @@ Notes
     non-empty exact ID/bitset payload needed by that result. Capacity mismatches remain hard failures; payloads are never
     truncated.
   - Keep the first preview independent. Each subsequent Vulkan refinement step pairs one channel's block-ID
-    discovery and its draw in the same image-filter evaluation. Flush discovery and check cancellation before
-    the draw. Protect the channel's resident R8 cache through draw preparation and submission, where the usual
+    discovery and its draw in the same image-filter evaluation. End discovery at the cache fill, then check
+    cancellation. Draw overlays and merge layers only when a pass produces pixels. Protect the source
+    channel's resident R8 cache through draw preparation and submission, where the usual
     fence pins take over. Returning to the compositor between those passes can evict the just-filled cache,
     invalidate the page mappings and repeat discovery without ever sampling the new bricks. Release protection
     on every exit and keep checking the page-cache generation before declaring the channel complete.
@@ -1983,6 +1985,8 @@ Stereo and Screenshots
 - Select runtime mesh detail once for both eyes before cropping the frame. Include chunks visible to either
   eye and use the finer requested detail where both see a chunk. Resolve parent fallback on that shared
   selection so a coarse parent cannot overlap detail requested by the other eye.
+- For tiled stereo animation, paste the two eyes into adjacent halves of one frame. Resize half-width
+  exports only after assembly so interpolation at tile edges and the eye boundary stays consistent.
 - Screenshots: a single shot uses the current canvas size. `makeZ3DTileDescriptors()` produces the validated descriptors
   used by tiled still and animation export. Each descriptor stores the full output extent, a bottom-left-origin valid
   output rectangle, and guard width, and derives attachment geometry, normalized frustum bounds, and top-left assembly

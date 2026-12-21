@@ -862,17 +862,21 @@ changes.
   could evict its own unfinished mesh replacement. At 1.5 GiB, optional geometry could prevent
   the final copy from restoring scratch targets. All 42 frames matched across seven Vulkan
   residency budgets from 1 to 4 GiB after both fixes.
-- [ ] **Verify reuse of completed Vulkan upload pages.** On the M5 Pro six-frame 4K mesh
-  zoom, a private two-slot build reused pages only after all tracked submissions completed.
-  Peak process memory fell from 7.55 to 5.91 GB, close to the 5.88 GB single-slot control.
-  Constrained exports saw little change. Alternating populated and empty frames matched.
-  Check overlapping submissions, cancellation and failed submissions before changing the allocator.
+- [x] **Reuse completed Vulkan upload pages.** On the M5 Pro six-frame 4K mesh zoom,
+  reusing a completed pool across idle slots reduced peak process memory from 7.55 to 5.90 GB
+  and page allocations from 138 to 89. Both execution orders matched the reference images.
+  Strict budgets already reclaim pages aggressively. All 42 frames across seven budgets matched.
+  Keep overlapping submissions independent and cover cancellation, retry and recording failure.
 - [x] **Stabilize stereo animation traversal.** Perspective convergence follows the camera
   target. Orthographic views use the current frustum. Both traversal orders matched for full
   and half side-by-side exports on OpenGL and Vulkan, including cancellation and retry.
   On the six-frame mesh zoom at 4K per eye, finishing each frame's tiles together reduced
   rendering time by 53% on Vulkan and 49% on OpenGL. Peak process memory rose by 0.14 and
   0.78 GB respectively. Keep the existing tile order for scenes with image layers.
+- [x] **Reduce stereo frame assembly memory.** Reversing the OpenGL zoom reversed which traversal
+  used more memory. The final mesh selection stays resident while frames are assembled in parallel.
+  Pasting both eyes into one image saved 0.36–0.38 GB on the six-frame 4K-per-eye runs that
+  finished at the most detailed view. Check full and half side-by-side against still exports.
 - [x] **Include mesh detail visible to either eye.** Test a fragment outside the mono view
   along both edges. The export must fail if the fragment is missing and draw it in the
   appropriate eye after retry. Keep one parent fallback decision across both eyes.

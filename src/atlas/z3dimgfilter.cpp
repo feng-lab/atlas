@@ -1364,6 +1364,7 @@ double Z3DImgFilter::process(Z3DEye eye)
 
           CHECK(transparentLease != nullptr) << "ImgFilter Vulkan image path missing transparent lease";
 
+          const bool drawingPages = m_imgRaycasterRenderer.vulkanDrawPending(eye);
           segRaycaster =
             m_imgRaycasterRenderer.recordVulkanStagesToScript(script,
                                                               eye,
@@ -1388,10 +1389,15 @@ double Z3DImgFilter::process(Z3DEye eye)
             }
             renderBoundBox(eye, Z3DBoundedFilter::BoundBoxRenderStyle::OverlayAlphaDepth);
           };
-          if (segRaycaster) {
-            script.raster("bbox_overlay", {segRaycaster}, recordBBox);
-          } else {
-            script.raster("bbox_overlay", {}, recordBBox);
+          // Discovery leaves the previous output intact. With a strict budget,
+          // another raster pass here could reclaim the pages before protection.
+          const bool discoveryOnly = !drawingPages && m_imgRaycasterRenderer.vulkanDrawPending(eye);
+          if (!discoveryOnly) {
+            if (segRaycaster) {
+              script.raster("bbox_overlay", {segRaycaster}, recordBBox);
+            } else {
+              script.raster("bbox_overlay", {}, recordBBox);
+            }
           }
         } else if (runTransparentPass && doBBoxOnly) {
           CHECK(transparentLease != nullptr) << "ImgFilter Vulkan bbox-only path missing transparent lease";

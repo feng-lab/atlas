@@ -466,71 +466,42 @@ folly::coro::Task<void> composeAnimationFrameAsync(QDir tileDirectory,
   QString targetFilename = QString("%1%2.png").arg(namePrefix).arg(frameIndex, fieldWidth, 10, QChar('0'));
   const QString targetFilepath = frameDirectory.filePath(targetFilename);
 
-  ZImg img(ZImgInfo(width, height, 1, 4));
+  // Paste both eyes into their final positions. Concatenating two temporary
+  // images would keep a second full stereo frame alive in each assembly task.
+  const bool stereo = screenshotType != Z3DScreenShotType::MonoView;
+  const auto eyeWidth = static_cast<size_t>(width);
+  ZImg img(ZImgInfo(stereo ? 2 * eyeWidth : eyeWidth, height, 1, 4));
   img.infoRef().lastChannelIsAlphaChannel = true;
-
-  ZImg rightImg;
-  if (screenshotType != Z3DScreenShotType::MonoView) {
-    rightImg = ZImg(ZImgInfo(width, height, 1, 4));
-    rightImg.infoRef().lastChannelIsAlphaChannel = true;
-  }
 
   for (const Z3DTileDescriptor& tile : *tiles) {
     maybeCancel(cancellationToken);
 
     const auto pasteOrigin = saveAssemblyOrigin(tile, flipYForSave);
-    const ZVoxelCoordinate pasteCoordinate(pasteOrigin.x, pasteOrigin.y);
     const auto [filepath, rightFilepath] = animationTilePaths(tileDirectory, frameIndex, tile, screenshotType);
-    auto pasteTile = [&pasteCoordinate, &tile](ZImg& target, const QString& path) {
+    const auto pasteTile = [&](const QString& path, size_t xOffset) {
       // A missing or unreadable tile must fail the frame before it is saved.
-      target.pasteImg(Z3DAnimationTile::read(path, tile.validOutputExtent()), pasteCoordinate);
+      const ZVoxelCoordinate pasteCoordinate(xOffset + pasteOrigin.x, pasteOrigin.y);
+      img.pasteImg(Z3DAnimationTile::read(path, tile.validOutputExtent()), pasteCoordinate);
       if (!QFile::remove(path)) {
         LOG(WARNING) << "Failed to remove composed tile file: " << path;
       }
     };
-    pasteTile(img, filepath);
-    if (screenshotType != Z3DScreenShotType::MonoView) {
-      pasteTile(rightImg, rightFilepath);
+    pasteTile(filepath, 0);
+    if (stereo) {
+      pasteTile(rightFilepath, eyeWidth);
     }
   }
 
   maybeCancel(cancellationToken);
-
-  if (screenshotType == Z3DScreenShotType::MonoView) {
-    if (flipYForSave) {
-      img.flip(Dimension::Y).save(targetFilepath);
-    } else {
-      img.save(targetFilepath);
-    }
-    LOG(INFO) << fmt::format("Saved rendering ({}, {}) to file: {}", img.width(), img.height(), targetFilepath);
-    co_return;
+  if (screenshotType == Z3DScreenShotType::HalfSideBySideStereoView) {
+    img.zoom(0.5, 1);
   }
-
-  if (screenshotType == Z3DScreenShotType::FullSideBySideStereoView) {
-    if (flipYForSave) {
-      ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X).flip(Dimension::Y).save(targetFilepath);
-    } else {
-      ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X).save(targetFilepath);
-    }
-    LOG(INFO) << fmt::format("Saved stereo rendering ({} x 2, {}) to file: {}",
-                             img.width(),
-                             img.height(),
-                             targetFilepath);
-    co_return;
-  }
-
   if (flipYForSave) {
-    ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X)
-      .zoom(0.5, 1)
-      .flip(Dimension::Y)
-      .save(targetFilepath);
-  } else {
-    ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X).zoom(0.5, 1).save(targetFilepath);
+    img.flip(Dimension::Y);
   }
-  LOG(INFO) << fmt::format("Saved half sbs stereo rendering ({}, {}) to file: {}",
-                           img.width(),
-                           img.height(),
-                           targetFilepath);
+  img.save(targetFilepath);
+  LOG(INFO) << fmt::format("Saved rendering ({}, {}) to file: {}", img.width(), img.height(), targetFilepath);
+  co_return;
 }
 
 } // namespace
