@@ -381,7 +381,9 @@ void Z3DRenderingEngine::ZVulkanTileWorkerPool::renderLane(Z3DRenderingEngine& e
       CHECK(engine.m_role == Role::Canonical);
     }
 
-    engine.beginVulkanTileExport(batch->tiles.front().fullOutputExtent(), batch->cancellationToken);
+    engine.beginVulkanTileExport(batch->tiles.front().fullOutputExtent(),
+                                 batch->renderStereoPair,
+                                 batch->cancellationToken);
     exportActive = true;
 
     constexpr auto kCompletionPollInterval = std::chrono::milliseconds(1);

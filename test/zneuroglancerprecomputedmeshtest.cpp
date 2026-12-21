@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <bit>
 #include <deque>
 #include <memory>
@@ -235,6 +236,84 @@ TEST(ZNeuroglancerPrecomputedMeshTest, DrawChunksFallBackToLoadedParents)
   expectDrawChunk(mixed[0], 1U, 8U, 0U, 5U, 3840.0F);
   expectDrawChunk(mixed[1], 0U, 5U, 0U, 1U, 1920.0F);
   expectDrawChunk(mixed[2], 1U, 8U, 6U, 8U, 3840.0F);
+}
+
+TEST(ZNeuroglancerPrecomputedMeshTest, StereoSelectsBothEdgesInOctreeOrderAndResolvesParentOnce)
+{
+  using Source = ZNeuroglancerPrecomputedMeshSource;
+  const Manifest manifest = makeEightChildManifest();
+  // Each eye sees a different child of the same parent.
+  const auto left = glm::ortho(6.f, 14.f, 7.f, 23.f, 21.f, 49.f);
+  const auto right = glm::ortho(16.f, 24.f, 7.f, 23.f, 21.f, 49.f);
+  const auto leftOnly = Source::desiredChunksForViews(manifest, std::array{left}, 1000.f, 640, 480);
+  const auto rightOnly = Source::desiredChunksForViews(manifest, std::array{right}, 1000.f, 640, 480);
+  ASSERT_EQ(leftOnly.size(), 2U);
+  ASSERT_EQ(rightOnly.size(), 2U);
+  EXPECT_EQ(leftOnly[1].row, 0U);
+  EXPECT_EQ(rightOnly[1].row, 1U);
+
+  for (const auto& eyes : {
+         std::array{left,  right},
+         std::array{right, left }
+  }) {
+    const auto desired = Source::desiredChunksForViews(manifest, eyes, 1000.f, 640, 480);
+    ASSERT_EQ(desired.size(), 3U);
+    expectDesiredChunk(desired[0], 1U, 8U, 6400.f, false);
+    expectDesiredChunk(desired[1], 0U, 0U, 3200.f, false);
+    expectDesiredChunk(desired[2], 0U, 1U, 3200.f, false);
+
+    const auto loaded = Source::chunksToDraw(manifest, desired, [](uint32_t, uint32_t, float) {
+      return true;
+    });
+    ASSERT_EQ(loaded.size(), 3U);
+    expectDrawChunk(loaded[0], 0U, 0U, 0U, 1U, 3200.f);
+    expectDrawChunk(loaded[1], 0U, 1U, 0U, 1U, 3200.f);
+    expectDrawChunk(loaded[2], 1U, 8U, 2U, 8U, 6400.f);
+
+    const auto missingLeft = Source::chunksToDraw(manifest, desired, [](uint32_t, uint32_t row, float) {
+      return row != 0U;
+    });
+    ASSERT_EQ(missingLeft.size(), 3U);
+    expectDrawChunk(missingLeft[0], 1U, 8U, 0U, 1U, 6400.f);
+    expectDrawChunk(missingLeft[1], 0U, 1U, 0U, 1U, 3200.f);
+    expectDrawChunk(missingLeft[2], 1U, 8U, 2U, 8U, 6400.f);
+  }
+}
+
+TEST(ZNeuroglancerPrecomputedMeshTest, StereoUsesFinestDetailOnlyWhereThatEyeCanSee)
+{
+  using Source = ZNeuroglancerPrecomputedMeshSource;
+  const Manifest manifest = makeEightChildManifest();
+  // The wide view sees both children but requests only the parent. The other
+  // view needs finer detail on the right and cannot see the left child.
+  const auto wide = glm::ortho(4.f, 36.f, 0.f, 32.f, 21.f, 49.f);
+  const auto narrow = glm::ortho(16.f, 24.f, 7.f, 23.f, 21.f, 49.f);
+  const auto coarse = Source::desiredChunksForViews(manifest, std::array{wide}, 2000.f, 640, 480);
+  ASSERT_EQ(coarse.size(), 1U);
+  expectDesiredChunk(coarse[0], 1U, 8U, 1600.f, false);
+  for (const auto& eyes : {
+         std::array{wide,   narrow},
+         std::array{narrow, wide  }
+  }) {
+    const auto desired = Source::desiredChunksForViews(manifest, eyes, 2000.f, 640, 480);
+    ASSERT_EQ(desired.size(), 2U);
+    expectDesiredChunk(desired[0], 1U, 8U, 6400.f, false);
+    expectDesiredChunk(desired[1], 0U, 1U, 3200.f, false);
+  }
+}
+
+TEST(ZNeuroglancerPrecomputedMeshTest, IdenticalPerspectiveEyesMatchMonoWithoutDuplicates)
+{
+  using Source = ZNeuroglancerPrecomputedMeshSource;
+  const Manifest manifest = makeEightChildManifest();
+  const auto mvp = makePerspectiveMvp(640, 480);
+  const auto mono = Source::desiredChunksForView(manifest, mvp, Source::getFrustumPlanes(mvp), 1000.f, 640, 480);
+  const auto stereo = Source::desiredChunksForViews(manifest, std::array{mvp, mvp}, 1000.f, 640, 480);
+  ASSERT_EQ(mono.size(), 3U);
+  ASSERT_EQ(stereo.size(), mono.size());
+  for (size_t i = 0; i < mono.size(); ++i) {
+    expectDesiredChunk(stereo[i], mono[i].lod, mono[i].row, mono[i].renderScale, mono[i].empty);
+  }
 }
 
 TEST(ZNeuroglancerPrecomputedMeshTest, ExternalSourceJsonRoundTripsBaseGeometry)

@@ -1571,106 +1571,91 @@ std::array<float, 24> ZNeuroglancerPrecomputedMeshSource::getFrustumPlanes(const
   return out;
 }
 
-std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
-ZNeuroglancerPrecomputedMeshSource::desiredChunksForView(const MultiLodManifest& manifest,
-                                                         const glm::mat4& modelViewProjection,
-                                                         const std::array<float, 24>& clippingPlanes,
-                                                         float detailCutoff,
-                                                         uint32_t viewportWidth,
-                                                         uint32_t viewportHeight)
+namespace {
+
+struct MeshLodView
 {
-  if (manifest.octreeNodes.empty() || viewportWidth == 0U || viewportHeight == 0U) {
-    return {};
+  std::array<float, 24> planes;
+  glm::vec4 w;
+  glm::vec3 minWCoeff;
+  float minWClip;
+  float scaleFactor;
+
+  float pointW(const glm::vec3& p) const
+  {
+    return w.x * p.x + w.y * p.y + w.z * p.z + w.w;
   }
 
-  const float* m = glm::value_ptr(modelViewProjection);
-  const float m00 = m[0];
-  const float m01 = m[4];
-  const float m02 = m[8];
-  const float m10 = m[1];
-  const float m11 = m[5];
-  const float m12 = m[9];
-  const float m30 = m[3];
-  const float m31 = m[7];
-  const float m32 = m[11];
-  const float m33 = m[15];
-
-  const float minWXCoeff = m30 > 0.0F ? 0.0F : 1.0F;
-  const float minWYCoeff = m31 > 0.0F ? 0.0F : 1.0F;
-  const float minWZCoeff = m32 > 0.0F ? 0.0F : 1.0F;
-
-  const float nearA = clippingPlanes[16];
-  const float nearB = clippingPlanes[17];
-  const float nearC = clippingPlanes[18];
-  const float nearD = clippingPlanes[19];
-
-  auto pointW = [&](float x, float y, float z) {
-    return m30 * x + m31 * y + m32 * z + m33;
-  };
-  auto boxW = [&](float xLower, float yLower, float zLower, float xUpper, float yUpper, float zUpper) {
-    return pointW(xLower + minWXCoeff * (xUpper - xLower),
-                  yLower + minWYCoeff * (yUpper - yLower),
-                  zLower + minWZCoeff * (zUpper - zLower));
-  };
-  auto aabbVisible = [&](float xLower, float yLower, float zLower, float xUpper, float yUpper, float zUpper) {
-    for (size_t i = 0; i < 6; ++i) {
-      const float a = clippingPlanes[i * 4U + 0U];
-      const float b = clippingPlanes[i * 4U + 1U];
-      const float c = clippingPlanes[i * 4U + 2U];
-      const float d = clippingPlanes[i * 4U + 3U];
-      const float sum =
-        std::max(a * xLower, a * xUpper) + std::max(b * yLower, b * yUpper) + std::max(c * zLower, c * zUpper) + d;
+  bool visible(const glm::vec3& lower, const glm::vec3& upper) const
+  {
+    for (size_t i = 0; i < planes.size(); i += 4U) {
+      const float a = planes[i];
+      const float b = planes[i + 1U];
+      const float c = planes[i + 2U];
+      const float d = planes[i + 3U];
+      const float sum = std::max(a * lower.x, a * upper.x) + std::max(b * lower.y, b * upper.y) +
+                        std::max(c * lower.z, c * upper.z) + d;
       if (sum < 0.0F) {
         return false;
       }
     }
     return true;
-  };
-
-  const float minWClip = pointW(-nearD * nearA, -nearD * nearB, -nearD * nearC);
-
-  const float xScale =
-    std::sqrt((m00 * static_cast<float>(viewportWidth)) * (m00 * static_cast<float>(viewportWidth)) +
-              (m10 * static_cast<float>(viewportHeight)) * (m10 * static_cast<float>(viewportHeight)));
-  const float yScale =
-    std::sqrt((m01 * static_cast<float>(viewportWidth)) * (m01 * static_cast<float>(viewportWidth)) +
-              (m11 * static_cast<float>(viewportHeight)) * (m11 * static_cast<float>(viewportHeight)));
-  const float zScale =
-    std::sqrt((m02 * static_cast<float>(viewportWidth)) * (m02 * static_cast<float>(viewportWidth)) +
-              (m12 * static_cast<float>(viewportHeight)) * (m12 * static_cast<float>(viewportHeight)));
-  const float scaleFactor = std::max({xScale, yScale, zScale});
-  if (scaleFactor <= 0.0F) {
-    return {};
   }
 
-  std::vector<MultiLodDesiredChunk> out;
+  float pixelSize(const glm::vec3& lower, const glm::vec3& upper) const
+  {
+    const float minW = pointW(lower + minWCoeff * (upper - lower));
+    return std::max(minWClip, minW) / scaleFactor;
+  }
+};
+
+MeshLodView makeMeshLodView(const glm::mat4& m,
+                            const std::array<float, 24>& planes,
+                            uint32_t viewportWidth,
+                            uint32_t viewportHeight)
+{
+  MeshLodView view;
+  view.planes = planes;
+  view.w = glm::vec4(m[0].w, m[1].w, m[2].w, m[3].w);
+  view.minWCoeff =
+    glm::vec3(view.w.x > 0.0F ? 0.0F : 1.0F, view.w.y > 0.0F ? 0.0F : 1.0F, view.w.z > 0.0F ? 0.0F : 1.0F);
+  view.minWClip = view.pointW(-planes[19] * glm::vec3(planes[16], planes[17], planes[18]));
+  const auto axisScale = [&](const glm::vec4& axis) {
+    const float x = axis.x * static_cast<float>(viewportWidth);
+    const float y = axis.y * static_cast<float>(viewportHeight);
+    return std::sqrt(x * x + y * y);
+  };
+  view.scaleFactor = std::max({axisScale(m[0]), axisScale(m[1]), axisScale(m[2])});
+  return view;
+}
+
+std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
+selectMeshChunks(const ZNeuroglancerPrecomputedMeshSource::MultiLodManifest& manifest,
+                 std::span<const MeshLodView> views,
+                 float detailCutoff)
+{
+  std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk> out;
   const uint32_t maxLod = manifest.rowLods.at(manifest.rootRow());
 
   std::function<void(uint32_t, uint32_t, float)> handleChunk;
   handleChunk = [&](uint32_t lod, uint32_t row, float priorLodScale) {
     const float size = std::ldexp(1.0F, static_cast<int>(lod));
     const auto& node = manifest.octreeNodes.at(row);
-    float xLower = static_cast<float>(node.gridPosition.x) * size * manifest.chunkShape.x + manifest.gridOrigin.x;
-    float yLower = static_cast<float>(node.gridPosition.y) * size * manifest.chunkShape.y + manifest.gridOrigin.y;
-    float zLower = static_cast<float>(node.gridPosition.z) * size * manifest.chunkShape.z + manifest.gridOrigin.z;
-    float xUpper = xLower + size * manifest.chunkShape.x;
-    float yUpper = yLower + size * manifest.chunkShape.y;
-    float zUpper = zLower + size * manifest.chunkShape.z;
+    const auto origin = glm::vec3(node.gridPosition) * size * manifest.chunkShape + manifest.gridOrigin;
+    const auto lower = glm::max(origin, manifest.clipLowerBound);
+    const auto upper = glm::min(origin + size * manifest.chunkShape, manifest.clipUpperBound);
 
-    xLower = std::max(xLower, manifest.clipLowerBound.x);
-    yLower = std::max(yLower, manifest.clipLowerBound.y);
-    zLower = std::max(zLower, manifest.clipLowerBound.z);
-    xUpper = std::min(xUpper, manifest.clipUpperBound.x);
-    yUpper = std::min(yUpper, manifest.clipUpperBound.y);
-    zUpper = std::min(zUpper, manifest.clipUpperBound.z);
-
-    if (!aabbVisible(xLower, yLower, zLower, xUpper, yUpper, zUpper)) {
-      return;
+    // Select before resolving parent fallback. Combining independent draw
+    // lists could draw a coarse parent over the other eye's refined child.
+    bool visible = false;
+    float pixelSize = std::numeric_limits<float>::infinity();
+    for (const auto& view : views) {
+      if (view.scaleFactor > 0.0F && view.visible(lower, upper)) {
+        visible = true;
+        pixelSize = std::min(pixelSize, view.pixelSize(lower, upper));
+      }
     }
-
-    const float minW = std::max(minWClip, boxW(xLower, yLower, zLower, xUpper, yUpper, zUpper));
-    const float pixelSize = minW / scaleFactor;
-    if (priorLodScale != 0.0F && pixelSize * detailCutoff >= priorLodScale) {
+    if (!visible || (priorLodScale != 0.0F && pixelSize * detailCutoff >= priorLodScale)) {
       return;
     }
 
@@ -1691,6 +1676,42 @@ ZNeuroglancerPrecomputedMeshSource::desiredChunksForView(const MultiLodManifest&
   return out;
 }
 
+} // namespace
+
+std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
+ZNeuroglancerPrecomputedMeshSource::desiredChunksForView(const MultiLodManifest& manifest,
+                                                         const glm::mat4& modelViewProjection,
+                                                         const std::array<float, 24>& clippingPlanes,
+                                                         float detailCutoff,
+                                                         uint32_t viewportWidth,
+                                                         uint32_t viewportHeight)
+{
+  if (manifest.octreeNodes.empty() || viewportWidth == 0U || viewportHeight == 0U) {
+    return {};
+  }
+  const auto view = makeMeshLodView(modelViewProjection, clippingPlanes, viewportWidth, viewportHeight);
+  return selectMeshChunks(manifest, std::span(&view, 1), detailCutoff);
+}
+
+std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
+ZNeuroglancerPrecomputedMeshSource::desiredChunksForViews(const MultiLodManifest& manifest,
+                                                          std::span<const glm::mat4> modelViewProjections,
+                                                          float detailCutoff,
+                                                          uint32_t viewportWidth,
+                                                          uint32_t viewportHeight)
+{
+  CHECK(modelViewProjections.size() == 1U || modelViewProjections.size() == 2U);
+  if (manifest.octreeNodes.empty() || viewportWidth == 0U || viewportHeight == 0U) {
+    return {};
+  }
+  std::array<MeshLodView, 2> views;
+  for (size_t i = 0; i < modelViewProjections.size(); ++i) {
+    const auto& mvp = modelViewProjections[i];
+    views[i] = makeMeshLodView(mvp, getFrustumPlanes(mvp), viewportWidth, viewportHeight);
+  }
+  return selectMeshChunks(manifest, std::span(views).first(modelViewProjections.size()), detailCutoff);
+}
+
 std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDrawChunk>
 ZNeuroglancerPrecomputedMeshSource::chunksToDrawForView(
   const MultiLodManifest& manifest,
@@ -1699,6 +1720,16 @@ ZNeuroglancerPrecomputedMeshSource::chunksToDrawForView(
   float detailCutoff,
   uint32_t viewportWidth,
   uint32_t viewportHeight,
+  const std::function<bool(uint32_t lod, uint32_t row, float renderScale)>& hasChunk)
+{
+  const auto desiredChunks =
+    desiredChunksForView(manifest, modelViewProjection, clippingPlanes, detailCutoff, viewportWidth, viewportHeight);
+  return chunksToDraw(manifest, desiredChunks, hasChunk);
+}
+
+std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDrawChunk> ZNeuroglancerPrecomputedMeshSource::chunksToDraw(
+  const MultiLodManifest& manifest,
+  std::span<const MultiLodDesiredChunk> desiredChunks,
   const std::function<bool(uint32_t lod, uint32_t row, float renderScale)>& hasChunk)
 {
   CHECK(hasChunk);
@@ -1751,8 +1782,6 @@ ZNeuroglancerPrecomputedMeshSource::chunksToDrawForView(
   };
 
   uint32_t priorMissingLod = 0;
-  const auto desiredChunks =
-    desiredChunksForView(manifest, modelViewProjection, clippingPlanes, detailCutoff, viewportWidth, viewportHeight);
   for (const MultiLodDesiredChunk& desired : desiredChunks) {
     if (!desired.empty && !hasChunk(desired.lod, desired.row, desired.renderScale)) {
       priorMissingLod = std::max(priorMissingLod, desired.lod);

@@ -1954,9 +1954,11 @@ void configureMipAndSlice(json::object& state, int sliceZ = 32, double samplingR
   state["Slice Channel 1 Colormap ColorMap"] = greenSlice.jsonValue();
 }
 
-void copyReadyMonoFrame(const Z3DRenderingEngine& engine, RenderBackend backend, QImage& frame)
+void copyReadyFrame(const Z3DRenderingEngine& engine, RenderBackend backend, QImage& frame, Z3DEye eye = MonoEye)
 {
-  const auto* buffer = engine.monoReadyLocalBuffer();
+  const auto* buffer = eye == LeftEye    ? engine.leftReadyLocalBuffer()
+                       : eye == RightEye ? engine.rightReadyLocalBuffer()
+                                         : engine.monoReadyLocalBuffer();
   ASSERT_NE(buffer, nullptr);
   const glm::uvec2 size = engine.outputSize();
   ASSERT_EQ(buffer->width, size.x);
@@ -2012,7 +2014,7 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
     ASSERT_FALSE(frames.isEmpty());
     ASSERT_FALSE(progress.isEmpty());
     ASSERT_LT(progress.last().at(0).toInt(), 100);
-    copyReadyMonoFrame(engine, backend, image);
+    copyReadyFrame(engine, backend, image);
     if (mode == NavigationMode::Immediate) {
       return;
     }
@@ -2195,7 +2197,7 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mod
     // progressive pass itself to have reached completion before that signal.
     ASSERT_GE(progress.size(), 2);
     ASSERT_EQ(progress.at(progress.size() - 2).at(0).toInt(), 100);
-    copyReadyMonoFrame(engine, backend, frame);
+    copyReadyFrame(engine, backend, frame);
   };
 
   // Invalidate the view and the output extent separately. A screenshot would
@@ -2243,7 +2245,7 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mod
       ASSERT_TRUE(errors.isEmpty());
       ASSERT_TRUE(engine.hasNewRenderingFlag());
       ASSERT_GE(progress.size(), 2);
-      copyReadyMonoFrame(engine, backend, frame);
+      copyReadyFrame(engine, backend, frame);
     };
 
     engine.setOutputSize(glm::uvec2(resizedReturn.width(), resizedReturn.height()));
@@ -2484,7 +2486,7 @@ void runPagedCameraReturnSmoke(RenderBackend backend)
       // the pending work. Compare the actual interactive buffers instead.
       engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
       QImage cold, preview, refined;
-      copyReadyMonoFrame(engine, backend, cold);
+      copyReadyFrame(engine, backend, cold);
       QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
       QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
       precision->setValue(false);
@@ -2492,7 +2494,7 @@ void runPagedCameraReturnSmoke(RenderBackend backend)
       ASSERT_TRUE(errors.isEmpty());
       ASSERT_FALSE(progress.isEmpty());
       ASSERT_LT(progress.last().at(0).toInt(), 100);
-      copyReadyMonoFrame(engine, backend, preview);
+      copyReadyFrame(engine, backend, preview);
       ASSERT_NE(preview, cold);
 
       progress.clear();
@@ -2502,7 +2504,7 @@ void runPagedCameraReturnSmoke(RenderBackend backend)
       ASSERT_FALSE(progress.isEmpty());
       EXPECT_LT(progress.first().at(0).toInt(), 100);
       EXPECT_EQ(progress.last().at(0).toInt(), 100);
-      copyReadyMonoFrame(engine, backend, refined);
+      copyReadyFrame(engine, backend, refined);
       EXPECT_EQ(refined, cold);
 
       // This engine's first planar draw starts in explicit mode.
@@ -2683,7 +2685,7 @@ void runSliceCaptureRetrySmoke(RenderBackend backend)
         engine.render();
         ASSERT_TRUE(errors.isEmpty());
         QImage interactive;
-        ASSERT_NO_FATAL_FAILURE(copyReadyMonoFrame(engine, backend, interactive));
+        ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, interactive));
         EXPECT_GT(capacity.count(), 0u);
         EXPECT_EQ(retries.count(), before);
 
@@ -3298,7 +3300,46 @@ void runMeshLodExportSmoke(RenderBackend backend)
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(away, 320, 240));
   EXPECT_EQ(QImage(away), QImage(hidden));
 
+  // The triangle lies outside the mono frustum but intersects just one eye.
+  // Require the row even before it is available, then verify both edges after retry.
+  camera.setProjectionType(Z3DCamera::ProjectionType::Perspective);
+  camera.setFieldOfView(glm::radians(10.f));
+  const auto lookPastMesh = [&](float x) {
+    camera.setCamera({x, 3, -134}, {x, 3, 1066}, {0, -1, 0});
+    engine.camera().set(camera);
+  };
+  lookPastMesh(158.f);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(away, 320, 240));
+  EXPECT_EQ(QImage(away), QImage(hidden));
+  const auto stereo = Z3DScreenShotType::FullSideBySideStereoView;
+  EXPECT_FALSE(engine.takeFixedSizeScreenShot(output, 320, 240, stereo));
+
   store->fragmentAvailable = true;
+  for (const bool left : {true, false}) {
+    lookPastMesh(left ? 158.f : -30.f);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, stereo, 160, 16));
+    const QImage pair(output);
+    ASSERT_EQ(pair.size(), QSize(640, 240));
+    EXPECT_EQ(pair.copy(left ? 320 : 0, 0, 320, 240), QImage(hidden));
+    const auto pixel = pair.pixelColor(left ? 8 : 631, 120);
+    EXPECT_GT(pixel.red(), pixel.blue());
+  }
+
+  // Switch views without moving the camera. Only the right eye needs this row.
+  engine.setOutputSize({320, 240});
+  engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+  QImage mono, left, right, returned;
+  engine.renderFast(false);
+  ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, mono));
+  engine.renderFast(true);
+  ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, left, LeftEye));
+  ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, right, RightEye));
+  EXPECT_EQ(left, mono);
+  EXPECT_GT(right.pixelColor(311, 120).red(), right.pixelColor(311, 120).blue());
+  engine.renderFast(false);
+  ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, returned));
+  EXPECT_EQ(returned, mono);
+
   setOrthographicTestView(engine, -134.f);
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
   EXPECT_NE(QImage(output), QImage(hidden));
@@ -3315,7 +3356,7 @@ void runMeshLodExportSmoke(RenderBackend backend)
   EXPECT_GT(QImage(output).pixelColor(160, 120).red(), QImage(recolored).pixelColor(160, 120).red());
   EXPECT_GT(QImage(recolored).pixelColor(160, 120).blue(), QImage(output).pixelColor(160, 120).blue());
 
-  // Four tiles and a nonzero start frame exercise both traversal orders.
+  // Both mono and stereo reuse each frame's mesh data across four tiles.
   // Interrupt a frame after the first tile, then reuse the same engine.
   QTemporaryDir frames;
   ASSERT_TRUE(frames.isValid());
@@ -3354,7 +3395,7 @@ void runMeshLodExportSmoke(RenderBackend backend)
 
   render(Z3DScreenShotType::FullSideBySideStereoView);
   ASSERT_TRUE(errors.isEmpty());
-  EXPECT_EQ(visits, (std::vector<int>{1, 2, 2, 1, 1, 2, 2, 1}));
+  EXPECT_EQ(visits, (std::vector<int>{1, 1, 1, 1, 2, 2, 2, 2}));
   EXPECT_EQ(QImage(frames.filePath(files[0])).size(), QSize(640, 240));
 }
 

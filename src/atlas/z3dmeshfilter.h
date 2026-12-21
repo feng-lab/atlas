@@ -75,7 +75,7 @@ public:
   }
 
   [[nodiscard]] bool resolveExportMeshLodBounds(folly::CancellationToken cancellationToken);
-  void beginExportMeshLod(const glm::uvec2& fullViewport, folly::CancellationToken cancellationToken = {});
+  void beginExportMeshLod(const glm::uvec2& fullViewport, bool stereo, folly::CancellationToken cancellationToken = {});
   void endExportMeshLod();
 
   void setSelectedMeshes(std::set<ZMesh*>* list)
@@ -83,6 +83,7 @@ public:
     m_selectedMeshes = list;
   }
 
+  [[nodiscard]] bool isValid(Z3DEye eye) const override;
   [[nodiscard]] bool isReady(Z3DEye eye) const override;
 
   // This identity is stable for the lifetime of the filter. Regional picking
@@ -222,7 +223,10 @@ private:
     QString error,
     std::shared_ptr<const ZNeuroglancerPrecomputedMeshSource::MultiLodChunkMesh> chunk);
 
-  void applyRuntimeNeuroglancerSelection();
+  [[nodiscard]] std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
+  desiredRuntimeNeuroglancerChunks(const glm::uvec2& viewport, bool stereo, float detailCutoff) const;
+
+  void applyRuntimeNeuroglancerSelection(bool stereo);
 
   void logRuntimeNeuroglancerRefinementStarted(size_t remainingDesiredRows);
 
@@ -305,6 +309,7 @@ private:
   bool m_runtimeNgBaseReady = false;
   bool m_runtimeNgInteractionActive = false;
   bool m_runtimeNgSelectionDirty = false;
+  bool m_runtimeNgStereo = false;
   bool m_runtimeNgRefinementActive = false;
   bool m_runtimeNgProgressiveRendering = true;
   bool m_runtimeNgExportActive = false;

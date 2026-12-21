@@ -862,13 +862,20 @@ changes.
   could evict its own unfinished mesh replacement. At 1.5 GiB, optional geometry could prevent
   the final copy from restoring scratch targets. All 42 frames matched across seven Vulkan
   residency budgets from 1 to 4 GiB after both fixes.
-- [ ] **Measure temporary upload retention.** Reusing mesh batches promoted more geometry while
-  old upload pages were still allocated. Peak process memory rose from 6.75 to 7.55 GB.
-  One frame in flight brought it down to 5.87 GB. Check other export workloads before changing
-  scheduling or upload page retention.
-- [ ] **Stabilize stereo before changing its traversal.** Eye placement uses a previous clipping
-  range. Compare target-based convergence and refreshed clipping-based convergence with moving
-  objects, orthographic projection and existing stereo settings. Preserve mono output.
+- [ ] **Verify reuse of completed Vulkan upload pages.** On the M5 Pro six-frame 4K mesh
+  zoom, a private two-slot build reused pages only after all tracked submissions completed.
+  Peak process memory fell from 7.55 to 5.91 GB, close to the 5.88 GB single-slot control.
+  Constrained exports saw little change. Alternating populated and empty frames matched.
+  Check overlapping submissions, cancellation and failed submissions before changing the allocator.
+- [x] **Stabilize stereo animation traversal.** Perspective convergence follows the camera
+  target. Orthographic views use the current frustum. Both traversal orders matched for full
+  and half side-by-side exports on OpenGL and Vulkan, including cancellation and retry.
+  On the six-frame mesh zoom at 4K per eye, finishing each frame's tiles together reduced
+  rendering time by 53% on Vulkan and 49% on OpenGL. Peak process memory rose by 0.14 and
+  0.78 GB respectively. Keep the existing tile order for scenes with image layers.
+- [x] **Include mesh detail visible to either eye.** Test a fragment outside the mono view
+  along both edges. The export must fail if the fragment is missing and draw it in the
+  appropriate eye after retry. Keep one parent fallback decision across both eyes.
 - [x] **Check depth peeling convergence and submission cost.** A zero-alpha rear surface could
   hide interior layers on both backends. OpenGL also needed the previous peel's textures for image
   layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on

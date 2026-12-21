@@ -1802,7 +1802,7 @@ Smaller caches can make revisiting the same areas slower.
 2. Increase sampling rate for smoother DVR at the expense of performance.
 3. For EM datasets with dark zero-value background, use **Apply EM Preset** in **Object View Setting** so empty areas become transparent in both slice and volume rendering, and the 3D image object switches to **Direct Volume Rendering**.
 4. Use tiled exports for extremely high resolutions to avoid GPU texture limits.
-5. Enable stereo captures cautiously—eye separation settings live in Global View Setting.
+5. For perspective stereo, aim the camera at the subject you want to appear at screen depth. Closer objects appear in front of the screen and farther objects appear behind it.
 
 ---
 

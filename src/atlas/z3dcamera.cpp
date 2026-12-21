@@ -4,6 +4,10 @@
 #include <cmath>
 
 namespace nim {
+namespace {
+// Retain the historical eye separation of 1/30 of the convergence distance.
+constexpr float kStereoHalfBaselineRatio = 1.f / 60.f;
+} // namespace
 
 Z3DCamera::Z3DCamera(RenderBackend backend)
     : m_backend(backend)
@@ -77,7 +81,6 @@ void Z3DCamera::resetCamera(const ZBBox<glm::dvec3>& bound, ResetOption options)
     radius = (radius == 0) ? (1.0f) : (radius);
 
     // compute the radius of the enclosing sphere
-    // radius = std::sqrt(radius)*0.5 + m_eyeSeparation/2.f;
     radius = std::sqrt(radius) * 0.5f;
 
     // (from VTK) compute the distance from the intersection of the view frustum with the
@@ -173,14 +176,16 @@ void Z3DCamera::resetCameraNearFarPlane(const ZBBox<glm::dvec3>& bound)
     range[0] = nearClippingPlaneTolerance * range[1];
   }
 
-  constexpr double kNearFarEpsilon = 1e-6;
-  if (std::abs(range[0] - static_cast<double>(m_nearDist)) <= kNearFarEpsilon &&
-      std::abs(range[1] - static_cast<double>(m_farDist)) <= kNearFarEpsilon) {
+  // Compare at the stored precision. An absolute tolerance in world units
+  // can retain a previous frame's projection when the scene is very small.
+  const float nearDist = static_cast<float>(range[0]);
+  const float farDist = static_cast<float>(range[1]);
+  if (nearDist == m_nearDist && farDist == m_farDist) {
     return;
   }
 
-  m_nearDist = static_cast<float>(range[0]);
-  m_farDist = static_cast<float>(range[1]);
+  m_nearDist = nearDist;
+  m_farDist = farDist;
   updateFrustum();
 }
 
@@ -345,11 +350,12 @@ void Z3DCamera::updateCamera()
     m_upVector = glm::normalize(m_upVector);
   }
   m_strafeVector = glm::cross(m_viewVector, m_upVector);
-  m_eyeSeparation = 2.f * m_farDist * std::tan(m_eyeSeparationAngle / 2.f);
-  m_focusDistance = std::min((m_farDist - m_nearDist) * 0.75f + m_nearDist, m_nearDist * 2.f);
-  m_eyeSeparation = m_focusDistance / 30.f;
 
-  makeViewMatrices();
+  m_viewMatrices[MonoEye] = glm::lookAt(m_eye, m_center, m_upVector);
+  m_inverseViewMatrices[MonoEye] = glm::inverse(m_viewMatrices[MonoEye]);
+  m_normalMatrices[MonoEye] = glm::transpose(glm::inverse(glm::mat3(m_viewMatrices[MonoEye])));
+  makeStereoViewMatrices();
+  updateProjectionViewMatrices();
 }
 
 void Z3DCamera::updateFrustum()
@@ -368,28 +374,27 @@ void Z3DCamera::updateFrustum()
   m_bottom = -halfheight + 2.f * halfheight * m_normalizedBottom;
   m_top = -halfheight + 2.f * halfheight * m_normalizedTop;
 
+  // A projection switch or new orthographic clip range can also move the eyes.
+  makeStereoViewMatrices();
   makeProjectionMatrices();
 }
 
-void Z3DCamera::makeViewMatrices()
+void Z3DCamera::makeStereoViewMatrices()
 {
-  glm::vec3 adjust = m_strafeVector * -m_eyeSeparation / 2.f;
-  m_viewMatrices[LeftEye] = glm::lookAt(m_eye + adjust, m_center + adjust, m_upVector);
-  m_viewMatrices[MonoEye] = glm::lookAt(m_eye, m_center, m_upVector);
-  adjust = m_strafeVector * m_eyeSeparation / 2.f;
-  m_viewMatrices[RightEye] = glm::lookAt(m_eye + adjust, m_center + adjust, m_upVector);
-
-  m_inverseViewMatrices[LeftEye] = glm::inverse(m_viewMatrices[LeftEye]);
-  m_inverseViewMatrices[MonoEye] = glm::inverse(m_viewMatrices[MonoEye]);
-  m_inverseViewMatrices[RightEye] = glm::inverse(m_viewMatrices[RightEye]);
-
-  m_projectionViewMatrices[LeftEye] = m_projectionMatrices[LeftEye] * m_viewMatrices[LeftEye];
-  m_projectionViewMatrices[MonoEye] = m_projectionMatrices[MonoEye] * m_viewMatrices[MonoEye];
-  m_projectionViewMatrices[RightEye] = m_projectionMatrices[RightEye] * m_viewMatrices[RightEye];
-
-  m_normalMatrices[LeftEye] = glm::transpose(glm::inverse(glm::mat3(m_viewMatrices[LeftEye])));
-  m_normalMatrices[MonoEye] = glm::transpose(glm::inverse(glm::mat3(m_viewMatrices[MonoEye])));
-  m_normalMatrices[RightEye] = glm::transpose(glm::inverse(glm::mat3(m_viewMatrices[RightEye])));
+  // Perspective converges at the camera target, independent of the clipping planes.
+  // Orthographic views retain their parallel rays and historical offset relative
+  // to the current frustum, whose width scales with the near distance.
+  const float distance = isPerspectiveProjection()
+                           ? m_centerDist
+                           : std::min((m_farDist - m_nearDist) * 0.75f + m_nearDist, m_nearDist * 2.f);
+  const float offset = distance * kStereoHalfBaselineRatio;
+  for (const auto eye : {LeftEye, RightEye}) {
+    // Translate in eye space so both eyes share the exact same rotation and depth.
+    m_viewMatrices[eye] = m_viewMatrices[MonoEye];
+    m_viewMatrices[eye][3][0] += eye == LeftEye ? offset : -offset;
+    m_inverseViewMatrices[eye] = glm::inverse(m_viewMatrices[eye]);
+    m_normalMatrices[eye] = m_normalMatrices[MonoEye];
+  }
 }
 
 void Z3DCamera::makeProjectionMatrices()
@@ -410,29 +415,28 @@ void Z3DCamera::makeProjectionMatrices()
     m_inverseProjectionMatrices[MonoEye] = pmat;
     m_inverseProjectionMatrices[RightEye] = pmat;
   } else {
-    // Create perspective projection matrices
-    auto createFrustum = [this](float left, float right, float bottom, float top, float near, float far) -> glm::mat4 {
-      if (m_backend == RenderBackend::Vulkan) {
-        return glm::frustumRH_ZO(left, right, bottom, top, near, far);
-      }
-      return glm::frustum(left, right, bottom, top, near, far);
-    };
-    
-    // VLOG(1) << fmt::format("{}, {}, {}, {}", m_left, m_right, m_bottom, m_top);
-    m_projectionMatrices[MonoEye] = createFrustum(m_left, m_right, m_bottom, m_top, m_nearDist, m_farDist);
-    
-    float frustumShift = 0.5f * m_eyeSeparation * m_nearDist / m_focusDistance;
-    m_projectionMatrices[LeftEye] = 
-      createFrustum(m_left + frustumShift, m_right + frustumShift, m_bottom, m_top, m_nearDist, m_farDist);
-      
-    m_projectionMatrices[RightEye] = 
-      createFrustum(m_left - frustumShift, m_right - frustumShift, m_bottom, m_top, m_nearDist, m_farDist);
+    const auto projection = m_backend == RenderBackend::Vulkan
+                              ? glm::frustumRH_ZO(m_left, m_right, m_bottom, m_top, m_nearDist, m_farDist)
+                              : glm::frustum(m_left, m_right, m_bottom, m_top, m_nearDist, m_farDist);
+    m_projectionMatrices[MonoEye] = projection;
+    m_projectionMatrices[LeftEye] = projection;
+    m_projectionMatrices[RightEye] = projection;
+
+    // Shift the principal point without rounding the tile's width differently in each eye.
+    const float shift = projection[0][0] * kStereoHalfBaselineRatio;
+    m_projectionMatrices[LeftEye][2][0] += shift;
+    m_projectionMatrices[RightEye][2][0] -= shift;
 
     m_inverseProjectionMatrices[LeftEye] = glm::inverse(m_projectionMatrices[LeftEye]);
     m_inverseProjectionMatrices[MonoEye] = glm::inverse(m_projectionMatrices[MonoEye]);
     m_inverseProjectionMatrices[RightEye] = glm::inverse(m_projectionMatrices[RightEye]);
   }
 
+  updateProjectionViewMatrices();
+}
+
+void Z3DCamera::updateProjectionViewMatrices()
+{
   m_projectionViewMatrices[LeftEye] = m_projectionMatrices[LeftEye] * m_viewMatrices[LeftEye];
   m_projectionViewMatrices[MonoEye] = m_projectionMatrices[MonoEye] * m_viewMatrices[MonoEye];
   m_projectionViewMatrices[RightEye] = m_projectionMatrices[RightEye] * m_viewMatrices[RightEye];

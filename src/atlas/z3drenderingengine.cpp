@@ -417,13 +417,8 @@ void updateGenericGpuInfoFromVulkanPhysicalDevice(vk::raii::PhysicalDevice& phys
   VLOG(1) << "Updated Z3DGpuInfo caps from Vulkan device";
 }
 
-bool useFrameMajorAnimationExport(std::span<Z3DFilter* const> filters, Z3DScreenShotType screenshotType)
+bool useFrameMajorAnimationExport(std::span<Z3DFilter* const> filters)
 {
-  // Stereo eye placement can still depend on the previous clipping range.
-  if (screenshotType != Z3DScreenShotType::MonoView) {
-    return false;
-  }
-
   // A mesh LOD selection covers the entire frame. Image layers benefit from
   // revisiting one tile across frames. Include hidden filters since visibility
   // can change during the animation.
@@ -1565,7 +1560,9 @@ void Z3DRenderingEngine::checkVulkanTileWorkerExecutionContext() const
     << "A Vulkan tile worker must observe failures on its own scratch-pool device";
 }
 
-void Z3DRenderingEngine::beginVulkanTileExport(glm::uvec2 fullOutputExtent, folly::CancellationToken cancellationToken)
+void Z3DRenderingEngine::beginVulkanTileExport(glm::uvec2 fullOutputExtent,
+                                               bool stereo,
+                                               folly::CancellationToken cancellationToken)
 {
   checkVulkanTileWorkerExecutionContext();
   CHECK(m_pendingVulkanTile == nullptr) << "A Vulkan tile export cannot begin with an outstanding tile";
@@ -1578,7 +1575,7 @@ void Z3DRenderingEngine::beginVulkanTileExport(glm::uvec2 fullOutputExtent, foll
   auto preparationGuard = folly::makeGuard([this]() {
     finishMeshFiltersForExport();
   });
-  prepareMeshFiltersForExport(fullOutputExtent, cancellationToken);
+  prepareMeshFiltersForExport(fullOutputExtent, stereo, cancellationToken);
   m_vulkanTilePreviousReadbackCompletionPolicy = m_compositor->readbackCompletionPolicy();
   m_compositor->setReadbackCompletionPolicy(ReadbackCompletionPolicy::ReturnAfterSubmit);
   m_vulkanTileExportExtent = fullOutputExtent;
@@ -2077,7 +2074,7 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
           0,
           kTileRenderProgressMax));
       };
-      if (useFrameMajorAnimationExport(m_pipeline, sst)) {
+      if (useFrameMajorAnimationExport(m_pipeline)) {
         for (int i = startFrame; i < endFrame; ++i) {
           selectFrame(i);
           for (const auto& tile : *tileDescriptors) {
@@ -3055,6 +3052,7 @@ std::vector<Z3DMeshFilter*> Z3DRenderingEngine::resolveMeshBoundsForExport(folly
 }
 
 void Z3DRenderingEngine::prepareMeshFiltersForExport(const glm::uvec2& exportSize,
+                                                     bool stereo,
                                                      folly::CancellationToken cancellationToken)
 {
   finishMeshFiltersForExport();
@@ -3066,7 +3064,7 @@ void Z3DRenderingEngine::prepareMeshFiltersForExport(const glm::uvec2& exportSiz
     finishMeshFiltersForExport();
   });
   for (auto* mesh : m_exportPreparedMeshFilters) {
-    mesh->beginExportMeshLod(exportSize, cancellationToken);
+    mesh->beginExportMeshLod(exportSize, stereo, cancellationToken);
   }
   rollback.dismiss();
 }
@@ -3945,7 +3943,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
       logVulkanTiledCapture ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     double tilePhaseMilliseconds = 0.0;
     if (!useWorkerPool) {
-      prepareMeshFiltersForExport(glm::uvec2(width, height), cancellationToken);
+      prepareMeshFiltersForExport(glm::uvec2(width, height), sst != Z3DScreenShotType::MonoView, cancellationToken);
     }
     if (reportProgress) {
       Q_EMIT progressChanged(20);
@@ -4102,7 +4100,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePriv
   const glm::uvec2 validOutputExtent = tile.validOutputExtent();
 
   m_globalParas->camera.viewportChanged(fullOutputExtent);
-  prepareMeshFiltersForExport(fullOutputExtent, cancellationToken);
+  prepareMeshFiltersForExport(fullOutputExtent, sst != Z3DScreenShotType::MonoView, cancellationToken);
   auto meshExportGuard = folly::makeGuard([this]() {
     finishMeshFiltersForExport();
   });
@@ -4160,7 +4158,7 @@ void Z3DRenderingEngine::takeScreenShotPrivate(const QString& filename,
   if (reportProgress) {
     Q_EMIT progressChanged(25);
   }
-  prepareMeshFiltersForExport(m_outputSize, cancellationToken);
+  prepareMeshFiltersForExport(m_outputSize, sst != Z3DScreenShotType::MonoView, cancellationToken);
   if (reportProgress) {
     Q_EMIT progressChanged(45);
   }

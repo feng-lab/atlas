@@ -531,7 +531,9 @@ private:
 
   std::vector<Z3DMeshFilter*> resolveMeshBoundsForExport(folly::CancellationToken cancellationToken);
 
-  void prepareMeshFiltersForExport(const glm::uvec2& exportSize, folly::CancellationToken cancellationToken = {});
+  void prepareMeshFiltersForExport(const glm::uvec2& exportSize,
+                                   bool stereo,
+                                   folly::CancellationToken cancellationToken = {});
   void finishMeshFiltersForExport();
 
   struct PendingVulkanTile;
@@ -574,7 +576,7 @@ private:
                                                                      glm::uvec2 attachmentPixel) const;
   void cancelVulkanInteractiveMouseGestures() noexcept;
   void checkVulkanTileWorkerExecutionContext() const;
-  void beginVulkanTileExport(glm::uvec2 fullOutputExtent, folly::CancellationToken cancellationToken = {});
+  void beginVulkanTileExport(glm::uvec2 fullOutputExtent, bool stereo, folly::CancellationToken cancellationToken = {});
   void endVulkanTileExport();
   void abandonVulkanTileExportAfterFailure();
   void prepareVulkanInteractiveRegion(const Z3DTileDescriptor& region);

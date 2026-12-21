@@ -21,9 +21,11 @@
 #include <folly/coro/WithCancellation.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <ranges>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -453,10 +455,21 @@ QString Z3DMeshFilter::regionName() const
   return m_regionNode ? m_regionNode->name : QString();
 }
 
-double Z3DMeshFilter::process(Z3DEye)
+bool Z3DMeshFilter::isValid(Z3DEye eye) const
+{
+  // The mesh list and streaming requests are shared by the views, while the
+  // base filter tracks validity separately for mono, left and right.
+  if (m_runtimeNgManifest && m_runtimeNgProgressiveRendering && !m_runtimeNgExportActive &&
+      m_runtimeNgStereo != (eye != MonoEye)) {
+    return false;
+  }
+  return Z3DGeometryFilter::isValid(eye);
+}
+
+double Z3DMeshFilter::process(Z3DEye eye)
 {
   syncRendererState();
-  applyRuntimeNeuroglancerSelection();
+  applyRuntimeNeuroglancerSelection(eye != MonoEye);
 
   if (m_dataIsInvalid) {
     prepareData();
@@ -508,7 +521,30 @@ bool Z3DMeshFilter::resolveExportMeshLodBounds(folly::CancellationToken cancella
   return true;
 }
 
-void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport, folly::CancellationToken cancellationToken)
+std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
+Z3DMeshFilter::desiredRuntimeNeuroglancerChunks(const glm::uvec2& viewport, bool stereo, float detailCutoff) const
+{
+  const auto& camera = m_globalParameters.camera.get();
+  const auto transform = coordTransform();
+  const auto storedToLocal = m_runtimeNgSource->multiLodStoredToLocalVoxelTransform();
+  const auto projection = [&](Z3DEye eye) {
+    return camera.projectionViewMatrix(eye) * transform * storedToLocal;
+  };
+  std::array<glm::mat4, 2> views;
+  views[0] = projection(stereo ? LeftEye : MonoEye);
+  if (stereo) {
+    views[1] = projection(RightEye);
+  }
+  return ZNeuroglancerPrecomputedMeshSource::desiredChunksForViews(*m_runtimeNgManifest,
+                                                                   std::span(views).first(stereo ? 2 : 1),
+                                                                   detailCutoff,
+                                                                   viewport.x,
+                                                                   viewport.y);
+}
+
+void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport,
+                                       bool stereo,
+                                       folly::CancellationToken cancellationToken)
 {
   CHECK(m_runtimeNgSourceKey && m_runtimeNgSource && m_runtimeNgManifest);
   maybeCancel(cancellationToken);
@@ -526,15 +562,7 @@ void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport, folly::Ca
   invalidateResult();
   m_runtimeNgFailedRows.clear();
 
-  const glm::mat4 modelViewProjection = m_globalParameters.camera.get().projectionViewMatrix(MonoEye) *
-                                        coordTransform() * m_runtimeNgSource->multiLodStoredToLocalVoxelTransform();
-  const auto clippingPlanes = ZNeuroglancerPrecomputedMeshSource::getFrustumPlanes(modelViewProjection);
-  const auto desiredRows = ZNeuroglancerPrecomputedMeshSource::desiredChunksForView(*m_runtimeNgManifest,
-                                                                                    modelViewProjection,
-                                                                                    clippingPlanes,
-                                                                                    kRuntimeNgIdleDetailCutoff,
-                                                                                    fullViewport.x,
-                                                                                    fullViewport.y);
+  const auto desiredRows = desiredRuntimeNeuroglancerChunks(fullViewport, stereo, kRuntimeNgIdleDetailCutoff);
 
   // The full viewport selects the visible parents and children. Interactive
   // base warmup can also contain unrelated rows outside the export frustum.
@@ -593,16 +621,12 @@ void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport, folly::Ca
                            m_runtimeNgLoadedRows.size());
   }
 
-  const auto drawChunks = ZNeuroglancerPrecomputedMeshSource::chunksToDrawForView(
-    *m_runtimeNgManifest,
-    modelViewProjection,
-    clippingPlanes,
-    kRuntimeNgIdleDetailCutoff,
-    fullViewport.x,
-    fullViewport.y,
-    [this](uint32_t /*lod*/, uint32_t row, float /*renderScale*/) {
-      return m_runtimeNgLoadedRows.contains(row);
-    });
+  const auto drawChunks =
+    ZNeuroglancerPrecomputedMeshSource::chunksToDraw(*m_runtimeNgManifest,
+                                                     desiredRows,
+                                                     [this](uint32_t /*lod*/, uint32_t row, float /*renderScale*/) {
+                                                       return m_runtimeNgLoadedRows.contains(row);
+                                                     });
 
   std::vector<ZMesh*> frozenVisibleMeshes;
   std::vector<glm::mat4> frozenVisiblePosTransforms;
@@ -1648,13 +1672,13 @@ size_t Z3DMeshFilter::pumpRuntimeNeuroglancerRequests()
   return requestRuntimeNeuroglancerRows(m_runtimeNgRequestFrontierRows);
 }
 
-void Z3DMeshFilter::applyRuntimeNeuroglancerSelection()
+void Z3DMeshFilter::applyRuntimeNeuroglancerSelection(bool stereo)
 {
   if (m_runtimeNgExportActive || !m_runtimeNgProgressiveRendering) {
     return;
   }
 
-  if (!m_runtimeNgSource || !m_runtimeNgManifest || !m_runtimeNgSelectionDirty) {
+  if (!m_runtimeNgSource || !m_runtimeNgManifest || (!m_runtimeNgSelectionDirty && m_runtimeNgStereo == stereo)) {
     return;
   }
 
@@ -1669,6 +1693,7 @@ void Z3DMeshFilter::applyRuntimeNeuroglancerSelection()
 
   const bool wantGpuTransform = absl::GetFlag(FLAGS_atlas_ng_mesh_runtime_lod_gpu_transform);
 
+  m_runtimeNgStereo = stereo;
   m_runtimeNgSelectionDirty = false;
   if (!m_runtimeNgBaseReady) {
     setRuntimeNeuroglancerRequestFrontier(RuntimeNeuroglancerRequestFrontierMode::BaseWarmup, m_runtimeNgBaseRows);
@@ -1676,96 +1701,20 @@ void Z3DMeshFilter::applyRuntimeNeuroglancerSelection()
     if (hasMeshGeometry(m_origMeshList)) {
       return;
     }
-
-    // Mesh was deferred (no imported coarse mesh). Render whatever coarsest
-    // chunks we have so far while we continue streaming the full base working
-    // set in the background.
-    const float detailCutoff = kRuntimeNgInteractionDetailCutoff;
-    const glm::mat4 modelViewProjection = m_globalParameters.camera.get().projectionViewMatrix(MonoEye) *
-                                          coordTransform() * m_runtimeNgSource->multiLodStoredToLocalVoxelTransform();
-    const auto clippingPlanes = ZNeuroglancerPrecomputedMeshSource::getFrustumPlanes(modelViewProjection);
-
-    const auto drawChunks = ZNeuroglancerPrecomputedMeshSource::chunksToDrawForView(
-      *m_runtimeNgManifest,
-      modelViewProjection,
-      clippingPlanes,
-      detailCutoff,
-      sceneViewport.x,
-      sceneViewport.y,
-      [this](uint32_t /*lod*/, uint32_t row, float /*renderScale*/) {
-        return m_runtimeNgLoadedRows.contains(row);
-      });
-
-    std::vector<ZMesh*> newVisibleMeshes;
-    std::vector<glm::mat4> newVisiblePosTransforms;
-    std::vector<glm::mat3> newVisiblePosTransformNormalMatrices;
-    if (wantGpuTransform) {
-      newVisiblePosTransforms.reserve(drawChunks.size());
-      newVisiblePosTransformNormalMatrices.reserve(drawChunks.size());
-    }
-    for (const auto& drawChunk : drawChunks) {
-      auto it = m_runtimeNgLoadedRows.find(drawChunk.row);
-      if (it == m_runtimeNgLoadedRows.end()) {
-        continue;
-      }
-      const auto& chunkMesh = it->second;
-      CHECK(chunkMesh);
-      if (wantGpuTransform) {
-        CHECK(chunkMesh->hasVertexToLocalVoxelTransforms())
-          << "Runtime NG GPU transform requires chunk meshes to supply vertex->local transforms";
-        CHECK(chunkMesh->vertexToLocalVoxelTransforms.size() == chunkMesh->subMeshes.size());
-        CHECK(chunkMesh->vertexToLocalVoxelNormalMatrices.size() == chunkMesh->subMeshes.size());
-      }
-      CHECK(drawChunk.subChunkBegin <= drawChunk.subChunkEnd);
-      CHECK(drawChunk.subChunkEnd <= chunkMesh->subMeshes.size());
-      for (uint32_t i = drawChunk.subChunkBegin; i < drawChunk.subChunkEnd; ++i) {
-        const auto& subMesh = chunkMesh->subMeshes[i];
-        if (subMesh && !subMesh->empty()) {
-          newVisibleMeshes.push_back(subMesh.get());
-          if (wantGpuTransform) {
-            newVisiblePosTransforms.push_back(chunkMesh->vertexToLocalVoxelTransforms[i]);
-            newVisiblePosTransformNormalMatrices.push_back(chunkMesh->vertexToLocalVoxelNormalMatrices[i]);
-          }
-        }
-      }
-    }
-
-    const bool visibleChanged = (newVisibleMeshes != m_runtimeNgVisibleMeshes) ||
-                                (newVisiblePosTransforms != m_runtimeNgVisiblePosTransforms) ||
-                                (newVisiblePosTransformNormalMatrices != m_runtimeNgVisiblePosTransformNormalMatrices);
-    if (visibleChanged) {
-      m_runtimeNgVisibleMeshes = std::move(newVisibleMeshes);
-      m_runtimeNgVisiblePosTransforms = std::move(newVisiblePosTransforms);
-      m_runtimeNgVisiblePosTransformNormalMatrices = std::move(newVisiblePosTransformNormalMatrices);
-      getVisibleData();
-      m_dataIsInvalid = true;
-      invalidateResult();
-    }
-    return;
   }
 
-  const float detailCutoff =
-    m_runtimeNgInteractionActive ? kRuntimeNgInteractionDetailCutoff : kRuntimeNgIdleDetailCutoff;
-  const glm::mat4 modelViewProjection = m_globalParameters.camera.get().projectionViewMatrix(MonoEye) *
-                                        coordTransform() * m_runtimeNgSource->multiLodStoredToLocalVoxelTransform();
-  const auto clippingPlanes = ZNeuroglancerPrecomputedMeshSource::getFrustumPlanes(modelViewProjection);
-  const bool deferViewDrivenRefinementUntilIdle = m_runtimeNgBaseReady && m_runtimeNgInteractionActive;
-
-  size_t desiredRowCount = 0;
+  // During base warmup, draw available coarse chunks without replacing the base
+  // requests. Once ready, share one traversal between streaming and drawing.
+  const float detailCutoff = !m_runtimeNgBaseReady || m_runtimeNgInteractionActive ? kRuntimeNgInteractionDetailCutoff
+                                                                                   : kRuntimeNgIdleDetailCutoff;
+  const auto desiredRows = desiredRuntimeNeuroglancerChunks(sceneViewport, stereo, detailCutoff);
   size_t remainingDesiredRows = 0;
   size_t rowsToLoadNow = 0;
-  if (deferViewDrivenRefinementUntilIdle) {
+  if (m_runtimeNgBaseReady && m_runtimeNgInteractionActive) {
     if (m_runtimeNgRequestFrontierMode == RuntimeNeuroglancerRequestFrontierMode::ViewDriven) {
       clearRuntimeNeuroglancerRequestFrontier();
     }
-  } else {
-    const auto desiredRows = ZNeuroglancerPrecomputedMeshSource::desiredChunksForView(*m_runtimeNgManifest,
-                                                                                      modelViewProjection,
-                                                                                      clippingPlanes,
-                                                                                      detailCutoff,
-                                                                                      sceneViewport.x,
-                                                                                      sceneViewport.y);
-    desiredRowCount = desiredRows.size();
+  } else if (m_runtimeNgBaseReady) {
     std::vector<uint32_t> desiredFrontierRows;
     desiredFrontierRows.reserve(desiredRows.size());
     std::unordered_set<uint32_t> desiredRowSet;
@@ -1802,16 +1751,12 @@ void Z3DMeshFilter::applyRuntimeNeuroglancerSelection()
     rowsToLoadNow = pumpRuntimeNeuroglancerRequests();
   }
 
-  const auto drawChunks = ZNeuroglancerPrecomputedMeshSource::chunksToDrawForView(
-    *m_runtimeNgManifest,
-    modelViewProjection,
-    clippingPlanes,
-    detailCutoff,
-    sceneViewport.x,
-    sceneViewport.y,
-    [this](uint32_t /*lod*/, uint32_t row, float /*renderScale*/) {
-      return m_runtimeNgLoadedRows.contains(row);
-    });
+  const auto drawChunks =
+    ZNeuroglancerPrecomputedMeshSource::chunksToDraw(*m_runtimeNgManifest,
+                                                     desiredRows,
+                                                     [this](uint32_t /*lod*/, uint32_t row, float /*renderScale*/) {
+                                                       return m_runtimeNgLoadedRows.contains(row);
+                                                     });
 
   std::vector<ZMesh*> newVisibleMeshes;
   std::vector<glm::mat4> newVisiblePosTransforms;
@@ -1860,7 +1805,7 @@ void Z3DMeshFilter::applyRuntimeNeuroglancerSelection()
       "gpuTransformEnabled={} visibleChanged={}",
       m_runtimeNgSourceKey->segmentId,
       m_runtimeNgSourceKey->meshSourceDirUrl,
-      desiredRowCount,
+      desiredRows.size(),
       remainingDesiredRows,
       rowsToLoadNow,
       m_runtimeNgLoadedRows.size(),

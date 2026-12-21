@@ -61,11 +61,74 @@ void expectTileProjectionMatchesFullCamera(RenderBackend backend, Z3DCamera::Pro
   const glm::uvec2 attachmentExtent = tile.attachmentExtent();
   const glm::dvec2 expandedRenderOrigin(tile.normalizedLeft() * fullExtent.x, tile.normalizedBottom() * fullExtent.y);
   const glm::ivec4 tileViewport(0, 0, attachmentExtent.x, attachmentExtent.y);
-  for (const glm::vec3& worldPoint : worldPoints) {
-    const glm::vec3 fullScreen = fullCamera.worldToScreen(worldPoint, fullViewport);
-    const glm::vec3 tileScreen = tileCamera.worldToScreen(worldPoint, tileViewport);
-    EXPECT_NEAR(tileScreen.x, fullScreen.x - static_cast<float>(expandedRenderOrigin.x), 1e-3f);
-    EXPECT_NEAR(tileScreen.y, fullScreen.y - static_cast<float>(expandedRenderOrigin.y), 1e-3f);
+  for (const auto eye : {MonoEye, LeftEye, RightEye}) {
+    for (const glm::vec3& worldPoint : worldPoints) {
+      const glm::vec3 fullScreen = fullCamera.worldToScreen(worldPoint, fullViewport, eye);
+      const glm::vec3 tileScreen = tileCamera.worldToScreen(worldPoint, tileViewport, eye);
+      EXPECT_NEAR(tileScreen.x, fullScreen.x - static_cast<float>(expandedRenderOrigin.x), 1e-3f);
+      EXPECT_NEAR(tileScreen.y, fullScreen.y - static_cast<float>(expandedRenderOrigin.y), 1e-3f);
+    }
+  }
+}
+
+TEST(Z3DTileDescriptorTest, StereoUsesCurrentPoseAndFrustumRegardlessOfUpdateOrder)
+{
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    for (const auto projection : {Z3DCamera::ProjectionType::Perspective, Z3DCamera::ProjectionType::Orthographic}) {
+      Z3DCamera camera(backend);
+      camera.setProjectionType(projection);
+      camera.setCamera({2, 3, 10}, {2, 3, 0}, {0, 1, 0.5f});
+      camera.resetCameraNearFarPlane(-3, 3, -4, 4, -2, 2);
+      Z3DCamera reference(backend);
+      reference.setFrustum(camera.fieldOfView(), camera.aspectRatio(), camera.nearDist(), camera.farDist());
+      reference.setCamera({2, 3, 10}, {2, 3, 0}, {0, 1, 0.5f});
+      reference.setProjectionType(projection);
+      for (const auto eye : {LeftEye, RightEye, MonoEye}) {
+        EXPECT_EQ(camera.viewMatrix(eye), reference.viewMatrix(eye));
+        EXPECT_EQ(camera.projectionViewMatrix(eye), reference.projectionViewMatrix(eye));
+        EXPECT_EQ(camera.projectionViewMatrix(eye), camera.projectionMatrix(eye) * camera.viewMatrix(eye));
+      }
+    }
+  }
+}
+
+TEST(Z3DTileDescriptorTest, SmallSceneClippingDoesNotDependOnPreviousBounds)
+{
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    Z3DCamera camera(backend);
+    camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+    auto direct = camera;
+    camera.resetCameraNearFarPlane(-1, 1, -1, 1, -2e-5, -1e-5);
+    // Small absolute changes can still move a substantial fraction of the view.
+    camera.resetCameraNearFarPlane(-1, 1, -1, 1, -2.05e-5, -1.05e-5);
+    direct.resetCameraNearFarPlane(-1, 1, -1, 1, -2.05e-5, -1.05e-5);
+    for (const auto eye : {MonoEye, LeftEye, RightEye}) {
+      EXPECT_EQ(camera.projectionViewMatrix(eye), direct.projectionViewMatrix(eye));
+    }
+  }
+}
+
+TEST(Z3DTileDescriptorTest, PerspectiveStereoConvergesAtTargetAcrossClipRanges)
+{
+  const glm::ivec4 viewport(0, 0, 1280, 960);
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    Z3DCamera camera(backend);
+    camera.setCamera({2, 3, 10}, {2, 3, 0}, {0, 1, 0.5f});
+    const auto initial = camera;
+    for (const auto nearPlane : {0.1f, 3.f}) {
+      camera.setNearDist(nearPlane);
+      for (const auto eye : {LeftEye, RightEye}) {
+        EXPECT_EQ(camera.viewMatrix(eye), initial.viewMatrix(eye));
+        const auto target = camera.worldToScreen({2, 3, 0}, viewport, eye);
+        EXPECT_NEAR(target.x, 640.f, 1e-3f);
+        const auto front = camera.worldToScreen({2, 3, 5}, viewport, eye);
+        const auto back = camera.worldToScreen({2, 3, -5}, viewport, eye);
+        EXPECT_GT(eye == LeftEye ? front.x - target.x : target.x - front.x, 0.f);
+        EXPECT_LT(eye == LeftEye ? back.x - target.x : target.x - back.x, 0.f);
+        EXPECT_EQ(front.y, target.y);
+        EXPECT_EQ(front.z, camera.worldToScreen({2, 3, 5}, viewport).z);
+      }
+    }
   }
 }
 

@@ -223,6 +223,22 @@ public:
 
   [[nodiscard]] static std::array<float, 24> getFrustumPlanes(const glm::mat4& modelViewProjection);
 
+  // One full-frame traversal for a mono view or a stereo pair. Keep the finest
+  // detail requested by any eye that sees the chunk.
+  [[nodiscard]] static std::vector<MultiLodDesiredChunk>
+  desiredChunksForViews(const MultiLodManifest& manifest,
+                        std::span<const glm::mat4> modelViewProjections,
+                        float detailCutoff,
+                        uint32_t viewportWidth,
+                        uint32_t viewportHeight);
+
+  // Reuse the selection in traversal order so loaded children replace exactly
+  // their part of the parent, even when the eyes see different children.
+  [[nodiscard]] static std::vector<MultiLodDrawChunk>
+  chunksToDraw(const MultiLodManifest& manifest,
+               std::span<const MultiLodDesiredChunk> desiredChunks,
+               const std::function<bool(uint32_t lod, uint32_t row, float renderScale)>& hasChunk);
+
   [[nodiscard]] static std::vector<MultiLodDesiredChunk>
   desiredChunksForView(const MultiLodManifest& manifest,
                        const glm::mat4& modelViewProjection,

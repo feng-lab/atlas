@@ -1977,7 +1977,12 @@ Transparency Methods
 
 Stereo and Screenshots
 
-- Stereo: left/right eyes rendered separately; compositor holds per-eye ready/current targets.
+- Perspective stereo converges at the camera target. Changes to clipping planes must leave both eye
+  positions unchanged. Orthographic views use parallel rays with an offset based on the current frustum.
+  Keep the legacy eye separation angle in scene and animation data for compatibility.
+- Select runtime mesh detail once for both eyes before cropping the frame. Include chunks visible to either
+  eye and use the finer requested detail where both see a chunk. Resolve parent fallback on that shared
+  selection so a coarse parent cannot overlap detail requested by the other eye.
 - Screenshots: a single shot uses the current canvas size. `makeZ3DTileDescriptors()` produces the validated descriptors
   used by tiled still and animation export. Each descriptor stores the full output extent, a bottom-left-origin valid
   output rectangle, and guard width, and derives attachment geometry, normalized frustum bounds, and top-left assembly
@@ -2137,8 +2142,8 @@ Vulkan device selection
   corresponding one-to-one with `--use_gpu_devices`. One ordinary single-device Atlas process owns each active range;
   multi-range exports launch child processes.
   Each frame is assigned to exactly one process. That process retains ownership of its adjacent range, document, renderer,
-  and caches for the range's lifetime. Tiled mono exports with a runtime mesh source and no image layers
-  finish a frame together to reuse its mesh selection. Other exports keep each tile across consecutive
+  and caches for the range's lifetime. Tiled exports with a runtime mesh source and no image layers
+  finish each frame together to reuse its mesh data. Other exports keep each tile across consecutive
   frames for image cache locality. Include hidden image layers when deciding because visibility can animate.
   Both orders assemble frames in parallel using each frame's readback orientation. Vulkan
   workers receive the corresponding `--atlas_vk_device_index` preference. The supervisor reads the animation metadata

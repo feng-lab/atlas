@@ -365,7 +365,9 @@ protected:
 
   void updateFrustum();
 
-  void makeViewMatrices();
+  void makeStereoViewMatrices();
+
+  void updateProjectionViewMatrices();
 
   void makeProjectionMatrices();
 
@@ -379,11 +381,9 @@ private:
   float m_nearDist = .1f;
   float m_farDist = 50.f;
   float m_windowAspectRatio = 1.f;
-  float m_eyeSeparationAngle = glm::radians(8.f); // angle between two eyes to focus point
+  float m_eyeSeparationAngle = glm::radians(8.f); // Retained for scene and animation compatibility.
 
   // derived camera variables
-  float m_eyeSeparation; // dist from left eye to right eye
-  float m_focusDistance;
   glm::vec3 m_viewVector; // normalized vector from eye to center (center - eye)
   float m_centerDist; // distance from eye to center
   glm::vec3 m_strafeVector; // normalized vector point at right in eye space
@@ -400,7 +400,7 @@ private:
 
   // derived matrices
   glm::mat4 m_viewMatrices[3];
-  glm::mat4 m_projectionMatrices[3];
+  glm::mat4 m_projectionMatrices[3]{};
   glm::mat4 m_inverseViewMatrices[3];
   glm::mat4 m_inverseProjectionMatrices[3];
   glm::mat3 m_normalMatrices[3];
