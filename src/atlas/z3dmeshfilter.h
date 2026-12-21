@@ -69,6 +69,11 @@ public:
   void setExternalSourceState(json::value sourceJson, std::shared_ptr<const ZNeuroglancerRemoteContext> remoteContext);
   void setViewport(glm::uvec2 viewport) override;
   void setViewport(glm::uvec4 viewport) override;
+  [[nodiscard]] bool hasRuntimeMeshSource() const
+  {
+    return m_runtimeNgSourceKey.has_value();
+  }
+
   [[nodiscard]] bool resolveExportMeshLodBounds(folly::CancellationToken cancellationToken);
   void beginExportMeshLod(const glm::uvec2& fullViewport, folly::CancellationToken cancellationToken = {});
   void endExportMeshLod();

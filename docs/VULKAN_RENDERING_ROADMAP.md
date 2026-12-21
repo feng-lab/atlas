@@ -851,15 +851,24 @@ changes.
   retaining four versions per batch reduced rendering from 5.88 to 3.40 s. Completing each
   frame's tiles together took 2.47 s with identical images and required no history cache.
   Keep parallel frame assembly. Saving frames synchronously erased the wall-time gain.
-- [ ] **Evaluate frame ordering for mesh LOD animations.** Animated visibility and transforms
-  matched on both backends. The six-frame zoom also improved with a 4 GiB Vulkan residency
-  budget. With automatic budgeting, peak process memory grew by 0.8 GB. Check larger scenes,
-  stereo, cancellation and tighter budgets before changing traversal. Preserve tile locality
-  for paged volumes.
+- [x] **Reuse mesh LODs within mono animation frames.** On the M5 Pro, the six-frame 4K zoom
+  rendered in 1.01 s versus 2.03 s on Vulkan and 0.69 s versus 1.77 s on OpenGL. Mixed scenes
+  retain tile locality even when the image layer starts hidden. Test cancellation and retry with
+  the mesh LOD export smoke tests in `Z3DGeometryTest`.
+- [x] **Use each frame's backend for tile assembly.** A legacy OpenGL → Vulkan → OpenGL
+  animation applied the last frame's readback orientation to the entire range, reversing
+  rows inside every Vulkan tile. All three frames now match their single-backend references.
 - [x] **Protect static geometry updates under pressure.** At 2 GiB, acquiring an index buffer
   could evict its own unfinished mesh replacement. At 1.5 GiB, optional geometry could prevent
   the final copy from restoring scratch targets. All 42 frames matched across seven Vulkan
   residency budgets from 1 to 4 GiB after both fixes.
+- [ ] **Measure temporary upload retention.** Reusing mesh batches promoted more geometry while
+  old upload pages were still allocated. Peak process memory rose from 6.75 to 7.55 GB.
+  One frame in flight brought it down to 5.87 GB. Check other export workloads before changing
+  scheduling or upload page retention.
+- [ ] **Stabilize stereo before changing its traversal.** Eye placement uses a previous clipping
+  range. Compare target-based convergence and refreshed clipping-based convergence with moving
+  objects, orthographic projection and existing stereo settings. Preserve mono output.
 - [x] **Check depth peeling convergence and submission cost.** A zero-alpha rear surface could
   hide interior layers on both backends. OpenGL also needed the previous peel's textures for image
   layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on

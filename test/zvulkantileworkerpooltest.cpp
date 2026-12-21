@@ -3230,6 +3230,48 @@ void runMeshLodExportSmoke(RenderBackend backend)
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(recolored, 320, 240));
   EXPECT_GT(QImage(output).pixelColor(160, 120).red(), QImage(recolored).pixelColor(160, 120).red());
   EXPECT_GT(QImage(recolored).pixelColor(160, 120).blue(), QImage(output).pixelColor(160, 120).blue());
+
+  // Four tiles and a nonzero start frame exercise both traversal orders.
+  // Interrupt a frame after the first tile, then reuse the same engine.
+  QTemporaryDir frames;
+  ASSERT_TRUE(frames.isValid());
+  const QString folder = frames.path();
+  std::vector<int> visits;
+  bool cancel = true;
+  Z3DAnimation animation(doc);
+  animation.bindView(&engine);
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+  QObject::connect(&engine, &Z3DRenderingEngine::progressChanged, &animation, [&](int percent) {
+    if (percent > 0 && percent < 99) {
+      visits.push_back(static_cast<int>(std::lround(24 * animation.currentTime())));
+      if (cancel) {
+        engine.cancelCapture();
+      }
+    }
+  });
+  const auto render = [&](Z3DScreenShotType mode) {
+    visits.clear();
+    engine.export3DAnimation(&animation, {}, 24, 1, 3, glm::ivec2(320, 240), true, mode, &folder, true, 160, 16);
+  };
+  render(Z3DScreenShotType::MonoView);
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_EQ(errors.front().front().toString(), QStringLiteral("cancelled"));
+  EXPECT_EQ(visits, (std::vector<int>{1}));
+  EXPECT_TRUE(QDir(folder).isEmpty(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot));
+
+  cancel = false;
+  errors.clear();
+  render(Z3DScreenShotType::MonoView);
+  ASSERT_TRUE(errors.isEmpty());
+  EXPECT_EQ(visits, (std::vector<int>{1, 1, 1, 1, 2, 2, 2, 2}));
+  const auto files = QDir(folder).entryList({QStringLiteral("*.png")}, QDir::Files);
+  ASSERT_EQ(files.size(), 2);
+  EXPECT_EQ(QImage(frames.filePath(files[0])), QImage(frames.filePath(files[1])));
+
+  render(Z3DScreenShotType::FullSideBySideStereoView);
+  ASSERT_TRUE(errors.isEmpty());
+  EXPECT_EQ(visits, (std::vector<int>{1, 2, 2, 1, 1, 2, 2, 1}));
+  EXPECT_EQ(QImage(frames.filePath(files[0])).size(), QSize(640, 240));
 }
 
 TEST(Z3DGeometryTest, VulkanMeshLodExportRequiresVisibleRows)

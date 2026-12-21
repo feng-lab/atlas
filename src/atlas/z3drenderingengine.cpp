@@ -417,6 +417,28 @@ void updateGenericGpuInfoFromVulkanPhysicalDevice(vk::raii::PhysicalDevice& phys
   VLOG(1) << "Updated Z3DGpuInfo caps from Vulkan device";
 }
 
+bool useFrameMajorAnimationExport(std::span<Z3DFilter* const> filters, Z3DScreenShotType screenshotType)
+{
+  // Stereo eye placement can still depend on the previous clipping range.
+  if (screenshotType != Z3DScreenShotType::MonoView) {
+    return false;
+  }
+
+  // A mesh LOD selection covers the entire frame. Image layers benefit from
+  // revisiting one tile across frames. Include hidden filters since visibility
+  // can change during the animation.
+  bool hasMeshSource = false;
+  for (const auto* filter : filters) {
+    if (dynamic_cast<const Z3DImgFilter*>(filter)) {
+      return false;
+    }
+    if (const auto* mesh = dynamic_cast<const Z3DMeshFilter*>(filter); mesh && mesh->hasRuntimeMeshSource()) {
+      hasMeshSource = true;
+    }
+  }
+  return hasMeshSource;
+}
+
 std::pair<QString, QString> animationTilePaths(const QDir& directory,
                                                int frameIndex,
                                                const Z3DTileDescriptor& tile,
@@ -2037,28 +2059,43 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
       const int64_t totalTileFrames = static_cast<int64_t>(tileDescriptors->size()) * numFrame;
       CHECK(totalTileFrames > 0);
       int64_t completedTileFrames = 0;
-      bool forwardFrame = false;
-      for (const Z3DTileDescriptor& tile : *tileDescriptors) {
+      const size_t composeFrameCount = static_cast<size_t>(numFrame);
+      std::vector<bool> flipYForSave(composeFrameCount);
+      const auto selectFrame = [&](int i) {
         maybeCancel(token);
-        forwardFrame = !forwardFrame;
-        for (int i = forwardFrame ? startFrame : (endFrame - 1); forwardFrame ? (i < endFrame) : (i >= startFrame);
-             forwardFrame ? ++i : --i) {
-          maybeCancel(token);
-
-          animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
-          const auto [filepath, rightFilepath] = animationTilePaths(tileDirectory, i, tile, sst);
-          takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePrivate(filepath, rightFilepath, sst, tile, token);
-          ++completedTileFrames;
-          Q_EMIT progressChanged(std::clamp<int>(
-            std::floor(static_cast<double>(completedTileFrames) * kTileRenderProgressMax / totalTileFrames),
-            0,
-            kTileRenderProgressMax));
+        animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
+        // A backend keyframe can change readback orientation within the range.
+        const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
+        flipYForSave[i - startFrame] = shouldFlipYWhenSaving(backend);
+      };
+      const auto renderTile = [&](int i, const Z3DTileDescriptor& tile) {
+        const auto [filepath, rightFilepath] = animationTilePaths(tileDirectory, i, tile, sst);
+        takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePrivate(filepath, rightFilepath, sst, tile, token);
+        ++completedTileFrames;
+        Q_EMIT progressChanged(std::clamp<int>(
+          std::floor(static_cast<double>(completedTileFrames) * kTileRenderProgressMax / totalTileFrames),
+          0,
+          kTileRenderProgressMax));
+      };
+      if (useFrameMajorAnimationExport(m_pipeline, sst)) {
+        for (int i = startFrame; i < endFrame; ++i) {
+          selectFrame(i);
+          for (const auto& tile : *tileDescriptors) {
+            renderTile(i, tile);
+          }
+        }
+      } else {
+        bool forward = true;
+        for (const auto& tile : *tileDescriptors) {
+          for (int offset = 0; offset < numFrame; ++offset) {
+            const int i = forward ? startFrame + offset : endFrame - 1 - offset;
+            selectFrame(i);
+            renderTile(i, tile);
+          }
+          forward = !forward;
         }
       }
 
-      const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
-      const bool flipYForSave = shouldFlipYWhenSaving(backend);
-      const size_t composeFrameCount = static_cast<size_t>(endFrame - startFrame);
       const QDir frameDirectory(tmpdir.absolutePath());
       auto cpuExecutor = folly::getGlobalCPUExecutor();
       const uint64_t availableMemoryBytes = std::max<uint64_t>(1, ZCpuInfo::instance().nPhysicalRAM);
@@ -2084,7 +2121,7 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
                                                                                        width,
                                                                                        height,
                                                                                        tileDescriptors,
-                                                                                       flipYForSave,
+                                                                                       flipYForSave[i - startFrame],
                                                                                        sst,
                                                                                        token)));
       }

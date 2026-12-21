@@ -2127,7 +2127,10 @@ Vulkan device selection
   corresponding one-to-one with `--use_gpu_devices`. One ordinary single-device Atlas process owns each active range;
   multi-range exports launch child processes.
   Each frame is assigned to exactly one process. That process retains ownership of its adjacent range, document, renderer,
-  and caches for the range's lifetime, including the tile-major path used by large animation outputs. Vulkan
+  and caches for the range's lifetime. Tiled mono exports with a runtime mesh source and no image layers
+  finish a frame together to reuse its mesh selection. Other exports keep each tile across consecutive
+  frames for image cache locality. Include hidden image layers when deciding because visibility can animate.
+  Both orders assemble frames in parallel using each frame's readback orientation. Vulkan
   workers receive the corresponding `--atlas_vk_device_index` preference. The supervisor reads the animation metadata
   needed to resolve frame ranges; each rendering process performs the complete document and referenced-data load.
   The supervisor waits for every render process before reporting a failure. When compression is enabled, one final process
