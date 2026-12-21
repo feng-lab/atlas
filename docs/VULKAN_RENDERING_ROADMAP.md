@@ -856,6 +856,10 @@ changes.
   budget. With automatic budgeting, peak process memory grew by 0.8 GB. Check larger scenes,
   stereo, cancellation and tighter budgets before changing traversal. Preserve tile locality
   for paged volumes.
+- [x] **Protect static geometry updates under pressure.** At 2 GiB, acquiring an index buffer
+  could evict its own unfinished mesh replacement. At 1.5 GiB, optional geometry could prevent
+  the final copy from restoring scratch targets. All 42 frames matched across seven Vulkan
+  residency budgets from 1 to 4 GiB after both fixes.
 - [x] **Check depth peeling convergence and submission cost.** A zero-alpha rear surface could
   hide interior layers on both backends. OpenGL also needed the previous peel's textures for image
   layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on

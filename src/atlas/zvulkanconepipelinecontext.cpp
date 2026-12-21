@@ -1337,6 +1337,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
           << " flags=" << m_flagsOffset << " baseCol=" << m_baseColorOffset << " topCol=" << m_topColorOffset;
 
   if (hasStreamKey) {
+    const auto updateGuard = m_streamUsageTracker.protectDuringUpdate(payload.streamKey);
     auto rememberPendingGeometryUpload = [&]() {
       if (!needGeometryUpload) {
         return;

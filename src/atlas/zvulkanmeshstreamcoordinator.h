@@ -121,6 +121,11 @@ public:
   void evictStream(uint64_t streamKey);
   void touchStaticStream(uint64_t streamKey);
 
+  [[nodiscard]] auto protectDuringUpdate(uint64_t streamKey)
+  {
+    return m_streamUsageTracker.protectDuringUpdate(streamKey);
+  }
+
   [[nodiscard]] size_t staticBytesForStream(uint64_t streamKey,
                                             Z3DRendererVulkanBackend::StaticPressureDomain domain) const;
   [[nodiscard]] std::optional<Z3DRendererVulkanBackend::StaticPressureEvictionCandidate>

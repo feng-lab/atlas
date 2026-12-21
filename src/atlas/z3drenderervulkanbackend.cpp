@@ -4799,11 +4799,16 @@ bool Z3DRendererVulkanBackend::prepareStaticPromotionBudget(StaticPressureDomain
     return true;
   }
 
+  // Static copies are optional. Under a strict budget, do not displace
+  // scratch targets that the remaining passes of this frame must restore.
+  const auto scope = residency.strictBudgetActive() ? ZVulkanResidencyManager::ReclaimScope::RequestedClassOnly
+                                                    : ZVulkanResidencyManager::ReclaimScope::PressureLadder;
   const auto reclaimStats = residency.reclaimMemory(
     ZVulkanResidencyManager::ReclaimRequest{.requestClass = ZVulkanResidencyManager::ResourceClass::StaticGeometry,
                                             .requestedBytes = pressure.reclaimBytes,
                                             .force = false,
-                                            .reason = reason});
+                                            .reason = reason,
+                                            .scope = scope});
   (void)reclaimStats;
   const auto retryPressure = residency.allocationPressureFor(requestedBytes);
   if (!retryPressure.needsReclaim() || !residency.strictBudgetActive()) {
@@ -5603,7 +5608,16 @@ Z3DRendererVulkanBackend::staticGeometryEvictionCandidates(const ZVulkanResidenc
     return candidates;
   }
 
-  const uint64_t protectedEpoch = staticGeometryProtectedEpochForRequest(request.force, request.scope);
+  // A required scratch target may be restored in a later submission of the
+  // same logical frame. Before recording, completed geometry from that frame
+  // is a last resort under a strict budget. Never relax protection for a
+  // static promotion or while this submission holds a static buffer.
+  const bool restoringScratch = request.requestClass == ZVulkanResidencyManager::ResourceClass::ScratchBacking &&
+                                m_sharedDevice->residencyManager().strictBudgetActive() && !isRecording() &&
+                                m_activeFrame && m_activeFrame->pinnedStaticSegments.empty() && inFlightCount() == 0u;
+  const uint64_t protectedEpoch = restoringScratch
+                                    ? std::numeric_limits<uint64_t>::max()
+                                    : staticGeometryProtectedEpochForRequest(request.force, request.scope);
   auto addCandidate = [&](std::optional<StaticPressureEvictionCandidate> candidate, StaticPressureDomain domain) {
     if (!candidate || candidate->bytes == 0u) {
       return;

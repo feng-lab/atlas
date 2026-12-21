@@ -1182,6 +1182,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
   }
 
   if (hasStreamKey) {
+    const auto updateGuard = m_streamUsageTracker.protectDuringUpdate(payload.streamKey);
     auto rememberPendingGeometryUpload = [&]() {
       if (!needGeometryUpload) {
         return;

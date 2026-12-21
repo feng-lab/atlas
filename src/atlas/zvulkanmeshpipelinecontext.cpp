@@ -1986,6 +1986,7 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
   // Attempt static SoA promotion based on renderer identity + gen counters.
   if (cacheKey) {
     const CacheKey& key = *cacheKey;
+    const auto updateGuard = m_streamCoordinator.protectDuringUpdate(key.streamKey);
     CacheEntry* entryPtr = m_streamCoordinator.findEntry(key);
     const int kPromotionThreshold = 2; // frames unchanged before promotion
     const size_t idxBytes = totalIndices * sizeof(uint32_t);

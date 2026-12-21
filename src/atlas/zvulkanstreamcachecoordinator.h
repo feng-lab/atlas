@@ -2,6 +2,8 @@
 
 #include "z3drenderervulkanbackend.h"
 
+#include <folly/ScopeGuard.h>
+
 #include <map>
 #include <optional>
 #include <set>
@@ -128,6 +130,19 @@ public:
     : m_owner(owner)
   {}
 
+  // Growing a static arena can synchronously evict a whole stream, including
+  // other segments and a partially allocated replacement. Keep map references
+  // valid through the update without extending the stream's eviction age.
+  [[nodiscard]] auto protectDuringUpdate(uint64_t streamKey)
+  {
+    CHECK_NE(streamKey, 0u);
+    CHECK_EQ(m_updatingStream, 0u);
+    m_updatingStream = streamKey;
+    return folly::makeGuard([this]() noexcept {
+      m_updatingStream = 0;
+    });
+  }
+
   void eraseStream(uint64_t streamKey)
   {
     if (streamKey == 0) {
@@ -152,7 +167,7 @@ public:
   {
     std::optional<Z3DRendererVulkanBackend::StaticPressureEvictionCandidate> candidate;
     for (const auto& [streamKey, lastUsedEpoch] : m_streamLastUsedEpoch) {
-      if (streamKey == 0 || lastUsedEpoch >= protectedEpoch) {
+      if (streamKey == m_updatingStream || lastUsedEpoch >= protectedEpoch) {
         continue;
       }
       const size_t bytes = bytesForStream(streamKey, domain);
@@ -172,6 +187,7 @@ public:
 
 private:
   Z3DRendererVulkanBackend::StaticCacheOwner m_owner;
+  uint64_t m_updatingStream = 0;
   std::unordered_map<uint64_t, uint64_t> m_streamLastUsedEpoch;
 };
 

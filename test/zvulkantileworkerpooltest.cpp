@@ -45,6 +45,7 @@
 #include "zvulkanrenderconversions.h"
 #include "zvulkanresidencymanager.h"
 #include "zvulkanshader.h"
+#include "zvulkanstreamcachecoordinator.h"
 #include "zvulkantexture.h"
 
 #include <absl/flags/flag.h>
@@ -251,6 +252,38 @@ TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWa
   releaseCancellationSource.dismiss();
   canonical.reset();
   EXPECT_EQ(currentRenderThreadExecutorOrNull(), nullptr);
+}
+
+TEST(ZVulkanStaticStreamTest, ReclaimSkipsTheStreamBeingUpdatedWithoutChangingItsAge)
+{
+  using Backend = Z3DRendererVulkanBackend;
+  using Domain = Backend::StaticPressureDomain;
+  ZVulkanStaticStreamUsageTracker tracker(Backend::StaticCacheOwner::Mesh);
+  tracker.touch(1, 2);
+  tracker.touch(2, 3);
+  const auto victim = [&](Domain domain) {
+    const auto candidate = tracker.oldestEvictableStaticStream(domain, 4, [](uint64_t, Domain) {
+      return 64u;
+    });
+    return candidate ? candidate->streamKey : 0u;
+  };
+  EXPECT_EQ(victim(Domain::Index), 1u);
+  {
+    // Index allocation can request eviction after the vertex slices for
+    // this same replacement have already been allocated.
+    const auto guard = tracker.protectDuringUpdate(1);
+    EXPECT_EQ(victim(Domain::Index), 2u);
+    tracker.eraseStream(2);
+    EXPECT_EQ(victim(Domain::Vertex), 0u);
+    EXPECT_EQ(victim(Domain::Index), 0u);
+  }
+  tracker.touch(2, 3);
+  EXPECT_EQ(victim(Domain::Vertex), 1u);
+  {
+    const auto guard = tracker.protectDuringUpdate(1);
+    tracker.touch(1, 4);
+  }
+  EXPECT_EQ(victim(Domain::Vertex), 2u);
 }
 
 TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)

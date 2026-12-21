@@ -1133,6 +1133,7 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
   m_backend.addLineBytesStaged(uploadBytesStaged);
 
   if (hasStreamKey) {
+    const auto updateGuard = m_streamUsageTracker.protectDuringUpdate(payload.streamKey);
     auto rememberPendingGeometryUpload = [&]() {
       if (!needGeometryUpload) {
         return;
@@ -1674,6 +1675,7 @@ void ZVulkanLinePipelineContext::uploadThinGeometry(const LinePayload& payload, 
   m_backend.addLineBytesStaged(uploadBytesStaged);
 
   if (hasStreamKey) {
+    const auto updateGuard = m_streamUsageTracker.protectDuringUpdate(payload.streamKey);
     auto rememberPendingGeometryUpload = [&]() {
       if (geometryBound) {
         return;
