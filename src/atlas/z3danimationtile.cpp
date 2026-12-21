@@ -3,10 +3,12 @@
 #include "zexception.h"
 #include "zlog.h"
 
+// Match the linked static library. Older system headers hide ZSTD_getFrameHeader.
+#include "../3rdparty/build/include/zstd.h"
+
 #include <QDataStream>
 #include <QFile>
 #include <QSaveFile>
-#include <zstd.h>
 
 #include <algorithm>
 #include <functional>

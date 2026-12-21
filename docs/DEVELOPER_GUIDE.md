@@ -344,6 +344,10 @@ Neuroglancer Precomputed (HTTP)
   - `ZImgCache` keys decoded tiles by shared `ZImgSubBlock` identity. Aliases share a pack.
     Atlas removes its entries on save, failed open or final close. Readers retain their pixels,
     and fingerprinted regions remain reusable across opens.
+  - Paged image sequences can occupy every worker of Folly's global CPU executor with tile reads.
+    When a worker reads sequence metadata synchronously, `ZImgIO::readInfos` collects the file
+    headers inline. Queuing them back to that pool would leave every worker waiting for another
+    worker. Callers outside the pool can still read headers in parallel.
   - After a batch of file-backed 3D reads, [ZPagingMemory](../src/atlas/zpagingmemory.h) uses
     process and system memory signals to trim cold decoded tiles. Shared GPU data may already
     count toward the process footprint. Keep physical RAM separate from worker budgets and
@@ -897,7 +901,7 @@ Vulkan Notes
     A mismatch goes through the normal `ZImgPack` read path and the next upload replaces that copy.
   - Any texture/buffer used by a submitted command buffer must be pinned or otherwise protected until the submission fence reaches the backend completion safe point. Dense volumes and paged image caches are pinned by the image pipeline contexts; paged-image metadata is pinned during beginRender pre-record warmup as well as command recording; static arena segments are pinned by static slices; scratch backings are protected by pass hot-set residency and may be evicted only after the safe point.
   - Command-line 3D export drains the completion safe point after each Vulkan image-filter submission and trims free scratch backing only when device remains over budget, while preserving the asynchronous scheduling used by interactive rendering.
-  - Static geometry promotion is optional. With the default advisory budget, Atlas can reclaim cold resources before growing the static arena. Under a strict residency budget, optional promotion can reclaim other static geometry only. If it cannot fit, draw from the upload buffers.
+  - Static geometry promotion is optional. With the default advisory budget, Atlas can reclaim cold resources before growing the static arena. Under a strict residency budget, grow the vertex and index arenas independently on demand. Check the full segment size even for the first allocation. Optional promotion can reclaim other static geometry only. If it cannot fit, draw from the upload buffers.
   - By default, the broker budget comes from `VK_EXT_memory_budget` (queried via VMA) when available; otherwise eviction is driven by allocation failures. Pre-allocation reclaim targets the projected over-budget bytes plus a small bounded hysteresis margin. Managed textures only pre-reclaim when a residency transition will actually allocate/recreate a `VkImage`; lookup of an already-resident texture must not perturb the broker. Host-visible readback/staging and transient-upload allocations remain broker-accounted and reclaimable, but normal pre-allocation budget walks skip them so small transfer buffers do not evict sampled images before every upload/download; allocation-failure retry still invokes the broker.
   - Upload and readback staging use separate VMA pools because their CPU access patterns differ. Upload staging uses host-visible coherent memory for CPU writes into GPU transfer sources. Readback staging prefers host-visible coherent cached memory for CPU reads after the submission fence signals, and falls back to coherent-only memory on devices that do not expose a cached coherent host type.
   - Immediate texture uploads reuse a device-owned upload staging buffer. `executeImmediate()` waits for its transfer fence before returning, so dense texture restores can copy through one grow-only staging allocation instead of creating a large VMA buffer for every restored channel.

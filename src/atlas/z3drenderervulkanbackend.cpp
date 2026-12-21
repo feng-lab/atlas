@@ -3738,6 +3738,13 @@ void Z3DRendererVulkanBackend::flushPendingFreesAndMaybeTrimStaticSegment(Static
 void Z3DRendererVulkanBackend::ensureStaticArenas()
 {
   CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in ensureStaticArenas";
+  // Under a strict cap, let allocateStaticVB/IB grow only the requested arena.
+  // Their growth paths check the entire segment against the promotion budget.
+  // Eagerly creating both here would bypass that check for the first segments.
+  if (m_sharedDevice->residencyManager().strictBudgetActive()) {
+    return;
+  }
+
   // Create on first use with conservative capacities. We grow by appending
   // additional segments (never reallocating in place) so previously returned
   // vk::Buffer handles remain valid for the lifetime of the backend.

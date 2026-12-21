@@ -1,12 +1,15 @@
 #include "zimg.h"
 #include "ztiff.h"
 
+#include <folly/executors/GlobalExecutor.h>
 #include <gtest/gtest.h>
 
 #include <QDir>
 #include <QTemporaryDir>
 
 #include <algorithm>
+#include <chrono>
+#include <future>
 
 namespace nim {
 namespace {
@@ -109,6 +112,50 @@ TEST(ZImgTiff, NonTiledTiffUsesLogicalTilesAndRegionReads)
   ASSERT_EQ(size_t{8}, readRegion.width());
   ASSERT_EQ(size_t{8}, readRegion.height());
   expectRegionMatchesSource(readRegion, region, seed);
+}
+
+TEST(ZImgTiff, ChannelSequenceTileNeedsNoAdditionalCpuWorker)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const QStringList files{tmp.filePath(QStringLiteral("first.tif")), tmp.filePath(QStringLiteral("second.tif"))};
+  const auto first = singleChannelImage(32, 24, 7);
+  const auto second = singleChannelImage(32, 24, 19);
+  first.save(files[0], FileFormat::Tiff);
+  second.save(files[1], FileFormat::Tiff);
+
+  // Check the top-level path and finish reader discovery before timing the worker.
+  const ZImgRegion region(3, 19, 5, 21);
+  const ZImgSource source(files, Dimension::C, false, region, 0, FileFormat::Tiff);
+  const auto expected = ZImg::cat(std::vector<ZImg>{first.crop(region), second.crop(region)}, Dimension::C);
+  ASSERT_EQ(ZImg::readImgPixelsOnly(source), expected);
+
+  // Use the same channel-concatenated tile as a paged read. Leave exactly one
+  // worker available, then release its peers even if a nested read stalls.
+  auto executor = folly::getGlobalCPUExecutor();
+  const auto workers = folly::getGlobalCPUExecutorCounters().numThreads;
+  ASSERT_GT(workers, 0u);
+  constexpr auto timeout = std::chrono::seconds(10);
+  std::promise<void> release;
+  const auto gate = release.get_future().share();
+  for (size_t i = 1; i < workers; ++i) {
+    std::promise<void> started;
+    auto ready = started.get_future();
+    executor->add([started = std::move(started), gate]() mutable {
+      started.set_value();
+      gate.wait();
+    });
+    ASSERT_EQ(ready.wait_for(timeout), std::future_status::ready);
+  }
+  std::packaged_task<ZImg()> read([source] {
+    return ZImg::readImgPixelsOnly(source);
+  });
+  auto result = read.get_future();
+  executor->add(std::move(read));
+  const auto status = result.wait_for(timeout);
+  release.set_value();
+  ASSERT_EQ(status, std::future_status::ready);
+  EXPECT_EQ(result.get(), expected);
 }
 
 TEST(ZImgTiff, WriterCreatesTiledTiffAndRegionReads)

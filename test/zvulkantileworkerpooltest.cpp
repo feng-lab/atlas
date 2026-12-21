@@ -286,6 +286,44 @@ TEST(ZVulkanStaticStreamTest, ReclaimSkipsTheStreamBeingUpdatedWithoutChangingIt
   EXPECT_EQ(victim(Domain::Vertex), 2u);
 }
 
+TEST(ZVulkanStaticStreamTest, StrictBudgetAllocatesOnlyTheRequestedArena)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the static arena smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(256u * 1024 * 1024)));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(engine.compositor().rendererBase().backend());
+  ASSERT_NE(backend, nullptr);
+  auto& residency = backend->device().residencyManager();
+  ASSERT_TRUE(residency.strictBudgetActive());
+  const auto segmentCount = [&] {
+    size_t count = 0;
+    for (const auto& report : residency.memoryReports()) {
+      if (report.resourceClass == ZVulkanResidencyManager::ResourceClass::StaticGeometry) {
+        count += report.residentObjects;
+      }
+    }
+    return count;
+  };
+
+  // Give both segments room so an accidental eager allocation is observable.
+  ASSERT_EQ(segmentCount(), 0u);
+  auto vertices = backend->allocateStaticVB(3 * sizeof(glm::vec3));
+  EXPECT_TRUE(vertices);
+  EXPECT_EQ(segmentCount(), 1u);
+  auto indices = backend->allocateStaticIB(3 * sizeof(uint32_t));
+  EXPECT_TRUE(indices);
+  EXPECT_EQ(segmentCount(), 2u);
+  backend->releaseStaticSlice(indices);
+  backend->releaseStaticSlice(vertices);
+}
+
 TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)
 {
   if (!vulkanSmokeEnabled()) {

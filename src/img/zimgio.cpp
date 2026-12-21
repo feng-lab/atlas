@@ -20,7 +20,8 @@
 #include "zioutils.h"
 #include "zcancellation.h"
 #include <algorithm>
-#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/Executor.h>
+#include <folly/executors/GlobalExecutor.h>
 #include <folly/coro/Collect.h>
 #include <folly/coro/BlockingWait.h>
 
@@ -370,7 +371,11 @@ void ZImgIO::readInfos(const QStringList& fileList,
     }
   }
 
-  if (absl::GetFlag(FLAGS_zimg_use_multithreaded_image_sequence_reading)) {
+  // Paged tile reads can occupy every CPU worker. A worker must not wait for
+  // metadata tasks queued to its own pool, so collect those reads inline.
+  const auto caller = folly::getExecutorBlockingContext();
+  if (absl::GetFlag(FLAGS_zimg_use_multithreaded_image_sequence_reading) &&
+      (!caller || caller->ex != folly::getGlobalCPUExecutor().get())) {
     std::vector<folly::coro::TaskWithExecutor<
       std::tuple<std::vector<ZImgInfo>, std::vector<std::vector<std::shared_ptr<ZImgSubBlock>>>>>>
       tasks;
