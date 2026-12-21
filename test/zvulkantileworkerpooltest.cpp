@@ -510,8 +510,17 @@ TEST(ZVulkanBlockIdCompactionTest, ScratchResidencyTracksActiveOutputsAcrossCapt
     const auto estimate = pool.estimateVulkanScratchTexturesForPass(uses);
     EXPECT_EQ(estimate.hotImageCount, 1u);
     EXPECT_EQ(estimate.hotTotalBytes, count * bytesPerOutput);
-    pool.prepareVulkanScratchTexturesForPass(uses, "block_id_scratch_test");
-    EXPECT_EQ(pool.estimateVulkanScratchTexturesForPass(uses).missingBytes, 0u);
+    EXPECT_EQ(pool.vulkanScratchBackingReport().protectedSlots, 0u);
+    {
+      auto preparation = pool.prepareVulkanScratchTexturesForPass(uses, "block_id_scratch_test");
+      ASSERT_TRUE(preparation.active());
+      auto recording = std::move(preparation);
+      EXPECT_FALSE(preparation.active());
+      EXPECT_TRUE(recording.active());
+      EXPECT_EQ(pool.vulkanScratchBackingReport().protectedSlots, 1u);
+      EXPECT_EQ(pool.estimateVulkanScratchTexturesForPass(uses).missingBytes, 0u);
+    }
+    EXPECT_EQ(pool.vulkanScratchBackingReport().protectedSlots, 0u);
   };
 
   renderPass(8u);
@@ -1697,6 +1706,34 @@ void runTileSpanningConeSmoke(RenderBackend backend)
     for (int x = tile; x < 2 * tile; ++x) {
       ASSERT_EQ(qAlpha(result.pixel(x, y)), qAlpha(reference.pixel(x, y))) << x << ", " << y;
     }
+  }
+
+  if (backend == RenderBackend::Vulkan) {
+    // The background clears the shared target. The geometry pass must retain
+    // its color while still clearing depth, even with separate pass scopes.
+    absl::FlagSaver renderingFlags;
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(256u * 1024 * 1024)));
+    engine.read(json::object{
+      {"Compositor",
+       json::object{{"Show Background Bool", true},
+                    {"Background Mode StringIntOption", "Gradient"},
+                    {"Gradient Orientation StringIntOption", "LeftToRight"},
+                    {"First Color Vec4", json::array{1., 0., 0., 1.}},
+                    {"Second Color Vec4", json::array{0., 0., 1., 1.}}}}
+    });
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_linear_script_merge_rasters", "true"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(full, size, size));
+    const QImage gradient(full);
+    ASSERT_EQ(gradient.size(), reference.size());
+    EXPECT_EQ(gradient.pixel(center, center), reference.pixel(center, center));
+    EXPECT_GT(qRed(gradient.pixel(tile, center)), qBlue(gradient.pixel(tile, center)));
+    EXPECT_GT(qBlue(gradient.pixel(size - tile, center)), qRed(gradient.pixel(size - tile, center)));
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_linear_script_merge_rasters", "false"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, Z3DScreenShotType::MonoView, tile, 4));
+    EXPECT_EQ(QImage(tiled).copy(tile, tile, tile, tile), gradient.copy(tile, tile, tile, tile));
+    engine.read(json::object{
+      {"Compositor", json::object{{"Show Background Bool", false}}}
+    });
   }
 
   // A ray parallel to the second cylinder has no side intersection. Its

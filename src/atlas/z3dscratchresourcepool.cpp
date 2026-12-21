@@ -2178,11 +2178,12 @@ Z3DScratchResourcePool::estimateVulkanScratchTexturesForPass(std::span<const Vul
   return estimate;
 }
 
-void Z3DScratchResourcePool::prepareVulkanScratchTexturesForPass(std::span<const VulkanScratchTextureUse> uses,
-                                                                 std::string_view reason)
+Z3DScratchResourcePool::VulkanScratchProtectionScope
+Z3DScratchResourcePool::prepareVulkanScratchTexturesForPass(std::span<const VulkanScratchTextureUse> uses,
+                                                            std::string_view reason)
 {
   if (uses.empty()) {
-    return;
+    return {};
   }
 
   ZVulkanDevice& dev = ensureVulkanDevice();
@@ -2204,7 +2205,7 @@ void Z3DScratchResourcePool::prepareVulkanScratchTexturesForPass(std::span<const
     }
   }
   if (dedupedUses.empty()) {
-    return;
+    return {};
   }
 
   std::vector<ZVulkanTexture*> protectedTextures;
@@ -2214,7 +2215,6 @@ void Z3DScratchResourcePool::prepareVulkanScratchTexturesForPass(std::span<const
   }
   auto protectedGuard =
     protectVulkanScratchTextures(std::span<ZVulkanTexture* const>(protectedTextures.data(), protectedTextures.size()));
-  (void)protectedGuard;
 
   std::vector<ZVulkanScratchImage*> hotImages;
   auto addHotImageForTexture = [&](ZVulkanTexture* texture) {
@@ -2234,7 +2234,7 @@ void Z3DScratchResourcePool::prepareVulkanScratchTexturesForPass(std::span<const
     addHotImageForTexture(texture);
   }
   if (hotImages.empty()) {
-    return;
+    return {};
   }
 
   uint64_t hotTotalBytes = 0u;
@@ -2341,6 +2341,7 @@ void Z3DScratchResourcePool::prepareVulkanScratchTexturesForPass(std::span<const
         describeMemoryUsage(false)));
     }
   }
+  return protectedGuard;
 }
 
 Z3DScratchResourcePool::VulkanScratchBackingReport Z3DScratchResourcePool::vulkanScratchBackingReport() const

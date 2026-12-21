@@ -6251,13 +6251,7 @@ void Z3DRendererVulkanBackend::prepareTextureForCommandUse(ZVulkanTexture& textu
   const std::array scratchUses{
     Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = &texture, .contentsRequired = contentsRequired}
   };
-  scratchPool.prepareVulkanScratchTexturesForPass(
-    std::span<const Z3DScratchResourcePool::VulkanScratchTextureUse>(scratchUses.data(), scratchUses.size()),
-    reason);
-
-  const std::array scratchTextures{&texture};
-  auto scratchProtection = scratchPool.protectVulkanScratchTextures(
-    std::span<ZVulkanTexture* const>(scratchTextures.data(), scratchTextures.size()));
+  auto scratchProtection = scratchPool.prepareVulkanScratchTexturesForPass(scratchUses, reason);
   if (scratchProtection.active()) {
     auto sharedProtection =
       std::make_shared<Z3DScratchResourcePool::VulkanScratchProtectionScope>(std::move(scratchProtection));

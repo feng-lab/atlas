@@ -3270,6 +3270,10 @@ void Z3DCompositor::recordSceneSegmentsVulkan(const std::vector<Z3DBoundedFilter
 
   // Background first (mirrors GL: draw background, then blend geometry over it).
   if (backgroundDrawn) {
+    // Geometry loads this same target. Defer a strict-budget flush until
+    // geometry is recorded, keeping its depth clear and the OIT path intact.
+    [[maybe_unused]] auto group =
+      includeGeometry && haveGeometry ? std::optional{script.scopedSubmissionGroup()} : std::nullopt;
     vlogVulkanLease("background", sceneOutLease);
     segLast = script.raster("background", {}, [&]() {
       // Set initial surface with optional clear at start. This determines load/store

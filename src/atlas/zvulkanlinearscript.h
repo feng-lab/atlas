@@ -378,9 +378,9 @@ private:
   void discardUnsubmittedWork();
   void drainNodesIntoExecutionOrder(std::vector<Node>& out);
   void executeNodes(std::span<Node> nodes);
-  [[nodiscard]] std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse>
-  collectScratchTextureUsesForNodes(std::span<const Node> nodes) const;
-  [[nodiscard]] std::vector<ZVulkanTexture*> collectTexturePointersForNodes(std::span<const Node> nodes) const;
+  struct TextureUses;
+  [[nodiscard]] static std::span<const RenderBatch> batchesFor(const Node& node);
+  [[nodiscard]] static TextureUses collectTextureUses(std::span<const Node> nodes);
   [[nodiscard]] bool strictResidencyFlushEachNode() const;
   void enterSubmissionGroup();
   void leaveSubmissionGroup();

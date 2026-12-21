@@ -813,12 +813,24 @@ changes.
 - [ ] Revisit readback allocation and ownership if traces show a bottleneck. In the M5 runs, Qt conversion
   typically took about half a millisecond and lock waits were small. If needed, grow only the selected idle
   readback slot and test an immutable canvas lease. Preserve both GPU and consumer retirement.
+- [x] **Remove the wait between a background and geometry on the same target.** In the six-frame
+  4K zoom through 69 meshes on the M5 Pro, Atlas issued 102 submissions and waits under strict
+  budgets, down from 150. Automatic mode already submitted once per tile (48 total). All six frames matched at
+  each of seven strict budgets. At 960 × 720, the mean of the two run medians fell from 4.83 to
+  4.36 ms at 1,536 MiB and from 4.86 to 4.16 ms at 2,048 MiB. Total 4K rendering time fell
+  10% across two opposite-order pairs at 2,048 MiB. At 1,536 MiB the four pairs ranged from
+  8% faster to 7% slower. Combining the render passes showed no consistent additional benefit.
 - [ ] Keep `ZVulkanLinearScript` ordered. Describe node reads, writes, attachment load/store operations, lifetimes,
   pre-record needs and host dependencies. Dump submission boundaries and their reasons before coalescing compatible
   work. Preserve descriptor safety, cancellation, secondary-buffer retirement and device failure handling.
 - [ ] Measure time spent preparing worker snapshots and waiting for the slowest lane in `ZVulkanTileWorkerPool`.
   Reuse unchanged preparation and evaluate independent progress per lane. Preserve fixed gesture regions,
   guard pixels, canonical input, picking ownership and single-device recovery.
+  In a private M5 Pro experiment with two engines sharing the GPU, preparing and applying a small
+  SWC scene took under 0.2 ms combined at the median. Waiting briefly on a fence instead of sleeping
+  between polls reduced median six-tile PPLL batch time from 10.65 to 8.28 ms at 540 pixels.
+  At 1,080 pixels the two execution orders disagreed. Check a single bounded wait across all
+  in-flight slots on distinct devices before changing worker scheduling.
 
 ## 5. Profile other workloads before specializing
 

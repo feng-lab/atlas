@@ -478,10 +478,11 @@ public:
   vulkanScratchBackingCandidates(bool includeLeasedScratchBacking) const;
   [[nodiscard]] VulkanScratchBackingReclaimStats
   reclaimVulkanScratchBackingCandidate(ScratchImageUsage usage, size_t slotIndex, std::string_view reason = {});
-  [[nodiscard]] VulkanScratchProtectionScope protectVulkanScratchTextures(std::span<ZVulkanTexture* const> textures);
   [[nodiscard]] VulkanScratchPassEstimate
   estimateVulkanScratchTexturesForPass(std::span<const VulkanScratchTextureUse> uses) const;
-  void prepareVulkanScratchTexturesForPass(std::span<const VulkanScratchTextureUse> uses, std::string_view reason = {});
+  // Keep this guard through recording, or transfer it to the submission's fence pins.
+  [[nodiscard]] VulkanScratchProtectionScope
+  prepareVulkanScratchTexturesForPass(std::span<const VulkanScratchTextureUse> uses, std::string_view reason = {});
   [[nodiscard]] VulkanScratchBackingReport vulkanScratchBackingReport() const;
 
   // Vulkan scratch slot (public because used in public method signature)
@@ -695,6 +696,7 @@ private:
   void maybeTrimAfterAcquire();
   size_t performTrim(uint64_t ageThreshold, bool logSummary);
   void pumpVulkanScratchReleases(VulkanScratchReclaimMode mode);
+  [[nodiscard]] VulkanScratchProtectionScope protectVulkanScratchTextures(std::span<ZVulkanTexture* const> textures);
   void releaseVulkanScratchTextureProtections(std::span<ZVulkanTexture* const> textures);
   VulkanScratchBackingReclaimStats
   evictAllFreeVulkanSlotsWithStats(const VulkanScratchSlot* protectedSlot, bool logSummary, uint64_t targetBytes = 0);

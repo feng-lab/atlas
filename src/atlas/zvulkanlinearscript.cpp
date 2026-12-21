@@ -32,12 +32,10 @@ ABSL_FLAG(bool,
           false,
           "Enable expensive CHECK-based validation of Vulkan batch metadata in ZVulkanLinearScript before executing");
 
-ABSL_FLAG(
-  bool,
-  atlas_vk_linear_script_merge_rasters,
-  true,
-  "If true, merge consecutive raster nodes into a single Vulkan submission (reduces overhead). When false, each raster "
-  "node is executed as its own submission to aid profiling.");
+ABSL_FLAG(bool,
+          atlas_vk_linear_script_merge_rasters,
+          true,
+          "Process consecutive raster nodes together within a submission. Disable for separate per-node profiling.");
 
 namespace nim {
 namespace {
@@ -334,7 +332,7 @@ struct SliceWarmupGroup
 void appendBindlessSampledImageUsesFromBatch(
   const RenderBatch& batch,
   std::vector<ExternalImageUseDesc>& out,
-  std::vector<Z3DRendererVulkanBackend::BindlessFontAtlasPixelsDesc>* outFontAtlases)
+  std::vector<Z3DRendererVulkanBackend::BindlessFontAtlasPixelsDesc>& outFontAtlases)
 {
   // Primary source of sampled-image usage metadata: pass.externalImageUses.
   for (const auto& use : batch.pass.externalImageUses) {
@@ -380,13 +378,12 @@ void appendBindlessSampledImageUsesFromBatch(
           h.id = payload.atlasHandle.id;
           h.backend = RenderBackend::Vulkan;
           out.push_back(ExternalImageUseDesc{h, ExternalImageUseKind::SampledRead, ExternalImageAspectHint::Color});
-        } else if (outFontAtlases != nullptr && payload.atlasPixels != nullptr && payload.atlasWidth > 0u &&
-                   payload.atlasHeight > 0u) {
+        } else if (payload.atlasPixels != nullptr && payload.atlasWidth > 0u && payload.atlasHeight > 0u) {
           Z3DRendererVulkanBackend::BindlessFontAtlasPixelsDesc desc{};
           desc.pixelsBGRA8 = payload.atlasPixels;
           desc.width = payload.atlasWidth;
           desc.height = payload.atlasHeight;
-          outFontAtlases->push_back(desc);
+          outFontAtlases.push_back(desc);
         }
       } else {
         // Other payload types expose sampled textures via pass.externalImageUses.
@@ -409,84 +406,6 @@ bool externalImageUseRequiresContents(ExternalImageUseKind kind)
       return false;
   }
   return true;
-}
-
-void appendTextureUseFromHandle(const AttachmentHandle& handle,
-                                bool contentsRequired,
-                                std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse>& out)
-{
-  if (!handle.valid() || handle.backend != RenderBackend::Vulkan) {
-    return;
-  }
-  auto* texture = reinterpret_cast<ZVulkanTexture*>(handle.id);
-  if (texture == nullptr) {
-    return;
-  }
-  out.push_back(
-    Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = texture, .contentsRequired = contentsRequired});
-}
-
-void appendTextureUsesFromBatch(const RenderBatch& batch,
-                                std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse>& out)
-{
-  for (const auto& attachment : batch.pass.colorAttachments) {
-    appendTextureUseFromHandle(attachment.handle, attachment.loadOp == LoadOp::Load, out);
-  }
-  if (batch.pass.depthAttachment) {
-    appendTextureUseFromHandle(batch.pass.depthAttachment->handle,
-                               batch.pass.depthAttachment->loadOp == LoadOp::Load,
-                               out);
-  }
-  if (batch.pass.resolveAttachment) {
-    appendTextureUseFromHandle(batch.pass.resolveAttachment->handle,
-                               batch.pass.resolveAttachment->loadOp == LoadOp::Load,
-                               out);
-  }
-
-  for (const auto& use : batch.pass.externalImageUses) {
-    appendTextureUseFromHandle(use.handle, externalImageUseRequiresContents(use.kind), out);
-  }
-
-  std::vector<ExternalImageUseDesc> sampledUses;
-  appendBindlessSampledImageUsesFromBatch(batch, sampledUses, nullptr);
-  for (const auto& use : sampledUses) {
-    appendTextureUseFromHandle(use.handle, true, out);
-  }
-
-  auto appendLeaseColors = [&](const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease) {
-    if (!lease || !lease->hasVulkanImage()) {
-      return;
-    }
-    for (uint32_t i = 0; i < lease->attachments; ++i) {
-      if (auto* texture = lease->colorAttachment(i)) {
-        out.push_back(Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = texture, .contentsRequired = true});
-      }
-    }
-  };
-
-  std::visit(
-    [&](auto&& payload) {
-      using T = std::decay_t<decltype(payload)>;
-      if constexpr (std::is_same_v<T, ImgRaycasterPayload>) {
-        if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction) {
-          appendLeaseColors(payload.blockIdLease);
-        }
-      } else if constexpr (std::is_same_v<T, ImgSlicePayload>) {
-        if (payload.stage == ImgSlicePayload::Stage::BlockIdDiscovery && payload.blockIdLease) {
-          appendLeaseColors(payload.blockIdLease);
-        }
-      } else {
-      }
-    },
-    batch.geometry);
-}
-
-void appendTextureUsesFromState(const RendererCPUState& state,
-                                std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse>& out)
-{
-  for (const auto& batch : state.batches) {
-    appendTextureUsesFromBatch(batch, out);
-  }
 }
 
 } // namespace
@@ -804,6 +723,14 @@ bool ZVulkanLinearScript::strictResidencyFlushEachNode() const
   return m_submissionGroupDepth == 0u && m_backend.device().residencyManager().strictBudgetActive();
 }
 
+struct ZVulkanLinearScript::TextureUses
+{
+  std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> scratch;
+  std::vector<ZVulkanTexture*> managed;
+  std::vector<ExternalImageUseDesc> sampled;
+  std::vector<Z3DRendererVulkanBackend::BindlessFontAtlasPixelsDesc> fontAtlases;
+};
+
 bool ZVulkanLinearScript::shouldFlushForResidencyBeforeIndependentWork(std::string_view reason) const
 {
   if (m_nodes.empty() && m_preRecordNodes.empty() && !m_frameOpen) {
@@ -818,8 +745,8 @@ bool ZVulkanLinearScript::shouldFlushForResidencyBeforeIndependentWork(std::stri
   }
 
   const auto pendingNodeSpan = std::span<const Node>(m_nodes.data(), m_nodes.size());
-  const auto scratchUses = collectScratchTextureUsesForNodes(pendingNodeSpan);
-  const auto scratchEstimate = m_backend.scratchPool().estimateVulkanScratchTexturesForPass(scratchUses);
+  const auto uses = collectTextureUses(pendingNodeSpan);
+  const auto scratchEstimate = m_backend.scratchPool().estimateVulkanScratchTexturesForPass(uses.scratch);
   const auto pressure = residency.allocationPressureFor(scratchEstimate.missingBytes);
   const bool shouldFlush = pressure.needsReclaim();
   VLOG(2) << fmt::format(
@@ -849,12 +776,29 @@ void ZVulkanLinearScript::leaveSubmissionGroup()
   --m_submissionGroupDepth;
 }
 
-std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse>
-ZVulkanLinearScript::collectScratchTextureUsesForNodes(std::span<const Node> nodes) const
+std::span<const RenderBatch> ZVulkanLinearScript::batchesFor(const Node& node)
 {
-  std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> uses;
-  std::unordered_map<ZVulkanTexture*, size_t> useIndex;
-  std::unordered_set<ZVulkanTexture*> availableWithinFlush;
+  if (const auto* raster = std::get_if<RasterNode>(&node)) {
+    return raster->state.batches;
+  }
+  if (const auto* replay = std::get_if<ReplayNode>(&node)) {
+    CHECK(replay->state) << "ZVulkanLinearScript replay node missing state";
+    return replay->state->batches;
+  }
+  // Command callbacks are opaque. They declare scratch uses explicitly.
+  return {};
+}
+
+ZVulkanLinearScript::TextureUses ZVulkanLinearScript::collectTextureUses(std::span<const Node> nodes)
+{
+  TextureUses uses;
+  struct Access
+  {
+    size_t index;
+    bool written = false;
+    bool inBatch = false;
+  };
+  std::unordered_map<ZVulkanTexture*, Access> access;
 
   auto textureFromHandle = [](const AttachmentHandle& handle) -> ZVulkanTexture* {
     if (!handle.valid() || handle.backend != RenderBackend::Vulkan) {
@@ -863,68 +807,52 @@ ZVulkanLinearScript::collectScratchTextureUsesForNodes(std::span<const Node> nod
     return reinterpret_cast<ZVulkanTexture*>(handle.id);
   };
 
-  auto ensureUse = [&](ZVulkanTexture* texture) -> size_t {
-    CHECK(texture != nullptr);
-    auto [it, inserted] = useIndex.emplace(texture, uses.size());
+  // Only a read before the first write needs the previous backing contents.
+  // A command can initialize scratch before the same texture occurs in a
+  // batch. Keep managed residency in first batch-use order in that case.
+  auto recordUse = [&](ZVulkanTexture* texture, bool reads, bool writes, bool inBatch = true) {
+    if (!texture) {
+      return;
+    }
+    auto [it, inserted] = access.try_emplace(texture, Access{uses.scratch.size()});
     if (inserted) {
-      uses.push_back(Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = texture, .contentsRequired = false});
+      uses.scratch.push_back({.texture = texture, .contentsRequired = false});
     }
-    return it->second;
-  };
-
-  auto requireInitialContents = [&](ZVulkanTexture* texture) {
-    if (texture == nullptr) {
-      return;
+    auto& entry = it->second;
+    if (reads && !entry.written) {
+      uses.scratch[entry.index].contentsRequired = true;
     }
-    const size_t index = ensureUse(texture);
-    if (availableWithinFlush.find(texture) == availableWithinFlush.end()) {
-      uses[index].contentsRequired = true;
+    entry.written |= writes;
+    if (inBatch && !entry.inBatch) {
+      entry.inBatch = true;
+      uses.managed.push_back(texture);
     }
-  };
-
-  auto markWrite = [&](ZVulkanTexture* texture, bool loadExistingContents) {
-    if (texture == nullptr) {
-      return;
-    }
-    if (loadExistingContents) {
-      requireInitialContents(texture);
-    } else {
-      (void)ensureUse(texture);
-    }
-    availableWithinFlush.insert(texture);
   };
 
   auto appendOrderedUsesFromBatch = [&](const RenderBatch& batch) {
+    const auto attachmentUse = [&](const auto& attachment) {
+      recordUse(textureFromHandle(attachment.handle), attachment.loadOp == LoadOp::Load, /*writes=*/true);
+    };
     for (const auto& attachment : batch.pass.colorAttachments) {
-      markWrite(textureFromHandle(attachment.handle), attachment.loadOp == LoadOp::Load);
+      attachmentUse(attachment);
     }
     if (batch.pass.depthAttachment) {
-      markWrite(textureFromHandle(batch.pass.depthAttachment->handle),
-                batch.pass.depthAttachment->loadOp == LoadOp::Load);
+      attachmentUse(*batch.pass.depthAttachment);
     }
     if (batch.pass.resolveAttachment) {
-      markWrite(textureFromHandle(batch.pass.resolveAttachment->handle),
-                batch.pass.resolveAttachment->loadOp == LoadOp::Load);
+      attachmentUse(*batch.pass.resolveAttachment);
     }
-
     for (const auto& use : batch.pass.externalImageUses) {
-      auto* texture = textureFromHandle(use.handle);
-      if (externalImageUseRequiresContents(use.kind)) {
-        requireInitialContents(texture);
-      } else if (texture != nullptr) {
-        (void)ensureUse(texture);
-      }
-      if (texture != nullptr &&
-          (use.kind == ExternalImageUseKind::StorageWrite || use.kind == ExternalImageUseKind::StorageReadWrite ||
-           use.kind == ExternalImageUseKind::TransferDst)) {
-        availableWithinFlush.insert(texture);
-      }
+      const bool writes = use.kind == ExternalImageUseKind::StorageWrite ||
+                          use.kind == ExternalImageUseKind::StorageReadWrite ||
+                          use.kind == ExternalImageUseKind::TransferDst;
+      recordUse(textureFromHandle(use.handle), externalImageUseRequiresContents(use.kind), writes);
     }
 
-    std::vector<ExternalImageUseDesc> sampledUses;
-    appendBindlessSampledImageUsesFromBatch(batch, sampledUses, nullptr);
-    for (const auto& use : sampledUses) {
-      requireInitialContents(textureFromHandle(use.handle));
+    const size_t firstSample = uses.sampled.size();
+    appendBindlessSampledImageUsesFromBatch(batch, uses.sampled, uses.fontAtlases);
+    for (const auto& use : std::span(uses.sampled).subspan(firstSample)) {
+      recordUse(textureFromHandle(use.handle), /*reads=*/true, /*writes=*/false);
     }
 
     auto requireLeaseColors = [&](const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease) {
@@ -932,7 +860,7 @@ ZVulkanLinearScript::collectScratchTextureUsesForNodes(std::span<const Node> nod
         return;
       }
       for (uint32_t i = 0; i < lease->attachments; ++i) {
-        requireInitialContents(lease->colorAttachment(i));
+        recordUse(lease->colorAttachment(i), /*reads=*/true, /*writes=*/false);
       }
     };
 
@@ -953,68 +881,18 @@ ZVulkanLinearScript::collectScratchTextureUsesForNodes(std::span<const Node> nod
       batch.geometry);
   };
 
-  uses.reserve(64);
-  useIndex.reserve(64);
   for (const auto& node : nodes) {
-    if (const auto* rasterNode = std::get_if<RasterNode>(&node)) {
-      for (const auto& batch : rasterNode->state.batches) {
-        appendOrderedUsesFromBatch(batch);
+    if (const auto* commands = std::get_if<CommandsNode>(&node)) {
+      for (const auto& use : commands->scratchTextureUses) {
+        recordUse(use.texture, use.contentsRequired, !use.contentsRequired, /*inBatch=*/false);
       }
       continue;
     }
-    if (const auto* replayNode = std::get_if<ReplayNode>(&node)) {
-      if (replayNode->state) {
-        for (const auto& batch : replayNode->state->batches) {
-          appendOrderedUsesFromBatch(batch);
-        }
-      }
-      continue;
-    }
-    if (const auto* commandsNode = std::get_if<CommandsNode>(&node)) {
-      for (const auto& use : commandsNode->scratchTextureUses) {
-        if (use.texture == nullptr) {
-          continue;
-        }
-        if (use.contentsRequired) {
-          requireInitialContents(use.texture);
-        } else {
-          markWrite(use.texture, /*loadExistingContents=*/false);
-        }
-      }
-      continue;
+    for (const auto& batch : batchesFor(node)) {
+      appendOrderedUsesFromBatch(batch);
     }
   }
   return uses;
-}
-
-std::vector<ZVulkanTexture*> ZVulkanLinearScript::collectTexturePointersForNodes(std::span<const Node> nodes) const
-{
-  std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> uses;
-  uses.reserve(64);
-  for (const auto& node : nodes) {
-    if (const auto* rasterNode = std::get_if<RasterNode>(&node)) {
-      appendTextureUsesFromState(rasterNode->state, uses);
-      continue;
-    }
-    if (const auto* replayNode = std::get_if<ReplayNode>(&node)) {
-      if (replayNode->state) {
-        appendTextureUsesFromState(*replayNode->state, uses);
-      }
-      continue;
-    }
-  }
-
-  std::vector<ZVulkanTexture*> textures;
-  textures.reserve(uses.size());
-  std::unordered_set<ZVulkanTexture*> seen;
-  seen.reserve(uses.size());
-  for (const auto& use : uses) {
-    if (use.texture == nullptr || !seen.insert(use.texture).second) {
-      continue;
-    }
-    textures.push_back(use.texture);
-  }
-  return textures;
 }
 
 void ZVulkanLinearScript::discardUnsubmittedWork()
@@ -1138,9 +1016,8 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
   }
 
   const auto pendingNodeSpan = std::span<const Node>(m_nodes.data(), m_nodes.size());
-  const std::vector<ZVulkanTexture*> hotTextures = collectTexturePointersForNodes(pendingNodeSpan);
-  const std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> scratchTextureUses =
-    collectScratchTextureUsesForNodes(pendingNodeSpan);
+  auto textureUses = collectTextureUses(pendingNodeSpan);
+  const auto& hotTextures = textureUses.managed;
   auto scratchHotProtection = std::make_shared<std::optional<Z3DScratchResourcePool::VulkanScratchProtectionScope>>();
 
   // Bindless pre-registration:
@@ -1151,10 +1028,8 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
   // This avoids per-draw descriptor churn and preserves the invariant that we
   // never update descriptors while a command buffer might read them.
   if (!m_frameOpen) {
-    std::vector<ExternalImageUseDesc> sampledUses;
-    sampledUses.reserve(64);
-    std::vector<Z3DRendererVulkanBackend::BindlessFontAtlasPixelsDesc> fontAtlases;
-    fontAtlases.reserve(8);
+    const auto& sampledUses = textureUses.sampled;
+    const auto& fontAtlases = textureUses.fontAtlases;
     std::unordered_map<RaycasterWarmupKey, std::vector<size_t>, RaycasterWarmupKeyHash> raycasterWarmupChannels;
     raycasterWarmupChannels.reserve(16);
     std::unordered_map<SliceWarmupKey, std::vector<size_t>, SliceWarmupKeyHash> sliceWarmupChannels;
@@ -1183,475 +1058,232 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
     sliceBlockIdCompactionPrimes.reserve(8);
 
     for (const auto& node : m_nodes) {
-      if (const auto* rasterNode = std::get_if<RasterNode>(&node)) {
-        for (const auto& batch : rasterNode->state.batches) {
-          appendBindlessSampledImageUsesFromBatch(batch, sampledUses, &fontAtlases);
-          std::visit(
-            [&](auto&& payload) {
-              using T = std::decay_t<decltype(payload)>;
-              if constexpr (std::is_same_v<T, ImgRaycasterPayload>) {
-                if (payload.image == nullptr || payload.visibleChannels.empty()) {
-                  return;
-                }
-
-                if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction) {
-                  if (payload.blockIdLease && payload.blockIdLease->hasVulkanImage()) {
-                    auto* raw = payload.blockIdLease.get();
-                    auto& entry = raycasterBlockIdCompactionPrimes[raw];
-                    if (!entry.lease) {
-                      entry.lease = payload.blockIdLease;
-                      entry.planarGeometry = payload.planarGeometry;
-                      entry.maxBlockId = payload.image->maxPagedBlockID();
-                    } else {
-                      CHECK_EQ(entry.planarGeometry, payload.planarGeometry);
-                      CHECK_EQ(entry.maxBlockId, payload.image->maxPagedBlockID());
-                    }
-                  }
-                }
-
-                const bool planarGeometry = payload.planarGeometry;
-
-                bool needsWarmup = false;
-                bool wants2D = false;
-                bool wantsVolume3D = true;
-                bool wantsPaging = false;
-                std::vector<size_t> channels;
-
-                auto resolveProgressiveChannel = [&]() -> std::optional<size_t> {
-                  if (payload.channelIndexRaw < 0) {
-                    return std::nullopt;
-                  }
-                  const size_t raw = static_cast<size_t>(payload.channelIndexRaw);
-                  CHECK_LT(raw, payload.visibleChannels.size())
-                    << "Vulkan script: raycaster channelIndexRaw out of range for visibleChannels";
-                  return payload.visibleChannels[raw];
-                };
-
-                switch (payload.stage) {
-                  case ImgRaycasterPayload::Stage::FastDirect: {
-                    needsWarmup = true;
-                    wants2D = planarGeometry && payload.image->is2DData();
-                    wantsVolume3D = !wants2D;
-                    channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::FastLayers: {
-                    needsWarmup = true;
-                    wants2D = planarGeometry && payload.image->is2DData();
-                    wantsVolume3D = !(planarGeometry && payload.image->is2DData());
-                    channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::ProgressivePreviewLayers: {
-                    needsWarmup = true;
-                    wants2D = false;
-                    wantsVolume3D = true;
-                    wantsPaging = false;
-                    channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::ProgressiveBlockId:
-                  case ImgRaycasterPayload::Stage::ProgressiveRaycast: {
-                    const auto resolved = resolveProgressiveChannel();
-                    if (!resolved.has_value()) {
-                      return;
-                    }
-                    needsWarmup = true;
-                    wants2D = false;
-                    wantsVolume3D = true;
-                    wantsPaging = true;
-                    channels.push_back(*resolved);
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::ProgressivePlanarBlockId: {
-                    const auto resolved = resolveProgressiveChannel();
-                    if (!resolved.has_value()) {
-                      return;
-                    }
-                    needsWarmup = true;
-                    wants2D = false;
-                    wantsVolume3D = false;
-                    wantsPaging = true;
-                    channels.push_back(*resolved);
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::ProgressivePlanarDrawLayer: {
-                    const auto resolved = resolveProgressiveChannel();
-                    if (!resolved.has_value()) {
-                      return;
-                    }
-                    needsWarmup = true;
-                    wants2D = false;
-                    wantsVolume3D = true;
-                    wantsPaging = true;
-                    channels.push_back(*resolved);
-                    break;
-                  }
-                  default:
-                    break;
-                }
-
-                if (!needsWarmup || channels.empty()) {
-                  return;
-                }
-                CHECK(payload.transferFunctions != nullptr)
-                  << "Vulkan script: raycaster warmup requires transferFunctions vector";
-
-                RaycasterWarmupKey key{};
-                key.image = payload.image;
-                key.transferFunctions = payload.transferFunctions;
-                key.wants2D = wants2D;
-                key.wantsVolume3D = wantsVolume3D;
-                key.wantsPaging = wantsPaging;
-
-                auto& dest = raycasterWarmupChannels[key];
-                dest.insert(dest.end(), channels.begin(), channels.end());
-              } else if constexpr (std::is_same_v<T, ImgSlicePayload>) {
-                if (payload.image == nullptr || payload.slices.empty()) {
-                  return;
-                }
-
-                const bool usePaging = (!payload.fastPathOnly && payload.image->isVolumeDownsampled());
-
-                if (batch.pass.kind == BackendPassDesc::Kind::Compute &&
-                    payload.stage == ImgSlicePayload::Stage::BlockIdDiscovery) {
-                  const bool primeCompaction = usePaging && payload.streamKey != 0u && payload.channelIndexRaw >= 0 &&
-                                               payload.roundIndexRaw == 0 && payload.blockIdLease &&
-                                               payload.blockIdLease->hasVulkanImage() &&
-                                               payload.blockIdSliceIndexRaw >= 0;
-                  if (primeCompaction) {
-                    const size_t sliceCount = payload.slices.size();
-                    CHECK_GT(sliceCount, 0u);
-                    const size_t sliceIndex = static_cast<size_t>(payload.blockIdSliceIndexRaw);
-                    CHECK_LT(sliceIndex, sliceCount) << "Vulkan script: slice blockId slice index out of range";
-                    CHECK(sliceCount <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
-                      << "Vulkan script: sliceCount exceeds uint32 range";
-
-                    auto* raw = payload.blockIdLease.get();
-                    auto& entry = sliceBlockIdCompactionPrimes[raw];
-                    if (!entry.lease) {
-                      entry.lease = payload.blockIdLease;
-                    }
-                    const uint32_t sliceCountU32 = static_cast<uint32_t>(sliceCount);
-                    const uint32_t sliceIndexU32 = static_cast<uint32_t>(sliceIndex);
-                    if (entry.sliceCount == 0u) {
-                      entry.sliceCount = sliceCountU32;
-                    } else {
-                      CHECK(entry.sliceCount == sliceCountU32)
-                        << "Vulkan script: inconsistent sliceCount for blockIdLease";
-                    }
-                    const uint32_t maxBlockId = payload.image->maxPagedBlockID();
-                    if (!entry.hasMaxBlockId) {
-                      entry.maxBlockId = maxBlockId;
-                      entry.hasMaxBlockId = true;
-                    } else {
-                      CHECK(entry.maxBlockId == maxBlockId)
-                        << "Vulkan script: inconsistent maxBlockId for blockIdLease";
-                    }
-                    entry.sliceIndices.insert(sliceIndexU32);
-                  }
-                }
-
-                bool needsWarmup = false;
-                bool wantsVolume3D = false;
-                bool wantsColormap = false;
-                bool wantsPaging = false;
-                std::vector<size_t> channels;
-
-                switch (payload.stage) {
-                  case ImgSlicePayload::Stage::DrawLayers: {
-                    needsWarmup = true;
-                    wantsVolume3D = true;
-                    wantsColormap = true;
-                    wantsPaging =
-                      usePaging && payload.streamKey != 0u && payload.channelIndexRaw >= 0 && payload.roundIndexRaw > 0;
-
-                    const bool layered = (payload.layerLease != nullptr);
-                    if (layered) {
-                      CHECK(!batch.pass.colorAttachments.empty())
-                        << "Vulkan script: slice layered draw missing attachments";
-                      channels.push_back(static_cast<size_t>(batch.pass.colorAttachments.front().handle.index));
-                    } else {
-                      channels.push_back(0u);
-                    }
-                    break;
-                  }
-                  case ImgSlicePayload::Stage::BlockIdDiscovery: {
-                    if (!usePaging || payload.streamKey == 0u) {
-                      return;
-                    }
-                    if (payload.channelIndexRaw < 0) {
-                      return;
-                    }
-                    needsWarmup = true;
-                    wantsVolume3D = false;
-                    wantsColormap = false;
-                    wantsPaging = true;
-                    channels.push_back(static_cast<size_t>(payload.channelIndexRaw));
-                    break;
-                  }
-                  default:
-                    break;
-                }
-
-                if (!needsWarmup || channels.empty()) {
-                  return;
-                }
-
-                SliceWarmupKey key{};
-                key.image = payload.image;
-                key.colormaps = payload.colormaps;
-                key.wantsVolume3D = wantsVolume3D;
-                key.wantsColormap = wantsColormap;
-                key.wantsPaging = wantsPaging;
-
-                auto& dest = sliceWarmupChannels[key];
-                dest.insert(dest.end(), channels.begin(), channels.end());
-              } else {
-                // Other payload types expose bindless sampled images via externalImageUses and shaderHook metadata.
+      for (const auto& batch : batchesFor(node)) {
+        std::visit(
+          [&](auto&& payload) {
+            using T = std::decay_t<decltype(payload)>;
+            if constexpr (std::is_same_v<T, ImgRaycasterPayload>) {
+              if (payload.image == nullptr || payload.visibleChannels.empty()) {
+                return;
               }
-            },
-            batch.geometry);
-        }
-        continue;
-      }
-      if (const auto* replayNode = std::get_if<ReplayNode>(&node)) {
-        if (!replayNode->state) {
-          continue;
-        }
-        for (const auto& batch : replayNode->state->batches) {
-          appendBindlessSampledImageUsesFromBatch(batch, sampledUses, &fontAtlases);
-          std::visit(
-            [&](auto&& payload) {
-              using T = std::decay_t<decltype(payload)>;
-              if constexpr (std::is_same_v<T, ImgRaycasterPayload>) {
-                if (payload.image == nullptr || payload.visibleChannels.empty()) {
-                  return;
-                }
 
-                if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction) {
-                  if (payload.blockIdLease && payload.blockIdLease->hasVulkanImage()) {
-                    auto* raw = payload.blockIdLease.get();
-                    auto& entry = raycasterBlockIdCompactionPrimes[raw];
-                    if (!entry.lease) {
-                      entry.lease = payload.blockIdLease;
-                      entry.planarGeometry = payload.planarGeometry;
-                      entry.maxBlockId = payload.image->maxPagedBlockID();
-                    } else {
-                      CHECK_EQ(entry.planarGeometry, payload.planarGeometry);
-                      CHECK_EQ(entry.maxBlockId, payload.image->maxPagedBlockID());
-                    }
+              if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction) {
+                if (payload.blockIdLease && payload.blockIdLease->hasVulkanImage()) {
+                  auto* raw = payload.blockIdLease.get();
+                  auto& entry = raycasterBlockIdCompactionPrimes[raw];
+                  if (!entry.lease) {
+                    entry.lease = payload.blockIdLease;
+                    entry.planarGeometry = payload.planarGeometry;
+                    entry.maxBlockId = payload.image->maxPagedBlockID();
+                  } else {
+                    CHECK_EQ(entry.planarGeometry, payload.planarGeometry);
+                    CHECK_EQ(entry.maxBlockId, payload.image->maxPagedBlockID());
                   }
                 }
-
-                const bool planarGeometry = payload.planarGeometry;
-
-                bool needsWarmup = false;
-                bool wants2D = false;
-                bool wantsVolume3D = true;
-                bool wantsPaging = false;
-                std::vector<size_t> channels;
-
-                auto resolveProgressiveChannel = [&]() -> std::optional<size_t> {
-                  if (payload.channelIndexRaw < 0) {
-                    return std::nullopt;
-                  }
-                  const size_t raw = static_cast<size_t>(payload.channelIndexRaw);
-                  CHECK_LT(raw, payload.visibleChannels.size())
-                    << "Vulkan script: raycaster channelIndexRaw out of range for visibleChannels";
-                  return payload.visibleChannels[raw];
-                };
-
-                switch (payload.stage) {
-                  case ImgRaycasterPayload::Stage::FastDirect: {
-                    needsWarmup = true;
-                    wants2D = planarGeometry && payload.image->is2DData();
-                    wantsVolume3D = !wants2D;
-                    channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::FastLayers: {
-                    needsWarmup = true;
-                    wants2D = planarGeometry && payload.image->is2DData();
-                    wantsVolume3D = !(planarGeometry && payload.image->is2DData());
-                    channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::ProgressivePreviewLayers: {
-                    needsWarmup = true;
-                    wants2D = false;
-                    wantsVolume3D = true;
-                    wantsPaging = false;
-                    channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::ProgressiveBlockId:
-                  case ImgRaycasterPayload::Stage::ProgressiveRaycast: {
-                    const auto resolved = resolveProgressiveChannel();
-                    if (!resolved.has_value()) {
-                      return;
-                    }
-                    needsWarmup = true;
-                    wants2D = false;
-                    wantsVolume3D = true;
-                    wantsPaging = true;
-                    channels.push_back(*resolved);
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::ProgressivePlanarBlockId: {
-                    const auto resolved = resolveProgressiveChannel();
-                    if (!resolved.has_value()) {
-                      return;
-                    }
-                    needsWarmup = true;
-                    wants2D = false;
-                    wantsVolume3D = false;
-                    wantsPaging = true;
-                    channels.push_back(*resolved);
-                    break;
-                  }
-                  case ImgRaycasterPayload::Stage::ProgressivePlanarDrawLayer: {
-                    const auto resolved = resolveProgressiveChannel();
-                    if (!resolved.has_value()) {
-                      return;
-                    }
-                    needsWarmup = true;
-                    wants2D = false;
-                    wantsVolume3D = true;
-                    wantsPaging = true;
-                    channels.push_back(*resolved);
-                    break;
-                  }
-                  default:
-                    break;
-                }
-
-                if (!needsWarmup || channels.empty()) {
-                  return;
-                }
-                CHECK(payload.transferFunctions != nullptr)
-                  << "Vulkan script: raycaster warmup requires transferFunctions vector";
-
-                RaycasterWarmupKey key{};
-                key.image = payload.image;
-                key.transferFunctions = payload.transferFunctions;
-                key.wants2D = wants2D;
-                key.wantsVolume3D = wantsVolume3D;
-                key.wantsPaging = wantsPaging;
-
-                auto& dest = raycasterWarmupChannels[key];
-                dest.insert(dest.end(), channels.begin(), channels.end());
-              } else if constexpr (std::is_same_v<T, ImgSlicePayload>) {
-                if (payload.image == nullptr || payload.slices.empty()) {
-                  return;
-                }
-
-                const bool usePaging = (!payload.fastPathOnly && payload.image->isVolumeDownsampled());
-
-                if (batch.pass.kind == BackendPassDesc::Kind::Compute &&
-                    payload.stage == ImgSlicePayload::Stage::BlockIdDiscovery) {
-                  const bool primeCompaction = usePaging && payload.streamKey != 0u && payload.channelIndexRaw >= 0 &&
-                                               payload.roundIndexRaw == 0 && payload.blockIdLease &&
-                                               payload.blockIdLease->hasVulkanImage() &&
-                                               payload.blockIdSliceIndexRaw >= 0;
-                  if (primeCompaction) {
-                    const size_t sliceCount = payload.slices.size();
-                    CHECK_GT(sliceCount, 0u);
-                    const size_t sliceIndex = static_cast<size_t>(payload.blockIdSliceIndexRaw);
-                    CHECK_LT(sliceIndex, sliceCount) << "Vulkan script: slice blockId slice index out of range";
-                    CHECK(sliceCount <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
-                      << "Vulkan script: sliceCount exceeds uint32 range";
-
-                    auto* raw = payload.blockIdLease.get();
-                    auto& entry = sliceBlockIdCompactionPrimes[raw];
-                    if (!entry.lease) {
-                      entry.lease = payload.blockIdLease;
-                    }
-                    const uint32_t sliceCountU32 = static_cast<uint32_t>(sliceCount);
-                    const uint32_t sliceIndexU32 = static_cast<uint32_t>(sliceIndex);
-                    if (entry.sliceCount == 0u) {
-                      entry.sliceCount = sliceCountU32;
-                    } else {
-                      CHECK(entry.sliceCount == sliceCountU32)
-                        << "Vulkan script: inconsistent sliceCount for blockIdLease";
-                    }
-                    const uint32_t maxBlockId = payload.image->maxPagedBlockID();
-                    if (!entry.hasMaxBlockId) {
-                      entry.maxBlockId = maxBlockId;
-                      entry.hasMaxBlockId = true;
-                    } else {
-                      CHECK(entry.maxBlockId == maxBlockId)
-                        << "Vulkan script: inconsistent maxBlockId for blockIdLease";
-                    }
-                    entry.sliceIndices.insert(sliceIndexU32);
-                  }
-                }
-
-                bool needsWarmup = false;
-                bool wantsVolume3D = false;
-                bool wantsColormap = false;
-                bool wantsPaging = false;
-                std::vector<size_t> channels;
-
-                switch (payload.stage) {
-                  case ImgSlicePayload::Stage::DrawLayers: {
-                    needsWarmup = true;
-                    wantsVolume3D = true;
-                    wantsColormap = true;
-                    wantsPaging =
-                      usePaging && payload.streamKey != 0u && payload.channelIndexRaw >= 0 && payload.roundIndexRaw > 0;
-
-                    const bool layered = (payload.layerLease != nullptr);
-                    if (layered) {
-                      CHECK(!batch.pass.colorAttachments.empty())
-                        << "Vulkan script: slice layered draw missing attachments";
-                      channels.push_back(static_cast<size_t>(batch.pass.colorAttachments.front().handle.index));
-                    } else {
-                      channels.push_back(0u);
-                    }
-                    break;
-                  }
-                  case ImgSlicePayload::Stage::BlockIdDiscovery: {
-                    if (!usePaging || payload.streamKey == 0u) {
-                      return;
-                    }
-                    if (payload.channelIndexRaw < 0) {
-                      return;
-                    }
-                    needsWarmup = true;
-                    wantsVolume3D = false;
-                    wantsColormap = false;
-                    wantsPaging = true;
-                    channels.push_back(static_cast<size_t>(payload.channelIndexRaw));
-                    break;
-                  }
-                  default:
-                    break;
-                }
-
-                if (!needsWarmup || channels.empty()) {
-                  return;
-                }
-
-                SliceWarmupKey key{};
-                key.image = payload.image;
-                key.colormaps = payload.colormaps;
-                key.wantsVolume3D = wantsVolume3D;
-                key.wantsColormap = wantsColormap;
-                key.wantsPaging = wantsPaging;
-
-                auto& dest = sliceWarmupChannels[key];
-                dest.insert(dest.end(), channels.begin(), channels.end());
-              } else {
-                // Other payload types expose bindless sampled images via externalImageUses and shaderHook metadata.
               }
-            },
-            batch.geometry);
-        }
-        continue;
+
+              const bool planarGeometry = payload.planarGeometry;
+
+              bool needsWarmup = false;
+              bool wants2D = false;
+              bool wantsVolume3D = true;
+              bool wantsPaging = false;
+              std::vector<size_t> channels;
+
+              auto resolveProgressiveChannel = [&]() -> std::optional<size_t> {
+                if (payload.channelIndexRaw < 0) {
+                  return std::nullopt;
+                }
+                const size_t raw = static_cast<size_t>(payload.channelIndexRaw);
+                CHECK_LT(raw, payload.visibleChannels.size())
+                  << "Vulkan script: raycaster channelIndexRaw out of range for visibleChannels";
+                return payload.visibleChannels[raw];
+              };
+
+              switch (payload.stage) {
+                case ImgRaycasterPayload::Stage::FastDirect: {
+                  needsWarmup = true;
+                  wants2D = planarGeometry && payload.image->is2DData();
+                  wantsVolume3D = !wants2D;
+                  channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
+                  break;
+                }
+                case ImgRaycasterPayload::Stage::FastLayers: {
+                  needsWarmup = true;
+                  wants2D = planarGeometry && payload.image->is2DData();
+                  wantsVolume3D = !(planarGeometry && payload.image->is2DData());
+                  channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
+                  break;
+                }
+                case ImgRaycasterPayload::Stage::ProgressivePreviewLayers: {
+                  needsWarmup = true;
+                  wants2D = false;
+                  wantsVolume3D = true;
+                  wantsPaging = false;
+                  channels.assign(payload.visibleChannels.begin(), payload.visibleChannels.end());
+                  break;
+                }
+                case ImgRaycasterPayload::Stage::ProgressiveBlockId:
+                case ImgRaycasterPayload::Stage::ProgressiveRaycast: {
+                  const auto resolved = resolveProgressiveChannel();
+                  if (!resolved.has_value()) {
+                    return;
+                  }
+                  needsWarmup = true;
+                  wants2D = false;
+                  wantsVolume3D = true;
+                  wantsPaging = true;
+                  channels.push_back(*resolved);
+                  break;
+                }
+                case ImgRaycasterPayload::Stage::ProgressivePlanarBlockId: {
+                  const auto resolved = resolveProgressiveChannel();
+                  if (!resolved.has_value()) {
+                    return;
+                  }
+                  needsWarmup = true;
+                  wants2D = false;
+                  wantsVolume3D = false;
+                  wantsPaging = true;
+                  channels.push_back(*resolved);
+                  break;
+                }
+                case ImgRaycasterPayload::Stage::ProgressivePlanarDrawLayer: {
+                  const auto resolved = resolveProgressiveChannel();
+                  if (!resolved.has_value()) {
+                    return;
+                  }
+                  needsWarmup = true;
+                  wants2D = false;
+                  wantsVolume3D = true;
+                  wantsPaging = true;
+                  channels.push_back(*resolved);
+                  break;
+                }
+                default:
+                  break;
+              }
+
+              if (!needsWarmup || channels.empty()) {
+                return;
+              }
+              CHECK(payload.transferFunctions != nullptr)
+                << "Vulkan script: raycaster warmup requires transferFunctions vector";
+
+              RaycasterWarmupKey key{};
+              key.image = payload.image;
+              key.transferFunctions = payload.transferFunctions;
+              key.wants2D = wants2D;
+              key.wantsVolume3D = wantsVolume3D;
+              key.wantsPaging = wantsPaging;
+
+              auto& dest = raycasterWarmupChannels[key];
+              dest.insert(dest.end(), channels.begin(), channels.end());
+            } else if constexpr (std::is_same_v<T, ImgSlicePayload>) {
+              if (payload.image == nullptr || payload.slices.empty()) {
+                return;
+              }
+
+              const bool usePaging = (!payload.fastPathOnly && payload.image->isVolumeDownsampled());
+
+              if (batch.pass.kind == BackendPassDesc::Kind::Compute &&
+                  payload.stage == ImgSlicePayload::Stage::BlockIdDiscovery) {
+                const bool primeCompaction =
+                  usePaging && payload.streamKey != 0u && payload.channelIndexRaw >= 0 && payload.roundIndexRaw == 0 &&
+                  payload.blockIdLease && payload.blockIdLease->hasVulkanImage() && payload.blockIdSliceIndexRaw >= 0;
+                if (primeCompaction) {
+                  const size_t sliceCount = payload.slices.size();
+                  CHECK_GT(sliceCount, 0u);
+                  const size_t sliceIndex = static_cast<size_t>(payload.blockIdSliceIndexRaw);
+                  CHECK_LT(sliceIndex, sliceCount) << "Vulkan script: slice blockId slice index out of range";
+                  CHECK(sliceCount <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
+                    << "Vulkan script: sliceCount exceeds uint32 range";
+
+                  auto* raw = payload.blockIdLease.get();
+                  auto& entry = sliceBlockIdCompactionPrimes[raw];
+                  if (!entry.lease) {
+                    entry.lease = payload.blockIdLease;
+                  }
+                  const uint32_t sliceCountU32 = static_cast<uint32_t>(sliceCount);
+                  const uint32_t sliceIndexU32 = static_cast<uint32_t>(sliceIndex);
+                  if (entry.sliceCount == 0u) {
+                    entry.sliceCount = sliceCountU32;
+                  } else {
+                    CHECK(entry.sliceCount == sliceCountU32)
+                      << "Vulkan script: inconsistent sliceCount for blockIdLease";
+                  }
+                  const uint32_t maxBlockId = payload.image->maxPagedBlockID();
+                  if (!entry.hasMaxBlockId) {
+                    entry.maxBlockId = maxBlockId;
+                    entry.hasMaxBlockId = true;
+                  } else {
+                    CHECK(entry.maxBlockId == maxBlockId) << "Vulkan script: inconsistent maxBlockId for blockIdLease";
+                  }
+                  entry.sliceIndices.insert(sliceIndexU32);
+                }
+              }
+
+              bool needsWarmup = false;
+              bool wantsVolume3D = false;
+              bool wantsColormap = false;
+              bool wantsPaging = false;
+              std::vector<size_t> channels;
+
+              switch (payload.stage) {
+                case ImgSlicePayload::Stage::DrawLayers: {
+                  needsWarmup = true;
+                  wantsVolume3D = true;
+                  wantsColormap = true;
+                  wantsPaging =
+                    usePaging && payload.streamKey != 0u && payload.channelIndexRaw >= 0 && payload.roundIndexRaw > 0;
+
+                  const bool layered = (payload.layerLease != nullptr);
+                  if (layered) {
+                    CHECK(!batch.pass.colorAttachments.empty())
+                      << "Vulkan script: slice layered draw missing attachments";
+                    channels.push_back(static_cast<size_t>(batch.pass.colorAttachments.front().handle.index));
+                  } else {
+                    channels.push_back(0u);
+                  }
+                  break;
+                }
+                case ImgSlicePayload::Stage::BlockIdDiscovery: {
+                  if (!usePaging || payload.streamKey == 0u) {
+                    return;
+                  }
+                  if (payload.channelIndexRaw < 0) {
+                    return;
+                  }
+                  needsWarmup = true;
+                  wantsVolume3D = false;
+                  wantsColormap = false;
+                  wantsPaging = true;
+                  channels.push_back(static_cast<size_t>(payload.channelIndexRaw));
+                  break;
+                }
+                default:
+                  break;
+              }
+
+              if (!needsWarmup || channels.empty()) {
+                return;
+              }
+
+              SliceWarmupKey key{};
+              key.image = payload.image;
+              key.colormaps = payload.colormaps;
+              key.wantsVolume3D = wantsVolume3D;
+              key.wantsColormap = wantsColormap;
+              key.wantsPaging = wantsPaging;
+
+              auto& dest = sliceWarmupChannels[key];
+              dest.insert(dest.end(), channels.begin(), channels.end());
+            } else {
+              // Other payload types expose bindless sampled images via externalImageUses and shaderHook metadata.
+            }
+          },
+          batch.geometry);
       }
-      // CommandsNode is opaque; call sites must register their own bindless
-      // sampled images via script.preRecord() if they introduce new textures.
     }
 
     // Font atlases are supplied as CPU pixels (BGRA8) rather than Vulkan handles.
@@ -1783,30 +1415,12 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
       m_preRecordNodes.emplace_back(std::move(residencyNode));
     }
 
-    if (!scratchTextureUses.empty()) {
-      auto sharedUses =
-        std::make_shared<std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse>>(scratchTextureUses);
+    if (!textureUses.scratch.empty()) {
       PreRecordNode scratchNode;
       scratchNode.label = "prepare_scratch_texture_residency";
-      scratchNode.fn = [uses = std::move(sharedUses),
-                        protection = scratchHotProtection](Z3DRendererVulkanBackend& backend,
-                                                           Z3DRendererBase& renderer) {
-        (void)renderer;
-        auto& scratchPool = backend.scratchPool();
-        scratchPool.prepareVulkanScratchTexturesForPass(
-          std::span<const Z3DScratchResourcePool::VulkanScratchTextureUse>(uses->data(), uses->size()),
-          "linear_script");
-        std::vector<ZVulkanTexture*> protectedTextures;
-        protectedTextures.reserve(uses->size());
-        for (const auto& use : *uses) {
-          if (use.texture == nullptr ||
-              std::find(protectedTextures.begin(), protectedTextures.end(), use.texture) != protectedTextures.end()) {
-            continue;
-          }
-          protectedTextures.push_back(use.texture);
-        }
-        protection->emplace(scratchPool.protectVulkanScratchTextures(
-          std::span<ZVulkanTexture* const>(protectedTextures.data(), protectedTextures.size())));
+      scratchNode.fn = [uses = std::move(textureUses.scratch),
+                        protection = scratchHotProtection](Z3DRendererVulkanBackend& backend, Z3DRendererBase&) {
+        protection->emplace(backend.scratchPool().prepareVulkanScratchTexturesForPass(uses, "linear_script"));
       };
       m_preRecordNodes.emplace_back(std::move(scratchNode));
     }
