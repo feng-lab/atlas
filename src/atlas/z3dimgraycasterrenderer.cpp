@@ -173,6 +173,17 @@ void Z3DImgRaycasterRenderer::setData(Z3DImg& img)
   compile();
 }
 
+size_t Z3DImgRaycasterRenderer::pendingVulkanDrawChannel(Z3DEye eye) const
+{
+  CHECK(vulkanDrawPending(eye));
+  CHECK_GE(m_channelIdx[eye], 0);
+  // The layer index counts visible channels. The cache is keyed by source channel.
+  const auto channels = visibleChannelIndices(m_channelVisibilities);
+  const auto layer = static_cast<size_t>(m_channelIdx[eye]);
+  CHECK_LT(layer, channels.size());
+  return channels[layer];
+}
+
 std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloads(Z3DEye eye,
                                                                                    bool interactiveProgressivePaging)
 {
@@ -185,13 +196,8 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     return stages;
   }
 
-  std::vector<size_t> visibleChannels;
-  visibleChannels.reserve(m_img->numChannels());
-  for (size_t i = 0; i < m_img->numChannels(); ++i) {
-    if (i < m_channelVisibilities.size() && m_channelVisibilities[i]) {
-      visibleChannels.push_back(i);
-    }
-  }
+  CHECK_EQ(m_channelVisibilities.size(), m_img->numChannels());
+  const auto visibleChannels = visibleChannelIndices(m_channelVisibilities);
 
   if (visibleChannels.empty()) {
     return stages;
@@ -535,9 +541,8 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   // Progressive volume paging remains volumetric-only.
   CHECK(!planarGeometry) << "Vulkan progressive raycaster stages are volumetric-only.";
 
-  // Split progressive paging into fine-grained per-frame stages (GL parity):
-  // - BlockIdDiscovery frame: BlockId + Compaction (schedule readback + cache upload), then return.
-  // - Raycast frame: Raycast + CopyToLayers + Merge, then return (round++ or channel advance).
+  // Discovery and raycast use separate submissions in one refinement step.
+  // The filter protects the filled pages until the matching draw consumes them.
   const VulkanProgressivePhase phase = m_vulkanProgressivePhase[eye];
   switch (phase) {
     case VulkanProgressivePhase::BlockIdDiscovery: {
@@ -562,7 +567,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
       stages.push_back(std::move(compact));
 
       // Block-ID discovery (compaction + CPU upload) is a synchronous safe-point
-      // boundary in the Vulkan backend; once this frame returns, the cache is
+      // boundary in the Vulkan backend. Once this submission returns, the cache is
       // ready for the next stage.
       m_vulkanProgressivePhase[eye] = VulkanProgressivePhase::Raycast;
       return stages;

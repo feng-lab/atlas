@@ -2219,6 +2219,52 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend, NavigationMode mod
   engine.setOutputSize(originalSize);
   ASSERT_NO_FATAL_FAILURE(converge(restored));
   EXPECT_EQ(first, restored);
+
+  if (backend == RenderBackend::Vulkan) {
+    // Repeat the resize at the same camera. Step one interactive frame at a
+    // time so a discovery-only pass cannot hide inside render()'s retry loop.
+    // This view fits in one round each for the MIP and the single Z slice.
+    using Manager = ZVulkanResidencyManager;
+    auto& residency = engine.globalParas().scratchPool().ensureVulkanDevice().residencyManager();
+    const auto evictPages = [&]() {
+      const auto reclaimed = residency.reclaimMemory({
+        .requestClass = Manager::ResourceClass::PagedImageCacheR8,
+        .force = true,
+        .reason = "interactive_resize_test",
+        .scope = Manager::ReclaimScope::RequestedClassOnly,
+      });
+      ASSERT_EQ(reclaimed.resourcesReleased, 1u);
+      ASSERT_EQ(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
+    };
+    const auto step = [&](QImage& frame) {
+      engine.clearNewRenderingFlag();
+      progress.clear();
+      engine.renderFast();
+      ASSERT_TRUE(errors.isEmpty());
+      ASSERT_TRUE(engine.hasNewRenderingFlag());
+      ASSERT_GE(progress.size(), 2);
+      copyReadyMonoFrame(engine, backend, frame);
+    };
+
+    engine.setOutputSize(glm::uvec2(resizedReturn.width(), resizedReturn.height()));
+    QImage preview, volume, complete;
+    ASSERT_NO_FATAL_FAILURE(step(preview));
+    ASSERT_LT(progress.last().at(0).toInt(), 100);
+    ASSERT_NE(preview, resizedReturn);
+
+    // Discard the warm cache after preview, then reclaim every unpinned
+    // page again at the compositor boundary between the two consumers.
+    ASSERT_NO_FATAL_FAILURE(evictPages());
+    ASSERT_NO_FATAL_FAILURE(step(volume));
+    ASSERT_LT(progress.last().at(0).toInt(), 100);
+    ASSERT_NE(volume, preview) << "The volume discovery must publish its draw in the same frame";
+    ASSERT_NO_FATAL_FAILURE(evictPages());
+    ASSERT_NO_FATAL_FAILURE(step(complete));
+    ASSERT_EQ(progress.at(progress.size() - 2).at(0).toInt(), 100);
+    ASSERT_EQ(progress.last().at(0).toInt(), 100);
+    EXPECT_GT(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
+    EXPECT_EQ(complete, resizedReturn);
+  }
 }
 
 TEST(Z3DImagePagingTest, OpenGLAnalyticInteractiveCameraMoveAndResize)

@@ -179,6 +179,13 @@ public:
     return m_channelIdx[eye] > -1;
   }
 
+  [[nodiscard]] bool vulkanDrawPending(Z3DEye eye) const
+  {
+    return m_vulkanProgressivePhase[eye] == VulkanProgressivePhase::Raycast;
+  }
+
+  [[nodiscard]] size_t pendingVulkanDrawChannel(Z3DEye eye) const;
+
   void setSamplingRate(float value)
   {
     m_samplingRateValue = value;

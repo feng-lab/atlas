@@ -1686,6 +1686,12 @@ Notes
   - Vulkan raycaster and slice compaction read the small headers at the frame-completion boundary, then read each
     non-empty exact ID/bitset payload needed by that result. Capacity mismatches remain hard failures; payloads are never
     truncated.
+  - Keep the first preview independent. Each subsequent Vulkan refinement step pairs one channel's block-ID
+    discovery and its draw in the same image-filter evaluation. Flush discovery and check cancellation before
+    the draw. Protect the channel's resident R8 cache through draw preparation and submission, where the usual
+    fence pins take over. Returning to the compositor between those passes can evict the just-filled cache,
+    invalidate the page mappings and repeat discovery without ever sampling the new bricks. Release protection
+    on every exit and keep checking the page-cache generation before declaring the channel complete.
   - Paged images publish metadata on demand. Texture accessors restore missing or invalidated textures.
     After a change, `Z3DImg::updateAndUploadPageDirectoryCaches()` publishes the full page directory and,
     by default, the full page table. Both backends skip publication when the generation is unchanged.
@@ -1866,8 +1872,8 @@ Notes
     pass sampling zero. If no plane intersects the image, discard the previous slice result.
   - Vulkan slice backend uses GPU block-ID compaction (see `block_id_compact_*` shaders) and a raycaster-style progressive schedule:
     - First present records a fast preview (progress=0.5).
-    - Missing-block discovery is recorded into the active frame command buffer; CPU parsing + `Z3DImg::updateAndUploadPageDirectoryCaches()` runs via a post-frame fence callback.
-    - Full-res paging then refines one channel per frame (VRAM-friendly) while preserving other channel layers; channels are merged each frame.
+    - After the discovery fence, parse the block IDs and publish the page metadata before drawing that channel.
+    - Refine one channel per interactive step and merge it with the preserved layers of the other channels.
     - The progressive path avoids `executeImmediate()` (no per-slice/per-channel submit+wait loops).
 
 - Compositor Integration

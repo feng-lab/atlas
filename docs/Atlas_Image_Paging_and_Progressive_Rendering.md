@@ -385,8 +385,9 @@ Raycaster Progressive Accumulation (3D)
     known-empty bricks that volume discovery skipped. A volume with no requested IDs still needs a draw because
     some rays may sample the resident coarsest level.
   - Vulkan associates the fill with the stream, eye, progressive generation, channel, round and page-cache
-    generation. The matching draw and merge consume the result. Finish volume refinement before paging slices
-    that use the same cache.
+    generation. The filter submits the matching draw and merge before it yields to the compositor. See the
+    [cache protection rule](DEVELOPER_GUIDE.md) for the lifetime across submissions.
+    Finish volume refinement before paging slices that use the same cache.
   - When the round limit is reached, the first missing page ends the ray. Both shaders resolve the accumulated
     samples through the usual color and depth path. This needs no extra draw, page request or readback.
   - A failed read leaves the page unmapped for a later retry. Only a successful read or empty-block metadata
@@ -397,8 +398,8 @@ Raycaster Progressive Accumulation (3D)
 Slice Progressive Accumulation (2D Slices from 3D)
 
 - Show the fast preview first. For each channel discover all required bricks, fill the working set, draw the
-  slices with the colormap or transfer function and merge the layers. Vulkan separates discovery and drawing
-  into two steps. The volume round limit does not apply.
+  slices with the colormap or transfer function and merge the layers. Vulkan uses separate discovery and draw
+  submissions within the same refinement step. The volume round limit does not apply.
 - A slice samples mapped bricks at the requested level and known-empty bricks at intensity zero.
   Interactive views can use the resident preview where the slice exceeds cache capacity.
 - For full-resolution captures, `Z3DImgFilter` reports an incomplete slice fill after the pass finishes.

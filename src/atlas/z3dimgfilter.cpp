@@ -1465,6 +1465,21 @@ double Z3DImgFilter::process(Z3DEye eye)
       // finish the volume before letting slice discovery replace its pages.
       const bool runSlicePass = !slicePassComplete && (imagePassComplete || !m_imgSliceRenderer.renderingStarted(eye));
       runOneVulkanPass(!transparentPassComplete, runSlicePass);
+
+      // Discovery fills the cache but produces no new pixels. Publishing the
+      // previous preview here lets compositor scratch reclaim those pages
+      // before their draw. Keep the fence and cancellation boundary, then
+      // consume this round under protection before yielding to the compositor.
+      const bool drawImage = !imagePassComplete && m_imgRaycasterRenderer.vulkanDrawPending(eye);
+      const bool drawSlice = !slicePassComplete && m_imgSliceRenderer.vulkanDrawPending(eye);
+      if (drawImage || drawSlice) {
+        CHECK_NE(drawImage, drawSlice) << "Only one consumer may discover pages at a time";
+        CHECK(m_3dImg);
+        const size_t channel = drawImage ? m_imgRaycasterRenderer.pendingVulkanDrawChannel(eye)
+                                         : m_imgSliceRenderer.pendingVulkanDrawChannel(eye);
+        auto protection = vulkanBackend->device().residencyManager().protectResidentPagedImageCache(*m_3dImg, channel);
+        runOneVulkanPass(drawImage, drawSlice);
+      }
     } while (blockCaptureToCompletion && (!imagePassComplete || !slicePassComplete));
 
     if (imagePassComplete && slicePassComplete) {

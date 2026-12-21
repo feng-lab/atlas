@@ -135,6 +135,18 @@ public:
   // UI estimate. Active channels always remain below 1 until their paged draw.
   double progressiveProgress(Z3DEye eye) const;
 
+  [[nodiscard]] bool vulkanDrawPending(Z3DEye eye) const
+  {
+    return m_round[eye] == 1;
+  }
+
+  [[nodiscard]] size_t pendingVulkanDrawChannel(Z3DEye eye) const
+  {
+    CHECK(vulkanDrawPending(eye));
+    CHECK_GE(m_channelIdx[eye], 0);
+    return static_cast<size_t>(m_channelIdx[eye]);
+  }
+
   // Reset progressive accumulation state for an eye (GL + Vulkan).
   void resetProgress(Z3DEye eye);
 
