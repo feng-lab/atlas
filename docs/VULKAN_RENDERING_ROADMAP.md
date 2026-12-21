@@ -823,14 +823,17 @@ changes.
 - [ ] Keep `ZVulkanLinearScript` ordered. Describe node reads, writes, attachment load/store operations, lifetimes,
   pre-record needs and host dependencies. Dump submission boundaries and their reasons before coalescing compatible
   work. Preserve descriptor safety, cancellation, secondary-buffer retirement and device failure handling.
-- [ ] Measure time spent preparing worker snapshots and waiting for the slowest lane in `ZVulkanTileWorkerPool`.
-  Reuse unchanged preparation and evaluate independent progress per lane. Preserve fixed gesture regions,
-  guard pixels, canonical input, picking ownership and single-device recovery.
-  In a private M5 Pro experiment with two engines sharing the GPU, preparing and applying a small
-  SWC scene took under 0.2 ms combined at the median. Waiting briefly on a fence instead of sleeping
-  between polls reduced median six-tile PPLL batch time from 10.65 to 8.28 ms at 540 pixels.
-  At 1,080 pixels the two execution orders disagreed. Check a single bounded wait across all
-  in-flight slots on distinct devices before changing worker scheduling.
+- [x] **Wake tile workers on GPU completion.** Export tiles and interactive regions share one
+  bounded wait for any submitted fence. In a private M5 Pro test, the median time for eight
+  1,080-pixel tiles in a 4K capture of 69 meshes from `testsene7.scene` fell from 44.46 to
+  37.88 ms with one engine in the pool and from 29.06 to 26.07 ms with two engines sharing
+  the GPU. Both execution orders improved. All 68 captures matched direct rendering. These
+  timings exclude PNG encoding. The ordinary single-device path bypasses the pool.
+- [ ] **Verify worker scheduling on distinct GPUs.** Check cancellation, stereo capture and
+  regional presentation. Measure the slowest lane and state preparation on a complex scene
+  before caching snapshots or allowing independent progress. Publishing and applying the small
+  SWC scene took under 0.2 ms combined at the median on the M5 Pro. Preserve fixed gesture
+  regions, guard pixels, canonical input, picking ownership and single-device recovery.
 
 ## 5. Profile other workloads before specializing
 

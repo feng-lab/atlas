@@ -505,36 +505,67 @@ TEST(ZVulkanDeviceSupportTest, BoundedFenceWaitLeavesCallbacksAndKeyForPoll)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to test fence completion";
   }
 
-  unsigned callbacks = 0;
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_vk_frames_in_flight, 2);
+  unsigned firstCallbacks = 0;
+  unsigned secondCallbacks = 0;
   ZVulkanContext context;
   auto device = context.createDevice();
   auto& executor = device->frameExecutor();
-  auto frame = executor.beginFrame();
-  auto& commandBuffer = frame.commandBuffer();
-  commandBuffer.begin(vk::CommandBufferBeginInfo{});
-  commandBuffer.end();
-  executor.scheduleAfterCompletion(frame, [&callbacks]() {
-    ++callbacks;
-  });
-  const vk::CommandBuffer raw = *commandBuffer;
-  const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &raw};
-  context.graphicsQueue().submit(submit, *frame.fence());
-  executor.markSubmitted(frame);
+  auto submitFrame = [&](unsigned& callbacks) {
+    auto frame = executor.beginFrame();
+    auto& commandBuffer = frame.commandBuffer();
+    commandBuffer.begin(vk::CommandBufferBeginInfo{});
+    commandBuffer.end();
+    executor.scheduleAfterCompletion(frame, [&callbacks]() {
+      ++callbacks;
+    });
+    const vk::CommandBuffer raw = *commandBuffer;
+    const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &raw};
+    context.graphicsQueue().submit(submit, *frame.fence());
+    executor.markSubmitted(frame);
+    return frame;
+  };
 
-  executor.waitForFenceOrTimeout(frame, std::chrono::seconds(5));
-  EXPECT_EQ(callbacks, 0u);
-  EXPECT_EQ(executor.inFlightCount(), 1u);
+  void* const firstKey = submitFrame(firstCallbacks).key();
+  void* const secondKey = submitFrame(secondCallbacks).key();
+  EXPECT_NE(firstKey, secondKey);
+  constexpr auto timeout = std::chrono::seconds(5);
+  executor.waitForAnyFenceOrTimeout(timeout);
+  EXPECT_EQ(firstCallbacks, 0u);
+  EXPECT_EQ(secondCallbacks, 0u);
+  EXPECT_EQ(executor.inFlightCount(), 2u);
   EXPECT_FALSE(executor.allFrameSlotsDescriptorMutationSafe());
 
+  // Either or both slots may be ready. A wait must leave callbacks and keys
+  // for the poll that also retires the backend's submission resources.
   std::vector<void*> completed;
   executor.pollCompletions(&completed);
-  EXPECT_EQ(callbacks, 1u);
-  EXPECT_EQ(completed, std::vector<void*>{frame.key()});
+  EXPECT_FALSE(completed.empty());
+  EXPECT_EQ(firstCallbacks + secondCallbacks, completed.size());
+  if (executor.hasInFlightFrames()) {
+    executor.waitForAnyFenceOrTimeout(timeout);
+    executor.pollCompletions(&completed);
+  }
+  EXPECT_EQ(completed.size(), 2u);
+  EXPECT_EQ(std::unordered_set<void*>(completed.begin(), completed.end()),
+            (std::unordered_set<void*>{firstKey, secondKey}));
   EXPECT_TRUE(executor.allFrameSlotsDescriptorMutationSafe());
   completed.clear();
   executor.pollCompletions(&completed);
   EXPECT_TRUE(completed.empty());
-  EXPECT_EQ(callbacks, 1u);
+  EXPECT_EQ(firstCallbacks, 1u);
+  EXPECT_EQ(secondCallbacks, 1u);
+
+  // The targeted wait still leaves the newly reused slot for polling.
+  auto reused = submitFrame(firstCallbacks);
+  EXPECT_EQ(reused.key(), firstKey);
+  executor.waitForFenceOrTimeout(reused, timeout);
+  EXPECT_EQ(firstCallbacks, 1u);
+  EXPECT_EQ(executor.inFlightCount(), 1u);
+  executor.pollCompletions(&completed);
+  EXPECT_EQ(firstCallbacks, 2u);
+  EXPECT_EQ(completed, std::vector<void*>{reused.key()});
 }
 
 TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)

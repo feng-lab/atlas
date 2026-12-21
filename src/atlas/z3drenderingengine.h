@@ -587,7 +587,7 @@ private:
   [[nodiscard]] uint64_t submitVulkanTile(const Z3DTileDescriptor& tile,
                                           bool renderStereoPair = false,
                                           folly::CancellationToken cancellationToken = {});
-  [[nodiscard]] bool isVulkanTileReady(uint64_t renderFrameToken);
+  void waitForVulkanTile(uint64_t renderFrameToken);
   [[nodiscard]] Z3DRenderedTile collectVulkanTile(uint64_t renderFrameToken);
   [[nodiscard]] bool pendingVulkanTilePublished() const;
   void setRenderingRegion(std::optional<Z3DTileDescriptor> tile = std::nullopt);

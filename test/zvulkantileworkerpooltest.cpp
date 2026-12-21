@@ -4127,6 +4127,26 @@ void runPpllTileWorkerSmoke(WorkerExecution execution)
   ASSERT_TRUE(canonicalRenderingErrors.empty());
   const ZImg canonicalTiledPixels = ZImg::readImgPixelsOnly(canonicalTiledPath);
 
+  // Each stereo tile must wait for both eye publications, including when
+  // the two readbacks retire in separate polls.
+  auto captureStereo = [&](const QString& name) {
+    const QString path = outputDirectory.filePath(name);
+    EXPECT_TRUE(canonical->takeFixedSizeScreenShot(path,
+                                                   kReferenceWidth,
+                                                   kReferenceHeight,
+                                                   Z3DScreenShotType::FullSideBySideStereoView,
+                                                   kTileExtent,
+                                                   kGuardPixels));
+    return QImage(path);
+  };
+  QImage stereoReference;
+  if (execution == WorkerExecution::SameAdapterBatch) {
+    stereoReference = captureStereo(QStringLiteral("canonical_stereo.png"));
+    ASSERT_EQ(stereoReference.size(), QSize(2 * kReferenceWidth, kReferenceHeight));
+    ASSERT_NE(stereoReference.copy(0, 0, kReferenceWidth, kReferenceHeight),
+              stereoReference.copy(kReferenceWidth, 0, kReferenceWidth, kReferenceHeight));
+  }
+
   if (execution == WorkerExecution::DistinctDevicesBatch) {
     canonical->configureVulkanTileWorkers(distinctWorkerSelections);
   } else {
@@ -4146,6 +4166,7 @@ void runPpllTileWorkerSmoke(WorkerExecution execution)
   if (execution == WorkerExecution::SameAdapterBatch) {
     EXPECT_TRUE(assembled == canonicalTiledPixels)
       << "assembled=" << assembled.info() << ", canonical_tiled=" << canonicalTiledPixels.info();
+    EXPECT_EQ(captureStereo(QStringLiteral("worker_stereo.png")), stereoReference);
   } else {
     ASSERT_TRUE(assembled.isSameType(canonicalTiledPixels));
     ASSERT_TRUE(assembled.isSameSize(canonicalTiledPixels));

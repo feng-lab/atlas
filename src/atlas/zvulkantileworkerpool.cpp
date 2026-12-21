@@ -26,7 +26,6 @@
 #include <future>
 #include <limits>
 #include <mutex>
-#include <thread>
 #include <utility>
 
 namespace nim {
@@ -386,7 +385,6 @@ void Z3DRenderingEngine::ZVulkanTileWorkerPool::renderLane(Z3DRenderingEngine& e
                                  batch->cancellationToken);
     exportActive = true;
 
-    constexpr auto kCompletionPollInterval = std::chrono::milliseconds(1);
     while (!batch->stop.load(std::memory_order_acquire)) {
       if (batch->cancellationToken.isCancellationRequested()) {
         batch->stop.store(true, std::memory_order_release);
@@ -410,9 +408,7 @@ void Z3DRenderingEngine::ZVulkanTileWorkerPool::renderLane(Z3DRenderingEngine& e
         // A submitted tile owns Vulkan resources until its final readback is
         // published. Finish that ownership boundary even when another lane asks
         // the batch to stop; cancellation is observed before the next tile.
-        while (!engine.isVulkanTileReady(renderFrameToken)) {
-          std::this_thread::sleep_for(kCompletionPollInterval);
-        }
+        engine.waitForVulkanTile(renderFrameToken);
         return engine.collectVulkanTile(renderFrameToken);
       };
       const auto renderedTile =
@@ -507,10 +503,7 @@ void Z3DRenderingEngine::ZVulkanTileWorkerPool::renderInteractiveParticipant(
     CHECK_LE(frameResult.progress, 1.0);
     regionPending = true;
 
-    constexpr auto kCompletionPollInterval = std::chrono::milliseconds(1);
-    while (!engine.isVulkanTileReady(frameResult.renderFrameToken)) {
-      std::this_thread::sleep_for(kCompletionPollInterval);
-    }
+    engine.waitForVulkanTile(frameResult.renderFrameToken);
     engine.collectVulkanInteractiveRegion(frameResult.renderFrameToken);
     regionPending = false;
 

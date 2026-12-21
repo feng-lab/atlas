@@ -1735,23 +1735,29 @@ uint64_t Z3DRenderingEngine::submitVulkanTile(const Z3DTileDescriptor& tile,
   return frameResult.renderFrameToken;
 }
 
-bool Z3DRenderingEngine::isVulkanTileReady(uint64_t renderFrameToken)
+void Z3DRenderingEngine::waitForVulkanTile(uint64_t renderFrameToken)
 {
   checkVulkanTileWorkerExecutionContext();
-  CHECK(m_pendingVulkanTile != nullptr) << "A Vulkan tile readiness query requires an outstanding tile";
+  CHECK(m_pendingVulkanTile != nullptr) << "A Vulkan tile wait requires an outstanding tile";
   CHECK_EQ(renderFrameToken, m_pendingVulkanTile->renderFrameToken)
-    << "A Vulkan tile readiness query used the wrong render-frame token";
+    << "A Vulkan tile wait used the wrong render-frame token";
 
   auto* backend = m_compositor->rendererBase().backend();
   CHECK(backend != nullptr) << "A Vulkan tile worker has no active renderer backend";
-  backend->pollCompletionsAndPumpSafePoints();
-
-  const bool ready = pendingVulkanTilePublished();
-  if (!ready && !backend->hasInFlightFrames()) {
-    throw ZException(
-      fmt::format("Vulkan tile frame {} has no in-flight submission or published final readback", renderFrameToken));
+  // A fence can belong to an intermediate submission or just one eye.
+  // Only the completion callbacks can publish the requested tile.
+  constexpr auto kPollInterval = std::chrono::milliseconds(1);
+  for (;;) {
+    backend->pollCompletionsAndPumpSafePoints();
+    if (pendingVulkanTilePublished()) {
+      return;
+    }
+    if (!backend->hasInFlightFrames()) {
+      throw ZException(
+        fmt::format("Vulkan tile frame {} has no in-flight submission or published final readback", renderFrameToken));
+    }
+    m_vkDevice->frameExecutor().waitForAnyFenceOrTimeout(kPollInterval);
   }
-  return ready;
 }
 
 Z3DRenderedTile Z3DRenderingEngine::collectVulkanTile(uint64_t renderFrameToken)

@@ -14,6 +14,32 @@ namespace nim {
 namespace {
 constexpr uint64_t kFenceTimeoutNs = std::numeric_limits<uint64_t>::max();
 
+bool waitForAnyFence(const vk::raii::Device& device, vk::ArrayProxy<const vk::Fence> fences, uint64_t timeoutNs)
+{
+  CHECK(!fences.empty()) << "A Vulkan fence wait requires at least one submitted frame";
+  vk::Result result = vk::Result::eErrorUnknown;
+  try {
+    result = device.waitForFences(fences, /*waitAll=*/false, timeoutNs);
+  }
+  catch (const std::exception& e) {
+    LOG(FATAL) << "Vulkan fence observation failed; physical submission failures are fatal: " << e.what();
+  }
+  catch (...) {
+    LOG(FATAL)
+      << "Vulkan fence observation failed with a non-standard exception; physical submission failures are fatal";
+  }
+
+  if (result == vk::Result::eSuccess) {
+    return true;
+  }
+  if (timeoutNs != kFenceTimeoutNs && result == vk::Result::eTimeout) {
+    return false;
+  }
+
+  LOG(FATAL) << "Vulkan fence observation returned " << enumOrUnderlying(result, 16)
+             << "; physical submission failures are fatal";
+}
+
 void rememberFirstException(std::exception_ptr& firstException) noexcept
 {
   if (!firstException) {
@@ -232,6 +258,22 @@ void ZVulkanFrameExecutor::waitForFenceOrTimeout(const ActiveFrame& frame, std::
   static_cast<void>(observeFenceCompletion(*frame.m_frame, static_cast<uint64_t>(timeout.count())));
 }
 
+void ZVulkanFrameExecutor::waitForAnyFenceOrTimeout(std::chrono::nanoseconds timeout)
+{
+  checkOwnerThread("wait for any submitted frame");
+  CHECK_GT(timeout.count(), 0);
+  // An acquired slot has a reset fence but no submission that can signal it.
+  m_waitFencesScratch.clear();
+  for (const auto& frame : m_frames) {
+    if (frame.inFlight) {
+      CHECK(frame.phase == Frame::Phase::Submitted);
+      m_waitFencesScratch.push_back(*frame.fence);
+    }
+  }
+  static_cast<void>(
+    waitForAnyFence(m_device.context().device(), m_waitFencesScratch, static_cast<uint64_t>(timeout.count())));
+}
+
 void ZVulkanFrameExecutor::waitForCompletion(ActiveFrame& frame)
 {
   checkOwnerThread("wait for frame completion");
@@ -354,6 +396,8 @@ void ZVulkanFrameExecutor::createFrames()
   // allocation failure must not leave ensureFrames() observing a partial ring.
   std::vector<Frame> frames;
   frames.reserve(m_maxFramesInFlight);
+  // Reserve before submission so waiting for a tile never grows the fence list.
+  m_waitFencesScratch.reserve(m_maxFramesInFlight);
 
   for (uint32_t i = 0; i < m_maxFramesInFlight; ++i) {
     vk::CommandBufferAllocateInfo allocInfo{.commandPool = commandPool,
@@ -441,27 +485,7 @@ bool ZVulkanFrameExecutor::observeFenceCompletion(Frame& frame, uint64_t timeout
   CHECK(frame.inFlight) << "Fence observation requires an in-flight Vulkan frame";
   CHECK(frame.phase == Frame::Phase::Submitted) << "Fence observation requires a submitted Vulkan frame";
 
-  vk::Result result = vk::Result::eErrorUnknown;
-  try {
-    result = m_device.context().device().waitForFences({*frame.fence}, true, timeoutNs);
-  }
-  catch (const std::exception& e) {
-    LOG(FATAL) << "Vulkan fence observation failed; physical submission failures are fatal: " << e.what();
-  }
-  catch (...) {
-    LOG(FATAL)
-      << "Vulkan fence observation failed with a non-standard exception; physical submission failures are fatal";
-  }
-
-  if (result == vk::Result::eSuccess) {
-    return true;
-  }
-  if (timeoutNs != kFenceTimeoutNs && result == vk::Result::eTimeout) {
-    return false;
-  }
-
-  LOG(FATAL) << "Vulkan fence observation returned " << enumOrUnderlying(result, 16)
-             << "; physical submission failures are fatal";
+  return waitForAnyFence(m_device.context().device(), *frame.fence, timeoutNs);
 }
 
 std::exception_ptr ZVulkanFrameExecutor::runCompletionCallbacks(Frame& frame) noexcept

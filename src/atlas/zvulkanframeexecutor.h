@@ -92,6 +92,9 @@ public:
   // Wait only for a signal or the next poll deadline. Leave the slot in flight
   // so pollCompletions() still delivers its callbacks and key exactly once.
   void waitForFenceOrTimeout(const ActiveFrame& frame, std::chrono::nanoseconds timeout);
+  // One bounded wait across all submitted slots. The caller must have work
+  // in flight and poll again to retire it, even when a fence wakes the wait.
+  void waitForAnyFenceOrTimeout(std::chrono::nanoseconds timeout);
   void waitForCompletion(ActiveFrame& frame);
   // Wait for all in-flight frames managed by this executor. This is intended
   // for teardown paths that need to guarantee GPU-idle with respect to all
@@ -147,6 +150,7 @@ private:
   ZVulkanDevice& m_device;
   const uint32_t m_maxFramesInFlight;
   std::vector<Frame> m_frames;
+  std::vector<vk::Fence> m_waitFencesScratch;
   size_t m_cursor = 0;
   uint64_t m_nextAcquisitionSerial = 1u;
   uint32_t m_activeLeaseCount = 0u;

@@ -869,9 +869,10 @@ Vulkan Notes
   boundaries. Per-draw hot paths contain no device routing or ownership lookup.
 - `ReadbackCompletionPolicy` is independent of progressive/final render quality. The direct path uses
   `FollowRenderQuality`, which preserves asynchronous progressive readback and completion-waiting final readback. A worker
-  tile uses `ReturnAfterSubmit`; `isVulkanTileReady()` pumps completion safe points and `collectVulkanTile()` copies owned
-  pixels after the exact render-frame token is published. Each pool lane polls that submit/collect seam before claiming its
-  next tile.
+  tile uses `ReturnAfterSubmit`. Between completion polls, a worker can wait on any submitted fence
+  with one timeout shared by all slots. Only the poll retires submissions and runs completion hooks.
+  A lane must collect the expected frame token for every requested eye before it changes regions,
+  accepts a new tile or stops for cancellation.
 - Geometry cut planes: Vulkan geometry draw shaders export active local/global clip distances through both `gl_ClipDistance` (up to the fixed-function budget) and an ordinary fragment-stage varying; fragment shaders must apply the clip helper so drivers cannot silently ignore the fixed-function path.
 - Attachment end-of-pass usage must be explicit for Vulkan:
   - `AttachmentDesc::finalUse` is the backend-neutral signal describing how a produced attachment will be used after the pass (`RenderTarget`, `Sampled`, `TransferSrc`, `General`). `Unspecified` is a hard `CHECK` in Vulkan to avoid implicit layout assumptions.
