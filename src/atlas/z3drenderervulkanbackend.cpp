@@ -3082,9 +3082,8 @@ vk::DescriptorSet Z3DRendererVulkanBackend::sharedImgPageDataDescriptorSet(uint3
 namespace {
 [[nodiscard]] bool isUnsignedIntegerSampledFormat(vk::Format fmt)
 {
-  // Atlas currently uses RGBA32UI for block-ID and page-table textures.
-  // Extend this list if additional unsigned-integer sampled formats are introduced.
   switch (fmt) {
+    case vk::Format::eR32Uint:
     case vk::Format::eR32G32B32A32Uint:
       return true;
     default:
@@ -6937,6 +6936,7 @@ size_t bytesPerPixelForReadback(vk::Format f)
     case vk::Format::eB8G8R8A8Unorm:
     case vk::Format::eB8G8R8A8Srgb:
     case vk::Format::eR32Sfloat:
+    case vk::Format::eR32Uint:
     case vk::Format::eD32Sfloat:
     case vk::Format::eD32SfloatS8Uint:
     case vk::Format::eD24UnormS8Uint:

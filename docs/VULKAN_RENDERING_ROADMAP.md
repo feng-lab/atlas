@@ -950,14 +950,35 @@ changes.
   slice with an 8 GiB cache rendered in 1.12 seconds versus 1.81 with clearing. With the 256 MiB
   cache the clear itself cost about 20 ms. Filling unused slots white left 17 volume, slice and
   planar captures unchanged. Verify restored bricks and padding on discrete GPUs.
-- [ ] Evaluate a single-channel integer block-ID target for slice and planar discovery. Each
-  fragment produces one ID. Check that every compaction method reads only the red component
-  and compare sorted requests for clipped and oblique views before changing the target.
+- [x] **Use a single integer channel for Vulkan slice and planar discovery.** At 2560 × 1920 on
+  the M5 Pro, peak scratch dropped from 131.25 to 75 MiB for a slice and from 187.5 to 131.25 MiB
+  for a planar cut. All five readers passed the scalar collision test. The clipped planar and
+  oblique slice controls matched all 12 sorted lists (4,052 IDs), output pixels and paging records.
+  A single volume attachment still carries four IDs per pixel.
+  Including the local read scheduling change, two opposite-order 50-frame 4K comparisons matched
+  all 100 frames and 668 paging records. Average rendering time fell from 15.06 to 14.41 s.
 - [ ] **Validate compute discovery on other drivers before changing the default.** Compare
   first-frame cost, refinement, exact requests and scratch usage under both budgets. Include
   simultaneous tile workers on the Intel Mac and a native discrete GPU driver.
 - [ ] Test conservative empty-space skipping at brick boundaries and after transfer-function edits.
   Evaluate prefetch only when demand work and eviction safety are protected.
+
+## Backend comparisons
+
+- [ ] **Measure first-use pipeline creation separately from warm drawing.** On the M5 Pro the first
+  three-volume Vulkan render took 2.78 s and the repeat took 1.88 s. The logged intervals from
+  shader module load to graphics pipeline creation totaled 751 and 23 ms respectively. The same
+  intervals for direct volume rendering totaled 371 and 8 ms. In a separate run MoltenVK reported
+  308 → 3 ms compiling Metal libraries for the three-volume scene. Translation from SPIR-V stayed
+  near 18 ms. The direct-volume repeat showed no compilation spike. Test whether pipeline caching
+  avoids library compilation before adding persistence or moving work ahead of first paint.
+- [ ] **Isolate neuron rendering differences.** With 201 SWCs, warm Vulkan frames were faster on
+  the M5 Pro in both orders. Repeat the Radeon comparison and check overlapping primitives at wide
+  clip ranges. At 1920 × 1440 without antialiasing the APIs differed in coverage at 152 samples
+  on the M5 Pro. Resolving the samples reproduced each backend’s own antialiased alpha within one
+  level. At 960 × 720, adding two off-camera objects to a single neuron left the foreground
+  unchanged but increased the number of pixels with RGB differences above eight levels from
+  4 to 85. Check depth precision and lighting independently of silhouette coverage.
 
 ## Release checks
 

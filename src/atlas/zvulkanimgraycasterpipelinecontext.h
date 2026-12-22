@@ -4,6 +4,7 @@
 #include "zvulkan.h"
 #include "zvulkanrenderconversions.h"
 #include "zvulkanblockidplan.h"
+#include "zvulkanblockidpipelines.h"
 
 #include <array>
 #include <map>
@@ -194,7 +195,7 @@ private:
   struct PlanarBlockIdPipelineKey
   {
     uint32_t levelCount = 1u;
-    vk::Format colorFormat = vk::Format::eR32G32B32A32Uint;
+    vk::Format colorFormat = vk::Format::eR32Uint;
 
     auto tie() const
     {
@@ -311,20 +312,7 @@ private:
   PipelineInstance m_depthRampPipeline;
   std::optional<vk::Format> m_depthRampFormat;
 
-  // Block-ID compaction (compute) resources
-  // Append methods read from sampled(bindless) or storage images.
-  // Dense-bitset readback currently uses storage-image reads.
-  std::optional<vk::raii::DescriptorSetLayout> m_blockIdCompactSetLayoutSampled;
-  std::optional<vk::raii::PipelineLayout> m_blockIdCompactPipelineLayoutSampled;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineSampledParallelFlush;
-  std::optional<vk::raii::DescriptorSetLayout> m_blockIdCompactSetLayoutStorage;
-  std::optional<vk::raii::PipelineLayout> m_blockIdCompactPipelineLayoutStorage;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineStorageParallelFlush;
-  std::optional<vk::raii::PipelineLayout> m_blockIdCompactPipelineLayoutDenseBitsetStorage;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineDenseBitsetStorage;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineDenseBitsetFlagsStorage;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineAppendStorageGpuUniqueMark;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineAppendGpuUniqueEmit;
+  ZVulkanBlockIdPipelines m_blockIdCompaction;
   // Block-ID compaction output is read back on CPU after the submission fence signals.
   // With >1 frames in flight, this must be per frame-slot to avoid CPU/GPU hazards
   // (CPU memset while GPU writes; overwrite-before-parse).
@@ -439,7 +427,6 @@ private:
   void uploadEntryGeometry(const ImgRaycasterPayload& payload);
   void ensureEntryGeometryUploadedThisFrame(const ImgRaycasterPayload& payload);
 
-  void ensureBlockIdCompactionPipeline(std::span<const VulkanBlockIdCompactionMethod> methods, bool computeDiscovery);
   BlockIdCompactionOutput& ensureBlockIdCompactOutput(BlockIdOutputKey outputKey, size_t bytes);
   void prepareComputeDiscovery(const ImgRaycasterPayload& payload, PreparedBlockIdCompaction& pack);
   const vk::raii::Pipeline& ensureDiscoveryPipeline(DiscoveryKey key);

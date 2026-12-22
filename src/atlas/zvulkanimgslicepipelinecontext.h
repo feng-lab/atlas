@@ -3,6 +3,7 @@
 #include "z3drendercommands.h"
 #include "zvulkan.h"
 #include "zvulkanblockidplan.h"
+#include "zvulkanblockidpipelines.h"
 
 #include <map>
 #include <memory>
@@ -131,7 +132,7 @@ private:
   struct BlockIdPipelineKey
   {
     uint32_t levelCount = 1;
-    vk::Format colorFormat = vk::Format::eR32G32B32A32Uint;
+    vk::Format colorFormat = vk::Format::eR32Uint;
 
     auto tie() const
     {
@@ -178,15 +179,7 @@ private:
   std::map<MergePipelineKey, PipelineInstance> m_mergePipelines;
   std::map<BlockIdPipelineKey, PipelineInstance> m_blockIdPipelines;
 
-  // Block-ID compaction (compute) to avoid full RGBA32UI readback.
-  std::optional<vk::raii::DescriptorSetLayout> m_blockIdCompactSetLayoutSampled;
-  std::optional<vk::raii::PipelineLayout> m_blockIdCompactPipelineLayoutSampled;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineSampledParallelFlush;
-  std::optional<vk::raii::DescriptorSetLayout> m_blockIdCompactSetLayoutStorage;
-  std::optional<vk::raii::PipelineLayout> m_blockIdCompactPipelineLayoutStorage;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineStorageParallelFlush;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineStorageGpuUniqueMark;
-  std::optional<vk::raii::Pipeline> m_blockIdCompactPipelineStorageGpuUniqueEmit;
+  ZVulkanBlockIdPipelines m_blockIdCompaction;
   // Per-frame-slot compaction outputs for slice block-ID discovery. Per-slot
   // storage avoids overwrite-before-readback hazards when multiple Vulkan
   // frames are in flight.
@@ -239,7 +232,6 @@ private:
   PipelineInstance& ensureSlicePipeline(const SlicePipelineKey& key, const vulkan::AttachmentFormats& formats);
   PipelineInstance& ensureMergePipeline(const MergePipelineKey& key, const vulkan::AttachmentFormats& formats);
   PipelineInstance& ensureBlockIdPipeline(const BlockIdPipelineKey& key, vk::Format colorFormat);
-  void ensureBlockIdCompactionPipeline();
 
   // Cached slice-geometry identity to avoid re-uploading for each per-layer batch.
   uint64_t m_geometryStreamKey = 0;

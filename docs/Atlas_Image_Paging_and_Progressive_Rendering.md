@@ -287,7 +287,8 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
 - Purpose: Find which bricks are traversed by rays for the current view, so they can be uploaded to the image cache.
 - Slice of 3D:
   - Shader: `image3d_slice_with_transfun_blockID.frag`
-  - For each channel, render the current slice mesh into one RGBA32UI attachment. Exclude the 0 and UINT_MAX
+  - For each channel, render the current slice mesh into one attachment. Vulkan uses R32UI for both slices
+    and planar cuts. OpenGL keeps RGBA32UI. Exclude the 0 and UINT_MAX
     sentinels. Keep the IDs of known-empty bricks so their page tables remain mapped during the draw. An empty
     brick samples the zero entry of the transfer function. For unmapped bricks the slice shader samples the resident preview.
   - Files: src/atlas/z3dimgslicerenderer.cpp:268, 304, 315
@@ -295,7 +296,7 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
   - Shader: `image3d_raycaster_blockID.frag`
   - Render a screen quad using ray entry/exit and the previous accumulators to discover requests on unfinished rays. The pool may provide multiple RGBA32UI attachments. Keep per-attachment occupancy separate from the set of requested IDs when deciding whether another pass is needed.
   - Files: src/atlas/z3dimgraycasterrenderer.cpp:1264, 1312, 1375
-- Vulkan slices and volumes share the parallel-flush shaders. Each 16 × 16 workgroup deduplicates up to four IDs per pixel in a table with room for all inputs. The default path combines the groups in a global bitset and emits a unique list. See the [developer guide](DEVELOPER_GUIDE.md) for alternate methods and the [rendering roadmap](VULKAN_RENDERING_ROADMAP.md) for regression checks.
+- Vulkan slices and volumes share the parallel-flush shaders. Each 16 × 16 workgroup deduplicates the active lanes in a table with room for all inputs. The default path combines the groups in a global bitset and emits a unique list. See the [developer guide](DEVELOPER_GUIDE.md) for alternate methods and the [rendering roadmap](VULKAN_RENDERING_ROADMAP.md) for regression checks.
 
 4.2) Upload Missing Bricks and Update Caches
 
@@ -421,7 +422,7 @@ Block‑ID Encoding and Mapping
 Scratch Pool Usage
 
 - All heavy render targets are acquired via `Z3DScratchResourcePool` and returned automatically when RAII leases go out of scope or are explicitly `release()`d.
-  - Block‑ID RT: `acquireBlockIdRenderTarget(...)` (RGBA32UI attachments)
+  - Block‑ID RT: `acquireBlockIdRenderTarget(...)` (R32UI for Vulkan slices and planar cuts, RGBA32UI otherwise)
   - Entry/exit RT: `acquireEntryExitRenderTarget(...)` (2‑layer RGBA32F array)
   - Layer array RT: `acquireLayerArrayRenderTarget(...)` (color+depth arrays)
   - Raycast accumulators: `acquireRaycastAccumulatorRenderTarget(...)` (color + ray depth)

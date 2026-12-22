@@ -45,6 +45,8 @@ GLTextureParams glTextureParamsFor(ScratchFormat format)
   switch (format) {
     case ScratchFormat::RGBA8:
       return {GLint(GL_RGBA8), GL_RGBA, GL_UNSIGNED_BYTE};
+    case ScratchFormat::R32UI:
+      return {GLint(GL_R32UI), GL_RED_INTEGER, GL_UNSIGNED_INT};
     case ScratchFormat::RGBA32UI:
       return {GLint(GL_RGBA32UI), GL_RGBA_INTEGER, GL_UNSIGNED_INT};
     case ScratchFormat::RGBA32F:
@@ -105,14 +107,14 @@ std::vector<ScratchAttachmentDesc> makeColorAttachments(uint32_t count, ScratchF
   return attachments;
 }
 
-ScratchImageDescriptor makeBlockIdDescriptor(const glm::uvec2& size, uint32_t attachments)
+ScratchImageDescriptor makeBlockIdDescriptor(const glm::uvec2& size, uint32_t attachments, ScratchFormat format)
 {
   ScratchImageDescriptor descriptor;
   descriptor.usage = ScratchImageUsage::BlockId;
   descriptor.dimension = ScratchImageDimension::Tex2D;
   descriptor.size = size;
   descriptor.layers = 1;
-  descriptor.attachments = makeColorAttachments(attachments, ScratchFormat::RGBA32UI);
+  descriptor.attachments = makeColorAttachments(attachments, format);
   return descriptor;
 }
 
@@ -227,6 +229,8 @@ vk::Format vkFormatFor(ScratchFormat format)
   switch (format) {
     case ScratchFormat::RGBA8:
       return vk::Format::eR8G8B8A8Unorm;
+    case ScratchFormat::R32UI:
+      return vk::Format::eR32Uint;
     case ScratchFormat::RGBA32UI:
       return vk::Format::eR32G32B32A32Uint;
     case ScratchFormat::RGBA32F:
@@ -356,11 +360,10 @@ bool attachmentsCompatibleForReuse(ScratchImageUsage usage,
     return candidate.attachments == requested.attachments;
   }
 
-  // Block-ID targets always contain RGBA32UI colors. Keep a single-output
-  // target for slices and planar views so alternating with a volume does
-  // not repeatedly rebuild its multi-output target. Free volume slots can
-  // grow or shrink when switching between interactive and capture passes.
-  return (candidate.attachments.size() == 1u) == (requested.attachments.size() == 1u);
+  // All outputs in a block-ID lease have the same format. Keep scalar
+  // targets separate even when a volume uses just one RGBA attachment.
+  CHECK(!candidate.attachments.empty() && !requested.attachments.empty());
+  return candidate.attachments.front().format == requested.attachments.front().format;
 }
 
 void attachTexturesForDescriptor(Z3DRenderTarget& fbo, const ScratchImageDescriptor& descriptor)
@@ -861,6 +864,7 @@ static inline uint64_t bytesPerPixelForScratchFormat(ScratchFormat fmt)
 {
   switch (fmt) {
     case ScratchFormat::RGBA8:
+    case ScratchFormat::R32UI:
       return 4u;
     case ScratchFormat::RGBA32UI:
     case ScratchFormat::RGBA32F:
@@ -1556,7 +1560,7 @@ Z3DScratchResourcePool::BlockIdRenderTargetSlot* Z3DScratchResourcePool::acquire
   auto* created = m_blockIdRenderTargetSlots.back().get();
   created->fbo = std::make_unique<Z3DRenderTarget>(size);
   created->attachments = 0;
-  updateSlotDescriptor(created->descriptor, makeBlockIdDescriptor(size, 0));
+  updateSlotDescriptor(created->descriptor, makeBlockIdDescriptor(size, 0, ScratchFormat::RGBA32UI));
   ++m_creationCounter;
   return created;
 }
@@ -1598,7 +1602,8 @@ Z3DScratchResourcePool::RenderTargetLease
 Z3DScratchResourcePool::acquireBlockIdRenderTarget(const glm::uvec2& viewport,
                                                    int requestedAttachments,
                                                    double scale,
-                                                   std::optional<RenderBackend> backend)
+                                                   std::optional<RenderBackend> backend,
+                                                   ScratchFormat format)
 {
   const RenderBackend resolvedBackend = backend.value_or(m_defaultBackend);
   uint32_t requestedAttachmentCount =
@@ -1611,7 +1616,9 @@ Z3DScratchResourcePool::acquireBlockIdRenderTarget(const glm::uvec2& viewport,
     size.x = static_cast<uint32_t>(std::ceil(viewport.x * scaleFactor));
     size.y = static_cast<uint32_t>(std::ceil(viewport.y * scaleFactor));
   }
-  ScratchImageDescriptor descriptor = makeBlockIdDescriptor(size, requestedAttachmentCount);
+  CHECK(format == ScratchFormat::RGBA32UI ||
+        (format == ScratchFormat::R32UI && resolvedBackend == RenderBackend::Vulkan && requestedAttachmentCount == 1u));
+  ScratchImageDescriptor descriptor = makeBlockIdDescriptor(size, requestedAttachmentCount, format);
 
   if (resolvedBackend == RenderBackend::Vulkan) {
     return acquireVulkanScratchImage(descriptor);

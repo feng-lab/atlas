@@ -817,8 +817,12 @@ constexpr auto kDepthScratchUsage = vk::ImageUsageFlagBits::eDepthStencilAttachm
                                     vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
 constexpr auto kSampledUploadUsage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
 
-const std::array<ImageFormatRequirement, 14> kImageFormatRequirements{
+const std::array<ImageFormatRequirement, 15> kImageFormatRequirements{
   ImageFormatRequirement{vk::Format::eR8G8B8A8Unorm,      vk::ImageType::e2D, kColorScratchUsage,  true,  "RGBA8 scratch"            },
+  ImageFormatRequirement{vk::Format::eR32Uint,
+                         vk::ImageType::e2D,
+                         kColorScratchUsage | vk::ImageUsageFlagBits::eStorage,
+                         false,                                                                           "R32UI block-ID scratch"   },
   ImageFormatRequirement{vk::Format::eR32G32B32A32Uint,
                          vk::ImageType::e2D,
                          kColorScratchUsage | vk::ImageUsageFlagBits::eStorage,

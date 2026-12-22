@@ -4,7 +4,7 @@
 
 // Outputs a block ID for the sampled slice position, based on paging.
 
-layout(location = 0) out uvec4 FragData0;
+layout(location = 0) out uint FragData0;
 
 // Number of paging levels (specialization constant)
 layout(constant_id = 70) const int LEVEL_COUNT = 1;
@@ -38,7 +38,7 @@ void main()
   }
 
   if (curLevel + 1 == LEVEL_COUNT) {
-    FragData0 = uvec4(0xFFFFFFFFu, 0u, 0u, 0u);
+    FragData0 = 0xFFFFFFFFu;
     return;
   }
 
@@ -54,5 +54,5 @@ void main()
 
   // A slice samples the whole working set in one draw. Keep known-empty
   // entries mapped too, since unmapped texels have different semantics.
-  FragData0 = uvec4(blockID, 0u, 0u, 0u);
+  FragData0 = blockID;
 }

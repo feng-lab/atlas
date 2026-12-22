@@ -5,7 +5,7 @@
 
 #include "include/block_id_workgroup.glslinc"
 
-layout(rgba32ui, set = 1, binding = 1) readonly uniform uimage2D uBlockIdImage;
+layout(BLOCK_ID_FORMAT, set = 1, binding = 1) readonly uniform uimage2D uBlockIdImage;
 
 layout(std430, set = 1, binding = 0) buffer BlockList {
     uint count;

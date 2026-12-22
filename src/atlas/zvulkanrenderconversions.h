@@ -29,7 +29,8 @@ enum class VulkanBlockIdCompactionInputKind
 };
 
 [[nodiscard]] std::string_view blockIdCompactionMethodName(VulkanBlockIdCompactionMethod method);
-[[nodiscard]] QString blockIdCompactionShaderFile(VulkanBlockIdCompactionMethod method);
+[[nodiscard]] QString blockIdCompactionShaderFile(VulkanBlockIdCompactionMethod method,
+                                                  vk::Format format = vk::Format::eR32G32B32A32Uint);
 [[nodiscard]] VulkanBlockIdCompactionInputKind blockIdCompactionInputKind(VulkanBlockIdCompactionMethod method);
 [[nodiscard]] bool blockIdCompactionMethodUsesStorage(VulkanBlockIdCompactionMethod method);
 [[nodiscard]] bool blockIdCompactionMethodUsesSampled(VulkanBlockIdCompactionMethod method);

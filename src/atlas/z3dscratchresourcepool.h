@@ -53,6 +53,7 @@ enum class ScratchAttachmentKind
 enum class ScratchFormat
 {
   RGBA8,
+  R32UI,
   RGBA32UI,
   RGBA32F,
   RGBA16,
@@ -294,14 +295,14 @@ public:
     Z3DScratchResourcePool* m_ownerPool = nullptr;
   };
 
-  // Acquire an RGBA32UI block-ID target at viewport * scale. Nonpositive
-  // counts and scales select the configured defaults. OpenGL slots can keep
-  // excess capacity. Vulkan matches the active attachment count so residency
-  // accounting includes only the leased outputs.
+  // Nonpositive counts and scales select the configured defaults. OpenGL
+  // retains spare RGBA outputs. Vulkan leases exactly the active outputs
+  // and uses a single R32UI target for slice and planar discovery.
   RenderTargetLease acquireBlockIdRenderTarget(const glm::uvec2& viewport,
                                                int requestedAttachments = -1,
                                                double scale = -1.0,
-                                               std::optional<RenderBackend> backend = std::nullopt);
+                                               std::optional<RenderBackend> backend = std::nullopt,
+                                               ScratchFormat format = ScratchFormat::RGBA32UI);
 
   // Acquire an entry/exit RenderTarget with a single 2D array color attachment of 'layers' depth
   // (default 2), with specified internal color format (default GL_RGBA32F). Filters set

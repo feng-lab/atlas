@@ -298,6 +298,13 @@ print_target_properties(Vulkan::glslc)
 set(ATLAS_VULKAN_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/vulkan)
 set(ATLAS_VULKAN_SHADER_OUT ${ATLAS_VULKAN_SHADER_DIR}/spv)
 
+set(ATLAS_BLOCK_ID_READERS
+    block_id_compact_append_parallel_flush.comp
+    block_id_compact_storage_append_parallel_flush.comp
+    block_id_compact_dense_bitset_storage.comp
+    block_id_compact_dense_bitset_flags_storage.comp
+    block_id_compact_storage_append_parallel_flush_gpu_unique_mark.comp)
+
 set(ATLAS_VK_SHADER_SOURCES
     # Core
     almag.vert
@@ -324,12 +331,8 @@ set(ATLAS_VK_SHADER_SOURCES
     glow.frag
     blur.frag
 
-    # Compute (append-only)
-    block_id_compact_append_parallel_flush.comp
-    block_id_compact_storage_append_parallel_flush.comp
-    block_id_compact_dense_bitset_storage.comp
-    block_id_compact_dense_bitset_flags_storage.comp
-    block_id_compact_storage_append_parallel_flush_gpu_unique_mark.comp
+    # Block-ID compaction
+    ${ATLAS_BLOCK_ID_READERS}
     block_id_compact_append_gpu_unique_emit.comp
 
     # 3D slice and transforms
@@ -500,6 +503,11 @@ endfunction()
 
 foreach(SRC ${ATLAS_VK_SHADER_SOURCES})
   atlas_compile_vulkan_shader(${SRC} ${SRC})
+endforeach()
+
+# Slice and planar inputs have one lane. The emit pass reads only a buffer.
+foreach(SRC ${ATLAS_BLOCK_ID_READERS})
+  atlas_compile_vulkan_shader(${SRC} r32_${SRC} -DATLAS_SCALAR_BLOCK_ID)
 endforeach()
 
 # Keep progress checks out of ordinary SPIR-V. Even a disabled specialization
@@ -894,6 +902,7 @@ set(SOURCES
     zvulkanmemoryutils.h
     zvulkandevicesupport.h
     zvulkanblockidplan.h
+    zvulkanblockidpipelines.h zvulkanblockidpipelines.cpp
     zvulkanppllstorage.h
     zvulkancontext.h
     zvulkancontext.cpp

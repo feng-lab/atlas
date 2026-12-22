@@ -694,6 +694,28 @@ TEST(ZVulkanShaderLayoutTest, CompiledUniformsAndPushConstantsMatchHost)
     if (shader == "image3d_raycaster.frag" || shader == "image3d_raycaster_blockID.frag") {
       checkModule(named, reflect(root + "/spv/guarded_" + shader + ".spv"), shader.toStdString());
     }
+    if (shader.startsWith("block_id_compact_") && shader != "block_id_compact_append_gpu_unique_emit.comp") {
+      const auto scalar = reflect(root + "/spv/r32_" + shader + ".spv");
+      checkModule(named, scalar, shader.toStdString());
+      const auto checkInput = [&](const QJsonObject& module, const char* format) {
+        if (shader == "block_id_compact_append_parallel_flush.comp") {
+          const auto sampled = module["separate_images"].toArray();
+          ASSERT_EQ(sampled.size(), 1);
+          EXPECT_EQ(sampled.first()["type"].toString().toStdString(), "utexture2D");
+          EXPECT_EQ(sampled.first()["set"].toInt(-1), vkbind::kSetBindlessSampledImages);
+          EXPECT_EQ(sampled.first()["binding"].toInt(-1), vkbind::kBindingBindlessUTexture2D);
+        } else {
+          const auto images = module["images"].toArray();
+          ASSERT_EQ(images.size(), 1);
+          EXPECT_EQ(images.first()["type"].toString().toStdString(), "uimage2D");
+          EXPECT_EQ(images.first()["format"].toString().toStdString(), format);
+          EXPECT_EQ(images.first()["set"].toInt(-1), 1);
+          EXPECT_EQ(images.first()["binding"].toInt(-1), 1);
+        }
+      };
+      checkInput(release, "rgba32ui");
+      checkInput(scalar, "r32ui");
+    }
     uniformCount += release["ubos"].toArray().size();
     pushCount += release["push_constants"].toArray().size();
   }
@@ -727,6 +749,13 @@ TEST(ZVulkanShaderLayoutTest, PPLLFragmentStrideMatchesAllocation)
 TEST(ZVulkanShaderLayoutTest, BlockIdOutputsMatchAttachmentCount)
 {
   const QString root = QStringLiteral(ATLAS_VULKAN_SHADER_DIR);
+  const auto slice = reflect(root + "/spv/image3d_slice_with_transfun_blockID.frag.spv");
+  const auto sliceOutputs = slice["outputs"].toArray();
+  ASSERT_EQ(sliceOutputs.size(), 1);
+  EXPECT_EQ(sliceOutputs.first()["location"].toInt(-1), 0);
+  EXPECT_EQ(sliceOutputs.first()["type"].toString().toStdString(), "uint");
+  EXPECT_TRUE(sliceOutputs.first()["array"].toArray().isEmpty());
+
   const QString source = QStringLiteral("image3d_raycaster_blockID.frag");
   QTemporaryDir temporary;
   ASSERT_TRUE(temporary.isValid());

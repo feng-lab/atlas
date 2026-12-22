@@ -1,11 +1,13 @@
-// One RGBA texel per invocation, one slot per lane. Each candidate can have
+#include "block_id_input.glslinc"
+
+// One texel per invocation, one slot per active lane. Each candidate can have
 // at most LOCAL_SIZE - 1 other insertions ahead of it, so a full probe always
 // finds its ID or an empty slot.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 const uint EMPTY = 0xFFFFFFFFu;
 const uint LOCAL_THREADS = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
-const uint LOCAL_SIZE = 4u * LOCAL_THREADS;
+const uint LOCAL_SIZE = BLOCK_ID_LANES * LOCAL_THREADS;
 shared uint localBlockIds[LOCAL_SIZE];
 
 void clearLocalBlockIds()
@@ -31,8 +33,9 @@ void insertLocalBlockId(uint id)
     }
 }
 
-void insertLocalBlockIds(uvec4 ids)
+void insertLocalBlockIds(uvec4 texel)
 {
+    uvec4 ids = blockIdLanes(texel);
     insertLocalBlockId(ids.r);
     if (ids.g != ids.r) insertLocalBlockId(ids.g);
     if (ids.b != ids.r && ids.b != ids.g) insertLocalBlockId(ids.b);

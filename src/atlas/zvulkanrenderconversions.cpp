@@ -27,19 +27,21 @@ std::string_view blockIdCompactionMethodName(VulkanBlockIdCompactionMethod metho
   return "<unknown>";
 }
 
-QString blockIdCompactionShaderFile(VulkanBlockIdCompactionMethod method)
+QString blockIdCompactionShaderFile(VulkanBlockIdCompactionMethod method, vk::Format format)
 {
+  CHECK(format == vk::Format::eR32Uint || format == vk::Format::eR32G32B32A32Uint);
+  const auto prefix = format == vk::Format::eR32Uint ? QStringLiteral("r32_") : QString{};
   switch (method) {
     case VulkanBlockIdCompactionMethod::AppendStorageParallelFlush:
-      return QStringLiteral("block_id_compact_storage_append_parallel_flush.comp.spv");
+      return prefix + QStringLiteral("block_id_compact_storage_append_parallel_flush.comp.spv");
     case VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique:
-      return QStringLiteral("block_id_compact_storage_append_parallel_flush_gpu_unique_mark.comp.spv");
+      return prefix + QStringLiteral("block_id_compact_storage_append_parallel_flush_gpu_unique_mark.comp.spv");
     case VulkanBlockIdCompactionMethod::AppendSampledParallelFlush:
-      return QStringLiteral("block_id_compact_append_parallel_flush.comp.spv");
+      return prefix + QStringLiteral("block_id_compact_append_parallel_flush.comp.spv");
     case VulkanBlockIdCompactionMethod::DenseBitsetReadback:
-      return QStringLiteral("block_id_compact_dense_bitset_storage.comp.spv");
+      return prefix + QStringLiteral("block_id_compact_dense_bitset_storage.comp.spv");
     case VulkanBlockIdCompactionMethod::DenseBitsetFlagsReadback:
-      return QStringLiteral("block_id_compact_dense_bitset_flags_storage.comp.spv");
+      return prefix + QStringLiteral("block_id_compact_dense_bitset_flags_storage.comp.spv");
   }
   CHECK(false) << "Unknown VulkanBlockIdCompactionMethod";
   return {};

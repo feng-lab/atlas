@@ -608,7 +608,9 @@ Lookup Tables (LUTs)
     - drains all “after completion” hooks with a barrier (hooks may run on their own executors),
     - then wakes `awaitCurrentFrameCompletion()` awaiters for the previous generation.
   - Scratch-pool recycling: Vulkan scratch image leases are released only after the submitting frame’s fence signals. The pool defers slot reuse by registering an “after completion” hook at the frame-completion safe point (via `registerAfterCurrentFrameCompletionHook()` through the backend-installed scratch scheduler).
-  - Vulkan scratch reuse policy: completed scratch slots are reusable slot inventory. The first-order goal is reuse parity with OpenGL: Vulkan should reuse compatible free scratch slots before allocating new ones, including reusing larger BlockID attachment sets when the request needs fewer attachments. If no free slot is visible but a compatible slot has a deferred release pending, acquisition pumps the completion safe point and rescans before growing.
+  - Reuse compatible Vulkan scratch slots before allocating more. A larger block-ID attachment set can
+    satisfy a smaller request when the formats match. If a compatible release is pending, process frame
+    completions and check again before growing the pool.
   - Vulkan scratch leases keep a stable texture identity even when the backing image is absent.
     Collect texture uses in submission order for both new and replayed batches. Command callbacks
     declare their scratch accesses separately. Keep the guard returned by scratch preparation alive
@@ -1181,8 +1183,11 @@ recorder.recordComputePass(compute);
 Vulkan Block-ID Compaction
 
 - Raycaster candidates are grouped into append payload methods, dense-bitset readback methods, and an append-storage GPU-unique method. Hash/CAS global-set variants are deprecated.
-- The three parallel-flush shaders share `include/block_id_workgroup.glslinc`. A 16 × 16 group processes one
-  RGBA32UI texel per invocation, so 1,024 slots can hold every distinct input. Each ID follows a fixed odd stride
+- Vulkan raster discovery writes one ID per pixel for slices and planar cuts (R32UI) and up to four per pixel
+  per attachment for volumes (RGBA32UI). Choose the reader by format even for a single attachment.
+  `include/block_id_input.glslinc` reads only red from R32UI. The implicit alpha of one is a valid brick ID.
+- The parallel-flush shaders share `include/block_id_workgroup.glslinc`. Each 16 × 16 group reserves one
+  slot per input lane, giving 256 slots for R32UI and 1,024 for RGBA32UI. Each ID follows a fixed odd stride
   through the power-of-two table until it claims an empty slot or finds itself. No slot is reused during insertion.
   The flush therefore counts each valid ID once per group and attachment. Only the GPU-unique method deduplicates
   across groups and attachments before emitting a list. Run `ZVulkanBlockIdCompactionTest.*` in
@@ -1197,7 +1202,8 @@ Vulkan Block-ID Compaction
   a single dispatch cannot cover it. Each lease has its own output storage and descriptors during recording.
 - Raw append methods need space for every input lane. If that exceeds a device limit, volume discovery
   logs the fallback to GPU-unique compaction and skips oversized raw benchmark methods. A raw slice
-  request beyond the limit reports an error before allocation. Dense readback is volume-only.
+  request beyond the limit reports an error before allocation. Dense readback supports volume and planar
+  raycaster passes. Standalone slices use append methods.
 - Set `--atlas_vk_compute_blockid_discovery=true` to test direct volume discovery with GPU-unique compaction.
   It traces one ray per output pixel and marks the bitset without intermediate block-ID images. Both volume
   paths index the previous depth by output pixel and ignore `--atlas_blockid_rt_scale`. Slices, planar views,

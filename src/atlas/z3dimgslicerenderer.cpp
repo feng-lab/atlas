@@ -190,7 +190,8 @@ std::vector<ImgSlicePayload> Z3DImgSliceRenderer::buildVulkanStagePayloads(Z3DEy
   if (usePaging && common.channelIndexRaw >= 0 && common.roundIndexRaw == 0) {
     // Discovery completes the upload at its fence. Leave the preview intact
     // until the filter protects this channel for the matching draw.
-    auto lease = scratchPool.acquireBlockIdRenderTarget(common.outputSize, 1, 1.0, RenderBackend::Vulkan);
+    auto lease =
+      scratchPool.acquireBlockIdRenderTarget(common.outputSize, 1, 1.0, RenderBackend::Vulkan, ScratchFormat::R32UI);
     common.blockIdLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(std::move(lease));
     common.stage = ImgSlicePayload::Stage::BlockIdDiscovery;
     stages.push_back(std::move(common));

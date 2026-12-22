@@ -101,8 +101,7 @@ ZVulkanBlockIdPlan sliceBlockIdPlan(vk::Extent3D extent,
   if (blockIdCompactionMethodIsDense(method)) {
     throw ZException("Vulkan slice block-ID discovery requires an append compaction method");
   }
-  // Each slice has its own cleared target. image3d_slice_with_transfun_blockID
-  // writes one ID in the red lane and zeros the three remaining lanes.
+  // Each slice clears and reuses a single R32UI target.
   return ZVulkanBlockIdPlan::make(extent.width, extent.height, 1u, maxBlockId, method, limits, 1u);
 }
 
@@ -284,6 +283,8 @@ void ZVulkanImgSlicePipelineContext::preRecordPrimeBlockIdCompaction(
 
   ZVulkanTexture* blockColor = blockIdLease->colorAttachment(0);
   CHECK(blockColor != nullptr) << "Slice preRecordPrimeBlockIdCompaction missing blockIdLease color attachment";
+  CHECK_EQ(blockIdLease->attachments, 1u);
+  CHECK(blockColor->format() == vk::Format::eR32Uint);
 
   const VulkanBlockIdCompactionMethod compactionMethod = vkBlockIdCompactionMethod();
   const auto outputIndex = m_preparedBlockIdCompactions.size();
@@ -328,33 +329,17 @@ void ZVulkanImgSlicePipelineContext::preRecordPrimeBlockIdCompaction(
   ZVulkanBuffer* outBuffer = frameOutputs.sliceOutputs[static_cast<size_t>(sliceIndex)].get();
   CHECK(outBuffer != nullptr);
 
-  // Ensure compaction pipeline/layout exists for current method.
-  ensureBlockIdCompactionPipeline();
-
-  const bool storageRead = blockIdCompactionMethodUsesStorage(compactionMethod);
-
-  if (storageRead) {
-    CHECK(m_blockIdCompactSetLayoutStorage.has_value()) << "Slice block-ID storage compaction set layout missing";
-    blockColor->setDescriptorLayout(vk::ImageLayout::eGeneral);
-
-    auto ds = m_backend.allocateFrameDescriptorSet(**m_blockIdCompactSetLayoutStorage);
-    CHECK(ds != nullptr) << "Slice block-ID storage compaction: failed to allocate descriptor set";
-    // binding 0 = output BlockList SSBO, binding 1 = input uimage2D
-    ds->updateStorageBuffer(0, *outBuffer);
-    ds->updateStorageImage(1, *blockColor, vk::ImageLayout::eGeneral, vk::ImageAspectFlagBits::eColor);
-    prepared.descriptors[sliceIndex] = std::move(ds);
-    return;
-  }
-
-  // Sampled (bindless) input: texelFetch(usampler2D) from set=0 bindless table.
-  CHECK(m_blockIdCompactSetLayoutSampled.has_value()) << "Slice block-ID sampled compaction set layout missing";
-  blockColor->setDescriptorLayout(vk::ImageLayout::eShaderReadOnlyOptimal);
-  (void)m_backend.bindlessRegisterSampledImageAuto(*blockColor, "slice_blockid_compact_input");
-
-  auto ds = m_backend.allocateFrameDescriptorSet(**m_blockIdCompactSetLayoutSampled);
-  CHECK(ds != nullptr) << "Slice block-ID sampled compaction: failed to allocate descriptor set";
-  // binding 0 = output BlockList SSBO
+  m_blockIdCompaction.prepare(m_backend, compactionMethod, blockColor->format());
+  auto ds = m_backend.allocateFrameDescriptorSet(*m_blockIdCompaction.layout(compactionMethod).descriptors);
+  CHECK(ds != nullptr) << "Slice block-ID compaction: failed to allocate descriptor set";
   ds->updateStorageBuffer(0, *outBuffer);
+  if (blockIdCompactionMethodUsesStorage(compactionMethod)) {
+    blockColor->setDescriptorLayout(vk::ImageLayout::eGeneral);
+    ds->updateStorageImage(1, *blockColor, vk::ImageLayout::eGeneral, vk::ImageAspectFlagBits::eColor);
+  } else {
+    blockColor->setDescriptorLayout(vk::ImageLayout::eShaderReadOnlyOptimal);
+    (void)m_backend.bindlessRegisterSampledImageAuto(*blockColor, "slice_blockid_compact_input");
+  }
   prepared.descriptors[sliceIndex] = std::move(ds);
 }
 
@@ -509,8 +494,9 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       const auto& range = m_sliceDrawRanges[static_cast<size_t>(payload.blockIdSliceIndexRaw)];
 
       const auto formats = vulkan::extractAttachmentFormats(batch);
-      CHECK(!formats.colorFormats.empty()) << "Slice BlockIdDiscovery batch missing color attachment formats";
+      CHECK_EQ(formats.colorFormats.size(), 1u);
       const vk::Format blockFormat = formats.colorFormats.front();
+      CHECK(blockFormat == vk::Format::eR32Uint);
 
       const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
 
@@ -628,22 +614,10 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       cmd.pipelineBarrier2(dep);
     }
 
-    ensureBlockIdCompactionPipeline();
-
     const bool storageRead = blockIdCompactionMethodUsesStorage(compactionMethod);
-
     ZVulkanComputePassSpec compSpec{};
-    if (compactionMethod == VulkanBlockIdCompactionMethod::AppendStorageParallelFlush) {
-      compSpec.pipeline = &*m_blockIdCompactPipelineStorageParallelFlush;
-      compSpec.pipelineLayout = &*m_blockIdCompactPipelineLayoutStorage;
-    } else if (compactionMethod == VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique) {
-      compSpec.pipeline = &*m_blockIdCompactPipelineStorageGpuUniqueMark;
-      compSpec.pipelineLayout = &*m_blockIdCompactPipelineLayoutStorage;
-    } else {
-      CHECK(compactionMethod == VulkanBlockIdCompactionMethod::AppendSampledParallelFlush);
-      compSpec.pipeline = &*m_blockIdCompactPipelineSampledParallelFlush;
-      compSpec.pipelineLayout = &*m_blockIdCompactPipelineLayoutSampled;
-    }
+    compSpec.pipeline = &m_blockIdCompaction.reader(compactionMethod, blockColor->format());
+    compSpec.pipelineLayout = &m_blockIdCompaction.layout(compactionMethod).pipeline;
     compSpec.descriptorSetFirst = 0;
     compSpec.expectedDescriptorSetCount = 2;
     compSpec.groupX = plan.groupsX;
@@ -705,8 +679,8 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       }
 
       ZVulkanComputePassSpec emitSpec{};
-      emitSpec.pipeline = &*m_blockIdCompactPipelineStorageGpuUniqueEmit;
-      emitSpec.pipelineLayout = &*m_blockIdCompactPipelineLayoutStorage;
+      emitSpec.pipeline = &m_blockIdCompaction.emitPipeline();
+      emitSpec.pipelineLayout = compSpec.pipelineLayout;
       emitSpec.descriptorSetFirst = 0;
       emitSpec.expectedDescriptorSetCount = 2;
       emitSpec.descriptorSets = descriptorSets;
@@ -1652,11 +1626,8 @@ ZVulkanImgSlicePipelineContext::ensureBlockIdPipeline(const BlockIdPipelineKey& 
                                 .size = static_cast<uint32_t>(sizeof(ImageTransformPushConstants))};
   instance.pipeline->setPushConstantRanges({vsRange});
 
-  vk::PipelineColorBlendAttachmentState blend{};
-  blend.blendEnable = VK_FALSE;
-  blend.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                         vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
-  instance.pipeline->setColorBlendAttachment(blend);
+  instance.pipeline->setColorBlendAttachment(
+    vk::PipelineColorBlendAttachmentState{.blendEnable = false, .colorWriteMask = vk::ColorComponentFlagBits::eR});
 
   std::array<vk::SpecializationMapEntry, 1> entries{
     vk::SpecializationMapEntry{.constantID = 70, .offset = 0, .size = sizeof(uint32_t)}
@@ -1672,195 +1643,6 @@ ZVulkanImgSlicePipelineContext::ensureBlockIdPipeline(const BlockIdPipelineKey& 
 
   auto [inserted, _] = m_blockIdPipelines.emplace(key, std::move(instance));
   return inserted->second;
-}
-
-void ZVulkanImgSlicePipelineContext::ensureBlockIdCompactionPipeline()
-{
-  auto& device = m_backend.device().context().device();
-  const VulkanBlockIdCompactionMethod method = vkBlockIdCompactionMethod();
-  const vk::DescriptorSetLayout bindlessLayout = m_backend.bindlessSampledImageDescriptorSetLayout();
-  CHECK(static_cast<VkDescriptorSetLayout>(bindlessLayout) != VK_NULL_HANDLE)
-    << "Slice block-ID compaction requires backend bindless descriptor set layout";
-
-  bool created = false;
-
-  auto ensureStorageParallelFlush = [&]() {
-    if (m_blockIdCompactPipelineStorageParallelFlush) {
-      return;
-    }
-    std::array<vk::DescriptorSetLayoutBinding, 2> bindings{
-      vk::DescriptorSetLayoutBinding{.binding = 0,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute},
-      vk::DescriptorSetLayoutBinding{.binding = 1,
-                                     .descriptorType = vk::DescriptorType::eStorageImage,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute}
-    };
-    if (!m_blockIdCompactSetLayoutStorage) {
-      m_blockIdCompactSetLayoutStorage.emplace(
-        device,
-        vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
-                                          .pBindings = bindings.data()});
-    }
-    const std::array<vk::DescriptorSetLayout, 2> setLayouts{bindlessLayout, **m_blockIdCompactSetLayoutStorage};
-    vk::PushConstantRange pc{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                             .offset = 0,
-                             .size = sizeof(BlockIdCompactionPushConstants)};
-    if (!m_blockIdCompactPipelineLayoutStorage) {
-      m_blockIdCompactPipelineLayoutStorage.emplace(
-        device,
-        vk::PipelineLayoutCreateInfo{.setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
-                                     .pSetLayouts = setLayouts.data(),
-                                     .pushConstantRangeCount = 1,
-                                     .pPushConstantRanges = &pc});
-    }
-
-    const QString compPath = ZVulkanShader::spirvResourcePath(
-      blockIdCompactionShaderFile(VulkanBlockIdCompactionMethod::AppendStorageParallelFlush));
-    auto spirv = ZVulkanShader::readSPIRVFile(compPath);
-    vk::raii::ShaderModule compModule(
-      device,
-      vk::ShaderModuleCreateInfo{.codeSize = spirv.size() * sizeof(uint32_t), .pCode = spirv.data()});
-    vk::PipelineShaderStageCreateInfo stage{.stage = vk::ShaderStageFlagBits::eCompute,
-                                            .module = *compModule,
-                                            .pName = "main"};
-    m_blockIdCompactPipelineStorageParallelFlush.emplace(
-      device,
-      nullptr,
-      vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_blockIdCompactPipelineLayoutStorage});
-    m_backend.notifyPipelineCreated();
-    created = true;
-  };
-
-  auto ensureStorageGpuUnique = [&]() {
-    if (m_blockIdCompactPipelineStorageGpuUniqueMark && m_blockIdCompactPipelineStorageGpuUniqueEmit) {
-      return;
-    }
-    std::array<vk::DescriptorSetLayoutBinding, 2> bindings{
-      vk::DescriptorSetLayoutBinding{.binding = 0,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute},
-      vk::DescriptorSetLayoutBinding{.binding = 1,
-                                     .descriptorType = vk::DescriptorType::eStorageImage,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute}
-    };
-    if (!m_blockIdCompactSetLayoutStorage) {
-      m_blockIdCompactSetLayoutStorage.emplace(
-        device,
-        vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
-                                          .pBindings = bindings.data()});
-    }
-    const std::array<vk::DescriptorSetLayout, 2> setLayouts{bindlessLayout, **m_blockIdCompactSetLayoutStorage};
-    vk::PushConstantRange pc{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                             .offset = 0,
-                             .size = sizeof(BlockIdCompactionPushConstants)};
-    if (!m_blockIdCompactPipelineLayoutStorage) {
-      m_blockIdCompactPipelineLayoutStorage.emplace(
-        device,
-        vk::PipelineLayoutCreateInfo{.setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
-                                     .pSetLayouts = setLayouts.data(),
-                                     .pushConstantRangeCount = 1,
-                                     .pPushConstantRanges = &pc});
-    }
-
-    auto loadCompute = [&](const QString& compPath, std::optional<vk::raii::Pipeline>& pipeline) {
-      if (pipeline) {
-        return;
-      }
-      auto spirv = ZVulkanShader::readSPIRVFile(compPath);
-      vk::raii::ShaderModule compModule(
-        device,
-        vk::ShaderModuleCreateInfo{.codeSize = spirv.size() * sizeof(uint32_t), .pCode = spirv.data()});
-      vk::PipelineShaderStageCreateInfo stage{.stage = vk::ShaderStageFlagBits::eCompute,
-                                              .module = *compModule,
-                                              .pName = "main"};
-      pipeline.emplace(
-        device,
-        nullptr,
-        vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_blockIdCompactPipelineLayoutStorage});
-      m_backend.notifyPipelineCreated();
-    };
-
-    loadCompute(ZVulkanShader::spirvResourcePath(
-                  blockIdCompactionShaderFile(VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique)),
-                m_blockIdCompactPipelineStorageGpuUniqueMark);
-    loadCompute(ZVulkanShader::spirvResourcePath(QStringLiteral("block_id_compact_append_gpu_unique_emit.comp.spv")),
-                m_blockIdCompactPipelineStorageGpuUniqueEmit);
-    created = true;
-  };
-
-  auto ensureSampledParallelFlush = [&]() {
-    if (m_blockIdCompactPipelineSampledParallelFlush) {
-      return;
-    }
-    std::array<vk::DescriptorSetLayoutBinding, 1> bindings{
-      vk::DescriptorSetLayoutBinding{.binding = 0,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute}
-    };
-    if (!m_blockIdCompactSetLayoutSampled) {
-      m_blockIdCompactSetLayoutSampled.emplace(
-        device,
-        vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
-                                          .pBindings = bindings.data()});
-    }
-    const std::array<vk::DescriptorSetLayout, 2> setLayouts{bindlessLayout, **m_blockIdCompactSetLayoutSampled};
-    vk::PushConstantRange pc{.stageFlags = vk::ShaderStageFlagBits::eCompute,
-                             .offset = 0,
-                             .size = sizeof(BlockIdCompactionPushConstants)};
-    if (!m_blockIdCompactPipelineLayoutSampled) {
-      m_blockIdCompactPipelineLayoutSampled.emplace(
-        device,
-        vk::PipelineLayoutCreateInfo{.setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
-                                     .pSetLayouts = setLayouts.data(),
-                                     .pushConstantRangeCount = 1,
-                                     .pPushConstantRanges = &pc});
-    }
-
-    const QString compPath = ZVulkanShader::spirvResourcePath(
-      blockIdCompactionShaderFile(VulkanBlockIdCompactionMethod::AppendSampledParallelFlush));
-    auto spirv = ZVulkanShader::readSPIRVFile(compPath);
-    vk::raii::ShaderModule compModule(
-      device,
-      vk::ShaderModuleCreateInfo{.codeSize = spirv.size() * sizeof(uint32_t), .pCode = spirv.data()});
-    vk::PipelineShaderStageCreateInfo stage{.stage = vk::ShaderStageFlagBits::eCompute,
-                                            .module = *compModule,
-                                            .pName = "main"};
-    m_blockIdCompactPipelineSampledParallelFlush.emplace(
-      device,
-      nullptr,
-      vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_blockIdCompactPipelineLayoutSampled});
-    m_backend.notifyPipelineCreated();
-    created = true;
-  };
-
-  switch (method) {
-    case VulkanBlockIdCompactionMethod::AppendStorageParallelFlush:
-      ensureStorageParallelFlush();
-      break;
-    case VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique:
-      ensureStorageGpuUnique();
-      break;
-    case VulkanBlockIdCompactionMethod::AppendSampledParallelFlush:
-      ensureSampledParallelFlush();
-      break;
-    case VulkanBlockIdCompactionMethod::DenseBitsetReadback:
-    case VulkanBlockIdCompactionMethod::DenseBitsetFlagsReadback:
-      CHECK(false) << "Slice block-ID dense-bitset compaction is not implemented yet";
-      break;
-  }
-
-  if (created && VLOG_IS_ON(1)) {
-    const QString compPath = ZVulkanShader::spirvResourcePath(blockIdCompactionShaderFile(method));
-    VLOG(1) << fmt::format("ensureSliceBlockIdCompactionPipeline: method={} shader='{}'",
-                           blockIdCompactionMethodName(method),
-                           compPath);
-  }
 }
 
 } // namespace nim

@@ -1,0 +1,18 @@
+#ifdef ATLAS_SCALAR_BLOCK_ID
+#define BLOCK_ID_FORMAT r32ui
+const uint BLOCK_ID_LANES = 1u;
+#else
+#define BLOCK_ID_FORMAT rgba32ui
+const uint BLOCK_ID_LANES = 4u;
+#endif
+
+// R32_UINT reads supply an implicit alpha of one, which is a valid block ID.
+// Normalize both storage and sampled inputs before processing any lanes.
+uvec4 blockIdLanes(uvec4 texel)
+{
+#ifdef ATLAS_SCALAR_BLOCK_ID
+    return uvec4(texel.r, 0u, 0u, 0u);
+#else
+    return texel;
+#endif
+}

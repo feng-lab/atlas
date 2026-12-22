@@ -510,7 +510,8 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     const VulkanProgressivePhase phase = m_vulkanProgressivePhase[eye];
     switch (phase) {
       case VulkanProgressivePhase::BlockIdDiscovery: {
-        auto blockLease = pool.acquireBlockIdRenderTarget(m_outputSize, 1, discoveryScale, RenderBackend::Vulkan);
+        auto blockLease =
+          pool.acquireBlockIdRenderTarget(m_outputSize, 1, discoveryScale, RenderBackend::Vulkan, ScratchFormat::R32UI);
         common.blockIdDiscovery = std::make_shared<ImgBlockIdDiscovery>(std::move(blockLease));
 
         ImgRaycasterPayload blockId = common;
