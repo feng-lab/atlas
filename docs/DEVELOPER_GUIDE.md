@@ -938,6 +938,8 @@ Vulkan Pipeline Invariants
   shader modules used to create it. `ZVulkanPipeline` owns copies of vertex binding and attribute descriptions, so
   contexts may safely build those descriptions in cache-miss-local arrays. Do not add a parallel graphics-state model
   unless representative simple and complex contexts demonstrate a material reduction in total and per-pipeline code.
+- Use `ZVulkanContext::pipelineCache()` when creating graphics and compute pipelines. This shares driver
+  compilation data in memory for the lifetime of one logical device. Pipeline instances remain local to their owners.
 - `ZVulkanPipelineCommandRecorder` remains the single draw/dispatch encoder.
 - Composite/resolve passes (DDP final, WA resolve, WB resolve) must write to exactly one color attachment; depth is disabled in the pipeline and no depth attachment is bound.
 - Texture-copy passes that do not propagate depth (for example the final RGBA8 readback copy) must use the no-depth copy variant: no destination depth attachment, no source depth descriptor lookup, `VK_FORMAT_UNDEFINED` depth pipeline format, depth test/write disabled, and a fragment shader with no `FragDepth` output.

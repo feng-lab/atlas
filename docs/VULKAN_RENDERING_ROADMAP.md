@@ -965,13 +965,17 @@ changes.
 
 ## Backend comparisons
 
-- [ ] **Measure first-use pipeline creation separately from warm drawing.** On the M5 Pro the first
-  three-volume Vulkan render took 2.78 s and the repeat took 1.88 s. The logged intervals from
-  shader module load to graphics pipeline creation totaled 751 and 23 ms respectively. The same
-  intervals for direct volume rendering totaled 371 and 8 ms. In a separate run MoltenVK reported
-  308 → 3 ms compiling Metal libraries for the three-volume scene. Translation from SPIR-V stayed
-  near 18 ms. The direct-volume repeat showed no compilation spike. Test whether pipeline caching
-  avoids library compilation before adding persistence or moving work ahead of first paint.
+- [x] **Separate first-use compilation from warm drawing.** Sharing an in-memory pipeline cache
+  across graphics and compute reduced MoltenVK library compilation calls from 55 to 23 on the M5 Pro
+  three-volume scene. Warm render time changed little (1.83 → 1.82 s). Loading a saved cache avoided
+  some translation but still required Metal library compilation. With fresh shader entry names, serial
+  graphics pipeline creation took about 1.32 s with or without a cache. Keep persistence out for now.
+- [x] **Check whether compiling volume pipelines concurrently helps repeated rendering.** In an
+  isolated M5 Pro build, overlapping block-ID and raycaster compilation with separate driver calls
+  cut first render from 1.88 to 1.61 s for direct volume rendering and 3.19 to 2.96 s for three
+  volumes with fresh shader entry names. Repeating those names in new processes showed no consistent
+  benefit. Keep serial creation. A separate worker-cache merge experiment crashed during cache
+  destruction on MoltenVK 1.4.2.
 - [ ] **Isolate neuron rendering differences.** With 201 SWCs, warm Vulkan frames were faster on
   the M5 Pro in both orders. Repeat the Radeon comparison and check overlapping primitives at wide
   clip ranges. At 1920 × 1440 without antialiasing the APIs differed in coverage at 152 samples

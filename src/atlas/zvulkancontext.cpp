@@ -1497,6 +1497,7 @@ void ZVulkanContext::createLogicalDevice()
   };
 
   m_device.emplace(m_physicalDevices[m_selectedDeviceIndex], deviceCreateInfo);
+  m_pipelineCache = vk::raii::PipelineCache(*m_device, vk::PipelineCacheCreateInfo{});
   LOG(INFO) << "Logical device created successfully";
 
   // Get device queues

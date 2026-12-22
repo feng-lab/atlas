@@ -2541,7 +2541,7 @@ const vk::raii::Pipeline& ZVulkanImgRaycasterPipelineContext::ensureDiscoveryPip
   auto it = m_discoveryPipelines
               .try_emplace(key,
                            device,
-                           nullptr,
+                           m_backend.device().context().pipelineCache(),
                            vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_discoveryPipelineLayout})
               .first;
   m_backend.notifyPipelineCreated();

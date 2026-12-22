@@ -4057,7 +4057,7 @@ void Z3DRendererVulkanBackend::ensureDDPComputePipeline()
                                           .module = *compModule,
                                           .pName = "main"};
   m_ddpCountPipeline.emplace(device,
-                             nullptr,
+                             m_sharedDevice->context().pipelineCache(),
                              vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_ddpCountPipelineLayout});
   notifyPipelineCreated();
 }
@@ -4124,7 +4124,7 @@ void Z3DRendererVulkanBackend::ensurePPLLComputePipelines()
                                             .pName = "main"};
     m_ppllScanLocalPipeline.emplace(
       device,
-      nullptr,
+      m_sharedDevice->context().pipelineCache(),
       vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_ppllScanLocalPipelineLayout});
     notifyPipelineCreated();
   }
@@ -4162,7 +4162,7 @@ void Z3DRendererVulkanBackend::ensurePPLLComputePipelines()
                                             .pName = "main"};
     m_ppllScanAddPipeline.emplace(
       device,
-      nullptr,
+      m_sharedDevice->context().pipelineCache(),
       vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_ppllScanAddPipelineLayout});
     notifyPipelineCreated();
   }

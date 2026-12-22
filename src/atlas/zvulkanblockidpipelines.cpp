@@ -52,7 +52,7 @@ void ZVulkanBlockIdPipelines::prepare(Z3DRendererVulkanBackend& backend,
       vk::ShaderModuleCreateInfo{.codeSize = spirv.size() * sizeof(uint32_t), .pCode = spirv.data()});
     const vk::PipelineShaderStageCreateInfo compute{.stage = stage, .module = *module, .pName = "main"};
     vk::raii::Pipeline pipeline(device,
-                                nullptr,
+                                backend.device().context().pipelineCache(),
                                 vk::ComputePipelineCreateInfo{.stage = compute, .layout = *bindings.pipeline});
     backend.notifyPipelineCreated();
     VLOG(1) << "Block-ID compaction pipeline: " << shader.toStdString();

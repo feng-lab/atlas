@@ -245,7 +245,8 @@ void ZVulkanPipeline::create()
                                               .basePipelineIndex = -1};
 
   try {
-    m_pipeline.emplace(m_device.context().device(), nullptr, pipelineInfo);
+    auto& context = m_device.context();
+    m_pipeline.emplace(context.device(), context.pipelineCache(), pipelineInfo);
     LOG(INFO) << "Successfully created graphics pipeline";
     // Stage 3 instrumentation: count pipelines created in the current Vulkan backend frame
     if (auto* backend = Z3DRendererVulkanBackend::current()) {

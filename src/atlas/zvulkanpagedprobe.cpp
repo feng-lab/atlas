@@ -129,7 +129,8 @@ struct ZVulkanPagedProbe::Impl
                                                     .module = *module,
                                                     .pName = "main",
                                                     .pSpecializationInfo = &spec};
-      return vkDevice.createComputePipeline(nullptr, vk::ComputePipelineCreateInfo{.stage = stage, .layout = *layout});
+      return vkDevice.createComputePipeline(context.pipelineCache(),
+                                            vk::ComputePipelineCreateInfo{.stage = stage, .layout = *layout});
     };
     hardware = createPipeline(1u);
     explicitInterpolation = createPipeline(0u);

@@ -586,6 +586,9 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
   EXPECT_GT(context.deviceCount(), 0u);
   EXPECT_LT(context.selectedDeviceIndex(), context.deviceCount());
   EXPECT_TRUE(context.selectedDeviceSupport().compatible());
+  const auto cache = *context.pipelineCache();
+  ASSERT_NE(cache, vk::PipelineCache{});
+  EXPECT_EQ(context.pipelineCache().getDevice(), *context.device());
   const auto layout = context.bindlessSampledImageDescriptorSetLayout();
   ASSERT_NE(layout, vk::DescriptorSetLayout{});
   const auto& capacities = context.effectiveBindlessSampledImageCapacities();
@@ -605,6 +608,7 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
     ZVulkanContext exactContext(exactSelection);
     EXPECT_EQ(exactContext.selectedDeviceSelection(), exactSelection);
     EXPECT_TRUE(exactContext.selectedDeviceSupport().compatible());
+    EXPECT_EQ(exactContext.pipelineCache().getDevice(), *exactContext.device());
   }
 
   auto device = context.createDevice();
@@ -828,6 +832,7 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
   EXPECT_EQ(replacementDevice->frameSlotCount(), context.frameSlotCount());
   EXPECT_NE(replacementDevice->allocator(), nullptr);
   replacementDevice->prepareBindlessDescriptorState();
+  EXPECT_EQ(*replacementDevice->context().pipelineCache(), cache);
   EXPECT_EQ(replacementDevice->bindlessSampledImageDescriptorSetLayout(), layout);
   EXPECT_EQ(replacementDevice->updateAfterBindDescriptorsReserved(), expectedReservation);
 }

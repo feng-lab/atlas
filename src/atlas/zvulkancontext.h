@@ -84,6 +84,11 @@ public:
     return *m_device;
   }
 
+  [[nodiscard]] const vk::raii::PipelineCache& pipelineCache() const
+  {
+    return m_pipelineCache;
+  }
+
   // Returns graphics queue
   vk::raii::Queue& graphicsQueue()
   {
@@ -228,6 +233,9 @@ private:
   std::vector<DeviceSelection> m_deviceSelections;
   size_t m_selectedDeviceIndex = 0; // index into m_physicalDevices
   std::optional<vk::raii::Device> m_device;
+  // Share driver compilation data across renderers, including sequential
+  // wrappers of this logical device. Release the cache before the device.
+  vk::raii::PipelineCache m_pipelineCache{nullptr};
   std::optional<vk::raii::Queue> m_graphicsQueue;
   std::optional<vk::raii::Queue> m_presentQueue;
   std::optional<vk::raii::CommandPool> m_commandPool;
