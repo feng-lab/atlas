@@ -1234,10 +1234,24 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   tableTexture->releaseDeviceResources();
   ASSERT_FALSE(directoryTexture->resident());
   ASSERT_FALSE(tableTexture->resident());
+  // Simulate an interruption after recreation but before copying the table.
+  // A resident allocation alone must never qualify for a partial update.
+  tableTexture->recreateDeviceResources();
   const auto beforeRestore = perf.immediateStats();
   ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches({base + 1}, 0, {}, timer).filled);
   const auto restore = perf.immediateStats().since(beforeRestore);
   EXPECT_EQ(restore.uploadBytes, brickBytes + directoryBytes + table.size_bytes());
+  verifyMetadata();
+
+  // A direct bind must also recover uninitialized backing at the same generation.
+  directoryTexture->releaseDeviceResources();
+  tableTexture->releaseDeviceResources();
+  directoryTexture->recreateDeviceResources();
+  tableTexture->recreateDeviceResources();
+  const auto beforeRebind = perf.immediateStats();
+  EXPECT_EQ(uploader.pageDirectoryTexture(image, 0), directoryTexture);
+  EXPECT_EQ(uploader.pageTableTexture(image, 0), tableTexture);
+  EXPECT_EQ(perf.immediateStats().since(beforeRebind).uploadBytes, directoryBytes + table.size_bytes());
   verifyMetadata();
 
   // A brick in the second table block displaces an image slot in the first.
@@ -1270,7 +1284,13 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   const auto round = static_cast<uint32_t>(demand.size()); // Wrap to the first window.
   std::ranges::reverse(demand);
   volume_refinement::prioritizeBlockIds(demand, image.numCachedImages(0), round);
+  // Explicit full publication must override eligibility for a partial update.
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_partial_page_table", "false"));
+  const auto beforeFull = perf.immediateStats();
   const auto partial = image.updateAndUploadPageDirectoryCaches(demand, 0, {}, timer, round);
+  const auto full = perf.immediateStats().since(beforeFull);
+  ASSERT_GE(full.uploadRegions, 2u);
+  EXPECT_EQ(full.uploadBytes, (full.uploadRegions - 2u) * brickBytes + directoryBytes + table.size_bytes());
   EXPECT_FALSE(partial.filled);
   EXPECT_EQ(partial.failedBlockCount, 0u);
   EXPECT_EQ(image.pageDirectoryView(0).front().w, order.size() + 1u);

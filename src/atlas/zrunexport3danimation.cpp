@@ -188,6 +188,8 @@ QStringList ZRunExport3DAnimation::workerPagingArguments()
                            "atlas_vk_compute_blockid_discovery",
                            "atlas_vk_blockid_compaction_method",
                            "atlas_benchmark_vk_blockid_compaction",
+                           "atlas_vk_partial_page_table",
+                           "atlas_vk_paging_upload_batch_bytes",
                            "atlas_vk_residency_budget_bytes",
                            "atlas_vk_residency_budget_ratio",
                            "atlas_vk_residency_budget_reserve_bytes"}) {

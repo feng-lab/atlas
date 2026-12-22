@@ -222,8 +222,9 @@ Dynamic Block Construction & Eviction (On‑Demand Paging)
      share a transfer with newly read bricks. Only the render thread assigns LRU slots and updates page entries.
   7) `ZVulkanPagedImageBlockUploader` groups disjoint slots by staging capacity. `ZVulkanTexture::uploadR8Blocks`
      copies each group with one synchronous submission. Read workers can continue during the transfer.
-     Once the content is ready, upload the full directory and page table for that generation. Cancellation
-     discards any pending partial batch. Completed slots remain reusable and the next binding refreshes metadata.
+     Once the content is ready, publish the full directory. Vulkan copies changed table regions together
+     when the GPU still holds the preceding generation. Otherwise it restores the entire table.
+     Cancellation discards the pending batch. Completed slots remain reusable and the next binding refreshes metadata.
 - Eviction bookkeeping
   - When a page‑table block is evicted by its LRU, the old page‑directory entry `.w` is reset to 0 and the CPU page‑table array region is zero‑filled.
     - Page‑table eviction handling: src/atlas/z3dimg.cpp:825

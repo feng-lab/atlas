@@ -4,7 +4,10 @@
 #include "zcommandlineflags.h"
 #include "zlog.h"
 
-ABSL_FLAG(bool, atlas_vk_partial_page_table, false, "Batch changed Vulkan page-table boxes into a single transfer.");
+ABSL_FLAG(bool,
+          atlas_vk_partial_page_table,
+          true,
+          "Upload changed Vulkan page-table regions when the previous generation is resident.");
 ABSL_FLAG(bool, atlas_vk_log_paging_memory, false, "Log per-fill Vulkan transfer costs and retained paging memory.");
 
 namespace nim {

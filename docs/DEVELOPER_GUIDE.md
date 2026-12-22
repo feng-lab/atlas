@@ -157,8 +157,8 @@ Entry Points
     - When `--output_tile_size` / `--output_tile_border` are supplied explicitly, both runners honor those shared
       tiled-export settings; otherwise scene export keeps its built-in still-image tile defaults.
     - Animation rendering workers inherit the supervisor's volume round limit, image block size, block-ID
-      attachment count and Vulkan residency settings. `ZRunExport3DAnimation::workerPagingArguments` uses the
-      flag serializer to preserve floating-point ratios and 64-bit byte counts.
+      discovery and compaction settings, Vulkan upload policy and residency limits.
+      `ZRunExport3DAnimation::workerPagingArguments` serializes ratios and 64-bit byte counts without rounding.
   - The `--trace` and `--auto_trace` subcommands use the `src/img/zneutube*` tracing stack.
   - The migrated trace CLI supports explicit tracing-selection arguments that bypass UI state:
     - `--channel <0-based>`
@@ -1210,6 +1210,9 @@ Vulkan Block-ID Compaction
     - `append_storage_parallel_flush`: Read via `uimage2D + imageLoad`, append workgroup-local unique IDs, and flush the local table cooperatively across the workgroup.
     - `dense_bitset_readback`: Read via `uimage2D + imageLoad`, atomically OR IDs into a dense SSBO bitset, and read back/scan that bitset on CPU.
     - `dense_bitset_flags_readback`: Same dense bitset output, but header counts are zero/non-zero flags to avoid per-ID count atomics.
+  - Paged colormap slices require one of the three append methods. The two dense-bitset methods
+    apply to volume and planar raycaster passes only. Use an append method for mixed scenes,
+    including animation exports with separate rendering workers.
   - `--atlas_benchmark_vk_blockid_compaction=true` also dispatches the supported raycaster compaction candidates against the same block-ID attachments, validates identical output IDs, and logs separate per-method payload readback and CPU parse timings.
 - Synchronization: block-ID attachments transition from color-attachment writes to the layout required by the selected compute method, then compute writes are made visible before CPU readback. Storage-image methods use `GENERAL`; sampled-image methods use `SHADER_READ_ONLY_OPTIMAL`.
 - Output buffer format (SSBO header, u32 words):
@@ -1711,8 +1714,8 @@ Notes
     invalidate the page mappings and repeat discovery without ever sampling the new bricks. Release protection
     on every exit and keep checking the page-cache generation before declaring the channel complete.
   - Paged images publish metadata on demand. Texture accessors restore missing or invalidated textures.
-    After a change, `Z3DImg::updateAndUploadPageDirectoryCaches()` publishes the full page directory and,
-    by default, the full page table. Both backends skip publication when the generation is unchanged.
+    After a change, both backends publish the full page directory. OpenGL also uploads the full page table.
+    Vulkan can update the previous table in place. Both skip publication when the generation is unchanged.
   - `Z3DImg` owns the canonical CPU page-directory/page-table state and exposes a per-channel page-cache generation. Vulkan image renderers share the backend-owned `ZVulkanPagedImageBlockUploader`, so raycaster and slice paths sample the same page-directory/page-table/image-cache texture owner for a backend. The uploader records the generation uploaded into its metadata textures and refreshes when the shared CPU generation changes, preserving the no-op upload fast path without allowing stale metadata after cache resets or future uploader recreation.
 
   - Vulkan fills matching host shadows first. `ZVulkanResidencyManager::findPagedImageCacheBlockShadow`
@@ -1721,8 +1724,8 @@ Notes
     so the uploader can copy them directly to staging even if the shadow is replaced. A failed lookup
     requires a source request. CPU workers read remaining bricks in parallel while the render thread
     consumes the ready prefix in request order. This preserves LRU assignment across different worker schedules.
-    `--atlas_vk_paging_upload_batch_bytes` targets 16 MiB per transfer by default, rounded down to whole padded
-    bricks with a minimum of one. Each batch pins the R8 image, maps the reusable staging buffer once and copies
+    Round `--atlas_vk_paging_upload_batch_bytes` down to whole padded bricks with a minimum of one.
+    Each batch pins the R8 image, maps the reusable staging buffer once and copies
     disjoint regions with one transition pair and fence wait. Slot reuse starts a separate copy.
   - Cancellation between batches retains completed slots, releases unfilled directory reservations and advances
     the CPU generation. The next binding refreshes both metadata textures. During metadata uploads, the residency
@@ -1730,13 +1733,13 @@ Notes
     A transfer exception invalidates potentially incomplete mappings. Ordinary source read failures leave just the
     failed pages unmapped.
 
-  - `--atlas_vk_partial_page_table` enables an experimental Vulkan transfer path. Each fill tracks at most
+  - Vulkan normally batches changed page-table regions in one transfer. Each fill tracks at most
     one bounding box per physical table block. Track newly reserved entries (including empty pages),
     displaced brick mappings and the entire cleared block when a table slot changes owners. After reads finish,
     pack the final CPU rows directly into one staging allocation. Copy all disjoint boxes with one transition
-    pair and one wait. The directory still gets a single full copy. Patch only a pinned, resident texture
-    holding the exact preceding generation. A generation gap, new backing or full coverage requires a full
-    copy. Cancelled fills discard their boxes and use the usual generation-based recovery.
+    pair and one wait. Patch only an initialized, pinned texture holding the exact preceding generation.
+    A generation gap, recreated backing, full coverage or `--atlas_vk_partial_page_table=false` requires
+    a full copy. Cancelled fills discard their boxes and use the usual generation-based recovery.
   - `--atlas_vk_log_paging_memory` adds a `VK paging memory` record after each completed nonempty fill.
     Match it to `VK paging` by frame, channel, round and generation. Brick, directory and table times include
     host work and waits. Table bytes count actual copies during the fill, while box bytes include unchanged

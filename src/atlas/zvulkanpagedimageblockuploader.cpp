@@ -39,6 +39,13 @@ namespace nim {
 
 namespace {
 
+// Recreating the backing can succeed before staging or uploading its contents fails.
+// The recorded generation only describes an initialized image.
+bool hasMetadataContents(const ZVulkanTexture& texture)
+{
+  return texture.resident() && texture.layout() != vk::ImageLayout::eUndefined;
+}
+
 vk::SamplerCreateInfo makeNearestSampler()
 {
   vk::SamplerCreateInfo sampler{};
@@ -471,7 +478,7 @@ void ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image,
       auto& resources = ensureImageResourcesLocked(image);
       CHECK_LT(channel, resources.channels.size());
       auto& slot = resources.channels[channel];
-      update.usedPartial = update.partial && pageTableCache->resident() && slot.pageTableCacheUploaded &&
+      update.usedPartial = update.partial && hasMetadataContents(*pageTableCache) && slot.pageTableCacheUploaded &&
                            slot.pageTableCacheUploadedGeneration == update.previousGeneration &&
                            update.previousGeneration + 1u == pageCacheGeneration;
       uint32_t& pinCount = slot.pageTableCachePinCount;
@@ -632,17 +639,17 @@ ZVulkanTexture* ZVulkanPagedImageBlockUploader::imageCacheTexture(Z3DImg& image,
 
 void ZVulkanPagedImageBlockUploader::ensurePageDirectoryResident(Z3DImg& image, size_t channel, ZVulkanTexture& texture)
 {
-  bool needsUpload = !texture.resident();
   const uint64_t pageCacheGeneration = image.pageCacheGeneration(channel);
   {
     std::scoped_lock lock(m_mutex);
     auto& resources = ensureImageResourcesLocked(image);
     CHECK_LT(channel, resources.channels.size());
-    needsUpload = needsUpload || !resources.channels[channel].pageDirectoryUploaded;
-    needsUpload = needsUpload || resources.channels[channel].pageDirectoryUploadedGeneration != pageCacheGeneration;
-  }
-  if (!needsUpload) {
-    return;
+    auto& slot = resources.channels[channel];
+    if (hasMetadataContents(texture) && slot.pageDirectoryUploaded &&
+        slot.pageDirectoryUploadedGeneration == pageCacheGeneration) {
+      return;
+    }
+    slot.pageDirectoryUploaded = false;
   }
 
   auto protection = m_device.residencyManager().protectResidentPagedImageCache(image, channel);
@@ -675,17 +682,17 @@ void ZVulkanPagedImageBlockUploader::ensurePageDirectoryResident(Z3DImg& image, 
 
 void ZVulkanPagedImageBlockUploader::ensurePageTableResident(Z3DImg& image, size_t channel, ZVulkanTexture& texture)
 {
-  bool needsUpload = !texture.resident();
   const uint64_t pageCacheGeneration = image.pageCacheGeneration(channel);
   {
     std::scoped_lock lock(m_mutex);
     auto& resources = ensureImageResourcesLocked(image);
     CHECK_LT(channel, resources.channels.size());
-    needsUpload = needsUpload || !resources.channels[channel].pageTableCacheUploaded;
-    needsUpload = needsUpload || resources.channels[channel].pageTableCacheUploadedGeneration != pageCacheGeneration;
-  }
-  if (!needsUpload) {
-    return;
+    auto& slot = resources.channels[channel];
+    if (hasMetadataContents(texture) && slot.pageTableCacheUploaded &&
+        slot.pageTableCacheUploadedGeneration == pageCacheGeneration) {
+      return;
+    }
+    slot.pageTableCacheUploaded = false;
   }
 
   auto protection = m_device.residencyManager().protectResidentPagedImageCache(image, channel);

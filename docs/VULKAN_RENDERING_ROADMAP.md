@@ -486,8 +486,15 @@ changes.
 - [x] Evaluate `--atlas_vk_partial_page_table` across discrete, integrated and Apple Silicon GPUs. The earlier
   experiment in `3187b19b` uploaded individual 32³ blocks. The shared ownership and generation checks from
   `83db2b28` now let one fill publish smaller regions together and recover with a full copy after eviction
-  or interruption. Retain the full directory copy. Keep full-table uploads as the default and partial
-  uploads opt-in. Repeat the Radeon timing in both orders before reconsidering the default.
+  or interruption. Use partial table updates by default and retain the full directory copy.
+  - With 1080-pixel tiles and a 64-pixel border, both orders of the 50-frame 4K export favored
+    partial updates. Mean worker time fell from 51.75 to 40.86 seconds on Radeon Pro 5600M
+    and from 19.77 to 18.85 seconds on M5 Pro with full profiling. All 200 frames per GPU
+    matched their references. M5 Pro uploaded 3.70 GB instead of 34.96 GB across 276 publications.
+    A second comparison on the final M5 Pro build with light profiling took 19.41 and
+    18.29 seconds respectively. Across four series all 800 frames and 5,344 logical paging
+    records matched. GPU time barely changed. One slow startup reversed the wall-time result
+    in an earlier light series. Repeat the timing on UHD 630 and native Vulkan drivers.
   - Initial 1280 × 960 checks on the Radeon Pro 5600M and UHD 630 reduced the table write from
     108 MiB and 64 MiB respectively to 6,912 bytes each. Both retained eight waits and 379 brick uploads.
     With a 1,680 MiB budget at 2560 × 1920, four table writes fell from 256 MiB combined to 85,920 bytes.
@@ -495,8 +502,9 @@ changes.
   - In a 1280 × 960 A → B → A pan with 1,024 GPU slots, the two disjoint views used 825 and 820 bricks.
     The return retained 204 bricks and restored 621 from host memory. All 1,645 shadow payloads were shared
     with the region cache (411.25 MiB total). Each image matched its counterpart across upload modes.
-  - On the M5 Pro all 568 matched exports agreed between modes. The 50-frame 4K sequence reduced page-table
-    writes from 4,860 MiB to 1.99 MiB. Across four timed pairs the second run won in both orders. Aggregate
+  - In the earlier M5 Pro tests all 568 exports agreed between modes. The single-tile 4K animation
+    needed only 45 publications. Table writes fell from 4,860 MiB to 1.99 MiB over 50 frames.
+    Across four timed pairs the second run won in both orders. Aggregate
     render time fell 0.52% and wall time rose 0.15%. Peak allocations were unchanged.
 - [x] Trace the separate A → B → A visibility change after slot reuse. At Radeon pixel (99, 667), all 86
   sample positions and their eight neighboring texels matched on return. Moving the brick changed one
