@@ -308,31 +308,19 @@ private:
   ZVulkanDevice& m_device;
 };
 
-void clearPagedImageCacheToZero(ZVulkanDevice& device, ZVulkanTexture& texture)
+// A descriptor needs a valid layout even when discovery finds only empty pages.
+// Only mapped bricks can be sampled. Each upload overwrites the complete padded
+// brick before its mapping is published, so unused slots need no initial write.
+void preparePagedImageCache(ZVulkanDevice& device, ZVulkanTexture& texture)
 {
-  CHECK(texture.resident()) << "clearPagedImageCacheToZero requires a resident texture";
-  CHECK(texture.format() == vk::Format::eR8Unorm)
-    << "clearPagedImageCacheToZero expected R8 image cache; fmt=" << enumOrUnderlying(texture.format(), 16);
-
+  CHECK(texture.resident());
+  CHECK(texture.format() == vk::Format::eR8Unorm);
+  CHECK(texture.layout() == vk::ImageLayout::eUndefined);
   device.frameExecutor().executeImmediate(
     [&](vk::raii::CommandBuffer& cmd) {
-      const vk::ImageLayout startLayout = texture.layout();
-      texture.transitionLayout(cmd, startLayout, vk::ImageLayout::eTransferDstOptimal, vk::ImageAspectFlagBits::eColor);
-      vk::ClearColorValue zero{
-        std::array<float, 4>{0.f, 0.f, 0.f, 0.f}
-      };
-      vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor,
-                                      0u,
-                                      texture.mipLevels(),
-                                      0u,
-                                      texture.arrayLayers()};
-      cmd.clearColorImage(texture.image(), vk::ImageLayout::eTransferDstOptimal, zero, range);
-      texture.transitionLayout(cmd,
-                               vk::ImageLayout::eTransferDstOptimal,
-                               vk::ImageLayout::eShaderReadOnlyOptimal,
-                               vk::ImageAspectFlagBits::eColor);
+      texture.transitionLayout(cmd, vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal);
     },
-    "residency_cache_clear");
+    "residency_cache_prepare");
   texture.setDescriptorLayout(vk::ImageLayout::eShaderReadOnlyOptimal);
 }
 
@@ -423,9 +411,7 @@ void ZVulkanResidencyManager::resetRecordForSizeLocked(ManagedTexture& record, g
   record.logicalSize = cacheSize;
   record.sourceImage.reset();
   record.sourceGeneration = 0;
-  record.dirty = false;
-  record.knownZero = true;
-  record.hostValid = false;
+  record.hasUploadedBlocks = false;
   record.lastUsedTick = 0;
   record.hostBlocks.clear();
 }
@@ -714,9 +700,7 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockUpload(Z3DImg& owner,
   shadow.conversion = {owner.displayRange(channel), owner.pageSourceScale(blockKey.level), extent};
   shadow.imageBlock = std::move(imageBlock);
 
-  record.hostValid = true;
-  record.dirty = false;
-  record.knownZero = false;
+  record.hasUploadedBlocks = true;
   record.lastUsedTick = m_usageTick++;
 }
 
@@ -754,9 +738,7 @@ void ZVulkanResidencyManager::recordPagedImageCacheBlockRestoredFromShadow(Z3DIm
   CHECK_EQ(static_cast<uint64_t>(shadow.imageBlock->byteNumber()), blockBytes)
     << "Paged image-cache restored shadow byte count does not match extent";
 
-  record.hostValid = true;
-  record.dirty = false;
-  record.knownZero = false;
+  record.hasUploadedBlocks = true;
   record.lastUsedTick = m_usageTick++;
 }
 
@@ -1722,30 +1704,19 @@ void ZVulkanResidencyManager::evictLocked(ManagedTexture& victim)
   const uint64_t bytes = pagedImageCacheByteSizeFor(*victim.texture);
   CHECK(bytes > 0) << "Invalid cache byte size for eviction";
 
-  if (victim.knownZero) {
-    VLOG(1) << fmt::format("VK evict paged imageCache zero: owner={} idx={} bytes={} dirty={} hostValid={} tick={}",
-                           victim.key.owner,
-                           victim.key.index,
-                           bytes,
-                           victim.dirty ? 1 : 0,
-                           victim.hostValid ? 1 : 0,
-                           victim.lastUsedTick);
-    victim.dirty = false;
-  } else {
+  VLOG(1) << fmt::format("VK evict paged imageCache {}: owner={} idx={} bytes={} hostBlocks={} tick={}",
+                         victim.hasUploadedBlocks ? "host-shadow" : "empty",
+                         victim.key.owner,
+                         victim.key.index,
+                         bytes,
+                         victim.hostBlocks.size(),
+                         victim.lastUsedTick);
+  if (victim.hasUploadedBlocks) {
     auto* owner = const_cast<Z3DImg*>(static_cast<const Z3DImg*>(victim.key.owner));
     CHECK(owner != nullptr) << "Paged image-cache eviction requires a Z3DImg owner";
-    CHECK(victim.hostValid && !victim.hostBlocks.empty())
-      << "Paged image-cache eviction requires a valid host shadow for non-zero contents";
-    VLOG(1) << fmt::format(
-      "VK evict paged imageCache host-shadow: owner={} idx={} bytes={} dirty={} hostBlocks={} tick={}",
-      victim.key.owner,
-      victim.key.index,
-      bytes,
-      victim.dirty ? 1 : 0,
-      victim.hostBlocks.size(),
-      victim.lastUsedTick);
+    CHECK(!victim.hostBlocks.empty()) << "Uploaded paged image blocks require a host shadow";
     owner->invalidateVulkanPagedImageCache(victim.key.index);
-    victim.dirty = false;
+    victim.hasUploadedBlocks = false;
   }
 
   victim.texture->releaseDeviceResources();
@@ -1805,11 +1776,8 @@ void ZVulkanResidencyManager::ensurePagedImageCacheResidentLocked(const TextureK
                                                   "paged_image_cache_create_postallocate");
         m_reverse.emplace(record.texture.get(), key);
 
-        // Initialize deterministically. Eviction clears page mappings, then
-        // demanded blocks are restored from the sparse host shadow or reread.
-        clearPagedImageCacheToZero(m_device, *record.texture);
-        record.knownZero = true;
-        record.dirty = false;
+        preparePagedImageCache(m_device, *record.texture);
+        record.hasUploadedBlocks = false;
         return;
       }
       catch (const std::exception& e) {
@@ -1838,9 +1806,8 @@ void ZVulkanResidencyManager::ensurePagedImageCacheResidentLocked(const TextureK
       enforceBudgetAfterManagedAllocationLocked(ResourceClass::PagedImageCacheR8,
                                                 neededBytes,
                                                 "paged_image_cache_recreate_postallocate");
-      clearPagedImageCacheToZero(m_device, *record.texture);
-      record.knownZero = true;
-      record.dirty = false;
+      preparePagedImageCache(m_device, *record.texture);
+      record.hasUploadedBlocks = false;
       return;
     }
     catch (const std::exception& e) {
@@ -1899,9 +1866,6 @@ void ZVulkanResidencyManager::ensureDenseImageResidentLocked(const TextureKey& k
     CHECK(record.texture->resident()) << "Dense Vulkan image upload requires resident texture";
     record.texture->uploadData(data, byteSize, vk::ImageLayout::eShaderReadOnlyOptimal);
     record.sourceGeneration = generation;
-    record.dirty = false;
-    record.knownZero = false;
-    record.hostValid = true;
   };
 
   const ResourceClass resourceClass = resourceClassForTextureKind(key.kind);

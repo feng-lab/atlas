@@ -938,6 +938,10 @@ changes.
   Five M5 Pro captures including oblique slices and constrained paging matched exactly.
   Each saved two cold uploads. Full publication avoided a redundant table copy, while partial
   publication still needed one complete initial table. Compare whole-frame waits and bytes.
+- [x] Skip clearing unused R8 cache slots on creation and after eviction. On the M5 Pro a cold
+  slice with an 8 GiB cache rendered in 1.12 seconds versus 1.81 with clearing. With the 256 MiB
+  cache the clear itself cost about 20 ms. Filling unused slots white left 17 volume, slice and
+  planar captures unchanged. Verify restored bricks and padding on discrete GPUs.
 - [ ] Evaluate a single-channel integer block-ID target for slice and planar discovery. Each
   fragment produces one ID. Check that every compaction method reads only the red component
   and compare sorted requests for clipped and oblique views before changing the target.

@@ -327,9 +327,8 @@ private:
 
     std::shared_ptr<const ZImg> sourceImage;
     uint64_t sourceGeneration = 0;
-    bool dirty = false;
-    bool knownZero = true;
-    bool hostValid = false;
+    // Only the current GPU allocation counts. Host shadows can survive eviction.
+    bool hasUploadedBlocks = false;
     uint64_t lastUsedTick = 0;
     uint32_t pinCount = 0;
     std::unordered_map<PagedBlockKey, HostBlockShadow, PagedBlockKeyHash> hostBlocks;

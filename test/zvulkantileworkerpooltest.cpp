@@ -1077,8 +1077,14 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
     EXPECT_EQ(perf.immediateStats().since(beforeBind).uploads, 0u);
   };
   const auto verify = [&](size_t expectedHostHits) {
-    // Exclude the initial clear and the later readback from the transfer counters.
+    // Poison unused storage on both creation and recreation. Each mapped slot
+    // must overwrite the full brick, including zero voxels and padding.
     auto* texture = uploader.imageCacheTexture(image, 0);
+    ASSERT_NE(texture, nullptr);
+    ASSERT_EQ(texture->layout(), vk::ImageLayout::eShaderReadOnlyOptimal);
+    constexpr uint8_t poison = 0xa5;
+    std::vector<uint8_t> pixels(order.size() * brickBytes, poison);
+    texture->uploadData(pixels.data(), pixels.size(), vk::ImageLayout::eShaderReadOnlyOptimal);
     const auto generation = image.pageCacheGeneration(0);
     ZBenchTimer timer;
     const auto before = perf.immediateStats();
@@ -1108,7 +1114,11 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
       expected[markerOffset(slot * edge)] = static_cast<uint8_t>(17 + x);
       ++slot;
     }
-    std::vector<uint8_t> pixels(expected.size());
+    ASSERT_EQ(slot, uploads);
+    // The empty page must leave the last physical slot untouched.
+    for (size_t offset = uploads * edge; offset < expected.size(); offset += image.imageCacheSize().x) {
+      std::fill_n(expected.data() + offset, edge, poison);
+    }
     texture->downloadData(pixels.data(), pixels.size());
     EXPECT_EQ(pixels, expected);
     verifyMetadata();

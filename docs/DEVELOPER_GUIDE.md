@@ -1718,6 +1718,10 @@ Notes
     Vulkan can update the previous table in place. Both skip publication when the generation is unchanged.
   - `Z3DImg` owns the canonical CPU page-directory/page-table state and exposes a per-channel page-cache generation. Vulkan image renderers share the backend-owned `ZVulkanPagedImageBlockUploader`, so raycaster and slice paths sample the same page-directory/page-table/image-cache texture owner for a backend. The uploader records the generation uploaded into its metadata textures and refreshes when the shared CPU generation changes, preserving the no-op upload fast path without allowing stale metadata after cache resets or future uploader recreation.
 
+  - On creation and after eviction, transition the Vulkan R8 cache to shader-read layout even if
+    discovery returns only empty pages. Leave unused slots unwritten. A shader may sample a slot only
+    through a valid mapping, published after uploading the entire brick including its halo. Eviction
+    invalidates mappings for the current GPU allocation. Host shadows can outlive that allocation.
   - Vulkan fills matching host shadows first. `ZVulkanResidencyManager::findPagedImageCacheBlockShadow`
     checks the display range, source scale and padded extent under the residency lock. It returns a shared
     handle to the converted R8 brick. Each ready batch holds the immutable pixels through the upload fence,
