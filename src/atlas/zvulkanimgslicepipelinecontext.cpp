@@ -391,11 +391,8 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
   CHECK(isCompute || isRaster) << "Slice pipeline received an unknown backend pass kind";
 
   const bool usePaging = !payload.fastPathOnly && payload.image->isVolumeDownsampled();
-  ZVulkanImageBlockUploader* imageBlockUploader = nullptr;
   if (usePaging) {
     CHECK(payload.streamKey != 0u) << "Vulkan slice paging requires a non-zero streamKey";
-    imageBlockUploader = &m_backend.sharedImageBlockUploader();
-    imageBlockUploader->bindToImage(*payload.image);
   }
 
   const size_t channelCount = payload.image->numChannels();
@@ -425,7 +422,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
                                                 viewState.eyes[MonoEye].isPerspective);
   }
 
-  auto ensureChannelInputs = [&](size_t channelIndex) -> ChannelInputs {
+  auto ensureChannelInputs = [&](size_t channelIndex, bool needsPaging) -> ChannelInputs {
     ChannelInputs inputs{};
     CHECK(payload.colormaps != nullptr) << "Slice payload missing colormaps vector";
     CHECK(channelIndex < channelCount) << "Slice channelIndex out of range";
@@ -441,11 +438,15 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     inputs.volume = &ensureVolumeTexture(*payload.image, channelIndex, generation, channelImage);
     inputs.colormap = &ensureColormapTexture(channelIndex, colorMap, resources);
 
-    if (usePaging) {
-      CHECK(imageBlockUploader != nullptr) << "Slice paging expected block uploader";
-      inputs.imageCache = imageBlockUploader->imageCacheTexture(*payload.image, channelIndex);
-      inputs.pageDirectory = imageBlockUploader->pageDirectoryTexture(*payload.image, channelIndex);
-      inputs.pageTable = imageBlockUploader->pageTableTexture(*payload.image, channelIndex);
+    // A dense preview only samples the volume and colormap. Binding the uploader
+    // here would create paging metadata and pin a cache for every slice layer.
+    if (needsPaging) {
+      CHECK(usePaging);
+      auto& uploader = m_backend.sharedImageBlockUploader();
+      uploader.bindToImage(*payload.image);
+      inputs.imageCache = uploader.imageCacheTexture(*payload.image, channelIndex);
+      inputs.pageDirectory = uploader.pageDirectoryTexture(*payload.image, channelIndex);
+      inputs.pageTable = uploader.pageTableTexture(*payload.image, channelIndex);
       CHECK(inputs.pageDirectory && inputs.pageTable && inputs.imageCache)
         << "Slice paging missing page directory/table for channel " << channelIndex;
     }
@@ -489,7 +490,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     const size_t channelIndex = static_cast<size_t>(rawIdx);
     CHECK(channelIndex < channelCount) << "Slice BlockIdDiscovery channel out of range";
 
-    ChannelInputs inputs = ensureChannelInputs(channelIndex);
+    ChannelInputs inputs = ensureChannelInputs(channelIndex, /*needsPaging=*/true);
     auto& resources = m_channelResources[channelIndex];
 
     if (isRaster) {
@@ -831,7 +832,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       CHECK_EQ(static_cast<size_t>(payload.channelIndexRaw), channelIndex) << "Slice paging stage/channel mismatch";
     }
 
-    ChannelInputs inputs = ensureChannelInputs(channelIndex);
+    ChannelInputs inputs = ensureChannelInputs(channelIndex, pagingDraw);
     auto& resources = m_channelResources[channelIndex];
 
     SlicePipelineKey sliceKey;

@@ -2573,7 +2573,7 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
                                           /*empty=*/false);
     }
     if (memKey.has_value()) {
-      ZImgRegionCache::instance().insert(*memKey, res);
+      co_return ZImgRegionCache::instance().insertOrGet(*memKey, std::move(res));
     }
     co_return res;
   }
@@ -2668,7 +2668,7 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
                                         /*empty=*/false);
   }
   if (memKey.has_value()) {
-    ZImgRegionCache::instance().insert(*memKey, res);
+    co_return ZImgRegionCache::instance().insertOrGet(*memKey, std::move(res));
   }
   co_return res;
 }

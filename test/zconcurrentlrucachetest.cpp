@@ -144,6 +144,37 @@ TEST(ConcurrentLRUCache, DuplicateInsertDoesNotOverwrite)
   EXPECT_EQ(cache.size(), 1u);
 }
 
+TEST(ConcurrentLRUCache, ConcurrentMissesShareThePublishedPayloadAfterEviction)
+{
+  using Payload = std::shared_ptr<int>;
+  nim::ZConcurrentLRUCache<int, Payload> cache(sizeof(int), 1);
+  std::binary_semaphore missed{0};
+  std::binary_semaphore publish{0};
+  Payload peer;
+  std::thread reader([&]() {
+    EXPECT_FALSE(cache.find(1).has_value());
+    auto copy = std::make_shared<int>(42);
+    missed.release();
+    publish.acquire();
+    peer = cache.insertOrGet(1, std::move(copy), sizeof(int));
+  });
+  missed.acquire();
+  EXPECT_FALSE(cache.find(1).has_value());
+  auto first = cache.insertOrGet(1, std::make_shared<int>(42), sizeof(int));
+  publish.release();
+  reader.join();
+
+  ASSERT_TRUE(first);
+  EXPECT_EQ(peer, first);
+  EXPECT_EQ(cache.find(1), first);
+  EXPECT_EQ(cache.size(), sizeof(int));
+  cache.trimMemoryTo(0);
+  EXPECT_EQ(cache.size(), 0u);
+  first.reset();
+  ASSERT_TRUE(peer);
+  EXPECT_EQ(*peer, 42);
+}
+
 TEST(ConcurrentLRUCache, EvictsLeastRecentlyUsedEntry)
 {
   Cache cache(2, 1);

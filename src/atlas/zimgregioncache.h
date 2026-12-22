@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <utility>
 
 namespace nim {
 
@@ -47,9 +48,11 @@ public:
 
   explicit ZImgRegionCache(bool canSkipDestructor = false);
 
-  void insert(const ImageRegionCacheHashKeyType& key, const std::shared_ptr<ZImg>& object)
+  [[nodiscard]] std::shared_ptr<ZImg> insertOrGet(const ImageRegionCacheHashKeyType& key, std::shared_ptr<ZImg> object)
   {
-    ZParentImgRegionCache::insert(key, object, object->byteNumber());
+    CHECK(object);
+    const auto bytes = object->byteNumber();
+    return ZParentImgRegionCache::insertOrGet(key, std::move(object), bytes);
   }
 
   std::shared_ptr<ZImg> get(const ImageRegionCacheHashKeyType& key,

@@ -111,6 +111,86 @@ void checkTransparencyExportBudget(Z3DRendererVulkanBackend& backend,
   }
 }
 
+// A raster node with no batches never begins rendering, so its attachment
+// load operations cannot initialize the scene for the next overlay or readback.
+ZVulkanLinearScript::SegmentHandle clearEmptySceneVulkan(const Z3DScratchResourcePool::RenderTargetLease& sceneOutLease,
+                                                         ZVulkanLinearScript& script)
+{
+  CHECK_GT(sceneOutLease.attachments, 0u) << "Empty Vulkan scene target requires a color attachment";
+
+  std::vector<ZVulkanTexture*> colorTextures;
+  colorTextures.reserve(sceneOutLease.attachments);
+  std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> scratchWrites;
+  scratchWrites.reserve(static_cast<size_t>(sceneOutLease.attachments) + 1u);
+  for (uint32_t attachment = 0; attachment < sceneOutLease.attachments; ++attachment) {
+    auto* colorTexture = sceneOutLease.colorAttachment(attachment);
+    CHECK(colorTexture != nullptr) << "Empty Vulkan scene target is missing color attachment " << attachment;
+    colorTextures.push_back(colorTexture);
+    scratchWrites.push_back(
+      Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = colorTexture, .contentsRequired = false});
+  }
+
+  auto* depthTexture = sceneOutLease.depthAttachmentTexture();
+  CHECK(depthTexture != nullptr) << "Empty Vulkan scene target requires a depth attachment";
+  scratchWrites.push_back(
+    Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = depthTexture, .contentsRequired = false});
+
+  auto clearEmptyScene = [colorTextures = std::move(colorTextures), depthTexture](Z3DRendererVulkanBackend& backend) {
+    const vk::ClearColorValue clearColor = vk::ClearColorValue(std::array<float, 4>{0.f, 0.f, 0.f, 0.f});
+    for (auto* colorTexture : colorTextures) {
+      CHECK(colorTexture != nullptr);
+      const auto colorRange = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor,
+                                                        0u,
+                                                        colorTexture->mipLevels(),
+                                                        0u,
+                                                        colorTexture->arrayLayers()};
+      backend.clearColorTextureToShaderReadOnly(*colorTexture, clearColor, colorRange, "scene_empty_clear");
+    }
+
+    CHECK(depthTexture != nullptr);
+    const auto depthRange = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eDepth,
+                                                      0u,
+                                                      depthTexture->mipLevels(),
+                                                      0u,
+                                                      depthTexture->arrayLayers()};
+    backend.clearDepthTextureToReadOnly(*depthTexture,
+                                        vk::ClearDepthStencilValue(1.0f, 0u),
+                                        depthRange,
+                                        "scene_empty_clear");
+  };
+
+  return script.commandsInSubmissionWithScratchUses(
+    "scene_empty_clear",
+    {},
+    std::span<const Z3DScratchResourcePool::VulkanScratchTextureUse>(scratchWrites.data(), scratchWrites.size()),
+    clearEmptyScene);
+}
+
+// A filter can participate in transparency yet emit no draws (e.g. a glowing
+// mesh with its bounding box hidden). Only resolve accumulators actually written
+// by this pass. Keep an existing background, or initialize the empty output.
+ZVulkanLinearScript::SegmentHandle recordTransparencyInit(Z3DRendererBase& renderer,
+                                                          ZVulkanLinearScript& script,
+                                                          std::string_view label,
+                                                          const Z3DScratchResourcePool::RenderTargetLease& target,
+                                                          bool clearResolveTarget,
+                                                          const std::function<void()>& record)
+{
+  bool hasDraws = false;
+  const auto segment = script.raster(label, {}, [&]() {
+    record();
+    hasDraws = !renderer.cpuState().batches.empty();
+  });
+  if (hasDraws) {
+    return segment;
+  }
+  if (clearResolveTarget) {
+    clearEmptySceneVulkan(target, script);
+  }
+  // No initialization segment for a subsequent peel or resolve to consume.
+  return {};
+}
+
 inline uint8_t to_u8_from_unorm16(uint16_t v)
 {
   return static_cast<uint8_t>((static_cast<uint32_t>(v) + 127u) / 257u);
@@ -2132,8 +2212,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     if (filters.empty()) {
       return;
     }
-    // Determine output size from lease
-    const glm::uvec2 targetSize = outLease->descriptor.size;
+    // Glow is composited before supersampling resolves to the output size.
+    const glm::uvec2 targetSize = sceneOutLease->descriptor.size;
     for (auto* filter : filters) {
       if (!filter) {
         continue;
@@ -2460,6 +2540,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                        ScratchFormat::RGBA16,
                                        ScratchFormat::Depth32F,
                                        RenderBackend::Vulkan));
+      bool hasDraws = false;
       script.raster("geometry_on_top_blend", {}, [&]() {
         m_rendererBase.setActiveSurfaceWithLoadStore(*onTopLease,
                                                      LoadOp::Clear,
@@ -2482,7 +2563,11 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
             filter->renderTransparent(eye);
           });
         }
+        hasDraws = !m_rendererBase.cpuState().batches.empty();
       });
+      if (!hasDraws) {
+        clearEmptySceneVulkan(*onTopLease, script);
+      }
 
       script.keepAlive(onTopLease);
       overlayHandles = handlesFromLease(*onTopLease);
@@ -2495,6 +2580,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                          ScratchFormat::RGBA16,
                                          ScratchFormat::Depth32F,
                                          RenderBackend::Vulkan));
+        bool hasDraws = false;
         script.raster("geometry_on_top_opaque", {}, [&]() {
           m_rendererBase.setActiveSurfaceWithLoadStore(*onTopOpaqueLease,
                                                        LoadOp::Clear,
@@ -2509,7 +2595,11 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
               filter->renderOpaque(eye);
             });
           }
+          hasDraws = !m_rendererBase.cpuState().batches.empty();
         });
+        if (!hasDraws) {
+          clearEmptySceneVulkan(*onTopOpaqueLease, script);
+        }
       }
 
       // OIT for on-top transparent filters into a temporary lease
@@ -3286,57 +3376,7 @@ void Z3DCompositor::recordSceneSegmentsVulkan(const std::vector<Z3DBoundedFilter
       m_rendererBase.renderVulkan(eye, m_backgroundRenderer);
     });
   } else if (clearAtStart && includeGeometry && !haveGeometry) {
-    // GL always clears an empty scene target. Vulkan must record a real command
-    // here: a raster callback with no batches is skipped by the linear script and
-    // therefore cannot initialize a cold/recreated ping-pong target.
-    CHECK_GT(sceneOutLease.attachments, 0u) << "Empty Vulkan scene target requires a color attachment";
-
-    std::vector<ZVulkanTexture*> colorTextures;
-    colorTextures.reserve(sceneOutLease.attachments);
-    std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> scratchWrites;
-    scratchWrites.reserve(static_cast<size_t>(sceneOutLease.attachments) + 1u);
-    for (uint32_t attachment = 0; attachment < sceneOutLease.attachments; ++attachment) {
-      auto* colorTexture = sceneOutLease.colorAttachment(attachment);
-      CHECK(colorTexture != nullptr) << "Empty Vulkan scene target is missing color attachment " << attachment;
-      colorTextures.push_back(colorTexture);
-      scratchWrites.push_back(
-        Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = colorTexture, .contentsRequired = false});
-    }
-
-    auto* depthTexture = sceneOutLease.depthAttachmentTexture();
-    CHECK(depthTexture != nullptr) << "Empty Vulkan scene target requires a depth attachment";
-    scratchWrites.push_back(
-      Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = depthTexture, .contentsRequired = false});
-
-    auto clearEmptyScene = [colorTextures = std::move(colorTextures), depthTexture](Z3DRendererVulkanBackend& backend) {
-      const vk::ClearColorValue clearColor = vk::ClearColorValue(std::array<float, 4>{0.f, 0.f, 0.f, 0.f});
-      for (auto* colorTexture : colorTextures) {
-        CHECK(colorTexture != nullptr);
-        const auto colorRange = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor,
-                                                          0u,
-                                                          colorTexture->mipLevels(),
-                                                          0u,
-                                                          colorTexture->arrayLayers()};
-        backend.clearColorTextureToShaderReadOnly(*colorTexture, clearColor, colorRange, "scene_empty_clear");
-      }
-
-      CHECK(depthTexture != nullptr);
-      const auto depthRange = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eDepth,
-                                                        0u,
-                                                        depthTexture->mipLevels(),
-                                                        0u,
-                                                        depthTexture->arrayLayers()};
-      backend.clearDepthTextureToReadOnly(*depthTexture,
-                                          vk::ClearDepthStencilValue(1.0f, 0u),
-                                          depthRange,
-                                          "scene_empty_clear");
-    };
-
-    segLast = script.commandsInSubmissionWithScratchUses(
-      "scene_empty_clear",
-      {},
-      std::span<const Z3DScratchResourcePool::VulkanScratchTextureUse>(scratchWrites.data(), scratchWrites.size()),
-      clearEmptyScene);
+    clearEmptySceneVulkan(sceneOutLease, script);
   }
 
   if (!includeGeometry) {
@@ -3352,7 +3392,8 @@ void Z3DCompositor::recordSceneSegmentsVulkan(const std::vector<Z3DBoundedFilter
   const LoadOp geomColorLoad = (clearAtStart && !backgroundDrawn) ? LoadOp::Clear : LoadOp::Load;
   vlogVulkanLease("geometry", sceneOutLease);
 
-  const auto segGeometry =
+  bool hasDraws = false;
+  auto segGeometry =
     script.raster("geometry",
                   segLast ? std::initializer_list<ZVulkanLinearScript::SegmentHandle>{segLast}
                           : std::initializer_list<ZVulkanLinearScript::SegmentHandle>{},
@@ -3388,7 +3429,11 @@ void Z3DCompositor::recordSceneSegmentsVulkan(const std::vector<Z3DBoundedFilter
                                                                      eye,
                                                                      /*propagateHookPara=*/false);
                     }
+                    hasDraws = !m_rendererBase.cpuState().batches.empty();
                   });
+  if (!hasDraws && geomColorLoad == LoadOp::Clear) {
+    segGeometry = clearEmptySceneVulkan(sceneOutLease, script);
+  }
 
   // Glow overlays (applied on top of the base scene).
   auto overlayGlow = [&](const std::vector<Z3DBoundedFilter*>& filters, ZVulkanLinearScript::SegmentHandle depsScene) {
@@ -3570,13 +3615,9 @@ void Z3DCompositor::recordSceneSegmentsVulkan(const std::vector<Z3DBoundedFilter
       });
 
       deps = script.raster("glow_composite", {segBlurY}, [&]() {
-        // Composite glow into the scene output without clearing.
-        m_rendererBase.setActiveSurfaceWithLoadStore(sceneOutLease,
-                                                     LoadOp::Load,
-                                                     StoreOp::Store,
-                                                     LoadOp::DontCare,
-                                                     StoreOp::Store,
-                                                     {});
+        // The glow shader discards outside its footprint. Preserve scene depth there.
+        m_rendererBase
+          .setActiveSurfaceWithLoadStore(sceneOutLease, LoadOp::Load, StoreOp::Store, LoadOp::Load, StoreOp::Store, {});
 
         TextureGlowPayload glowPayload{};
         glowPayload.stage = TextureGlowPayload::Stage::Composite;
@@ -4754,7 +4795,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
 
   // Geometry init step must see DualDepthPeelingInit on the compositor renderer
   m_rendererBase.setShaderHookType(Z3DRendererBase::ShaderHookType::DualDepthPeelingInit);
-  const auto segInit = script.raster("transparency_ddp_init", {}, [&]() {
+  const auto recordInit = [&]() {
     m_rendererBase.setActiveSurfaceWithLoadStore(initSurface, Z3DRendererBase::Preserve);
     for (auto* filter : filters) {
       if (!filter) {
@@ -4784,9 +4825,18 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
         m_rendererBase.renderVulkan(eye, m_textureCopyRenderer);
       }
     }
-  });
+  };
+  const auto segInit = recordTransparencyInit(m_rendererBase,
+                                              script,
+                                              "transparency_ddp_init",
+                                              targetLease,
+                                              clearResolveTarget,
+                                              recordInit);
 
   resetHooks();
+  if (!segInit) {
+    return;
+  }
 
   const size_t kMaxPasses = static_cast<size_t>(std::max(1, absl::GetFlag(FLAGS_atlas_ddp_max_passes)));
   // Initialization clears front ping 0. It remains the final ping if the
@@ -5526,7 +5576,7 @@ void Z3DCompositor::renderTransparentWAVulkan(const std::vector<Z3DBoundedFilter
 
   // Geometry init step must see WeightedAverageInit on the compositor renderer
   m_rendererBase.setShaderHookType(Z3DRendererBase::ShaderHookType::WeightedAverageInit);
-  const auto segInit = script.raster("transparency_wa_init", {}, [&]() {
+  const auto recordInit = [&]() {
     m_rendererBase.setActiveSurfaceWithLoadStore(waInitSurface, Z3DRendererBase::Preserve);
     // 1) Geometry filters
     for (auto* filter : filters) {
@@ -5565,9 +5615,14 @@ void Z3DCompositor::renderTransparentWAVulkan(const std::vector<Z3DBoundedFilter
         m_rendererBase.renderVulkan(eye, m_textureCopyRenderer);
       }
     }
-  });
+  };
+  const auto segInit =
+    recordTransparencyInit(m_rendererBase, script, "transparency_wa_init", targetLease, clearResolveTarget, recordInit);
 
   resetHooks();
+  if (!segInit) {
+    return;
+  }
 
   auto outBindings = m_rendererBase.prepareVulkanSurface(targetLease);
   RendererFrameState::ActiveSurface outSurface = outBindings.surface;
@@ -5676,7 +5731,7 @@ void Z3DCompositor::renderTransparentWBVulkan(const std::vector<Z3DBoundedFilter
 
   // Geometry init step must see WeightedBlendedInit on the compositor renderer
   m_rendererBase.setShaderHookType(Z3DRendererBase::ShaderHookType::WeightedBlendedInit);
-  const auto segInit = script.raster("transparency_wb_init", {}, [&]() {
+  const auto recordInit = [&]() {
     m_rendererBase.setActiveSurfaceWithLoadStore(wbInitSurface, Z3DRendererBase::Preserve);
     for (auto* filter : filters) {
       if (!filter) {
@@ -5709,9 +5764,14 @@ void Z3DCompositor::renderTransparentWBVulkan(const std::vector<Z3DBoundedFilter
         m_rendererBase.renderVulkan(eye, m_textureCopyRenderer);
       }
     }
-  });
+  };
+  const auto segInit =
+    recordTransparencyInit(m_rendererBase, script, "transparency_wb_init", targetLease, clearResolveTarget, recordInit);
 
   resetHooks();
+  if (!segInit) {
+    return;
+  }
 
   auto outBindings = m_rendererBase.prepareVulkanSurface(targetLease);
   RendererFrameState::ActiveSurface outSurface = outBindings.surface;

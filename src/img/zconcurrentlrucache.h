@@ -283,6 +283,17 @@ public:
     return insertInternal(key, value, objSize, /*writeDisk=*/true);
   }
 
+  // Concurrent misses can finish with independent copies of the same payload.
+  // Get the winning value during insertion, before eviction can remove it.
+  [[nodiscard]] TValue insertOrGet(const TKey& key, TValue value, size_t objSize)
+  {
+    TValue existing;
+    if (insertInternal(key, value, objSize, /*writeDisk=*/true, &existing)) {
+      return value;
+    }
+    return existing;
+  }
+
   /**
    * Clear the container. NOT THREAD SAFE -- do not use while other threads
    * are accessing the container.
@@ -414,7 +425,11 @@ private:
     return {};
   }
 
-  bool insertInternal(const TKey& key, const TValue& value, size_t objSize, bool writeDisk)
+  bool insertInternal(const TKey& key,
+                      const TValue& value,
+                      size_t objSize,
+                      bool writeDisk,
+                      /*nullable*/ TValue* existing = nullptr)
   {
     auto& segment = *m_segments[getSegmentIndex(key)];
 
@@ -429,7 +444,11 @@ private:
             pushFront(segment, mapValue.second.listNode.get());
             segment.size.fetch_add(objSize, std::memory_order_relaxed);
           },
-          [&](const auto&) {})) {
+          [&](const auto& mapValue) {
+            if (existing) {
+              *existing = mapValue.second.value;
+            }
+          })) {
       // Key already exists, do not insert.
       // node will be deleted automatically when std::unique_ptr goes out of scope.
       return false;

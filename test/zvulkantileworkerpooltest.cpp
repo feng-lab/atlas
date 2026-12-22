@@ -2383,14 +2383,23 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
     };
 
     engine.setOutputSize(glm::uvec2(resizedReturn.width(), resizedReturn.height()));
+    // Start cold. A dense preview must not reacquire pages for any slice layer.
+    ASSERT_NO_FATAL_FAILURE(evictPages(hiddenFirstChannel ? 2u : 1u));
+    (void)residency.reclaimMemory({
+      .requestClass = Manager::ResourceClass::PagedImageMetadataTexture,
+      .force = true,
+      .reason = "interactive_resize_test",
+      .scope = Manager::ReclaimScope::RequestedClassOnly,
+    });
+    ASSERT_EQ(residency.pagingMemoryStats().gpuMetadataBytes, 0u);
     QImage preview, volume, complete;
     ASSERT_NO_FATAL_FAILURE(step(preview));
     ASSERT_LT(progress.last().at(0).toInt(), 100);
     ASSERT_NE(preview, resizedReturn);
+    EXPECT_EQ(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
+    EXPECT_EQ(residency.pagingMemoryStats().gpuMetadataBytes, 0u);
 
-    // Discard the warm cache after preview, then reclaim every unpinned
-    // page again at the compositor boundary between the two consumers.
-    ASSERT_NO_FATAL_FAILURE(evictPages(hiddenFirstChannel ? 2u : 1u));
+    // Reclaim pages at each compositor boundary between consumers.
     ASSERT_NO_FATAL_FAILURE(step(volume));
     ASSERT_LT(progress.last().at(0).toInt(), 100);
     ASSERT_NE(volume, preview) << "The volume discovery must publish its draw in the same frame";
@@ -3887,6 +3896,25 @@ void runSquaredExponentialFogSmoke(RenderBackend backend)
   parameters.fogBottomColor.set({0.f, 1.f, 0.f});
   constexpr float density = 0.006f;
   parameters.fogDensity.set(density);
+  if (backend == RenderBackend::Vulkan) {
+    // Glow draws the plane in the overlay. With no bounding box, the first
+    // weighted-average pass has no draws and must leave an empty scene for glow.
+    engine.read(json::object{
+      {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+    });
+    state["Glow Bool"] = true;
+    state["Glow Blur Radius Int"] = 10;
+    engine.read(id, state);
+    const QString glowPath = directory.filePath(QStringLiteral("glow.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(glowPath, 320, 240));
+    const QImage glow(glowPath);
+    ASSERT_EQ(glow.size(), QSize(320, 240));
+    // The plane starts at y=120. Only the halo reaches just above its edge.
+    EXPECT_GT(glow.pixelColor(200, 117).alpha(), 0);
+    EXPECT_EQ(glow.pixelColor(200, 90).alpha(), 0);
+    state["Glow Bool"] = false;
+    engine.read(id, state);
+  }
   const QString output = directory.filePath(QStringLiteral("plane.png"));
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
   const QImage clear(output);
