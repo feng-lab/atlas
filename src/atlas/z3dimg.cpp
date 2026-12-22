@@ -1091,6 +1091,7 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
 
   VLOG(2) << "numAvailablePageCacheBlock: " << numAvailablePageCacheBlock;
 
+  bool allocatedPageTable = false;
   bool evictedPageTable = false;
   for (const auto& [pageDirectoryEntryKey, pageDirectoryEntryPtr, pageTableEntryKey] : pendingBlocks) {
     if (alreadyMapped + pendingTasks.size() >= numBlocksToRead) {
@@ -1103,7 +1104,7 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
     } else {
       // pageDirectoryEntryPtr->w == 0, page table not mapped
       if (numAvailablePageCacheBlock > 0) {
-        // we still have space, construct new page table block
+        allocatedPageTable = true;
         // VLOG(2) << pageDirectoryEntryKey;
         if (insertPageTableBlockToCache(c, pageDirectoryEntryKey, *pageDirectoryEntryPtr)) {
           evictedPageTable = true;
@@ -1157,16 +1158,23 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
   size_t readEmptyBlockCount = 0;
   size_t failedBlockCount = 0;
   if (!pendingTasks.empty() || emptyBlockCount > 0) { // we have changed the cache system
-    const auto finishPageUpdate = [this, c, statsContext, &bt, &update](bool cancelled) {
+    const auto finishPageUpdate = [&, this](bool cancelled) {
       // Directory counts reserve an entry for each queued read. Reconcile unmapped
       // entries after failed or cancelled reads before publishing either texture.
       checkPageSystemError(c, false);
-      bumpPageCacheGeneration(c);
       if (cancelled && m_vulkanImageBlockUploader) {
-        // Completed batches are reusable. The next binding refreshes both
-        // metadata textures from this generation before any shader sees them.
+        // With existing tables, reservations were the only writes unless a
+        // requested entry became mapped or empty. Reconciliation undid them.
+        // Keep the resident generation in that case. Otherwise the next bind
+        // must publish both textures, including any completed upload batches.
+        if (allocatedPageTable || emptyBlockCount > 0 || std::ranges::any_of(pendingTasks, [](const auto& task) {
+              return std::get<1>(task)->w != 0u;
+            })) {
+          bumpPageCacheGeneration(c);
+        }
         return;
       }
+      bumpPageCacheGeneration(c);
       if (m_vulkanImageBlockUploader) {
         m_vulkanImageBlockUploader->uploadPageCaches(*this, c, update, bt);
       } else {
@@ -1662,7 +1670,8 @@ Z3DImg::readImageBlocksToQueueAsync(size_t c,
                                     const std::vector<std::tuple<glm::uvec4, glm::uvec4*>>& pendingTasks,
                                     const ZImgInfo& resInfo,
                                     QueueType& queue,
-                                    ZBenchTimer& bt) const
+                                    ZBenchTimer& bt,
+                                    size_t maxConcurrentLocalReads) const
 {
   auto cancellationToken = co_await folly::coro::co_current_cancellation_token;
   maybeCancel(cancellationToken);
@@ -1691,7 +1700,13 @@ Z3DImg::readImageBlocksToQueueAsync(size_t c,
                                      readImageBlockToQueueAsync(c, pendingTasks, taskIdx, resInfo, queue)));
     }
 
-    co_await folly::coro::collectAllRange(std::move(blockTasks));
+    // Each local brick can fan out into many tile reads. Keep the pool
+    // busy without queuing an entire batch of tiles ahead of cancellation.
+    if (maxConcurrentLocalReads && numberOfTasks > maxConcurrentLocalReads && !m_imgPack.isNeuroglancerPrecomputed()) {
+      co_await folly::coro::collectAllWindowed(std::move(blockTasks), maxConcurrentLocalReads);
+    } else {
+      co_await folly::coro::collectAllRange(std::move(blockTasks));
+    }
     if (m_imgPack.isDiskCached() && !m_imgPack.isNeuroglancerPrecomputed()) {
       ZImgCache::trimAfterReadBatch();
     }
@@ -2333,4 +2348,5 @@ template folly::coro::Task<void> nim::Z3DImg::readImageBlocksToQueueAsync<
   const std::vector<std::tuple<glm::uvec4, glm::uvec4*>>&,
   const nim::ZImgInfo&,
   folly::UMPSCQueue<std::tuple<size_t, std::shared_ptr<nim::ZImg>, std::optional<std::string>>, true>&,
-  nim::ZBenchTimer&) const;
+  nim::ZBenchTimer&,
+  size_t) const;

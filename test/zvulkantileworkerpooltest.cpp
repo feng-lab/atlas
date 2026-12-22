@@ -1172,8 +1172,6 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
     ASSERT_EQ(table[id - base].w, 0u);
   }
 
-  // Two shadows fit in the first batch. Cancel while the third waits for
-  // the only source read, before that read can enqueue its result.
   struct CancelOnRead final : ZImgReadStatsSink
   {
     folly::CancellationSource source;
@@ -1182,18 +1180,37 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
       source.requestCancellation();
     }
   };
-  const auto generation = image.pageCacheGeneration(0);
-  const auto beforeCancel = perf.immediateStats();
-  {
+  const auto cancelOnRead = [&](const std::vector<uint32_t>& requests) {
     CancelOnRead cancel;
     image.setReadStatsSink(&cancel);
     auto clearSink = folly::makeGuard([&]() {
       image.setReadStatsSink(nullptr);
     });
     const auto token = cancel.source.getToken();
-    ASSERT_THROW((void)image.updateAndUploadPageDirectoryCaches(back, 0, token, timer), ZCancellationException);
+    ASSERT_THROW((void)image.updateAndUploadPageDirectoryCaches(requests, 0, token, timer), ZCancellationException);
     ASSERT_TRUE(token.isCancellationRequested());
+  };
+
+  // Cancelling a source-only miss in a mapped table leaves no changes to
+  // publish. Verify both the CPU state and the next GPU binding.
+  const auto generation = image.pageCacheGeneration(0);
+  {
+    const auto dir = image.pageDirectoryView(0);
+    const std::vector<glm::uvec4> oldDirectory(dir.begin(), dir.end());
+    const std::vector<glm::uvec4> oldTable(table.begin(), table.end());
+    const auto before = perf.immediateStats();
+    ASSERT_NO_FATAL_FAILURE(cancelOnRead({base + 12}));
+    EXPECT_EQ(image.pageCacheGeneration(0), generation);
+    EXPECT_TRUE(std::ranges::equal(oldDirectory, image.pageDirectoryView(0)));
+    EXPECT_TRUE(std::ranges::equal(oldTable, image.pageTableCacheView(0)));
+    EXPECT_EQ(perf.immediateStats().since(before).uploads, 0u);
+    verifyMetadata();
   }
+
+  // Two shadows fit in the first batch. Cancel while the third waits for
+  // the only source read, before that read can enqueue its result.
+  const auto beforeCancel = perf.immediateStats();
+  ASSERT_NO_FATAL_FAILURE(cancelOnRead(back));
   const auto interrupted = perf.immediateStats().since(beforeCancel);
   EXPECT_EQ(interrupted.submissions, 1u);
   EXPECT_EQ(interrupted.uploadRegions, 2u);

@@ -290,7 +290,8 @@ public:
                               const std::vector<std::tuple<glm::uvec4, glm::uvec4*>>& pendingTasks,
                               const ZImgInfo& resInfo,
                               QueueType& queue,
-                              ZBenchTimer& bt) const;
+                              ZBenchTimer& bt,
+                              size_t maxConcurrentLocalReads = 0) const;
 
   void setBlockIDGeometryUniforms(Z3DShaderProgram& shader) const;
 

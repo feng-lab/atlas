@@ -1731,8 +1731,11 @@ Notes
     Round `--atlas_vk_paging_upload_batch_bytes` down to whole padded bricks with a minimum of one.
     Each batch pins the R8 image, maps the reusable staging buffer once and copies
     disjoint regions with one transition pair and fence wait. Slot reuse starts a separate copy.
-  - Cancellation between batches retains completed slots, releases unfilled directory reservations and advances
-    the CPU generation. The next binding refreshes both metadata textures. During metadata uploads, the residency
+  - Vulkan limits concurrent local brick reads to the CPU pool width. Each brick can still read tiles in
+    parallel. Cancellation wakes the uploader immediately. Join all readers before releasing the queue and
+    retain completed slots. Neuroglancer keeps its own request limits.
+  - After cancellation, release unfilled reservations. If existing tables and entries are unchanged, keep the
+    generation. Otherwise advance it so the next binding refreshes both textures. During uploads, the residency
     manager protects any existing R8 backing from reclamation so it cannot invalidate its own generation.
     A transfer exception invalidates potentially incomplete mappings. Ordinary source read failures leave just the
     failed pages unmapped.

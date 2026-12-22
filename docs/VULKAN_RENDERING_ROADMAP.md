@@ -735,6 +735,14 @@ changes.
   end of motion to full detail rose by 25 and 18 ms respectively. All 20 settled-image pairs matched, including
   resize. Immediate refinement sometimes began paging before cancellation, so intermediate work varied.
   The earlier OpenGL comparison improved from 96 to 104 positions. Repeat on slower devices and longer gestures.
+- [x] **Bound pending local reads during Vulkan refinement.** A cancelled read can leave the uploader
+  waiting for a result. Wake it on cancellation, limit in-flight local bricks to the CPU pool width
+  and keep the metadata generation when releasing reservations is the only change. Reading tiles
+  sequentially inside each brick slowed full detail after rotation, so keep parallel tile reads.
+  Two opposite-order M5 Pro runs used the 30 GiB MIP and Z slice at 1280 × 960. With moves about
+  52 ms apart, Qt painted 161 → 208 of 208 positions and input-to-paint p95 fell from 61 to 29 ms.
+  At 33 ms both painted all 208. All 96 settled positions matched in pixels, reads and rounds.
+  Repeat on the Radeon with brief pauses and compare time to full detail after release.
 - [x] **Let slower geometry previews reach the screen.** Sharing the 32 ms idle interval with the preview
   deadline cancelled every rotation and pan preview on the 201-SWC dual-depth-peeling scene. Giving a
   preview up to 100 ms before requesting cancellation and cancelling outdated work on release restored

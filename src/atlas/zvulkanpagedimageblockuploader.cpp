@@ -14,6 +14,7 @@
 #include "zvulkanresidencymanager.h"
 #include "zvulkantexture.h"
 
+#include <folly/CancellationToken.h>
 #include <folly/OperationCancelled.h>
 #include <folly/MPMCQueue.h>
 #include <folly/ScopeGuard.h>
@@ -308,11 +309,18 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   }
 
   folly::UMPSCQueue<std::tuple<size_t, std::shared_ptr<ZImg>, std::optional<std::string>>, true> imgQueue;
-  auto readFuture =
-    folly::coro::toFuture(folly::coro::co_withCancellation(
-                            cancellationToken,
-                            image.readImageBlocksToQueueAsync(channel, sourcePendingTasks, resInfo, imgQueue, timer)),
-                          cpuExecutor);
+  // A cancelled producer can exit without enqueuing a result. Wake the
+  // consumer immediately, but still join all readers before destroying the queue.
+  const size_t cancelledIndex = sourcePendingTasks.size();
+  folly::CancellationCallback wakeConsumer(cancellationToken, [&]() noexcept {
+    imgQueue.enqueue(std::make_tuple(cancelledIndex, std::shared_ptr<ZImg>{}, std::optional<std::string>{}));
+  });
+  const auto maxLocalReads = threadPool->numThreads();
+  auto readFuture = folly::coro::toFuture(
+    folly::coro::co_withCancellation(
+      cancellationToken,
+      image.readImageBlocksToQueueAsync(channel, sourcePendingTasks, resInfo, imgQueue, timer, maxLocalReads)),
+    cpuExecutor);
   // The reader coroutine captures references to imgQueue/pendingTasks/timer. If we return early (e.g. cancellation),
   // we must wait for it to finish so background tasks don't enqueue into a destroyed queue, corrupting memory.
   auto readFutureGuard = folly::makeGuard([&]() {
@@ -376,6 +384,10 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
           std::chrono::steady_clock::now() +
             std::chrono::milliseconds(absl::GetFlag(FLAGS_atlas_3d_paging_queue_poll_interval_ms)))) {
       const auto taskIndex = std::get<0>(elem);
+      if (taskIndex == cancelledIndex) {
+        CHECK(cancellationToken.isCancellationRequested());
+        throw ZCancellationException();
+      }
       CHECK_LT(taskIndex, sourcePendingTasks.size()) << "Vulkan block reader returned an out-of-range task index";
       CHECK(!readyResults[taskIndex].has_value()) << "Vulkan block reader returned a duplicate task index";
       readyResults[taskIndex] =

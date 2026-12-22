@@ -224,7 +224,8 @@ Dynamic Block Construction & Eviction (On‑Demand Paging)
      copies each group with one synchronous submission. Read workers can continue during the transfer.
      Once the content is ready, publish the full directory. Vulkan copies changed table regions together
      when the GPU still holds the preceding generation. Otherwise it restores the entire table.
-     Cancellation discards the pending batch. Completed slots remain reusable and the next binding refreshes metadata.
+     Cancellation discards the pending batch and keeps completed slots. The next binding refreshes metadata
+     if a table or entry changed. Releasing temporary reservations alone leaves the generation unchanged.
 - Eviction bookkeeping
   - When a page‑table block is evicted by its LRU, the old page‑directory entry `.w` is reset to 0 and the CPU page‑table array region is zero‑filled.
     - Page‑table eviction handling: src/atlas/z3dimg.cpp:825
