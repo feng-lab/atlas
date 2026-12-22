@@ -45,7 +45,6 @@ void ZVulkanPageTableUpdate::mark(glm::uvec3 position, bool wholeBlock)
 void ZVulkanImageBlockUploader::bindToImage(Z3DImg& image)
 {
   image.attachVulkanImageBlockUploader(this);
-  ensureImageResources(image);
 }
 
 } // namespace nim

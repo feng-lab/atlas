@@ -218,6 +218,11 @@ void ZVulkanImgSlicePipelineContext::preRecordBindlessWarmup(const BindlessWarmu
   if (desc.wantsPaging) {
     imageBlockUploader = &m_backend.sharedImageBlockUploader();
     imageBlockUploader->bindToImage(image);
+    // Discovery reads only PageData. Attach the uploader for the subsequent fill,
+    // but leave texture residency and bindless registration to the draw.
+    if (!desc.wantsVolume3D && !desc.wantsColormap) {
+      return;
+    }
   }
   const bool useDenseSlicePushDescriptors = !desc.wantsPaging && supportsDenseSlicePushDescriptors(m_backend.device());
 
@@ -490,9 +495,6 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     const size_t channelIndex = static_cast<size_t>(rawIdx);
     CHECK(channelIndex < channelCount) << "Slice BlockIdDiscovery channel out of range";
 
-    ChannelInputs inputs = ensureChannelInputs(channelIndex, /*needsPaging=*/true);
-    auto& resources = m_channelResources[channelIndex];
-
     if (isRaster) {
       CHECK(payload.blockIdLease && payload.blockIdLease->hasVulkanImage())
         << "Slice BlockIdDiscovery stage missing blockIdLease";
@@ -506,17 +508,11 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
         << "Slice BlockIdDiscovery slice index out of range: " << payload.blockIdSliceIndexRaw;
       const auto& range = m_sliceDrawRanges[static_cast<size_t>(payload.blockIdSliceIndexRaw)];
 
-      CHECK(inputs.pageDirectory && inputs.pageTable) << "Slice BlockIdDiscovery paging tables missing";
-
-      const vk::DescriptorSet dsIndices = m_backend.sharedImgIndicesDescriptorSet();
-      CHECK(dsIndices) << "Slice BlockIdDiscovery missing shared indices descriptor set";
-
       const auto formats = vulkan::extractAttachmentFormats(batch);
       CHECK(!formats.colorFormats.empty()) << "Slice BlockIdDiscovery batch missing color attachment formats";
       const vk::Format blockFormat = formats.colorFormats.front();
 
       const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
-      resources.levelCount = levelCount;
 
       const auto sampling = payload.image->pagedSamplingParameters();
       const std::vector<uint8_t> pageData =
@@ -532,18 +528,6 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       BlockIdPipelineKey blockKey{levelCount, blockFormat};
       auto& blockPipeline = ensureBlockIdPipeline(blockKey, blockFormat);
 
-      SlicePagedBindlessUBOStd140 bindless{};
-      bindless.page_directory =
-        m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.pageDirectory, "slice_blockid_page_directory");
-      bindless.page_table_cache =
-        m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.pageTable, "slice_blockid_page_table");
-      const auto indicesSlice = m_backend.suballocateUniformFor(payload, sizeof(bindless));
-      CHECK(indicesSlice.mapped != nullptr) << "Slice BlockIdDiscovery indices uniform slice mapping missing";
-      std::memcpy(indicesSlice.mapped, &bindless, sizeof(bindless));
-      CHECK(indicesSlice.offset <= std::numeric_limits<uint32_t>::max())
-        << "Slice BlockIdDiscovery indices dynamic offset exceeds uint32 range: " << indicesSlice.offset;
-      const uint32_t indicesDynOffset = static_cast<uint32_t>(indicesSlice.offset);
-
       ImageTransformPushConstants pc;
       {
         const auto& eyeState = renderer.viewState().eyes[static_cast<size_t>(batch.eye)];
@@ -556,13 +540,9 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       drawSpec.scissors = std::span<const vk::Rect2D>(&scissor, 1);
       drawSpec.pipelineHandle = blockPipeline.pipeline->pipelineHandle();
       drawSpec.pipelineLayoutHandle = blockPipeline.pipeline->pipelineLayoutHandle();
-      drawSpec.descriptorSetFirst = 0;
-      const std::array<vk::DescriptorSet, 3> descriptorSets{m_backend.bindlessSampledImageDescriptorSet(),
-                                                            dsIndices,
-                                                            dsPageData};
-      const std::array<uint32_t, 2> dynamicOffsets{indicesDynOffset, pageDynOffset};
-      drawSpec.descriptorSets = descriptorSets;
-      drawSpec.dynamicOffsets = dynamicOffsets;
+      drawSpec.descriptorSetFirst = 2;
+      drawSpec.descriptorSets = std::span<const vk::DescriptorSet>(&dsPageData, 1);
+      drawSpec.dynamicOffsets = std::span<const uint32_t>(&pageDynOffset, 1);
       drawSpec.expectedDescriptorSetCount = 3;
 
       const std::array<vk::Buffer, 1> vertexBuffers{m_vertexBuffer->buffer()};

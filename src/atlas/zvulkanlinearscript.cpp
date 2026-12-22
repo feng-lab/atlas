@@ -1205,6 +1205,8 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
                   }
                   entry.sliceIndices.insert(sliceIndexU32);
                 }
+                // Only the paired raster pass needs PageData and the paging uploader.
+                return;
               }
 
               bool needsWarmup = false;

@@ -531,10 +531,8 @@ private:
     ZVulkanTexture* transferTexture = nullptr;
   };
 
-  [[nodiscard]] PlanarPagedInputs preparePlanarPagedInputs(Z3DRendererBase& renderer,
-                                                           const ImgRaycasterPayload& payload,
-                                                           size_t channelIndex,
-                                                           bool needsTransferFunction);
+  [[nodiscard]] PlanarPagedInputs
+  preparePlanarPagedInputs(Z3DRendererBase& renderer, const ImgRaycasterPayload& payload, size_t channelIndex);
 
   void recordStageProgressivePlanarBlockId(Z3DRendererBase& renderer,
                                            const RenderBatch& batch,

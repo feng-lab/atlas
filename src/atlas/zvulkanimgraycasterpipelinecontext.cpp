@@ -378,6 +378,11 @@ void ZVulkanImgRaycasterPipelineContext::preRecordBindlessWarmup(const BindlessW
   if (desc.wantsPaging) {
     imageBlockUploader = &m_backend.sharedImageBlockUploader();
     imageBlockUploader->bindToImage(image);
+    // Planar discovery needs the uploader for the subsequent fill, but its
+    // shader reads only PageData. Volume discovery still samples textures.
+    if (!desc.wants2D && !desc.wantsVolume3D) {
+      return;
+    }
   }
 
   for (size_t channelIndex : desc.channels) {
@@ -727,8 +732,7 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
 ZVulkanImgRaycasterPipelineContext::PlanarPagedInputs
 ZVulkanImgRaycasterPipelineContext::preparePlanarPagedInputs(Z3DRendererBase& renderer,
                                                              const ImgRaycasterPayload& payload,
-                                                             size_t channelIndex,
-                                                             bool needsTransferFunction)
+                                                             size_t channelIndex)
 {
   CHECK(payload.planarGeometry) << "Planar paged inputs require planar geometry";
   CHECK(payload.image != nullptr) << "Planar paged inputs missing image";
@@ -736,30 +740,6 @@ ZVulkanImgRaycasterPipelineContext::preparePlanarPagedInputs(Z3DRendererBase& re
   CHECK_LT(channelIndex, payload.image->numChannels()) << "Planar paged channel index out of range";
 
   PlanarPagedInputs inputs;
-
-  ZVulkanImageBlockUploader& imageBlockUploader = m_backend.sharedImageBlockUploader();
-  imageBlockUploader.bindToImage(*payload.image);
-
-  ChannelResources& resources = ensureChannelResources(channelIndex);
-
-  inputs.pageDirectory = imageBlockUploader.pageDirectoryTexture(*payload.image, channelIndex);
-  inputs.pageTable = imageBlockUploader.pageTableTexture(*payload.image, channelIndex);
-  inputs.imageCache = imageBlockUploader.imageCacheTexture(*payload.image, channelIndex);
-  CHECK(inputs.pageDirectory && inputs.pageTable && inputs.imageCache)
-    << "Planar paged path missing paging textures for channel " << channelIndex;
-
-  if (needsTransferFunction) {
-    auto channelImage = payload.image->channelImageShared(channelIndex);
-    CHECK(channelImage != nullptr) << "Planar paged draw missing channel image";
-    const uint64_t volGen = payload.image->volumeGeneration(channelIndex);
-    inputs.volumeTexture = &ensureVolumeTexture(*payload.image, channelIndex, volGen, channelImage);
-
-    CHECK(payload.transferFunctions != nullptr) << "Planar paged draw missing transfer function vector";
-    const auto& transferList = *payload.transferFunctions;
-    CHECK(channelIndex < transferList.size() && transferList[channelIndex] != nullptr)
-      << "Planar paged draw missing transfer function for channel " << channelIndex;
-    inputs.transferTexture = &ensureTransferTexture(resources, *transferList[channelIndex]);
-  }
 
   const glm::uvec2 outputSize = payload.outputSize;
   CHECK(outputSize.x > 0u && outputSize.y > 0u) << "Planar paged path requires non-zero output size";
@@ -775,7 +755,6 @@ ZVulkanImgRaycasterPipelineContext::preparePlanarPagedInputs(Z3DRendererBase& re
 
   const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
   inputs.levelCount = levelCount;
-  resources.levelCount = levelCount;
 
   const auto sampling = payload.image->pagedSamplingParameters();
   inputs.hardwareInterpolation = sampling.w > 0.f;
@@ -788,19 +767,42 @@ ZVulkanImgRaycasterPipelineContext::preparePlanarPagedInputs(Z3DRendererBase& re
     << "Planar paged page-data dynamic offset exceeds uint32 range: " << pageSlice.offset;
   inputs.pageDataDynOffset = static_cast<uint32_t>(pageSlice.offset);
 
+  if (payload.stage == ImgRaycasterPayload::Stage::ProgressivePlanarBlockId) {
+    return inputs;
+  }
+
+  ZVulkanImageBlockUploader& imageBlockUploader = m_backend.sharedImageBlockUploader();
+  imageBlockUploader.bindToImage(*payload.image);
+
+  ChannelResources& resources = ensureChannelResources(channelIndex);
+  resources.levelCount = levelCount;
+
+  inputs.pageDirectory = imageBlockUploader.pageDirectoryTexture(*payload.image, channelIndex);
+  inputs.pageTable = imageBlockUploader.pageTableTexture(*payload.image, channelIndex);
+  inputs.imageCache = imageBlockUploader.imageCacheTexture(*payload.image, channelIndex);
+  CHECK(inputs.pageDirectory && inputs.pageTable && inputs.imageCache)
+    << "Planar paged path missing paging textures for channel " << channelIndex;
+
+  auto channelImage = payload.image->channelImageShared(channelIndex);
+  CHECK(channelImage != nullptr) << "Planar paged draw missing channel image";
+  const uint64_t volGen = payload.image->volumeGeneration(channelIndex);
+  inputs.volumeTexture = &ensureVolumeTexture(*payload.image, channelIndex, volGen, channelImage);
+
+  CHECK(payload.transferFunctions != nullptr) << "Planar paged draw missing transfer function vector";
+  const auto& transferList = *payload.transferFunctions;
+  CHECK(channelIndex < transferList.size() && transferList[channelIndex] != nullptr)
+    << "Planar paged draw missing transfer function for channel " << channelIndex;
+  inputs.transferTexture = &ensureTransferTexture(resources, *transferList[channelIndex]);
+
   RaycasterPagedSliceBindlessUBOStd140 bindless{};
   bindless.page_directory =
     m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.pageDirectory, "ray_planar_page_directory");
   bindless.page_table_cache =
     m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.pageTable, "ray_planar_page_table");
   bindless.image_cache = m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.imageCache, "ray_planar_image_cache");
-  if (inputs.volumeTexture != nullptr) {
-    bindless.volume = m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.volumeTexture, "ray_planar_volume");
-  }
-  if (inputs.transferTexture != nullptr) {
-    bindless.transfer_function =
-      m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.transferTexture, "ray_planar_transfer");
-  }
+  bindless.volume = m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.volumeTexture, "ray_planar_volume");
+  bindless.transfer_function =
+    m_backend.bindlessLookupSampledImageAutoOrCrash(*inputs.transferTexture, "ray_planar_transfer");
 
   const auto bindlessSlice = m_backend.suballocateUniformFor(payload, sizeof(bindless));
   CHECK(bindlessSlice.mapped != nullptr) << "Planar paged bindless uniform slice mapping missing";
@@ -830,8 +832,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarBlockId(Z3D
     << "ProgressivePlanarBlockId missing block-ID lease";
 
   const size_t channelIndex = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)];
-  const PlanarPagedInputs inputs =
-    preparePlanarPagedInputs(renderer, payload, channelIndex, /*needsTransferFunction=*/false);
+  const PlanarPagedInputs inputs = preparePlanarPagedInputs(renderer, payload, channelIndex);
 
   ensureEntryGeometryUploadedThisFrame(payload);
   CHECK(m_entryVertexBuffer != nullptr) << "ProgressivePlanarBlockId missing entry vertex buffer";
@@ -844,10 +845,9 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarBlockId(Z3D
   PlanarBlockIdPipelineKey pipelineKey{inputs.levelCount, blockFormat};
   PipelineInstance& pipeline = ensurePlanarBlockIdPipeline(pipelineKey, blockFormat);
 
-  const vk::DescriptorSet dsIndices = m_backend.sharedImgIndicesDescriptorSet();
   const vk::DescriptorSet dsPageData =
     m_backend.sharedImgPageDataDescriptorSet(inputs.levelCount, inputs.pageDataDynOffset);
-  CHECK(dsIndices && dsPageData) << "ProgressivePlanarBlockId missing shared descriptor sets";
+  CHECK(dsPageData) << "ProgressivePlanarBlockId missing page-data descriptor set";
 
   ImageTransformPushConstants pc;
   const auto& eyeState = renderer.viewState().eyes[static_cast<size_t>(batch.eye)];
@@ -860,13 +860,9 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarBlockId(Z3D
   drawSpec.scissors = std::span<const vk::Rect2D>(&scissor, 1);
   drawSpec.pipelineHandle = pipeline.pipeline->pipelineHandle();
   drawSpec.pipelineLayoutHandle = pipeline.pipeline->pipelineLayoutHandle();
-  const std::array<vk::DescriptorSet, 3> descriptorSets{m_backend.bindlessSampledImageDescriptorSet(),
-                                                        dsIndices,
-                                                        dsPageData};
-  const std::array<uint32_t, 2> dynamicOffsets{inputs.bindlessDynOffset, inputs.pageDataDynOffset};
-  drawSpec.descriptorSets = descriptorSets;
-  drawSpec.dynamicOffsets = dynamicOffsets;
-  drawSpec.descriptorSetFirst = 0;
+  drawSpec.descriptorSetFirst = 2;
+  drawSpec.descriptorSets = std::span<const vk::DescriptorSet>(&dsPageData, 1);
+  drawSpec.dynamicOffsets = std::span<const uint32_t>(&inputs.pageDataDynOffset, 1);
   drawSpec.expectedDescriptorSetCount = 3;
   const std::array<vk::Buffer, 1> vertexBuffers{m_entryVertexBuffer->buffer()};
   const std::array<vk::DeviceSize, 1> vertexOffsets{0};
@@ -924,8 +920,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePlanarDrawLayer(Z
   CHECK(payload.image != nullptr);
   const size_t channelIndex = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)];
   const CompositingConfig composite = evaluateCompositing(payload.compositingMode);
-  const PlanarPagedInputs inputs =
-    preparePlanarPagedInputs(renderer, payload, channelIndex, /*needsTransferFunction=*/true);
+  const PlanarPagedInputs inputs = preparePlanarPagedInputs(renderer, payload, channelIndex);
 
   ensureEntryGeometryUploadedThisFrame(payload);
   CHECK(m_entryVertexBuffer != nullptr) << "ProgressivePlanarDrawLayer missing entry vertex buffer";

@@ -200,7 +200,7 @@ size_t UniformArenaBudgetTraits<ImgRaycasterPayload>::estimateAdditionalBytes(co
                                                                               size_t uniformAlignment)
 {
   // Raycaster allocates 32B dynamic UBO slices for the backend-shared image
-  // indices descriptor set in planar stages, and a larger PageData std140 UBO
+  // indices descriptor set in planar draws, and a larger PageData std140 UBO
   // in progressive paging. Fast shaders may only consume the leading fields,
   // but the binding contract is the full 32B shared descriptor range.
   //
@@ -232,6 +232,7 @@ size_t UniformArenaBudgetTraits<ImgRaycasterPayload>::estimateAdditionalBytes(co
     case ImgRaycasterPayload::Stage::ProgressiveRaycast:
       return szRaySetup + estimatePageDataBytes();
     case ImgRaycasterPayload::Stage::ProgressivePlanarBlockId:
+      return estimatePageDataBytes();
     case ImgRaycasterPayload::Stage::ProgressivePlanarDrawLayer:
       return szIndices + estimatePageDataBytes();
     case ImgRaycasterPayload::Stage::ProgressiveCopyToLayers:
@@ -249,8 +250,8 @@ size_t UniformArenaBudgetTraits<ImgSlicePayload>::estimateAdditionalBytes(const 
   // - A 32B dynamic UBO slice for the backend-shared image indices descriptor
   //   set in fast draws. Fast shaders may only consume the leading fields, but
   //   the binding contract is the full 32B shared descriptor range.
-  // - A paged bindless-indices UBO plus a larger PageData std140 UBO in paged
-  //   slice rendering and block-ID discovery.
+  // - PageData for both discovery and paged rendering. Only the draw needs
+  //   the additional bindless indices.
   // Shared image indices descriptor set has a fixed 32B std140 range.
   const size_t szFastIndices = alignUp(sizeof(uint32_t) * 8u, uniformAlignment); // 32B std140 padded
   const size_t szPagedIndices = alignUp(sizeof(uint32_t) * 8u, uniformAlignment); // 32B std140 padded
@@ -274,7 +275,7 @@ size_t UniformArenaBudgetTraits<ImgSlicePayload>::estimateAdditionalBytes(const 
       return pagingDraw ? (estimatePageDataBytes() + szPagedIndices) : szFastIndices;
     }
     case ImgSlicePayload::Stage::BlockIdDiscovery:
-      return estimatePageDataBytes() + szPagedIndices;
+      return estimatePageDataBytes();
     default:
       return 0u;
   }

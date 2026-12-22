@@ -934,6 +934,13 @@ changes.
   Each four-ID band agreed on whether it was empty. Compare occupancy because compute counts
   workgroups. Camera motion, resizing, guarded traversal, proxy rays and recovery from
   cancellation before and after a page fill passed.
+- [x] Keep raster coverage for slices and planar views while deferring texture preparation.
+  Five M5 Pro captures including oblique slices and constrained paging matched exactly.
+  Each saved two cold uploads. Full publication avoided a redundant table copy, while partial
+  publication still needed one complete initial table. Compare whole-frame waits and bytes.
+- [ ] Evaluate a single-channel integer block-ID target for slice and planar discovery. Each
+  fragment produces one ID. Check that every compaction method reads only the red component
+  and compare sorted requests for clipped and oblique views before changing the target.
 - [ ] **Validate compute discovery on other drivers before changing the default.** Compare
   first-frame cost, refinement, exact requests and scratch usage under both budgets. Include
   simultaneous tile workers on the Intel Mac and a native discrete GPU driver.

@@ -1893,6 +1893,9 @@ Notes
     pass sampling zero. If no plane intersects the image, discard the previous slice result.
   - Vulkan slice backend uses GPU block-ID compaction (see `block_id_compact_*` shaders) and a raycaster-style progressive schedule:
     - First present records a fast preview (progress=0.5).
+    - Slice and planar discovery rasterize geometry using only the page dimensions in `PageData`.
+      Defer texture preparation until the fill or draw. On a cold cache this moves initialization into
+      the fill counters, so use whole-frame transfer statistics when comparing upload costs.
     - After the discovery fence, parse the block IDs and publish the page metadata before drawing that channel.
     - Refine one channel per interactive step and merge it with the preserved layers of the other channels.
     - The progressive path avoids `executeImmediate()` (no per-slice/per-channel submit+wait loops).
