@@ -29,6 +29,9 @@ TEST(ZRunExport3DAnimationTest, ForwardsPagingSettingsToWorkers)
   ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_maximum_round", "1"));
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "128"));
   ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "2"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "true"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_blockid_compaction_method", "dense_bitset_readback"));
+  ASSERT_TRUE(setCommandLineOption("atlas_benchmark_vk_blockid_compaction", "true"));
   ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", "8589934593"));
   ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_ratio", "0.81234567890123"));
   ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_reserve_bytes", "4294967297"));
@@ -37,6 +40,9 @@ TEST(ZRunExport3DAnimationTest, ForwardsPagingSettingsToWorkers)
   EXPECT_TRUE(arguments.contains("--atlas_volume_rendering_maximum_round=1"));
   EXPECT_TRUE(arguments.contains("--atlas_image_block_size=128"));
   EXPECT_TRUE(arguments.contains("--atlas_blockid_rt_max_attachments=2"));
+  EXPECT_TRUE(arguments.contains("--atlas_vk_compute_blockid_discovery=true"));
+  EXPECT_TRUE(arguments.contains("--atlas_vk_blockid_compaction_method=dense_bitset_readback"));
+  EXPECT_TRUE(arguments.contains("--atlas_benchmark_vk_blockid_compaction=true"));
   EXPECT_TRUE(arguments.contains("--atlas_vk_residency_budget_bytes=8589934593"));
   EXPECT_TRUE(arguments.contains("--atlas_vk_residency_budget_ratio=0.81234567890123"));
   EXPECT_TRUE(arguments.contains("--atlas_vk_residency_budget_reserve_bytes=4294967297"));

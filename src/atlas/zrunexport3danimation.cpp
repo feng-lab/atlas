@@ -185,6 +185,9 @@ QStringList ZRunExport3DAnimation::workerPagingArguments()
   for (const auto* name : {"atlas_volume_rendering_maximum_round",
                            "atlas_image_block_size",
                            "atlas_blockid_rt_max_attachments",
+                           "atlas_vk_compute_blockid_discovery",
+                           "atlas_vk_blockid_compaction_method",
+                           "atlas_benchmark_vk_blockid_compaction",
                            "atlas_vk_residency_budget_bytes",
                            "atlas_vk_residency_budget_ratio",
                            "atlas_vk_residency_budget_reserve_bytes"}) {
