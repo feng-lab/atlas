@@ -2,7 +2,9 @@
 #include "zvulkancontext.h"
 #include "zvulkanbindlessdescriptorset.h"
 #include "zvulkandescriptorpool.h"
+#include "zvulkandescriptorset.h"
 #include "zvulkandevice.h"
+#include "zvulkantexture.h"
 #include "zcommandlineflags.h"
 
 #include <gtest/gtest.h>
@@ -795,6 +797,24 @@ TEST(ZVulkanDeviceSupportTest, VulkanIcdStartupSmoke)
   auto persistentPool = device->createPersistentDescriptorPool();
   ASSERT_NE(transientPool, nullptr);
   ASSERT_NE(persistentPool, nullptr);
+  {
+    const vk::DescriptorSetLayoutBinding binding{.binding = 0u,
+                                                 .descriptorType = vk::DescriptorType::eSampledImage,
+                                                 .descriptorCount = 1u,
+                                                 .stageFlags = vk::ShaderStageFlagBits::eCompute};
+    auto sampledLayout = context.device().createDescriptorSetLayout(
+      vk::DescriptorSetLayoutCreateInfo{.bindingCount = 1u, .pBindings = &binding});
+    auto sampled = device->createDescriptorSet(*transientPool, *sampledLayout);
+    ASSERT_NE(sampled, nullptr);
+    auto& placeholder = device->defaultBindlessPlaceholderTexture2DArray();
+    EXPECT_EQ(placeholder.info().viewType, vk::ImageViewType::e2DArray);
+    sampled->updateSampledImage(0u, placeholder);
+    EXPECT_EQ(sampled->generation(), 1u);
+    sampled->updateSampledImage(0u, placeholder);
+    EXPECT_EQ(sampled->generation(), 1u);
+    sampled->updateSampledImage(0u, device->defaultBindlessPlaceholderTexture2D());
+    EXPECT_EQ(sampled->generation(), 2u);
+  }
   EXPECT_EQ(device->updateAfterBindDescriptorsReserved(), reservationBeforeOrdinaryPools);
 
   persistentPool.reset();

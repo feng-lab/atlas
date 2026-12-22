@@ -438,11 +438,7 @@ public:
   // Pre-record hooks for progressive block-ID compaction workflows. These
   // allocate and write per-frame descriptor sets so compute passes never update
   // descriptors while recording.
-  void bindlessPrePrimeImgRaycasterBlockIdCompaction(
-    const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& blockIdLease,
-    bool planarGeometry,
-    uint32_t maxBlockId,
-    std::string_view debugLabel = {});
+  void prePrimeImgRaycasterBlockIdCompaction(const ImgRaycasterPayload& payload);
 
   void bindlessPrePrimeImgSliceBlockIdCompaction(
     const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& blockIdLease,

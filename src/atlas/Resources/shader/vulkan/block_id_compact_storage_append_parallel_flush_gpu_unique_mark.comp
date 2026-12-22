@@ -12,7 +12,7 @@
 layout(rgba32ui, set = 1, binding = 1) readonly uniform uimage2D uBlockIdImage;
 
 layout(std430, set = 1, binding = 0) buffer BlockUnique {
-    uint count;
+    uint count; // Only the emit pass increments this counter.
     uint counts[8];
     uint payload[];
 };
@@ -73,7 +73,6 @@ void main()
             atomicOr(counts[0], INVALID_BLOCK_ID_FLAG);
         }
         if (groupCount != 0u) {
-            atomicOr(count, 1u);
             atomicAdd(counts[pc.att], groupCount);
         }
     }

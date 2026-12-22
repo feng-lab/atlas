@@ -27,7 +27,7 @@ void main()
 
   vec4 entryTexCoordAndZ;
   vec4 exitTexCoordAndZ;
-  if (!atlasFetchRaySegment(entryTexCoordAndZ, exitTexCoordAndZ, rp.ray_entry_exit_tex_coord)) {
+  if (!atlasFetchRaySegment(entryTexCoordAndZ, exitTexCoordAndZ, gl_FragCoord.xy)) {
     discard;
   }
   vec3 startRayPosition = entryTexCoordAndZ.xyz;

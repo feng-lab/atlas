@@ -976,6 +976,14 @@ ZVulkanTexture& ZVulkanDevice::defaultBindlessPlaceholderTexture2D()
   return *m_bindlessPlaceholder2D;
 }
 
+ZVulkanTexture& ZVulkanDevice::defaultBindlessPlaceholderTexture2DArray()
+{
+  checkOwnerThread("access default bindless array placeholder");
+  ensureBindlessPlaceholderTextures();
+  CHECK(m_bindlessPlaceholder2DArray != nullptr);
+  return *m_bindlessPlaceholder2DArray;
+}
+
 bool ZVulkanDevice::retireBindlessTexture(const ZVulkanTexture& texture, const std::shared_ptr<void>& deferredResources)
 {
   checkOwnerThread("retire bindless texture");

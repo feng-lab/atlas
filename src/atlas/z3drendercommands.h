@@ -833,6 +833,25 @@ struct ImgSlicePayload
   std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> blockIdLease;
 };
 
+// Shared by discovery and compaction. Compute keeps the same four IDs per
+// logical attachment without leasing an intermediate image.
+struct ImgBlockIdDiscovery
+{
+  explicit ImgBlockIdDiscovery(Z3DScratchResourcePool::RenderTargetLease lease)
+    : size(lease.descriptor.size)
+    , attachments(lease.attachments)
+    , target(std::move(lease))
+  {}
+  ImgBlockIdDiscovery(glm::uvec2 extent, uint32_t count)
+    : size(extent)
+    , attachments(count)
+  {}
+
+  glm::uvec2 size;
+  uint32_t attachments;
+  std::optional<Z3DScratchResourcePool::RenderTargetLease> target;
+};
+
 struct ImgRaycasterPayload
 {
   enum class Stage : uint8_t
@@ -874,7 +893,12 @@ struct ImgRaycasterPayload
   uint64_t streamKey = 0;
   Z3DImg* image = nullptr;
   std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> entryExitLease;
-  std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> blockIdLease;
+  std::shared_ptr<ImgBlockIdDiscovery> blockIdDiscovery;
+
+  [[nodiscard]] bool computeBlockIds() const
+  {
+    return blockIdDiscovery && !blockIdDiscovery->target;
+  }
   std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> lastAccumLease;
   std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> currentAccumLease;
   std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> channelLayerLease;

@@ -36,113 +36,30 @@ layout(location = 7) out uvec4 FragData7;
 #endif
 
 #include "include/raycaster_common.glslinc"
-// Match GL shader constants
-const uint UINTMAX = 0xFFFFFFFFu;
+
+uint missBlockIDs[IDS_PER_RAY];
+
+void atlasRecordBlockID(int index, uint blockID)
+{
+  missBlockIDs[index] = blockID;
+}
 
 // Set to 1 to dump diagnostic values instead of block IDs.
-// Writes debug floats (bit-cast to uint) into attachments and returns.
 #ifndef BLOCKID_DEBUG_ZE_DUMP
 #define BLOCKID_DEBUG_ZE_DUMP 0
 #endif
+#define ATLAS_PAGE_DIRECTORY atlas_bindlessUSampler3DNearest(rp.page_directory)
+#define ATLAS_PAGE_TABLE atlas_bindlessUSampler3DNearest(rp.page_table_cache)
+#include "include/block_id_discovery.glslinc"
 
 void main()
 {
-  // Parity with GL: initialize currentRayLength from last ray depth and discard if already complete
+  for (int i = 0; i < IDS_PER_RAY; ++i) missBlockIDs[i] = 0u;
   float currentRayLength =
     texelFetch(atlas_bindlessSampler2DNearest(rp.last_ray_depth_tex), ivec2(gl_FragCoord.xy), 0).x;
-  if (currentRayLength > 1.0) { discard; }
-
-  vec4 entryTexCoordAndZ;
-  vec4 exitTexCoordAndZ;
-  if (!atlasFetchRaySegment(entryTexCoordAndZ, exitTexCoordAndZ, rp.ray_entry_exit_tex_coord)) {
+  if (!atlasDiscoverBlockIDs(gl_FragCoord.xy, currentRayLength, IDS_PER_RAY)) {
     discard;
   }
-  vec3 startRayPosition = entryTexCoordAndZ.xyz;
-  vec3 exitRayPosition  = exitTexCoordAndZ.xyz;
-
-  float zeFront = entryTexCoordAndZ.w;
-  float zeBack  = exitTexCoordAndZ.w;
-  int curLevel = 0;
-  vec2 pixelFootprint = atlasRayFootprint(zeFront, zeBack, pg.ze_to_screen_pixel_voxel_size);
-  float nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
-
-#if BLOCKID_DEBUG_ZE_DUMP
-  uint missBlockIDs[IDS_PER_RAY];
-  for (int i = 0; i < IDS_PER_RAY; ++i) missBlockIDs[i] = 0u;
-  missBlockIDs[0] = floatBitsToUint(pg.ze_to_screen_pixel_voxel_size);
-  missBlockIDs[1] = floatBitsToUint(zeFront);
-#if ATLAS_BLOCK_ID_ATTACHMENTS > 1
-  missBlockIDs[4] = floatBitsToUint(pg.levels[min(3, LEVEL_COUNT - 1)].voxel_world_size_pad.x);
-  missBlockIDs[5] = floatBitsToUint(pg.levels[min(4, LEVEL_COUNT - 1)].voxel_world_size_pad.x);
-#endif
-#else
-  vec3 rayVector = exitRayPosition - startRayPosition;
-  vec3 numVoxels = abs(rayVector * pg.levels[curLevel].image_dimensions.xyz);
-  float stepSize = 1.0 / (rp.sampling_rate * max(max(numVoxels.x, numVoxels.y), numVoxels.z));
-
-  uint missBlockIDs[IDS_PER_RAY];
-  int missBlockIDsIndex = 0;
-  for (int i = 0; i < IDS_PER_RAY; ++i) missBlockIDs[i] = 0u;
-
-  uvec3 pageDirAddress = uvec3(0xFFFFFFFFu);
-  uvec4 pageDirEntry   = uvec4(0xFFFFFFFFu);
-
-  bool finished = false;
-  for (int loop0=0; !finished && loop0<255; ++loop0) {
-    for (int loop1=0; !finished && loop1<255; ++loop1) {
-      float desiredVoxelSize = atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), pg.ze_to_screen_pixel_voxel_size);
-      while (curLevel + 1 < LEVEL_COUNT &&
-             (SAMPLE_LOD_TRANSITIONS ? currentRayLength >= nextLevelT
-                                     : pg.levels[curLevel+1].voxel_world_size_pad.x <= desiredVoxelSize)) {
-        ++curLevel;
-        nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
-        numVoxels = abs(rayVector * pg.levels[curLevel].image_dimensions.xyz);
-        stepSize = 1.0 / (rp.sampling_rate * max(max(numVoxels.x, numVoxels.y), numVoxels.z));
-      }
-      if (curLevel + 1 == LEVEL_COUNT) {
-        missBlockIDs[missBlockIDsIndex++] = UINTMAX;
-        finished = true;
-        break;
-      }
-
-      vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-      uvec3 voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
-      uvec3 pageTableCoord = voxelCoord / pg.image_block_size.xyz;
-      uvec3 directoryCoord = pageTableCoord / pg.page_table_block_size.xyz;
-      uvec3 curPageDirAddress = pg.levels[curLevel].page_directory_base.xyz + directoryCoord;
-      if (curPageDirAddress != pageDirAddress) {
-        pageDirAddress = curPageDirAddress;
-        pageDirEntry =
-          texelFetch(atlas_bindlessUSampler3DNearest(rp.page_directory), ivec3(pageDirAddress), 0);
-      }
-      // Mapped bricks still participate in working-set selection. Only
-      // confirmed empty entries can be omitted from the request list.
-      bool emptyDirectory = pageDirEntry.w == 40000u;
-      bool requestBlock = pageDirEntry.w == 0u;
-      if (!emptyDirectory && !requestBlock) {
-        uvec3 address = pageDirEntry.xyz + pageTableCoord % pg.page_table_block_size.xyz;
-        requestBlock = texelFetch(atlas_bindlessUSampler3DNearest(rp.page_table_cache), ivec3(address), 0).w != 40000u;
-      }
-      if (requestBlock) {
-        uvec3 ids = pg.levels[curLevel].pos_to_block_ids.xyz;
-        uint blockID = ids.x + pageTableCoord.x + ids.y * pageTableCoord.y + ids.z * pageTableCoord.z;
-        missBlockIDs[missBlockIDsIndex++] = blockID;
-        if (missBlockIDsIndex == IDS_PER_RAY) {
-          finished = true;
-          break;
-        }
-      }
-
-      currentRayLength = atlasAdvancePastBlock(
-        emptyDirectory ? directoryCoord : pageTableCoord,
-        emptyDirectory ? pg.page_table_block_size.xyz * pg.image_block_size.xyz : pg.image_block_size.xyz,
-        pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
-        stepSize, nextLevelT, currentRayLength);
-      finished = currentRayLength > 1.0;
-    }
-  }
-
-#endif
 
   FragData0 = uvec4(missBlockIDs[0], missBlockIDs[1], missBlockIDs[2], missBlockIDs[3]);
 #if ATLAS_BLOCK_ID_ATTACHMENTS > 1

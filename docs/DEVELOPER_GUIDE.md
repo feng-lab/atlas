@@ -575,7 +575,8 @@ Lookup Tables (LUTs)
   - Vulkan transient descriptor arena: pipeline contexts allocate truly transient *per-pass* descriptor sets from the
     backend's per-frame-slot arena via `Z3DRendererVulkanBackend::allocateFrameDescriptorSet(layout)`. Do not create
     per-context descriptor pools. The arena is reset once the slot's fence reaches the completion safe point. This is an
-    ordinary descriptor pool: it has no sampled-image/sampler budget and never uses update-after-bind.
+    ordinary pool for transient buffers and images, including samplerless discovery inputs. Only the dedicated bindless
+    pool uses update-after-bind.
   - Per-frame-slot persistent descriptor arena: backend-common sets that require stable handles across submissions are
     allocated from the backend's per-slot pool via `allocatePersistentDescriptorSet(layout)`. This is also an ordinary,
     non-update-after-bind pool; bindless sampled-image tables do not live here.
@@ -1197,6 +1198,11 @@ Vulkan Block-ID Compaction
 - Raw append methods need space for every input lane. If that exceeds a device limit, volume discovery
   logs the fallback to GPU-unique compaction and skips oversized raw benchmark methods. A raw slice
   request beyond the limit reports an error before allocation. Dense readback is volume-only.
+- Set `--atlas_vk_compute_blockid_discovery=true` to test direct volume discovery with GPU-unique compaction.
+  It traces one ray per output pixel and marks the bitset without intermediate block-ID images. Both volume
+  paths index the previous depth by output pixel and ignore `--atlas_blockid_rt_scale`. Slices, planar views,
+  other compaction methods and compaction benchmarks keep the raster path. Compare emitted IDs and empty
+  four-ID bands across paths. Compute counts occupied workgroups per band, so raw counts can differ.
 - Methods:
   - `--atlas_vk_blockid_compaction_method=append_storage_parallel_flush_gpu_unique|append_storage_parallel_flush|append_sampled_parallel_flush|dense_bitset_readback|dense_bitset_flags_readback`
     - `append_storage_parallel_flush_gpu_unique` (default): Read via `uimage2D + imageLoad` with the append-style workgroup-local scan, atomically mark IDs into a GPU bitset, emit a unique ID payload on GPU, and read back only `unique_count * sizeof(uint32_t)`.
@@ -1209,10 +1215,10 @@ Vulkan Block-ID Compaction
 - Output buffer format (SSBO header, u32 words):
   - Append payload methods: `[count][counts[8]][ids...]`
   - Dense-bitset methods: `[count_or_flags][counts[8]][bitset_words...]`
-  - Append GPU-unique method: `[unique_count][counts[8]][bitset_words...][unique_ids...]`; the mark pass fills the bitset and per-attachment counts, then the emit pass clears/reuses `count` as the unique ID counter.
+  - Append GPU-unique method: `[unique_count][counts[8]][bitset_words...][unique_ids...]`; the initial clear zeros the header and bitset. Mark writes the bitset and per-band counts. Only emit increments the unique count.
   - Payload writes are guarded by capacity, but append counters still increase for every append attempt. CPU parsing `CHECK`s counts against capacity so capacity overflow fails fast; Atlas never silently truncates block IDs.
 - Descriptor/layout conventions:
-  - Set 0 is reserved for bindless sampled images.
+  - Compaction uses the bindless layout at set 0. Direct compute discovery uses the dedicated layout described below.
   - Compaction pipelines bind their per-pass resources at set=1 (output SSBO + input buffer/storage image as needed).
   - Descriptor sets for compaction are allocated and written in the pre-record phase (via `ZVulkanLinearScript`-inserted priming actions). Record paths only bind + dispatch.
 
@@ -1406,7 +1412,9 @@ Vulkan Descriptor Set/Binding Map
     set-wide mutation generation for command-buffer compatibility. Update-after-bind tables expose a constant compatibility
     token because current descriptor contents do not invalidate executable command buffers.
 - Required device features (Vulkan 1.3; enabled in `ZVulkanContext`): `descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`. (`descriptorBindingVariableDescriptorCount` is optional; Atlas sizes bindless tables explicitly.) `VK_KHR_push_descriptor` is also optional and does not affect device compatibility.
-- Compute helpers may bind additional sets for non-sampled resources (e.g., Block-ID compaction uses a per-pass set for its output SSBO). Set 0 remains reserved for bindless sampled images.
+- Direct volume block-ID discovery uses a separate compute layout. Set 0 binds only the previous ray depth, page
+  directory, page table and entry/exit array as samplerless images. Analytic rays use a placeholder array. Sets 1 and 2
+  reuse the ray and paging uniforms. Set 3 binds the output buffer. This keeps the graphics bindless tables unchanged.
 
 Bindless capacity flags (requested; clamped to device limits):
 - `--atlas_vk_bindless_texture2d_capacity`

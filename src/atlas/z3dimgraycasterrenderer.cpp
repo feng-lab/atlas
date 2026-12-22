@@ -28,6 +28,14 @@
 #include <span>
 #include <vector>
 
+ABSL_DECLARE_FLAG(nim::VulkanBlockIdCompactionMethod, atlas_vk_blockid_compaction_method);
+ABSL_DECLARE_FLAG(bool, atlas_benchmark_vk_blockid_compaction);
+ABSL_FLAG(bool,
+          atlas_vk_compute_blockid_discovery,
+          false,
+          "Experimental Vulkan compute discovery for paged volumes using GPU-unique compaction. "
+          "Other compaction methods and compaction benchmarks use raster discovery.");
+
 ABSL_FLAG(uint32_t,
           atlas_volume_rendering_maximum_round,
           100,
@@ -496,16 +504,14 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     return stages;
   }
 
-  // Blocking captures need one discovery sample per output pixel. A scaled
-  // buffer can miss rays even when an attachment is empty.
-  const double discoveryScale = interactiveProgressivePaging ? -1.0 : 1.0;
   if (planarGeometry) {
+    const double discoveryScale = interactiveProgressivePaging ? -1.0 : 1.0;
     CHECK(pagedPlanarGeometry) << "Vulkan planar progressive stages require paged 3D data.";
     const VulkanProgressivePhase phase = m_vulkanProgressivePhase[eye];
     switch (phase) {
       case VulkanProgressivePhase::BlockIdDiscovery: {
         auto blockLease = pool.acquireBlockIdRenderTarget(m_outputSize, 1, discoveryScale, RenderBackend::Vulkan);
-        common.blockIdLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(std::move(blockLease));
+        common.blockIdDiscovery = std::make_shared<ImgBlockIdDiscovery>(std::move(blockLease));
 
         ImgRaycasterPayload blockId = common;
         blockId.stage = ImgRaycasterPayload::Stage::ProgressivePlanarBlockId;
@@ -552,19 +558,28 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
                              ? absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments)
                              : 0u;
       const auto attachments = ZVulkanBlockIdPlan::volumeAttachments(pool.blockIdMaxAttachments(), cap);
-      auto blockLease = pool.acquireBlockIdRenderTarget(m_outputSize,
-                                                        static_cast<int>(attachments),
-                                                        discoveryScale,
-                                                        RenderBackend::Vulkan);
-      common.blockIdLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(std::move(blockLease));
+      const bool compute = absl::GetFlag(FLAGS_atlas_vk_compute_blockid_discovery) &&
+                           !absl::GetFlag(FLAGS_atlas_benchmark_vk_blockid_compaction) &&
+                           absl::GetFlag(FLAGS_atlas_vk_blockid_compaction_method) ==
+                             VulkanBlockIdCompactionMethod::AppendStorageParallelFlushGpuUnique;
+      // Volume discovery indexes full-size depth and entry/exit textures by pixel.
+      // Scaling would miss rays or fetch outside those textures, even during refinement.
+      if (compute) {
+        common.blockIdDiscovery = std::make_shared<ImgBlockIdDiscovery>(m_outputSize, attachments);
+      } else {
+        common.blockIdDiscovery =
+          std::make_shared<ImgBlockIdDiscovery>(pool.acquireBlockIdRenderTarget(m_outputSize,
+                                                                                static_cast<int>(attachments),
+                                                                                /*scale=*/1.0,
+                                                                                RenderBackend::Vulkan));
+      }
 
-      ImgRaycasterPayload blockId = common;
-      blockId.stage = ImgRaycasterPayload::Stage::ProgressiveBlockId;
-      stages.push_back(std::move(blockId));
-
-      ImgRaycasterPayload compact = common;
-      compact.stage = ImgRaycasterPayload::Stage::ProgressiveCompaction;
-      stages.push_back(std::move(compact));
+      common.stage = ImgRaycasterPayload::Stage::ProgressiveBlockId;
+      stages.push_back(common);
+      if (!compute) {
+        common.stage = ImgRaycasterPayload::Stage::ProgressiveCompaction;
+        stages.push_back(std::move(common));
+      }
 
       // Block-ID discovery (compaction + CPU upload) is a synchronous safe-point
       // boundary in the Vulkan backend. Once this submission returns, the cache is
@@ -774,11 +789,14 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
         batch.pass.externalImageUses.push_back({handle, ExternalImageUseKind::SampledRead, hint});
       };
 
-      auto appendRasterBatchWithExternalSamples = [&](ImgRaycasterPayload payloadToMove,
-                                                      std::span<const AttachmentHandle> externalColorSamples,
-                                                      std::span<const AttachmentHandle> externalDepthSamples) {
+      auto appendBatchWithExternalSamples = [&](ImgRaycasterPayload payloadToMove,
+                                                std::span<const AttachmentHandle> externalColorSamples,
+                                                std::span<const AttachmentHandle> externalDepthSamples) {
         RenderBatch batch;
         batch.eye = eye;
+        if (payloadToMove.computeBlockIds()) {
+          batch.pass.kind = BackendPassDesc::Kind::Compute;
+        }
         batch.geometry = std::move(payloadToMove);
         for (const auto& h : externalColorSamples) {
           addExternalSample(batch, h, ExternalImageAspectHint::Color);
@@ -870,7 +888,7 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
             colorSamples.insert(colorSamples.end(), entryColors.begin(), entryColors.end());
           }
 
-          appendRasterBatchWithExternalSamples(std::move(stagePayload), colorSamples, depthSamples);
+          appendBatchWithExternalSamples(std::move(stagePayload), colorSamples, depthSamples);
           return;
         }
 
@@ -891,34 +909,38 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
                                                          LoadOp::DontCare,
                                                          StoreOp::DontCare);
             markActiveSurfaceSampled();
-            appendRasterBatchWithExternalSamples(std::move(perLayer), {}, {});
+            appendBatchWithExternalSamples(std::move(perLayer), {}, {});
           }
           stagePayload = {};
           return;
         }
 
         case ImgRaycasterPayload::Stage::ProgressiveBlockId: {
-          CHECK(stagePayload.blockIdLease && stagePayload.blockIdLease->hasVulkanImage())
-            << "Raycaster Block-ID stage missing Vulkan block-ID lease";
-          m_rendererBase.frameState().updateViewportData(stagePayload.blockIdLease->descriptor.size);
-          m_rendererBase.setActiveSurfaceWithLoadStore(*stagePayload.blockIdLease,
-                                                       LoadOp::Clear,
-                                                       StoreOp::Store,
-                                                       LoadOp::DontCare,
-                                                       StoreOp::DontCare);
-          markActiveSurfaceSampled();
+          CHECK(stagePayload.blockIdDiscovery);
+          m_rendererBase.frameState().updateViewportData(stagePayload.blockIdDiscovery->size);
+          if (auto& target = stagePayload.blockIdDiscovery->target) {
+            CHECK(target->hasVulkanImage());
+            m_rendererBase.setActiveSurfaceWithLoadStore(*target,
+                                                         LoadOp::Clear,
+                                                         StoreOp::Store,
+                                                         LoadOp::DontCare,
+                                                         StoreOp::DontCare);
+            markActiveSurfaceSampled();
+          }
           std::vector<AttachmentHandle> colorSamples = entryExitSurfaceHandles();
           auto lastAccumSamples = accumSurfaceHandles(stagePayload.lastAccumLease);
           colorSamples.insert(colorSamples.end(), lastAccumSamples.begin(), lastAccumSamples.end());
-          appendRasterBatchWithExternalSamples(std::move(stagePayload), colorSamples, {});
+          appendBatchWithExternalSamples(std::move(stagePayload), colorSamples, {});
           return;
         }
 
         case ImgRaycasterPayload::Stage::ProgressivePlanarBlockId: {
-          CHECK(stagePayload.blockIdLease && stagePayload.blockIdLease->hasVulkanImage())
+          CHECK(stagePayload.blockIdDiscovery && stagePayload.blockIdDiscovery->target &&
+                stagePayload.blockIdDiscovery->target->hasVulkanImage())
             << "Raycaster planar Block-ID stage missing Vulkan block-ID lease";
-          m_rendererBase.frameState().updateViewportData(stagePayload.blockIdLease->descriptor.size);
-          RendererFrameState::ActiveSurface blockSurface = m_rendererBase.describeSurface(*stagePayload.blockIdLease);
+          m_rendererBase.frameState().updateViewportData(stagePayload.blockIdDiscovery->size);
+          RendererFrameState::ActiveSurface blockSurface =
+            m_rendererBase.describeSurface(*stagePayload.blockIdDiscovery->target);
           CHECK_EQ(blockSurface.colorAttachments.size(), 1u)
             << "Raycaster planar Block-ID pass expects exactly one color attachment";
           m_rendererBase.setActiveSurfaceWithLoadStore(blockSurface,
@@ -927,7 +949,7 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
                                                        LoadOp::DontCare,
                                                        StoreOp::DontCare);
           markActiveSurfaceSampled();
-          appendRasterBatchWithExternalSamples(std::move(stagePayload), {}, {});
+          appendBatchWithExternalSamples(std::move(stagePayload), {}, {});
           return;
         }
 
@@ -945,7 +967,7 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
                                                        LoadOp::Clear,
                                                        StoreOp::Store);
           markActiveSurfaceSampled();
-          appendRasterBatchWithExternalSamples(std::move(stagePayload), {}, {});
+          appendBatchWithExternalSamples(std::move(stagePayload), {}, {});
           return;
         }
 
@@ -962,7 +984,7 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
           std::vector<AttachmentHandle> colorSamples = entryExitSurfaceHandles();
           auto lastAccumSamples = accumSurfaceHandles(stagePayload.lastAccumLease);
           colorSamples.insert(colorSamples.end(), lastAccumSamples.begin(), lastAccumSamples.end());
-          appendRasterBatchWithExternalSamples(std::move(stagePayload), colorSamples, {});
+          appendBatchWithExternalSamples(std::move(stagePayload), colorSamples, {});
           return;
         }
 
@@ -984,7 +1006,7 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
                                                        StoreOp::Store);
           markActiveSurfaceSampled();
           auto currentAccumSamples = accumSurfaceHandles(stagePayload.currentAccumLease);
-          appendRasterBatchWithExternalSamples(std::move(stagePayload), currentAccumSamples, {});
+          appendBatchWithExternalSamples(std::move(stagePayload), currentAccumSamples, {});
           return;
         }
 
@@ -1011,7 +1033,7 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
                                                          LoadOp::Clear,
                                                          StoreOp::Store);
             markActiveSurfaceSampled();
-            appendRasterBatchWithExternalSamples(std::move(perLayer), entryColors, {});
+            appendBatchWithExternalSamples(std::move(perLayer), entryColors, {});
           }
           stagePayload = {};
           return;
@@ -1028,7 +1050,7 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
       } else {
         ensurePreserveOutputSurface();
       }
-      appendRasterBatchWithExternalSamples(std::move(stagePayload), {}, {});
+      appendBatchWithExternalSamples(std::move(stagePayload), {}, {});
     };
 
     prevStage = prevStage ? script.raster(label, {prevStage}, recordStage) : script.raster(label, {}, recordStage);

@@ -180,56 +180,70 @@ void ZVulkanDescriptorSet::updateStorageBuffer(uint32_t binding, ZVulkanBuffer& 
   VLOG(2) << "Updated storage buffer descriptor at binding " << binding;
 }
 
+void ZVulkanDescriptorSet::updateSampledImage(uint32_t binding, ZVulkanTexture& texture)
+{
+  CHECK(static_cast<bool>(texture.info().usage & vk::ImageUsageFlagBits::eSampled))
+    << "Sampled image at binding " << binding << " requires VK_IMAGE_USAGE_SAMPLED_BIT";
+  // Priming precedes the transitions to the layout used at dispatch.
+  updateImage(binding,
+              texture,
+              vk::DescriptorType::eSampledImage,
+              vk::ImageLayout::eShaderReadOnlyOptimal,
+              vk::ImageAspectFlagBits::eColor);
+}
+
 void ZVulkanDescriptorSet::updateStorageImage(uint32_t binding,
                                               ZVulkanTexture& texture,
                                               vk::ImageLayout layoutOverride,
                                               vk::ImageAspectFlags aspectOverride)
 {
-  CHECK(&texture.ownerDevice() == &m_device)
-    << "Storage-image descriptor references a texture from a different Vulkan device";
-  if (auto* backend = Z3DRendererVulkanBackend::current(); backend && backend->isRecording()) {
-    const bool alreadyInit = (m_initializedMask & (1ull << binding)) != 0ull;
-    backend->notifyDescriptorWriteWhileRecording(/*rewriteAttempt*/ alreadyInit);
-    CHECK(false) << "Descriptor write attempted during recording (storage image) at binding " << binding;
-    return;
-  }
-  CHECK(m_device.descriptorSetWritesAllowed())
-    << "Descriptor write attempted while another Vulkan backend is recording commands";
   const vk::ImageLayout effectiveLayout =
     (layoutOverride == vk::ImageLayout::eUndefined) ? texture.descriptorLayout() : layoutOverride;
   CHECK(effectiveLayout == vk::ImageLayout::eGeneral)
     << "Storage image descriptor requires VK_IMAGE_LAYOUT_GENERAL: binding=" << binding
     << " requested=" << enumOrUnderlying(effectiveLayout, 16);
-  // Build image info for storage image (no sampler)
-  auto info = texture.descriptorInfo(layoutOverride, aspectOverride);
+  updateImage(binding, texture, vk::DescriptorType::eStorageImage, effectiveLayout, aspectOverride);
+}
+
+void ZVulkanDescriptorSet::updateImage(uint32_t binding,
+                                       ZVulkanTexture& texture,
+                                       vk::DescriptorType type,
+                                       vk::ImageLayout layout,
+                                       vk::ImageAspectFlags aspect)
+{
+  CHECK_LT(binding, m_bindingStates.size());
+  CHECK(&texture.ownerDevice() == &m_device) << "Image descriptor references a texture from a different Vulkan device";
+  if (auto* backend = Z3DRendererVulkanBackend::current(); backend && backend->isRecording()) {
+    const bool alreadyInit = (m_initializedMask & (1ull << binding)) != 0ull;
+    backend->notifyDescriptorWriteWhileRecording(/*rewriteAttempt*/ alreadyInit);
+    CHECK(false) << "Descriptor write attempted during recording (image) at binding " << binding;
+    return;
+  }
+  CHECK(m_device.descriptorSetWritesAllowed())
+    << "Descriptor write attempted while another Vulkan backend is recording commands";
+  auto info = texture.descriptorInfo(layout, aspect);
   info.sampler = vk::Sampler{};
   const uint64_t bit = (1ull << binding);
   if ((m_initializedMask & bit) != 0ull) {
     const BindingState& state = m_bindingStates[binding];
-    if (state.kind == BindingState::Kind::Image && state.type == vk::DescriptorType::eStorageImage &&
-        state.imageInfo.sampler == info.sampler && state.imageInfo.imageView == info.imageView &&
-        state.imageInfo.imageLayout == info.imageLayout) {
+    if (state.kind == BindingState::Kind::Image && state.type == type && state.imageInfo.sampler == info.sampler &&
+        state.imageInfo.imageView == info.imageView && state.imageInfo.imageLayout == info.imageLayout) {
       return;
     }
   }
-  vk::WriteDescriptorSet descriptorWrite{.dstSet = m_descriptorSet,
-                                         .dstBinding = binding,
-                                         .dstArrayElement = 0,
-                                         .descriptorCount = 1,
-                                         .descriptorType = vk::DescriptorType::eStorageImage,
-                                         .pImageInfo = &info,
-                                         .pBufferInfo = nullptr,
-                                         .pTexelBufferView = nullptr};
-  std::vector<vk::WriteDescriptorSet> descriptorWrites = {descriptorWrite};
-  std::vector<vk::CopyDescriptorSet> descriptorCopies;
-  m_device.context().device().updateDescriptorSets(descriptorWrites, descriptorCopies);
+  const vk::WriteDescriptorSet descriptorWrite{.dstSet = m_descriptorSet,
+                                               .dstBinding = binding,
+                                               .descriptorCount = 1,
+                                               .descriptorType = type,
+                                               .pImageInfo = &info};
+  m_device.context().device().updateDescriptorSets(descriptorWrite, {});
   m_initializedMask |= bit;
   BindingState& state = m_bindingStates[binding];
   state.kind = BindingState::Kind::Image;
-  state.type = vk::DescriptorType::eStorageImage;
+  state.type = type;
   state.imageInfo = info;
   m_generation++;
-  VLOG(2) << "Updated storage image descriptor at binding " << binding;
+  VLOG(2) << "Updated image descriptor at binding " << binding;
 }
 
 } // namespace nim

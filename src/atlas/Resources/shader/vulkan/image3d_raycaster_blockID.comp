@@ -1,0 +1,78 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+#include "volume_projection.glslinc"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D lastRayDepth;
+layout(set = 0, binding = 1) uniform utexture3D pageDirectory;
+layout(set = 0, binding = 2) uniform utexture3D pageTableCache;
+layout(set = 0, binding = 3) uniform texture2DArray rayEntryExit;
+
+layout(push_constant) uniform DiscoveryParams {
+  float sampling_rate;
+  uint width;
+  uint height;
+  uint max_block_id;
+  uint ids_per_ray;
+} rp;
+
+#define ATLAS_COMPUTE_DISCOVERY
+#include "include/raycaster_paging.glslinc"
+#include "include/analytic_ray_setup.glslinc"
+
+// Same bitset and header as the raster compaction pass. Each count tracks
+// occupied workgroups in one four-ID band. Only the emit pass writes count.
+layout(std430, set = 3, binding = 0) buffer BlockUnique {
+  uint count;
+  uint counts[8];
+  uint payload[];
+};
+
+const uint INVALID_BLOCK_ID_FLAG = 0x80000000u;
+shared uint occupiedBands;
+shared uint recent[256];
+uint rayBands = 0u;
+
+void atlasRecordBlockID(int index, uint blockID)
+{
+  if (blockID == 0u || blockID == 0xFFFFFFFFu) return;
+  rayBands |= 1u << (uint(index) >> 2u);
+  if (blockID > rp.max_block_id) {
+    atomicOr(counts[0], INVALID_BLOCK_ID_FLAG);
+    return;
+  }
+
+  // Suppress duplicate global writes. A hash collision can only cause
+  // another idempotent bitset write, since we compare the entire ID.
+  uint slot = (blockID * 2654435761u) >> 24u;
+  if (atomicExchange(recent[slot], blockID) != blockID) {
+    atomicOr(payload[blockID >> 5u], 1u << (blockID & 31u));
+  }
+}
+
+#define ATLAS_PAGE_DIRECTORY pageDirectory
+#define ATLAS_PAGE_TABLE pageTableCache
+#include "include/block_id_discovery.glslinc"
+
+void main()
+{
+  uint lane = gl_LocalInvocationIndex;
+  if (lane == 0u) occupiedBands = 0u;
+  recent[lane] = 0u;
+  barrier();
+
+  // Out-of-bounds lanes still participate in both workgroup barriers.
+  uvec2 pixel = gl_GlobalInvocationID.xy;
+  if (all(lessThan(pixel, uvec2(rp.width, rp.height)))) {
+    float currentRayLength = texelFetch(lastRayDepth, ivec2(pixel), 0).x;
+    atlasDiscoverBlockIDs(vec2(pixel) + vec2(0.5), currentRayLength, int(rp.ids_per_ray));
+  }
+  if (rayBands != 0u) atomicOr(occupiedBands, rayBands);
+  barrier();
+
+  if (lane < 8u && (occupiedBands & (1u << lane)) != 0u) {
+    atomicAdd(counts[lane], 1u);
+  }
+}

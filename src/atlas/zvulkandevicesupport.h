@@ -219,6 +219,8 @@ struct ZVulkanDeviceSupport
     static constexpr uint32_t kBindlessSamplerDescriptors = 3u;
     static constexpr uint32_t kStorageBufferDescriptors = 1024u;
     static constexpr uint32_t kStorageImageDescriptors = 2048u;
+    // Each volume discovery output buffer can have four samplerless input images.
+    static constexpr uint32_t kTransientSampledImageDescriptors = 4u * kStorageBufferDescriptors;
     static constexpr uint32_t kMaxSets = 4096u;
 
     // maxPerSetDescriptors guarantees space for a single set, including its

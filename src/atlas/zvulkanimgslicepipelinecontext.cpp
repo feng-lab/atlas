@@ -708,21 +708,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     recorder.recordComputePass(compSpec);
 
     if (appendGpuUnique) {
-      {
-        vk::BufferMemoryBarrier2 bb{};
-        bb.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
-        bb.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
-        bb.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
-        bb.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
-        bb.buffer = outBuffer->buffer();
-        bb.offset = 0;
-        bb.size = sizeof(uint32_t);
-        vk::DependencyInfo dep{};
-        dep.bufferMemoryBarrierCount = 1;
-        dep.pBufferMemoryBarriers = &bb;
-        cmd.pipelineBarrier2(dep);
-      }
-      cmd.fillBuffer(outBuffer->buffer(), /*dstOffset=*/0, sizeof(uint32_t), /*data=*/0u);
+      // Emit reads the marked bits and starts its count at the initial header clear.
       {
         vk::BufferMemoryBarrier2 bb{};
         bb.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer;

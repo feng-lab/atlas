@@ -345,6 +345,7 @@ set(ATLAS_VK_SHADER_SOURCES
     # 3D raycasters
     image3d_raycaster.frag
     image3d_raycaster_blockID.frag
+    image3d_raycaster_blockID.comp
 
     # Volume single-channel
     volume_slice_with_colormap_single_channel.frag
@@ -503,7 +504,7 @@ endforeach()
 
 # Keep progress checks out of ordinary SPIR-V. Even a disabled specialization
 # constant slowed block discovery on the M5 Pro with MoltenVK.
-foreach(SRC image3d_raycaster.frag image3d_raycaster_blockID.frag)
+foreach(SRC image3d_raycaster.frag image3d_raycaster_blockID.frag image3d_raycaster_blockID.comp)
   atlas_compile_vulkan_shader(${SRC} guarded_${SRC} -DATLAS_GUARD_RAY_PROGRESS)
 endforeach()
 

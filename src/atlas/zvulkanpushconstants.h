@@ -157,6 +157,16 @@ struct RaycasterFastVolumePushConstants
 static_assert(sizeof(RaycasterFastVolumePushConstants) == 32u,
               "Raycaster fast volume push constants must match GLSL packing (5 floats + 3 uints)");
 
+struct BlockIdDiscoveryPushConstants
+{
+  float sampling_rate;
+  uint32_t width;
+  uint32_t height;
+  uint32_t max_block_id;
+  uint32_t ids_per_ray;
+};
+static_assert(sizeof(BlockIdDiscoveryPushConstants) == 20u);
+
 struct RaycasterProgressivePushConstants
 {
   float sampling_rate = 1.0f;

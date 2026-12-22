@@ -84,9 +84,7 @@ public:
   };
 
   void preRecordBindlessWarmup(const BindlessWarmupDesc& desc);
-  void preRecordPrimeBlockIdCompaction(const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& blockIdLease,
-                                       bool planarGeometry,
-                                       uint32_t maxBlockId);
+  void preRecordPrimeBlockIdCompaction(const ImgRaycasterPayload& payload);
 
 private:
   struct EntryVertex
@@ -344,15 +342,26 @@ private:
   // Pre-record prepared descriptor state for compaction.
   // These descriptor sets are allocated from the per-frame descriptor arena and
   // must be written only before command-buffer recording begins.
+  std::optional<vk::raii::DescriptorSetLayout> m_discoveryInputLayout;
+  std::optional<vk::raii::PipelineLayout> m_discoveryPipelineLayout;
+  struct DiscoveryKey
+  {
+    uint32_t levels;
+    bool sampleLodTransitions;
+    bool guardRayProgress;
+    auto operator<=>(const DiscoveryKey&) const = default;
+  };
+  std::map<DiscoveryKey, vk::raii::Pipeline> m_discoveryPipelines;
+
   struct PreparedBlockIdCompaction
   {
     VulkanBlockIdCompactionMethod method;
     ZVulkanBlockIdPlan plan;
     std::shared_ptr<ZVulkanBuffer> output;
     std::vector<std::unique_ptr<ZVulkanDescriptorSet>> descriptors;
+    std::unique_ptr<ZVulkanDescriptorSet> discoveryInputs;
   };
-  std::unordered_map<const Z3DScratchResourcePool::RenderTargetLease*, std::vector<PreparedBlockIdCompaction>>
-    m_preparedBlockIdCompactions;
+  std::unordered_map<const ImgBlockIdDiscovery*, std::vector<PreparedBlockIdCompaction>> m_preparedBlockIdCompactions;
 
   std::vector<ChannelResources> m_channelResources;
 
@@ -430,10 +439,14 @@ private:
   void uploadEntryGeometry(const ImgRaycasterPayload& payload);
   void ensureEntryGeometryUploadedThisFrame(const ImgRaycasterPayload& payload);
 
-  void ensureBlockIdCompactionPipeline(std::span<const VulkanBlockIdCompactionMethod> methods);
+  void ensureBlockIdCompactionPipeline(std::span<const VulkanBlockIdCompactionMethod> methods, bool computeDiscovery);
   BlockIdCompactionOutput& ensureBlockIdCompactOutput(BlockIdOutputKey outputKey, size_t bytes);
-  void
-  recordBlockIdCompaction(const RenderBatch& batch, const ImgRaycasterPayload& payload, vk::raii::CommandBuffer& cmd);
+  void prepareComputeDiscovery(const ImgRaycasterPayload& payload, PreparedBlockIdCompaction& pack);
+  const vk::raii::Pipeline& ensureDiscoveryPipeline(DiscoveryKey key);
+  void recordBlockIdCompaction(const RenderBatch& batch,
+                               const ImgRaycasterPayload& payload,
+                               vk::raii::CommandBuffer& cmd,
+                               const ProgressivePrepState* discovery = nullptr);
 
   ChannelResources& ensureChannelResources(size_t channelIndex);
 

@@ -19,6 +19,7 @@ public:
   void updateUniformBuffer(uint32_t binding, ZVulkanBuffer& buffer);
   void updateUniformBufferDynamic(uint32_t binding, ZVulkanBuffer& buffer, vk::DeviceSize range);
   void updateStorageBuffer(uint32_t binding, ZVulkanBuffer& buffer);
+  void updateSampledImage(uint32_t binding, ZVulkanTexture& texture);
   void updateStorageImage(uint32_t binding,
                           ZVulkanTexture& texture,
                           vk::ImageLayout layoutOverride = vk::ImageLayout::eGeneral,
@@ -44,6 +45,12 @@ public:
   }
 
 private:
+  void updateImage(uint32_t binding,
+                   ZVulkanTexture& texture,
+                   vk::DescriptorType type,
+                   vk::ImageLayout layout,
+                   vk::ImageAspectFlags aspect);
+
   struct BindingState
   {
     enum class Kind : uint8_t

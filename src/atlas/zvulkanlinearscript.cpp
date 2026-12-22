@@ -855,7 +855,7 @@ ZVulkanLinearScript::TextureUses ZVulkanLinearScript::collectTextureUses(std::sp
       recordUse(textureFromHandle(use.handle), /*reads=*/true, /*writes=*/false);
     }
 
-    auto requireLeaseColors = [&](const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& lease) {
+    auto requireLeaseColors = [&](const Z3DScratchResourcePool::RenderTargetLease* lease) {
       if (!lease || !lease->hasVulkanImage()) {
         return;
       }
@@ -869,11 +869,12 @@ ZVulkanLinearScript::TextureUses ZVulkanLinearScript::collectTextureUses(std::sp
         using T = std::decay_t<decltype(payload)>;
         if constexpr (std::is_same_v<T, ImgRaycasterPayload>) {
           if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction) {
-            requireLeaseColors(payload.blockIdLease);
+            CHECK(payload.blockIdDiscovery && payload.blockIdDiscovery->target);
+            requireLeaseColors(&*payload.blockIdDiscovery->target);
           }
         } else if constexpr (std::is_same_v<T, ImgSlicePayload>) {
           if (payload.stage == ImgSlicePayload::Stage::BlockIdDiscovery && payload.blockIdLease) {
-            requireLeaseColors(payload.blockIdLease);
+            requireLeaseColors(payload.blockIdLease.get());
           }
         } else {
         }
@@ -1035,15 +1036,9 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
     std::unordered_map<SliceWarmupKey, std::vector<size_t>, SliceWarmupKeyHash> sliceWarmupChannels;
     sliceWarmupChannels.reserve(16);
 
-    struct RaycasterBlockIdCompactionPrime
-    {
-      std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> lease;
-      bool planarGeometry = false;
-      uint32_t maxBlockId = 0;
-    };
-    std::unordered_map<const Z3DScratchResourcePool::RenderTargetLease*, RaycasterBlockIdCompactionPrime>
-      raycasterBlockIdCompactionPrimes;
-    raycasterBlockIdCompactionPrimes.reserve(8);
+    // The captured batches own these payloads until after pre-record. Prepare one
+    // output per discovery, in script order, once its sampled inputs are resident.
+    std::vector<const ImgRaycasterPayload*> raycasterCompactions;
 
     struct SliceBlockIdCompactionPrime
     {
@@ -1067,19 +1062,8 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
                 return;
               }
 
-              if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction) {
-                if (payload.blockIdLease && payload.blockIdLease->hasVulkanImage()) {
-                  auto* raw = payload.blockIdLease.get();
-                  auto& entry = raycasterBlockIdCompactionPrimes[raw];
-                  if (!entry.lease) {
-                    entry.lease = payload.blockIdLease;
-                    entry.planarGeometry = payload.planarGeometry;
-                    entry.maxBlockId = payload.image->maxPagedBlockID();
-                  } else {
-                    CHECK_EQ(entry.planarGeometry, payload.planarGeometry);
-                    CHECK_EQ(entry.maxBlockId, payload.image->maxPagedBlockID());
-                  }
-                }
+              if (payload.stage == ImgRaycasterPayload::Stage::ProgressiveCompaction || payload.computeBlockIds()) {
+                raycasterCompactions.push_back(&payload);
               }
 
               const bool planarGeometry = payload.planarGeometry;
@@ -1458,49 +1442,15 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
       }
     }
 
-    if (!raycasterBlockIdCompactionPrimes.empty()) {
-      struct PrimeGroup
-      {
-        const Z3DScratchResourcePool::RenderTargetLease* rawLease = nullptr;
-        std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease> lease;
-        bool planarGeometry = false;
-        uint32_t maxBlockId = 0;
-      };
-      std::vector<PrimeGroup> groups;
-      groups.reserve(raycasterBlockIdCompactionPrimes.size());
-
-      for (auto& [raw, entry] : raycasterBlockIdCompactionPrimes) {
-        if (!entry.lease) {
-          continue;
+    if (!raycasterCompactions.empty()) {
+      PreRecordNode prime;
+      prime.label = "prime_raycaster_blockid_compaction";
+      prime.fn = [batches = std::move(raycasterCompactions)](Z3DRendererVulkanBackend& backend, Z3DRendererBase&) {
+        for (const auto* payload : batches) {
+          backend.prePrimeImgRaycasterBlockIdCompaction(*payload);
         }
-        PrimeGroup g{};
-        g.rawLease = raw;
-        g.lease = entry.lease;
-        g.planarGeometry = entry.planarGeometry;
-        g.maxBlockId = entry.maxBlockId;
-        groups.emplace_back(std::move(g));
-      }
-
-      std::sort(groups.begin(), groups.end(), [](const PrimeGroup& a, const PrimeGroup& b) {
-        return a.rawLease < b.rawLease;
-      });
-
-      if (!groups.empty()) {
-        auto sharedGroups = std::make_shared<std::vector<PrimeGroup>>(std::move(groups));
-        PreRecordNode primeNode;
-        primeNode.label = "bindless_prime_raycaster_blockid_compaction";
-        primeNode.fn = [groups = std::move(sharedGroups)](Z3DRendererVulkanBackend& backend,
-                                                          Z3DRendererBase& renderer) {
-          (void)renderer;
-          for (const auto& g : *groups) {
-            backend.bindlessPrePrimeImgRaycasterBlockIdCompaction(g.lease,
-                                                                  g.planarGeometry,
-                                                                  g.maxBlockId,
-                                                                  "linear_script");
-          }
-        };
-        m_preRecordNodes.emplace_back(std::move(primeNode));
-      }
+      };
+      m_preRecordNodes.emplace_back(std::move(prime));
     }
 
     if (!sliceBlockIdCompactionPrimes.empty()) {

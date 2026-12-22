@@ -90,6 +90,7 @@ public:
   [[nodiscard]] vk::DescriptorSetLayout bindlessSampledImageDescriptorSetLayout();
   [[nodiscard]] ZVulkanBindlessDescriptorSet& bindlessSampledImagesForFrame(ZVulkanFrameExecutor::ActiveFrame& frame);
   [[nodiscard]] ZVulkanTexture& defaultBindlessPlaceholderTexture2D();
+  [[nodiscard]] ZVulkanTexture& defaultBindlessPlaceholderTexture2DArray();
   [[nodiscard]] bool retireBindlessTexture(const ZVulkanTexture& texture,
                                            const std::shared_ptr<void>& deferredResources);
   void beginBindlessFrameSlot(ZVulkanFrameExecutor::ActiveFrame& frame);

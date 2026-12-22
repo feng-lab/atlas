@@ -10,10 +10,10 @@ layout(std140, set = 1, binding = 0) uniform RaySetup {
 
 #include "analytic_ray_segment.glslinc"
 
-bool atlasFetchRaySegment(out vec4 entryTexCoordAndZ, out vec4 exitTexCoordAndZ, uint entryExitTexture)
+bool atlasFetchRaySegment(out vec4 entryTexCoordAndZ, out vec4 exitTexCoordAndZ, vec2 pixelCenter)
 {
   if (rs.clip_params.w != 0u) {
-    vec2 pixel = gl_FragCoord.xy * rs.pixel_scale_offset.xy + rs.pixel_scale_offset.zw;
+    vec2 pixel = pixelCenter * rs.pixel_scale_offset.xy + rs.pixel_scale_offset.zw;
     int count = int(min(rs.clip_params.x, uint(ATLAS_ANALYTIC_MAX_CLIP_PLANES)));
     return atlasIntersectVolume(atlasRayPlanePoint(rs.pixel_to_near, pixel),
                                 atlasRayPlanePoint(rs.pixel_to_far, pixel),
@@ -21,9 +21,13 @@ bool atlasFetchRaySegment(out vec4 entryTexCoordAndZ, out vec4 exitTexCoordAndZ,
                                 entryTexCoordAndZ, exitTexCoordAndZ);
   }
 
-  entryTexCoordAndZ =
-    texelFetch(atlas_bindlessSampler2DArrayNearest(entryExitTexture), ivec3(gl_FragCoord.xy, 0), 0);
-  exitTexCoordAndZ =
-    texelFetch(atlas_bindlessSampler2DArrayNearest(entryExitTexture), ivec3(gl_FragCoord.xy, 1), 0);
+#ifdef ATLAS_COMPUTE_DISCOVERY
+  #define ATLAS_RAY_SEGMENTS rayEntryExit
+#else
+  #define ATLAS_RAY_SEGMENTS atlas_bindlessSampler2DArrayNearest(rp.ray_entry_exit_tex_coord)
+#endif
+  entryTexCoordAndZ = texelFetch(ATLAS_RAY_SEGMENTS, ivec3(pixelCenter, 0), 0);
+  exitTexCoordAndZ = texelFetch(ATLAS_RAY_SEGMENTS, ivec3(pixelCenter, 1), 0);
+#undef ATLAS_RAY_SEGMENTS
   return !all(equal(entryTexCoordAndZ.xyz, exitTexCoordAndZ.xyz));
 }

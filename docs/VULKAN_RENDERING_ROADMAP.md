@@ -910,9 +910,27 @@ changes.
   picking on both backends. Desktop screenshots and interactive tiles retain it.
 - [ ] Repeat the compact PPLL comparison on a discrete GPU. Measure transparency and picking
   separately and warm every frame in flight before comparing timings.
-- [ ] Compare compute-based discovery against the specialized raster path. Preserve ray setup, clipping, sampling
-  phase, depth, level selection and resume position. Test conservative empty-space skipping at brick boundaries
-  and after transfer-function edits. Evaluate prefetch only when demand work and eviction safety are protected.
+- [x] **Add opt-in compute discovery for paged volumes.** Use
+  `--atlas_vk_compute_blockid_discovery=true` with GPU-unique compaction. Both paths share
+  traversal and visit each output pixel. Compute marks the bitset directly and reuses list
+  emission and CPU paging. Planar views, slices and the compaction benchmark retain raster targets.
+
+  On the M5 Pro, the 50-frame 4K export in both orders averaged 2.40 seconds of GPU discovery
+  and compaction with raster and 2.16 with compute. Rendering fell from 15.84 to 15.28 seconds
+  with automatic residency and from 18.95 to 17.82 seconds at 1,680 MiB. A single untiled
+  4K frame under that limit took 2.92 and 2.01 seconds respectively. The three-frame tiled
+  memory check recorded 178 MiB less peak Vulkan scratch usage at both budgets. A separate
+  replay attributed higher resident memory to clean pages mapped from the image region cache.
+
+  All 920 sorted request lists, 788 paging records and 100 PNGs matched the raster reference.
+  Each four-ID band agreed on whether it was empty. Compare occupancy because compute counts
+  workgroups. Camera motion, resizing, guarded traversal, proxy rays and recovery from
+  cancellation before and after a page fill passed.
+- [ ] **Validate compute discovery on other drivers before changing the default.** Compare
+  first-frame cost, refinement, exact requests and scratch usage under both budgets. Include
+  simultaneous tile workers on the Intel Mac and a native discrete GPU driver.
+- [ ] Test conservative empty-space skipping at brick boundaries and after transfer-function edits.
+  Evaluate prefetch only when demand work and eviction safety are protected.
 
 ## Release checks
 

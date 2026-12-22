@@ -11,23 +11,26 @@ ZVulkanDescriptorPool::ZVulkanDescriptorPool(ZVulkanDevice& device, ZVulkanDescr
   , m_kind(kind)
 {
   m_device.checkOwnerThread("create ordinary descriptor pool");
-  // Ordinary backend pools contain no sampled-image or sampler descriptors and
-  // deliberately omit eUpdateAfterBind. Only the device-owned bindless pool
-  // consumes the device-global update-after-bind descriptor budget.
-  const std::array<vk::DescriptorPoolSize, 4> poolSizes{
+  // Only the device-owned bindless pool consumes the update-after-bind budget.
+  using Policy = ZVulkanDeviceSupport::DescriptorPoolPolicy;
+  const std::array poolSizes{
     vk::DescriptorPoolSize{.type = vk::DescriptorType::eUniformBuffer,
-                           .descriptorCount = ZVulkanDeviceSupport::DescriptorPoolPolicy::kUniformBufferDescriptors},
+                           .descriptorCount = Policy::kUniformBufferDescriptors        },
     vk::DescriptorPoolSize{.type = vk::DescriptorType::eUniformBufferDynamic,
-                           .descriptorCount =
-                             ZVulkanDeviceSupport::DescriptorPoolPolicy::kUniformBufferDynamicDescriptors          },
+                           .descriptorCount = Policy::kUniformBufferDynamicDescriptors },
     vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageBuffer,
-                           .descriptorCount = ZVulkanDeviceSupport::DescriptorPoolPolicy::kStorageBufferDescriptors},
+                           .descriptorCount = Policy::kStorageBufferDescriptors        },
     vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageImage,
-                           .descriptorCount = ZVulkanDeviceSupport::DescriptorPoolPolicy::kStorageImageDescriptors },
+                           .descriptorCount = Policy::kStorageImageDescriptors         },
+    // Discovery inputs are per-pass. Omit this final entry from persistent pools.
+    vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage,
+                           .descriptorCount = Policy::kTransientSampledImageDescriptors},
   };
+  const uint32_t count = static_cast<uint32_t>(poolSizes.size());
   vk::DescriptorPoolCreateInfo poolInfo{.flags = {},
-                                        .maxSets = ZVulkanDeviceSupport::DescriptorPoolPolicy::kMaxSets,
-                                        .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+                                        .maxSets = Policy::kMaxSets,
+                                        .poolSizeCount =
+                                          kind == ZVulkanDescriptorPoolKind::Transient ? count : count - 1u,
                                         .pPoolSizes = poolSizes.data()};
   m_descriptorPool.emplace(m_device.context().device(), poolInfo);
 }

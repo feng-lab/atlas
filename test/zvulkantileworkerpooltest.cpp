@@ -10,6 +10,7 @@
 #include "z3drenderervulkanbackend.h"
 #include "z3drenderglobalstate.h"
 #include "z3drenderingengine.h"
+#include "z3dscratchresourcepool.h"
 #include "z3dtiledescriptor.h"
 #include "z3dtransferfunction.h"
 #include "z3dtransformparameter.h"
@@ -608,7 +609,7 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
     SCOPED_TRACE(std::string(blockIdCompactionMethodName(method)));
     SCOPED_TRACE(maxId);
     const bool mark = method == Method::AppendStorageParallelFlushGpuUnique;
-    constexpr uint32_t kHeaderWords = 1u + 8u; // Count or presence flag, then eight attachment counts.
+    constexpr uint32_t kHeaderWords = 1u + 8u; // Output count, then eight attachment counts.
     constexpr uint32_t kAttachments = 2u;
     const auto plan =
       ZVulkanBlockIdPlan::make(kWidth, kHeight, kAttachments, maxId, method, context.selectedDeviceSupport());
@@ -698,7 +699,7 @@ TEST(ZVulkanBlockIdCompactionTest, ParallelFlushPreservesCollidingIds)
         }
         ++expected[1u + att];
         if (mark) {
-          expected[0] = 1u;
+          // The mark pass must leave the output count at zero for emit.
           expected[kHeaderWords + id / 32u] |= 1u << (id % 32u);
         } else {
           expected[kHeaderWords + expected[0]] = id;
@@ -1339,7 +1340,14 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   EXPECT_NEAR(pixels.pixelColor(210, 210).red(), 100, 1);
 }
 
-void runPagedEndpointSmoke(RenderBackend backend)
+struct PagedEndpointCapture
+{
+  QImage forward;
+  QImage reverse;
+  bool hasBlockIdTarget = false;
+};
+
+void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapture* capture = nullptr)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
@@ -1406,6 +1414,15 @@ void runPagedEndpointSmoke(RenderBackend backend)
     const QImage pixels(output);
     ASSERT_EQ(pixels.size(), QSize(size, size));
     EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), 120, 1);
+    if (capture) {
+      (reverse ? capture->reverse : capture->forward) = pixels;
+    }
+  }
+  if (capture && backend == RenderBackend::Vulkan) {
+    const auto candidates = engine.globalParas().scratchPool().vulkanScratchBackingCandidates(true);
+    capture->hasBlockIdTarget = std::ranges::any_of(candidates, [](const auto& candidate) {
+      return candidate.usage == ScratchImageUsage::BlockId;
+    });
   }
 }
 
@@ -1423,6 +1440,33 @@ TEST(ZVulkanImagePagingTest, ResumesAtLastRaySample)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test paged ray endpoints";
   }
   runPagedEndpointSmoke(RenderBackend::Vulkan);
+}
+
+TEST(ZVulkanImagePagingTest, ComputeDiscoveryMatchesRasterAcrossRoundsWithoutBlockIdTargets)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to compare paged discovery paths";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_blockid_compaction_method", "append_storage_parallel_flush_gpu_unique"));
+  ASSERT_TRUE(setCommandLineOption("atlas_benchmark_vk_blockid_compaction", "false"));
+  ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "8"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", "0"));
+
+  // Use separate cold engines so a retained raster target cannot mask a compute allocation.
+  // The 65 × 65 viewport exercises partial workgroups and the final brick needs a second pass.
+  PagedEndpointCapture raster;
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "false"));
+  ASSERT_NO_FATAL_FAILURE(runPagedEndpointSmoke(RenderBackend::Vulkan, &raster));
+  EXPECT_TRUE(raster.hasBlockIdTarget);
+
+  PagedEndpointCapture compute;
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "true"));
+  ASSERT_NO_FATAL_FAILURE(runPagedEndpointSmoke(RenderBackend::Vulkan, &compute));
+  EXPECT_FALSE(compute.hasBlockIdTarget);
+  EXPECT_EQ(compute.forward, raster.forward);
+  EXPECT_EQ(compute.reverse, raster.reverse);
 }
 
 void runRayProgressSpecializationSmoke(RenderBackend backend)
@@ -2244,7 +2288,8 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
 
 void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
                                        NavigationMode mode = NavigationMode::Headless,
-                                       bool hiddenFirstChannel = false)
+                                       bool hiddenFirstChannel = false,
+                                       /*nullable*/ QImage* firstFrame = nullptr)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
@@ -2342,6 +2387,9 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
   QImage first, moved, resized, resizedReturn, restored;
   ASSERT_NO_FATAL_FAILURE(converge(first));
   expectVisibleMipAndSlice(first);
+  if (firstFrame) {
+    *firstFrame = first;
+  }
   moveTo(1890.f);
   ASSERT_NO_FATAL_FAILURE(converge(moved));
   EXPECT_NE(first, moved);
@@ -2432,6 +2480,36 @@ TEST(ZVulkanImagePagingTest, AnalyticInteractiveCameraMoveAndResize)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the interactive camera smoke";
   }
   runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan);
+}
+
+TEST(ZVulkanImagePagingTest, VolumeDiscoveryCoversInteractiveViewportRegardlessOfTargetScale)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to compare interactive volume discovery";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_blockid_compaction_method", "append_storage_parallel_flush_gpu_unique"));
+  ASSERT_TRUE(setCommandLineOption("atlas_benchmark_vk_blockid_compaction", "false"));
+  QImage reference;
+  for (const auto& [compute, scale] : {
+         std::pair{"false", "1.0"},
+         std::pair{"true",  "0.5"},
+         std::pair{"false", "1.5"}
+  }) {
+    SCOPED_TRACE(scale);
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", compute));
+    ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_scale", scale));
+    QImage frame;
+    ASSERT_NO_FATAL_FAILURE(
+      runAnalyticInteractiveCameraSmoke(RenderBackend::Vulkan, NavigationMode::Headless, false, &frame));
+    ASSERT_FALSE(frame.isNull());
+    if (reference.isNull()) {
+      reference = frame;
+    } else {
+      EXPECT_EQ(frame, reference);
+    }
+  }
 }
 
 TEST(ZVulkanImagePagingTest, HiddenFirstChannelSurvivesEvictionBetweenSliceLayers)

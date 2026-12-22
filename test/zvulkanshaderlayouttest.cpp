@@ -428,6 +428,13 @@ Block pushBlock(std::string_view block, std::string_view file)
       .fields = {FIELD(projectionView), FIELD(viewZ), FIELD(pixelScaleOffset), FIELD(depthPlane)}
     };
   }
+  if (block == "DiscoveryParams") {
+    using Host = BlockIdDiscoveryPushConstants;
+    return {
+      .bytes = sizeof(Host),
+      .fields = {FIELD(sampling_rate), FIELD(width), FIELD(height), FIELD(max_block_id), FIELD(ids_per_ray)}
+    };
+  }
   if (block == "RayParams") {
     if (file == "volume_raycaster_single_channel.frag") {
       using Host = RaycasterFastVolumePushConstants;

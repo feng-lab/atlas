@@ -1,0 +1,94 @@
+// Both passes visit exactly the same samples and stop at the same per-ray
+// request budget. The caller supplies the page textures and atlasRecordBlockID.
+bool atlasDiscoverBlockIDs(vec2 pixelCenter, float currentRayLength, int idsPerRay)
+{
+  if (currentRayLength > 1.0) { return false; }
+
+  vec4 entryTexCoordAndZ;
+  vec4 exitTexCoordAndZ;
+  if (!atlasFetchRaySegment(entryTexCoordAndZ, exitTexCoordAndZ, pixelCenter)) {
+    return false;
+  }
+  vec3 startRayPosition = entryTexCoordAndZ.xyz;
+  vec3 exitRayPosition  = exitTexCoordAndZ.xyz;
+
+  float zeFront = entryTexCoordAndZ.w;
+  float zeBack  = exitTexCoordAndZ.w;
+  int curLevel = 0;
+  vec2 pixelFootprint = atlasRayFootprint(zeFront, zeBack, pg.ze_to_screen_pixel_voxel_size);
+  float nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
+
+#if BLOCKID_DEBUG_ZE_DUMP
+  atlasRecordBlockID(0, floatBitsToUint(pg.ze_to_screen_pixel_voxel_size));
+  atlasRecordBlockID(1, floatBitsToUint(zeFront));
+#if ATLAS_BLOCK_ID_ATTACHMENTS > 1
+  atlasRecordBlockID(4, floatBitsToUint(pg.levels[min(3, LEVEL_COUNT - 1)].voxel_world_size_pad.x));
+  atlasRecordBlockID(5, floatBitsToUint(pg.levels[min(4, LEVEL_COUNT - 1)].voxel_world_size_pad.x));
+#endif
+#else
+  vec3 rayVector = exitRayPosition - startRayPosition;
+  vec3 numVoxels = abs(rayVector * pg.levels[curLevel].image_dimensions.xyz);
+  float stepSize = 1.0 / (rp.sampling_rate * max(max(numVoxels.x, numVoxels.y), numVoxels.z));
+
+  int missBlockIDsIndex = 0;
+
+  uvec3 pageDirAddress = uvec3(0xFFFFFFFFu);
+  uvec4 pageDirEntry   = uvec4(0xFFFFFFFFu);
+
+  bool finished = false;
+  for (int loop0=0; !finished && loop0<255; ++loop0) {
+    for (int loop1=0; !finished && loop1<255; ++loop1) {
+      float desiredVoxelSize = atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), pg.ze_to_screen_pixel_voxel_size);
+      while (curLevel + 1 < LEVEL_COUNT &&
+             (SAMPLE_LOD_TRANSITIONS ? currentRayLength >= nextLevelT
+                                     : pg.levels[curLevel+1].voxel_world_size_pad.x <= desiredVoxelSize)) {
+        ++curLevel;
+        nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
+        numVoxels = abs(rayVector * pg.levels[curLevel].image_dimensions.xyz);
+        stepSize = 1.0 / (rp.sampling_rate * max(max(numVoxels.x, numVoxels.y), numVoxels.z));
+      }
+      if (curLevel + 1 == LEVEL_COUNT) {
+        atlasRecordBlockID(missBlockIDsIndex, 0xFFFFFFFFu);
+        finished = true;
+        break;
+      }
+
+      vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
+      uvec3 voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
+      uvec3 pageTableCoord = voxelCoord / pg.image_block_size.xyz;
+      uvec3 directoryCoord = pageTableCoord / pg.page_table_block_size.xyz;
+      uvec3 curPageDirAddress = pg.levels[curLevel].page_directory_base.xyz + directoryCoord;
+      if (curPageDirAddress != pageDirAddress) {
+        pageDirAddress = curPageDirAddress;
+        pageDirEntry =
+          texelFetch(ATLAS_PAGE_DIRECTORY, ivec3(pageDirAddress), 0);
+      }
+      // Mapped bricks still participate in working-set selection. Only
+      // confirmed empty entries can be omitted from the request list.
+      bool emptyDirectory = pageDirEntry.w == 40000u;
+      bool requestBlock = pageDirEntry.w == 0u;
+      if (!emptyDirectory && !requestBlock) {
+        uvec3 address = pageDirEntry.xyz + pageTableCoord % pg.page_table_block_size.xyz;
+        requestBlock = texelFetch(ATLAS_PAGE_TABLE, ivec3(address), 0).w != 40000u;
+      }
+      if (requestBlock) {
+        uvec3 ids = pg.levels[curLevel].pos_to_block_ids.xyz;
+        uint blockID = ids.x + pageTableCoord.x + ids.y * pageTableCoord.y + ids.z * pageTableCoord.z;
+        atlasRecordBlockID(missBlockIDsIndex++, blockID);
+        if (missBlockIDsIndex == idsPerRay) {
+          finished = true;
+          break;
+        }
+      }
+
+      currentRayLength = atlasAdvancePastBlock(
+        emptyDirectory ? directoryCoord : pageTableCoord,
+        emptyDirectory ? pg.page_table_block_size.xyz * pg.image_block_size.xyz : pg.image_block_size.xyz,
+        pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
+        stepSize, nextLevelT, currentRayLength);
+      finished = currentRayLength > 1.0;
+    }
+  }
+#endif
+  return true;
+}

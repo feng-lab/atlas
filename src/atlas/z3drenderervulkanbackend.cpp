@@ -2823,7 +2823,8 @@ void Z3DRendererVulkanBackend::ensureSharedDescriptorLayouts()
     vk::DescriptorSetLayoutBinding binding{.binding = 0,
                                            .descriptorType = vk::DescriptorType::eUniformBufferDynamic,
                                            .descriptorCount = 1,
-                                           .stageFlags = vk::ShaderStageFlagBits::eFragment};
+                                           .stageFlags =
+                                             vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute};
     vk::DescriptorSetLayoutCreateInfo info{.bindingCount = 1, .pBindings = &binding};
     m_sharedDescriptorLayouts.imgRaySetup.emplace(vkDevice, info);
   }
@@ -2841,7 +2842,8 @@ void Z3DRendererVulkanBackend::ensureSharedDescriptorLayouts()
     vk::DescriptorSetLayoutBinding binding{.binding = 2,
                                            .descriptorType = vk::DescriptorType::eUniformBufferDynamic,
                                            .descriptorCount = 1,
-                                           .stageFlags = vk::ShaderStageFlagBits::eFragment};
+                                           .stageFlags =
+                                             vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute};
     vk::DescriptorSetLayoutCreateInfo info{.bindingCount = 1, .pBindings = &binding};
     m_sharedDescriptorLayouts.imgPageData.emplace(vkDevice, info);
   }
@@ -3374,21 +3376,10 @@ void Z3DRendererVulkanBackend::bindlessPreWarmupImgSlice(Z3DImg* image,
   m_imgSliceContext->preRecordBindlessWarmup(desc);
 }
 
-void Z3DRendererVulkanBackend::bindlessPrePrimeImgRaycasterBlockIdCompaction(
-  const std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>& blockIdLease,
-  bool planarGeometry,
-  uint32_t maxBlockId,
-  std::string_view debugLabel)
+void Z3DRendererVulkanBackend::prePrimeImgRaycasterBlockIdCompaction(const ImgRaycasterPayload& payload)
 {
-  CHECK(m_imgRaycasterContext != nullptr)
-    << "bindlessPrePrimeImgRaycasterBlockIdCompaction requires an img raycaster pipeline context";
-  CHECK(m_activeFrame != nullptr)
-    << "bindlessPrePrimeImgRaycasterBlockIdCompaction called without an active Vulkan frame"
-    << (debugLabel.empty() ? "" : " (") << debugLabel << (debugLabel.empty() ? "" : ")");
-  CHECK(!isRecording()) << "bindlessPrePrimeImgRaycasterBlockIdCompaction must run before command recording begins"
-                        << (debugLabel.empty() ? "" : " (") << debugLabel << (debugLabel.empty() ? "" : ")");
-
-  m_imgRaycasterContext->preRecordPrimeBlockIdCompaction(blockIdLease, planarGeometry, maxBlockId);
+  CHECK(m_imgRaycasterContext && m_activeFrame && !isRecording());
+  m_imgRaycasterContext->preRecordPrimeBlockIdCompaction(payload);
 }
 
 void Z3DRendererVulkanBackend::bindlessPrePrimeImgSliceBlockIdCompaction(
