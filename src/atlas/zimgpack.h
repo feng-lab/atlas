@@ -357,15 +357,12 @@ public:
                                   size_t depth,
                                   double displayRangeMin) const
   {
-    double maxIntensity;
-    if (m_blockInfo.cvisit(std::make_tuple(xyRatio, zRatio, sx, sy, sz, sc, t, width, height, depth),
-                           [&](const auto& x) {
-                             maxIntensity = x.second.second;
-                           })) {
-      return maxIntensity <= displayRangeMin;
-    }
-
-    return false;
+    bool empty = false;
+    m_blockMaxima.cvisit(std::make_tuple(xyRatio, zRatio, sx, sy, sz, sc, t, width, height, depth),
+                         [&](const auto& entry) {
+                           empty = entry.second <= displayRangeMin;
+                         });
+    return empty;
   }
 
   // only for non-disk-cached image
@@ -512,7 +509,7 @@ private:
 
   using BlockInfoKeyType =
     std::tuple<index_t, index_t, index_t, index_t, index_t, size_t, size_t, size_t, size_t, size_t>;
-  mutable boost::concurrent_flat_map<BlockInfoKeyType, std::pair<double, double>> m_blockInfo;
+  mutable boost::concurrent_flat_map<BlockInfoKeyType, double> m_blockMaxima;
 
   mutable std::mutex m_datasetFingerprintMutex;
   mutable std::atomic<bool> m_datasetFingerprintValid{false};

@@ -262,6 +262,12 @@ the five methods on the same attachments. Disable this check for timing runs bec
   refresh and retries with a mixed host/source batch. A local HTTP 500 on a fine chunk preserved existing volume
   and slice exports. Both succeeded after recovery. In a wider view, 28 bricks committed and the eight failed
   bricks remained unmapped. The capture still stopped before replacing the output.
+- [x] **Reduce work per new brick.** Both backends need only the source maximum to classify a block.
+  Scan integer values in the existing brick worker and keep the floating-point reduction unchanged.
+  On the M5 Pro, two opposite-order pairs of 50-frame 4K Vulkan exports averaged 3.13 → 2.71 s
+  in paging and 14.70 → 14.27 s rendering. All 200 frames and 1,336 paging records matched the
+  reference, excluding timings. Median time to full detail on movements requiring reads went from
+  56.9 to 53.3 ms on OpenGL and 44.6 to 42.9 ms on Vulkan. Resident frames changed little.
 
 ### Upload comparison
 

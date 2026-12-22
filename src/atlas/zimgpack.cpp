@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <zbenchtimer.h>
 
 ABSL_FLAG(bool,
@@ -172,6 +173,29 @@ void forEachNeuroglancerChunkBestEffortBlocking(const nim::ZNeuroglancerPrecompu
 namespace nim {
 
 namespace {
+
+// Bricks are already read in parallel. Reduce integer values directly so each
+// worker can vectorize its scan without scheduling a nested reduction.
+double blockMaximum(const ZImg& image)
+{
+  if (image.isEmpty() || image.voxelFormat() == VoxelFormat::Float) {
+    // Preserve the existing floating-point comparison and NaN behavior.
+    double minimum;
+    double maximum;
+    image.computeMinMax(minimum, maximum);
+    return maximum;
+  }
+
+  return imgTypeDispatcher(image.info(), [&]<typename T>() -> double {
+    T maximum = std::numeric_limits<T>::lowest();
+    for (size_t t = 0; t < image.numTimes(); ++t) {
+      for (const auto value : std::span(image.timeData<T>(t), image.timeVoxelNumber())) {
+        maximum = std::max(maximum, value);
+      }
+    }
+    return static_cast<double>(maximum);
+  });
+}
 
 void reportFileReadBytesToStatsSink(void* user, const ZIoReadStatsContext& ctx, size_t bytes)
 {
@@ -2361,22 +2385,37 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
     CHECK(t == 0);
   }
 
-  bool needToUpdateBlockInfo = false;
-  double maxIntensity;
-  if (m_blockInfo.cvisit(
-        std::make_tuple(xyRatio, zRatio, sx, sy, sz, sc, t, resInfo.width, resInfo.height, resInfo.depth),
-        [&](const auto& x) {
-          maxIntensity = x.second.second;
-        })) {
-    if (maxIntensity <= displayRangeMin) {
-      if (statsSink) {
-        statsSink->onImgRegionBlockResolved(statsContext, ZImgRegionBlockSource::SkippedEmpty, 0, /*empty=*/true);
-      }
-      co_return std::shared_ptr<ZImg>();
+  const BlockInfoKeyType blockKey{xyRatio, zRatio, sx, sy, sz, sc, t, resInfo.width, resInfo.height, resInfo.depth};
+  bool empty = false;
+  const bool known = m_blockMaxima.cvisit(blockKey, [&](const auto& entry) {
+    empty = entry.second <= displayRangeMin;
+  });
+  if (empty) {
+    if (statsSink) {
+      statsSink->onImgRegionBlockResolved(statsContext, ZImgRegionBlockSource::SkippedEmpty, 0, /*empty=*/true);
     }
-  } else {
-    needToUpdateBlockInfo = true;
+    co_return std::shared_ptr<ZImg>();
   }
+
+  // Cache the maximum in source units before display conversion or resizing.
+  const auto isNewEmptyBlock = [&](const ZImg& block) {
+    if (known) {
+      return false;
+    }
+    maybeCancel(cancellationToken);
+    const double maximum = blockMaximum(block);
+    m_blockMaxima.emplace(blockKey, maximum);
+    if (maximum <= displayRangeMin) {
+      if (statsSink) {
+        statsSink->onImgRegionBlockResolved(statsContext,
+                                            ZImgRegionBlockSource::SourceRead,
+                                            block.byteNumber(),
+                                            /*empty=*/true);
+      }
+      return true;
+    }
+    return false;
+  };
 
   maybeCancel(cancellationToken);
 
@@ -2520,24 +2559,8 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
       }
     }
 
-    if (needToUpdateBlockInfo) {
-      maybeCancel(cancellationToken);
-
-      double minv;
-      double maxv;
-      res->computeMinMax(minv, maxv);
-      m_blockInfo.emplace(
-        std::make_tuple(xyRatio, zRatio, sx, sy, sz, sc, t, resInfo.width, resInfo.height, resInfo.depth),
-        std::make_pair(minv, maxv));
-      if (maxv <= displayRangeMin) {
-        if (statsSink) {
-          statsSink->onImgRegionBlockResolved(statsContext,
-                                              ZImgRegionBlockSource::SourceRead,
-                                              res ? res->byteNumber() : 0,
-                                              /*empty=*/true);
-        }
-        co_return std::shared_ptr<ZImg>();
-      }
+    if (isNewEmptyBlock(*res)) {
+      co_return std::shared_ptr<ZImg>();
     }
 
     if (res->isSameType(resInfo)) {
@@ -2617,24 +2640,8 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
   }
   co_await folly::coro::collectAllRange(std::move(tileTasks));
 
-  if (needToUpdateBlockInfo) {
-    maybeCancel(cancellationToken);
-
-    double minv;
-    double maxv;
-    res->computeMinMax(minv, maxv);
-    m_blockInfo.emplace(
-      std::make_tuple(xyRatio, zRatio, sx, sy, sz, sc, t, resInfo.width, resInfo.height, resInfo.depth),
-      std::make_pair(minv, maxv));
-    if (maxv <= displayRangeMin) {
-      if (statsSink) {
-        statsSink->onImgRegionBlockResolved(statsContext,
-                                            ZImgRegionBlockSource::SourceRead,
-                                            res ? res->byteNumber() : 0,
-                                            /*empty=*/true);
-      }
-      co_return std::shared_ptr<ZImg>();
-    }
+  if (isNewEmptyBlock(*res)) {
+    co_return std::shared_ptr<ZImg>();
   }
 
   if (res->isSameType(resInfo)) {

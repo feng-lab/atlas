@@ -145,6 +145,54 @@ TEST(ZImgOmeTiffPack, FailedOpenReleasesPreviouslyDecodedTiles)
   EXPECT_FALSE(cache.contains(unreadable->first));
 }
 
+TEST(ZImgOmeTiffPack, BlockMaximumUsesSourceValuesAcrossDisplayRangeChanges)
+{
+  const auto check = []<typename T>(VoxelFormat format, T peak) {
+    SCOPED_TRACE(static_cast<double>(peak));
+    // Exercise the paged reader with a single tile. The only bright voxel
+    // is at the end of a row whose length is not a SIMD multiple.
+    constexpr size_t width = 257;
+    ZImgSource source;
+    source.filenames = {QStringLiteral("synthetic.nim")};
+    source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+    ZImgInfo info(width, 1, 1, 1, 1, sizeof(T), format);
+    auto tile = std::make_shared<ZImg>(info);
+    tile->fill(peak - 2);
+    tile->timeData<T>(0)[width - 1] = peak;
+    std::vector<std::shared_ptr<ZImgSubBlock>> tiles{std::make_shared<ZImgPackSubBlock>(tile, 1, 0, 0, 0, 0, width, 1)};
+    ZImgPack pack(source, &info, &tiles);
+    const ZImgInfo output(width, 1);
+    const auto read = [&](double minimum) {
+      return folly::coro::blockingWait(pack.readRegionToImgAsync(1,
+                                                                 1,
+                                                                 0,
+                                                                 0,
+                                                                 0,
+                                                                 0,
+                                                                 0,
+                                                                 output,
+                                                                 minimum,
+                                                                 peak + 1.,
+                                                                 nullptr,
+                                                                 {},
+                                                                 ZImgPack::ReadRegionCachePolicy::Bypass));
+    };
+
+    EXPECT_FALSE(pack.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, width, 1, 1, peak));
+    EXPECT_EQ(read(peak), nullptr);
+    EXPECT_TRUE(pack.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, width, 1, 1, peak));
+    EXPECT_FALSE(pack.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, width, 1, 1, peak - 1.));
+    const std::shared_ptr<ZImg> visible = read(peak - 1.);
+    ASSERT_NE(visible, nullptr);
+    EXPECT_GT(visible->timeData<uint8_t>(0)[width - 1], 0);
+    EXPECT_EQ(read(peak), nullptr);
+  };
+
+  check(VoxelFormat::Unsigned, uint16_t{4095});
+  check(VoxelFormat::Signed, int16_t{-7});
+  check(VoxelFormat::Float, -0.25f);
+}
+
 TEST(ZImgOmeTiffPack, CountsSourceTileReadsSeparatelyFromAssembledRegions)
 {
   QTemporaryDir directory;
