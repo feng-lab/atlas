@@ -982,13 +982,24 @@ changes.
   volumes with fresh shader entry names. Repeating those names in new processes showed no consistent
   benefit. Keep serial creation. A separate worker-cache merge experiment crashed during cache
   destruction on MoltenVK 1.4.2.
-- [ ] **Isolate neuron rendering differences.** With 201 SWCs, warm Vulkan frames were faster on
-  the M5 Pro in both orders. Repeat the Radeon comparison and check overlapping primitives at wide
-  clip ranges. At 1920 × 1440 without antialiasing the APIs differed in coverage at 152 samples
-  on the M5 Pro. Resolving the samples reproduced each backend’s own antialiased alpha within one
-  level. At 960 × 720, adding two off-camera objects to a single neuron left the foreground
-  unchanged but increased the number of pixels with RGB differences above eight levels from
-  4 to 85. Check depth precision and lighting independently of silhouette coverage.
+- [x] **Isolate neuron rendering differences.** With antialiasing off, one SWC covered the same
+  2,470 pixels with and without two offscreen objects. Swapping only the projection depth coefficients
+  reproduced the opposite image exactly on each API. Widening the range increased the number of
+  pixels differing by more than eight RGB levels between APIs from 4 to 85. All 85 rays had two
+  modeled surfaces within two depth increments. Coverage differences are separate.
+- [x] **Improve perspective depth precision for SWCs.** On the M5 Pro, a 20-frame orbit around
+  201 SWCs at 960 × 720 without antialiasing had 7,402 opaque pixel disagreements above 128 RGB
+  levels. The integrated near-plane adjustment reduced this to 1,023 and preserved each backend’s
+  alpha. On those original outliers, agreement with the modeled front color within two levels rose
+  from 4,361 to 7,040 on OpenGL and from 2,841 to 6,974 on Vulkan. Four-tile outputs matched
+  single-tile rendering. Reusing unchanged group depths cut measured clipping work across load and
+  export from 287 to 44 ms. The median query during camera motion took 0.31 ms.
+- [x] **Protect both eyes and picking.** A center-only prototype lost foreground in all 26 stereo
+  poses selected for risk. The shared stereo envelope preserved coverage and reduced large
+  disagreements from 18,228 to 6,796. The picking check exposed an OpenGL row offset in direct
+  object, depth and neighborhood reads. Both APIs now pass the same surface-depth regression.
+- [ ] Repeat the orbit and stereo comparisons on a discrete GPU. Check continuous interaction with
+  edited trees and monitor the cost of rebuilding bounds on large animated collections.
 
 ## Release checks
 

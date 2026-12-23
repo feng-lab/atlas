@@ -2021,6 +2021,13 @@ Stereo and Screenshots
 - Perspective stereo converges at the camera target. Changes to clipping planes must leave both eye
   positions unchanged. Orthographic views use parallel rays with an offset based on the current frustum.
   Keep the legacy eye separation angle in scene and animation data for compatibility.
+- The canonical engine may tighten the perspective near plane for Normal-mode SWCs. Bound the full
+  frame and both eyes together, then use the same range for drawing, picking and all tiles. Keep the
+  scene range for mixed geometry, selection overlays, bounding boxes and other SWC modes. Reuse
+  object-space groups across transforms, but invalidate their projected depths on any bounds change.
+  Apply the object transform to centers and the size scale to world-space radii.
+- Geometry picking uses top-left widget coordinates. After device scaling, convert to bottom-left
+  attachment rows with `height - 1 - y` for object, depth and neighborhood queries.
 - Select runtime mesh detail once for both eyes before cropping the frame. Include chunks visible to either
   eye and use the finer requested detail where both see a chunk. Resolve parent fallback on that shared
   selection so a coarse parent cannot overlap detail requested by the other eye.

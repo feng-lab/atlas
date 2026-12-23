@@ -33,6 +33,7 @@
 #include "zrenderthreadexecutor_tls.h"
 #include "zswc.h"
 #include "zswcdoc.h"
+#include "zswcpack.h"
 #include "zvulkanbindlessdescriptorset.h"
 #include "zvulkanblockidplan.h"
 #include "zvulkanbuffer.h"
@@ -2090,6 +2091,156 @@ TEST(Z3DGeometryTest, VulkanTiledSphereAndConeShading)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the tiled geometry smoke";
   }
   runTiledGeometryShadingSmoke(RenderBackend::Vulkan);
+}
+
+void runSwcClippingSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  ZSwc swc;
+  // A distant sphere, a close one under the left eye and an offscreen
+  // segment crossing the eye plane all belong to the same bounding box.
+  swc.appendRoot(SwcNode(1, 3, 20., 0., 0., 8., -1));
+  swc.appendRoot(SwcNode(2, 3, -10., 0., 592., 1., -1));
+  auto root = swc.appendRoot(SwcNode(3, 3, 80., 0., 590., 1., -1));
+  swc.appendChild(root, SwcNode(4, 3, 80., 0., 610., 1., 3));
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("clipping.swc"));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  constexpr int size = 129;
+  constexpr int center = size / 2;
+  engine.setOutputSize(glm::uvec2(size));
+  engine.globalParas().setDevicePixelRatio(1.f);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Rendering Mode StringIntOption"] = "Normal";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Perspective);
+  camera.setFieldOfView(glm::radians(45.f));
+  camera.setCamera({20.f, 0.f, 600.f}, {20.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+  camera.resetCameraNearFarPlane(engine.boundBoxOfObjs({id}));
+  engine.camera().set(camera);
+  const auto output = directory.filePath(QStringLiteral("clipping.png"));
+  const auto checkPicking = [&](float frontDistance) {
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+    const auto& view = engine.camera().get();
+    EXPECT_FLOAT_EQ(view.farDist(), camera.farDist());
+    auto& picking = engine.globalParas().pickingManager;
+    EXPECT_EQ(picking.pickingObjectAtWidgetPos({center, center}).objectId, id);
+    const float depth = (1.f - view.nearDist() / frontDistance) * view.farDist() / (view.farDist() - view.nearDist());
+    EXPECT_NEAR(picking.depthAtWidgetPos({center, center}), depth, 1e-5f);
+    // The topmost covered row detects a one-pixel Y error in either picking path.
+    const QImage image(output);
+    ASSERT_FALSE(image.isNull());
+    int y = 0;
+    while (y < size && !qAlpha(image.pixel(center, y))) {
+      ++y;
+    }
+    ASSERT_LT(y, size);
+    EXPECT_EQ(picking.pickingObjectAtWidgetPos({center, y}).objectId, id);
+    EXPECT_LT(picking.depthAtWidgetPos({center, y}), 1.f);
+    const auto hits = picking.sortPickingObjectsByDistanceToPos({center, y}, 0, true);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits.front().objectId, id);
+    EXPECT_FLOAT_EQ(picking.depthAtWidgetPos({center, 0}), 1.f);
+  };
+  checkPicking(592.f);
+  const float tightened = engine.camera().get().nearDist();
+  EXPECT_GT(tightened, 100.f);
+
+  // Both changes take place without moving the camera. Drawing the box
+  // needs the full range. Translating the tree puts the close node on axis.
+  state["Bound Box StringIntOption"] = "Bound Box";
+  engine.read(id, state);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), camera.nearDist());
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  auto& transform = state.at("Coord Transform 3DTransform").as_object();
+  transform["Translation Vec3"] = json::value_from(glm::vec3(30.f, 0.f, 0.f));
+  engine.read(id, state);
+  checkPicking(7.f);
+  transform["Translation Vec3"] = json::value_from(glm::vec3(0.f));
+  engine.read(id, state);
+  checkPicking(592.f);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+
+  auto& pack = doc.swcDoc().swcPack(id);
+  pack.setSelectedNodes({pack.rootNodes().front()});
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), camera.nearDist());
+  pack.setSelectedNodes({});
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+
+  // An edit can change the closest surface independently of camera movement.
+  // Put the close isolated root beyond the first search group.
+  ZSwc edited;
+  for (int i = 1; i <= 256; ++i) {
+    edited.appendRoot(SwcNode(i, 3, 80., double(i), 0., 8., -1));
+  }
+  edited.appendRoot(SwcNode(257, 3, 20., 0., 592., 1., -1));
+  pack.replaceSwcWithUndo(QStringLiteral("Add nearby node"), std::move(edited));
+  checkPicking(7.f);
+  pack.undoStack()->undo();
+  checkPicking(592.f);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+
+  // The 600-unit convergence distance places the left eye at x = -10.
+  // The close node is outside the central frustum and fills the left center.
+  engine.camera().setCamera({0.f, 0.f, 600.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+  const auto stereo = Z3DScreenShotType::FullSideBySideStereoView;
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size, stereo));
+  const QImage reference(output);
+  ASSERT_EQ(reference.size(), QSize(2 * size, size));
+  EXPECT_GT(qAlpha(reference.pixel(center, center)), 0);
+  EXPECT_EQ(qAlpha(reference.pixel(size + center, center)), 0);
+  const auto tiled = directory.filePath(QStringLiteral("clipping-tiles.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, stereo, 65, 4));
+  EXPECT_EQ(QImage(tiled), reference);
+
+  // Switching a mesh on and off must restore the scene range and then the SWC range.
+  engine.camera().set(camera);
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {19.f, -1.f, 597.f},
+    {21.f, -1.f, 597.f},
+    {20.f, 1.f,  597.f}
+  });
+  mesh.setIndices({0, 1, 2});
+  mesh.generateNormals();
+  const auto meshId = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("near mesh"), {}, json::object{});
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), camera.nearDist());
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+  EXPECT_EQ(engine.globalParas().pickingManager.pickingObjectAtWidgetPos({center, center}).objectId, meshId);
+  doc.setObjVisible(meshId, false);
+  checkPicking(592.f);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+}
+
+TEST(Z3DGeometryTest, OpenGLSwcClippingProtectsStereoAndPicking)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the SWC clipping smoke";
+  }
+  runSwcClippingSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanSwcClippingProtectsStereoAndPicking)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC clipping smoke";
+  }
+  runSwcClippingSmoke(RenderBackend::Vulkan);
 }
 
 void runTiledBackgroundSmoke(RenderBackend backend)

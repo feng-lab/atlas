@@ -114,9 +114,9 @@ public:
     updatePara();
   }
 
-  void resetCameraNearFarPlane(const ZBBox<glm::dvec3>& bound)
+  void resetCameraNearFarPlane(const ZBBox<glm::dvec3>& bound, double nearestVisibleDepth = 0.)
   {
-    m_value.resetCameraNearFarPlane(bound);
+    m_value.resetCameraNearFarPlane(bound, nearestVisibleDepth);
     updatePara();
   }
 

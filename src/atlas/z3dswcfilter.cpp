@@ -19,11 +19,17 @@ Z3DSwcFilter::Z3DSwcFilter(Z3DGlobalParameters& globalParas, QObject* parent, si
   , m_interactionMode(InteractionMode::Select)
   , m_objectId(objectId)
 {
+  // Invalidate before the view's boundBoxChanged handler queries the new transform.
+  connect(this, &Z3DSwcFilter::boundBoxChanged, this, [this]() {
+    m_clippingView.reset();
+  });
+
   // rendering primitive
   m_renderingPrimitive.addOptions("Normal", "Line", "Sphere", "Cylinder");
   m_renderingPrimitive.select("Normal");
   connect(&m_renderingPrimitive, &ZStringIntOptionParameter::valueChanged, this, &Z3DSwcFilter::updateBoundBox);
   addParameter(m_renderingPrimitive);
+  connect(&m_boundBoxMode, &ZParameter::valueChanged, this, &Z3DSwcFilter::boundBoxChanged);
 
   connect(&m_swcColorParameters.colorMode,
           &ZStringIntOptionParameter::valueChanged,
@@ -187,6 +193,13 @@ void Z3DSwcFilter::setData(ZSwcPack& swcPack)
   initializeRotationCenterIfDefault();
 
   connect(m_swcPack, &ZSwcPack::selectionChanged, this, &Z3DSwcFilter::invalidateResult);
+  connect(m_swcPack, &ZSwcPack::selectionChanged, this, [this]() {
+    const bool selected = !m_swcPack->selectedNodes().empty();
+    if (m_hasNodeSelection != selected) {
+      m_hasNodeSelection = selected;
+      Q_EMIT boundBoxChanged();
+    }
+  });
   connect(this, &Z3DSwcFilter::treeNodeSelected, m_swcPack, &ZSwcPack::onTreeNodeSelected);
   connect(m_swcPack, &ZSwcPack::swcChanged, this, &Z3DSwcFilter::updateData);
   connect(m_swcPack, &ZSwcPack::lockedStateChanged, this, &Z3DSwcFilter::invalidateResult);
@@ -436,33 +449,119 @@ void Z3DSwcFilter::addSelectionBox(const ZSwc::ConstSwcTreeNode& tn, std::vector
   lines.emplace_back(xmax, ymax, zmax);
 }
 
-void Z3DSwcFilter::prepareData()
+namespace {
+
+// This is a search granularity, never a limit on how many primitives can be visited.
+constexpr size_t kClippingGroupSize = 256;
+
+// Sphere centers and segment endpoints use the object's affine transform. Radii
+// are world-space distances scaled independently, including on reflected axes.
+ZBBox<glm::dvec3> worldBound(const glm::mat4& transform, float scale, const ZBBox<glm::vec4>& local)
 {
-  if (!m_dataIsInvalid) {
-    return;
+  glm::dvec3 lo(transform[3]);
+  glm::dvec3 hi = lo;
+  glm::dvec3 magnitude = glm::abs(lo);
+  for (int i = 0; i < 3; ++i) {
+    const glm::dvec3 column(transform[i]);
+    const auto a = column * double(local.minCorner[i]);
+    const auto b = column * double(local.maxCorner[i]);
+    lo += glm::min(a, b);
+    hi += glm::max(a, b);
+    magnitude += glm::max(glm::abs(a), glm::abs(b));
+  }
+  // Bound the error of a float affine transform even when large terms cancel.
+  // CPU and shader compilers can group or contract the four products differently.
+  constexpr double transformError = 8. * std::numeric_limits<float>::epsilon();
+  const auto padding = magnitude * transformError + double(scale * local.maxCorner.w);
+  return {lo - padding, hi + padding};
+}
+
+} // namespace
+
+bool Z3DSwcFilter::supportsTightClipping() const
+{
+  // Selection boxes, handles and screen-space lines can extend beyond the solids.
+  return m_renderingPrimitive.isSelected("Normal") && m_boundBoxMode.isSelected("No Bound Box") && !m_hasNodeSelection;
+}
+
+std::span<const double> Z3DSwcFilter::clippingGroupDepths(const Z3DPerspectiveBounds& view)
+{
+  // Loading and applying transforms updates objects one at a time. Reuse the
+  // bounds of untouched trees, including any groups already refined at this pose.
+  if (m_clippingView == view) {
+    return m_groupDepths;
   }
 
-  deregisterPickingObjects();
+  prepareGeometry();
+  if (m_clippingGroups.empty()) {
+    // A forest may have isolated roots. Cover the node and segment arrays independently.
+    for (size_t start = 0; start < m_pointAndRadius.size(); start += kClippingGroupSize) {
+      auto& group = m_clippingGroups.emplace_back();
+      const size_t end = std::min(start + kClippingGroupSize, m_pointAndRadius.size());
+      for (size_t i = start; i < end; ++i) {
+        group.expand(m_pointAndRadius[i]);
+        if (i < m_baseAndBaseRadius.size()) {
+          const auto& base = m_baseAndBaseRadius[i];
+          const auto& axis = m_axisAndTopRadius[i];
+          group.expand(base);
+          group.expand(glm::vec4(base.xyz() + axis.xyz(), axis.w));
+        }
+      }
+    }
+  }
+  m_groupDepths.clear();
+  m_groupDepths.reserve(m_clippingGroups.size());
+  const auto transform = coordTransform();
+  const float scale = sizeScale();
+  for (const auto& local : m_clippingGroups) {
+    m_groupDepths.push_back(view.nearestDepth(worldBound(transform, scale, local)));
+  }
+  m_clippingView = view;
+  return m_groupDepths;
+}
 
-  // convert swc to format that glsl can use
+double Z3DSwcFilter::refineClippingGroup(size_t group)
+{
+  CHECK(m_clippingView.has_value());
+  CHECK_LT(group, m_groupDepths.size());
+  const auto& view = *m_clippingView;
+  const auto transform = coordTransform();
+  const float scale = sizeScale();
+  const auto sphereBound = [&](const glm::vec4& sphere) {
+    return worldBound(transform, scale, ZBBox<glm::vec4>(sphere));
+  };
+  const size_t start = group * kClippingGroupSize;
+  const size_t end = std::min(start + kClippingGroupSize, m_pointAndRadius.size());
+  double nearest = std::numeric_limits<double>::infinity();
+  for (size_t i = start; i < end; ++i) {
+    nearest = std::min(nearest, view.nearestDepth(sphereBound(m_pointAndRadius[i])));
+    if (i < m_baseAndBaseRadius.size()) {
+      // The cone lies inside the convex hull of its endpoint spheres. A segment
+      // can cross the view even when both endpoints are outside it.
+      const auto& base = m_baseAndBaseRadius[i];
+      const auto& axis = m_axisAndTopRadius[i];
+      auto box = sphereBound(base);
+      box.expand(sphereBound(glm::vec4(base.xyz() + axis.xyz(), axis.w)));
+      nearest = std::min(nearest, view.nearestDepth(box));
+    }
+  }
+  m_groupDepths[group] = nearest;
+  return nearest;
+}
+
+void Z3DSwcFilter::prepareGeometry()
+{
+  if (!m_geometryDirty) {
+    return;
+  }
+  // Clipping can run before the first render. Share CPU geometry without touching
+  // the renderers or picking registrations until process() runs.
   m_axisAndTopRadius.clear();
   m_baseAndBaseRadius.clear();
   m_pointAndRadius.clear();
   m_lines.clear();
 
-  bool checkRadius = false; // m_renderingPrimitive.isSelected("Normal") || m_renderingPrimitive.isSelected("Cylinder");
   for (const auto& [n1, n2] : m_swcPack->decompsedNodePairs()) {
-    if (checkRadius && n1->radius < std::numeric_limits<double>::epsilon() &&
-        n2->radius < std::numeric_limits<double>::epsilon()) {
-      checkRadius = false;
-      Q_EMIT renderingError("Reset SWC Rendering Mode.\n"
-                            "SWC contains segments with zero radius. "
-                            "The geometrical primitive of SWC rendering "
-                            "will be set to 'Line' to "
-                            "make those segments visible.");
-      m_renderingPrimitive.select("Line");
-    }
-
     glm::vec4 baseAndbRadius, axisAndtRadius;
     // make sure base has smaller radius.
     if (n1->radius <= n2->radius) {
@@ -481,6 +580,13 @@ void Z3DSwcFilter::prepareData()
     m_pointAndRadius.emplace_back(tn->x, tn->y, tn->z, std::max(.5, tn->radius));
   }
 
+  m_geometryDirty = false;
+}
+
+void Z3DSwcFilter::prepareData()
+{
+  deregisterPickingObjects();
+  prepareGeometry();
   m_coneRenderer.setData(&m_baseAndBaseRadius, &m_axisAndTopRadius);
   m_lineRenderer.setData(std::move(m_lines));
   m_sphereRenderer.setData(&m_pointAndRadius);
@@ -504,6 +610,9 @@ void Z3DSwcFilter::updateData()
 {
   cancelMouseGesture();
 
+  m_hasNodeSelection = !m_swcPack->selectedNodes().empty();
+  m_geometryDirty = true;
+  m_clippingGroups.clear();
   m_dataIsInvalid = true;
   m_colorDirty = true;
   invalidateResult();

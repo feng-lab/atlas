@@ -63,6 +63,7 @@ ABSL_DECLARE_FLAG(bool, atlas_enable_benchmark_raw_mip_export);
 ABSL_DECLARE_FLAG(bool, atlas_enable_benchmark_screen_space_sufficiency_audit);
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -1427,6 +1428,35 @@ void Z3DRenderingEngine::resetCameraCenter()
   camera().resetCamera(m_boundBox, Z3DCamera::ResetOption::PreserveViewVector);
 }
 
+double Z3DRenderingEngine::nearestVisibleDepth() const
+{
+  const auto& viewCamera = m_globalParas->camera.get();
+  if (!viewCamera.isPerspectiveProjection()) {
+    return 0.;
+  }
+
+  // The ordinary scene range remains authoritative for mixed scenes, including
+  // volumes and multiscale meshes whose resident geometry can change mid-frame.
+  const Z3DSwcView* swcs = nullptr;
+  for (const auto& view : m_3dObjViews) {
+    if (auto* swcView = dynamic_cast<const Z3DSwcView*>(view.get())) {
+      swcs = swcView;
+    } else {
+      if (!view->boundBox().empty()) {
+        return 0.;
+      }
+      // A loading object or a pending visibility update can have empty document bounds.
+      for (auto* filter : view->filters()) {
+        const auto* bounded = dynamic_cast<const Z3DBoundedFilter*>(filter);
+        if (!bounded || bounded->isVisible() || bounded->isSelected()) {
+          return 0.;
+        }
+      }
+    }
+  }
+  return swcs ? swcs->nearestVisibleDepth(viewCamera) : 0.;
+}
+
 void Z3DRenderingEngine::resetCameraClippingRange()
 {
   // VLOG(1) << "resetCameraClippingRange";
@@ -1436,11 +1466,12 @@ void Z3DRenderingEngine::resetCameraClippingRange()
     // deriving a different projection from its independently updated views.
     return;
   }
-  if (!m_mutex.try_lock()) {
+  if (m_resettingClippingRange || camera().isApplyingRenderRegionFrustum()) {
     return;
   }
-  camera().resetCameraNearFarPlane(m_boundBox);
-  m_mutex.unlock();
+  // Updating the camera parameter emits valueChanged synchronously.
+  const QScopedValueRollback<bool> guard(m_resettingClippingRange, true);
+  camera().resetCameraNearFarPlane(m_boundBox, nearestVisibleDepth());
 }
 
 bool Z3DRenderingEngine::takeFixedSizeScreenShot(const QString& filename,
@@ -1628,8 +1659,7 @@ void Z3DRenderingEngine::prepareVulkanInteractiveRegion(const Z3DTileDescriptor&
   CHECK_GT(attachmentExtent.x, 0u);
   CHECK_GT(attachmentExtent.y, 0u);
 
-  setOutputSize(attachmentExtent);
-  m_globalParas->camera.viewportChanged(fullOutputExtent);
+  setRenderSize(attachmentExtent, fullOutputExtent);
   setRenderingRegion(region);
   m_vulkanInteractiveRegion = region;
 }
@@ -1723,8 +1753,7 @@ uint64_t Z3DRenderingEngine::submitVulkanTile(const Z3DTileDescriptor& tile,
   m_vkDevice->ensureSubmissionUsable();
 
   maybeCancel(cancellationToken);
-  setOutputSize(attachmentExtent);
-  m_globalParas->camera.viewportChanged(fullOutputExtent);
+  setRenderSize(attachmentExtent, fullOutputExtent);
   setRenderingRegion(tile);
 
   const FrameProcessResult frameResult = processFrameWithIdentity(renderStereoPair, false, cancellationToken);
@@ -2421,6 +2450,7 @@ void Z3DRenderingEngine::init()
     // near/far distances. Re-deriving clipping from worker-local bounds would
     // change its projection and can create visible seams between tiles.
     connect(&camera(), &Z3DCameraParameter::valueChanged, this, &Z3DRenderingEngine::resetCameraClippingRange);
+    resetCameraClippingRange();
   }
 
   LOG(INFO) << "3D Renderer Inited.";
@@ -2805,17 +2835,24 @@ glm::uvec2 Z3DRenderingEngine::outputSize() const
 
 void Z3DRenderingEngine::setOutputSize(const glm::uvec2& size)
 {
-  if (m_outputSize == size) {
-    return;
+  setRenderSize(size, size);
+}
+
+void Z3DRenderingEngine::setRenderSize(const glm::uvec2& attachment, const glm::uvec2& fullExtent)
+{
+  CHECK_GT(attachment.x, 0u);
+  CHECK_GT(attachment.y, 0u);
+  // Only the full output defines the camera. Tile edges can change attachment
+  // dimensions without changing the projection, and the reverse holds on restore.
+  const bool resized = m_outputSize != attachment;
+  if (resized) {
+    getGLFocus();
+    m_outputSize = attachment;
   }
-
-  CHECK_GT(size.x, 0u);
-  CHECK_GT(size.y, 0u);
-
-  getGLFocus();
-  m_outputSize = size;
-  m_globalParas->camera.viewportChanged(size);
-  updateAllFilterSizes();
+  m_globalParas->camera.viewportChanged(fullExtent);
+  if (resized) {
+    updateAllFilterSizes();
+  }
 }
 
 void Z3DRenderingEngine::updatePipeline()
@@ -2832,6 +2869,14 @@ void Z3DRenderingEngine::updatePipeline()
         continue;
       }
       m_pipeline.push_back(filter);
+      // View-driven changes can precede the queued document visibility update.
+      if (auto* bounded = dynamic_cast<Z3DBoundedFilter*>(filter)) {
+        connect(bounded,
+                &Z3DBoundedFilter::objVisibleChanged,
+                this,
+                &Z3DRenderingEngine::resetCameraClippingRange,
+                Qt::UniqueConnection);
+      }
       if (auto* img = dynamic_cast<Z3DImgFilter*>(filter)) {
         volumeFilters.push_back(img);
       } else if (auto* geom = dynamic_cast<Z3DGeometryFilter*>(filter)) {
@@ -3835,8 +3880,7 @@ Z3DRenderedTile Z3DRenderingEngine::renderDirectExportTile(const Z3DTileDescript
     // to smaller regions if the original working set does not fit.
     const bool wholeFrame = region.validOutputExtent() == region.fullOutputExtent();
     if (!wholeFrame) {
-      setOutputSize(region.attachmentExtent());
-      m_globalParas->camera.viewportChanged(region.fullOutputExtent());
+      setRenderSize(region.attachmentExtent(), region.fullOutputExtent());
       setRenderingRegion(region);
     }
 

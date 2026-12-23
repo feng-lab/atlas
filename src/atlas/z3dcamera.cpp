@@ -4,10 +4,6 @@
 #include <cmath>
 
 namespace nim {
-namespace {
-// Retain the historical eye separation of 1/30 of the convergence distance.
-constexpr float kStereoHalfBaselineRatio = 1.f / 60.f;
-} // namespace
 
 Z3DCamera::Z3DCamera(RenderBackend backend)
     : m_backend(backend)
@@ -122,7 +118,7 @@ void Z3DCamera::resetCamera(double xmin,
   resetCamera(ZBBox<glm::dvec3>(glm::dvec3(xmin, ymin, zmin), glm::dvec3(xmax, ymax, zmax)), options);
 }
 
-void Z3DCamera::resetCameraNearFarPlane(const ZBBox<glm::dvec3>& bound)
+void Z3DCamera::resetCameraNearFarPlane(const ZBBox<glm::dvec3>& bound, double nearestVisibleDepth)
 {
   double a = m_viewVector[0];
   double b = m_viewVector[1];
@@ -178,8 +174,16 @@ void Z3DCamera::resetCameraNearFarPlane(const ZBBox<glm::dvec3>& bound)
 
   // Compare at the stored precision. An absolute tolerance in world units
   // can retain a previous frame's projection when the scene is very small.
-  const float nearDist = static_cast<float>(range[0]);
+  float nearDist = static_cast<float>(range[0]);
   const float farDist = static_cast<float>(range[1]);
+  if (isPerspectiveProjection() && nearDist > 0.f && nearestVisibleDepth < range[1]) {
+    // Doubling preserves the significand used for the frustum extents. An arbitrary
+    // new distance can change pixel rays through rounding in the projection matrix.
+    const double limit = 0.99 * nearestVisibleDepth;
+    while (2. * nearDist <= limit) {
+      nearDist *= 2.f;
+    }
+  }
   if (nearDist == m_nearDist && farDist == m_farDist) {
     return;
   }

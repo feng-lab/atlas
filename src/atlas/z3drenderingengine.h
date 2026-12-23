@@ -527,7 +527,9 @@ private:
 
   // Update sizes for all filters in the pipeline, walking from sinks back
   // towards sources, using the engine's output size as the global target.
+  void setRenderSize(const glm::uvec2& attachment, const glm::uvec2& fullExtent);
   void updateAllFilterSizes();
+  [[nodiscard]] double nearestVisibleDepth() const;
 
   std::vector<Z3DMeshFilter*> resolveMeshBoundsForExport(folly::CancellationToken cancellationToken);
 
@@ -687,7 +689,7 @@ private:
 
   boost::unordered_flat_set<QEvent::Type> m_eventTypes;
 
-  std::mutex m_mutex;
+  bool m_resettingClippingRange = false;
 
   double m_progress = 0;
   bool m_vulkanInteractivePresentationActive = false;

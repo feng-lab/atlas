@@ -202,7 +202,11 @@ public:
 
   // Reset the camera near far plane based on the bounding box (see resetCamera).
   // This ensures that nothing is clipped by the near far planes
-  void resetCameraNearFarPlane(const ZBBox<glm::dvec3>& bound);
+  // The default depth (at the eye) leaves the ordinary scene range unchanged.
+  void resetCameraNearFarPlane(const ZBBox<glm::dvec3>& bound, double nearestVisibleDepth = 0.);
+
+  // The eyes converge at the camera target with a baseline of 1/30 of its distance.
+  static constexpr float kStereoHalfBaselineRatio = 1.f / 60.f;
 
   void resetCameraNearFarPlane(double xmin, double xmax, double ymin, double ymax, double zmin, double zmax);
 

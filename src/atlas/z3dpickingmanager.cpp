@@ -15,6 +15,16 @@ namespace nim {
 
 namespace {
 
+// Widget pixels are top-left based. OpenGL rows run from zero through height - 1.
+[[nodiscard]] glm::ivec2 glPickingPixel(glm::ivec2 topLeft, glm::uvec2 size)
+{
+  CHECK_GT(size.x, 0u);
+  CHECK_GT(size.y, 0u);
+  const glm::ivec2 last = glm::ivec2(size) - 1;
+  const auto pixel = glm::clamp(topLeft, glm::ivec2(0), last);
+  return {pixel.x, last.y - pixel.y};
+}
+
 [[nodiscard]] uint64_t unsignedDistance(int64_t lhs, int64_t rhs) noexcept
 {
   const uint64_t lhsBits = static_cast<uint64_t>(lhs);
@@ -340,9 +350,7 @@ Z3DPickingManager::PickingObject Z3DPickingManager::pickingObjectAtWidgetPos(glm
   if (!m_renderTarget) {
     return {};
   }
-  auto texSize = glm::ivec3(m_renderTarget->attachment(GL_COLOR_ATTACHMENT0)->dimension());
-  pos[1] = texSize[1] - pos[1];
-  return pickingObjectOfColor(m_renderTarget->colorAtPos(pos));
+  return pickingObjectOfColor(m_renderTarget->colorAtPos(glPickingPixel(pos, m_renderTarget->size())));
 }
 
 const void* Z3DPickingManager::objectAtWidgetPos(glm::ivec2 pos)
@@ -382,9 +390,7 @@ GLfloat Z3DPickingManager::depthAtWidgetPos(glm::ivec2 pos)
   if (!m_renderTarget) {
     return 1.0f;
   }
-  auto texSize = glm::ivec2(m_renderTarget->size());
-  pos[1] = texSize[1] - pos[1];
-  return m_renderTarget->depthAtPos(pos);
+  return m_renderTarget->depthAtPos(glPickingPixel(pos, m_renderTarget->size()));
 }
 
 std::vector<Z3DPickingManager::PickingObject>
@@ -479,11 +485,7 @@ Z3DPickingManager::sortPickingObjectsByDistanceToPos(const glm::ivec2& pos, int 
     return {};
   }
 
-  physPos.x = std::clamp(physPos.x, 0, width - 1);
-  physPos.y = std::clamp(physPos.y, 0, height - 1);
-
-  // GL path: match objectAtWidgetPos's y-flip convention.
-  const int baseY = height - physPos.y;
+  physPos = glPickingPixel(physPos, m_renderTarget->size());
 
   if (physRadius < 0) {
     physRadius = std::max(width, height);
@@ -495,11 +497,11 @@ Z3DPickingManager::sortPickingObjectsByDistanceToPos(const glm::ivec2& pos, int 
     std::make_unique_for_overwrite<glm::col4[]>(Z3DTexture::bypePerPixel(dataFormat, dataType) * tex->numPixels() / 4);
   tex->downloadTextureToBuffer(dataFormat, dataType, glBuf.get());
 
-  for (int y = std::max(0, baseY - physRadius); y <= std::min(height - 1, baseY + physRadius); ++y) {
+  for (int y = std::max(0, physPos.y - physRadius); y <= std::min(height - 1, physPos.y + physRadius); ++y) {
     for (int x = std::max(0, physPos.x - physRadius); x <= std::min(width - 1, physPos.x + physRadius); ++x) {
       glm::col4 color = glBuf[(y * width) + x];
       std::swap(color.r, color.b);
-      recordColor(x - physPos.x, y - baseY, color);
+      recordColor(x - physPos.x, y - physPos.y, color);
     }
   }
 

@@ -1,6 +1,9 @@
 #include "z3dswcview.h"
 
 #include "z3dcanvas.h"
+#include "z3dperspectivebounds.h"
+
+#include <algorithm>
 
 namespace nim {
 
@@ -9,6 +12,50 @@ Z3DSwcView::Z3DSwcView(ZSwcDoc& doc, Z3DRenderingEngine& engine)
 {
   docSwcsAdded(m_doc.objs());
   connect(&m_doc, &ZSwcDoc::objAdded, this, &Z3DSwcView::docSwcAdded);
+}
+
+double Z3DSwcView::nearestVisibleDepth(const Z3DCamera& camera) const
+{
+  const Z3DPerspectiveBounds view(camera);
+  struct Candidate
+  {
+    double depth;
+    Z3DSwcFilter* filter;
+    size_t group;
+  };
+  std::vector<Candidate> candidates;
+  for (const auto& [id, filter] : m_idToFilter) {
+    if (filter->isSelected()) {
+      return 0.;
+    }
+    if (!filter->isVisible()) {
+      continue;
+    }
+    if (!filter->supportsTightClipping()) {
+      return 0.;
+    }
+    const auto depths = filter->clippingGroupDepths(view);
+    for (size_t i = 0; i < depths.size(); ++i) {
+      if (std::isfinite(depths[i])) {
+        candidates.push_back({depths[i], filter.get(), i});
+      }
+    }
+  }
+
+  // Refine front to back. Once the closest remaining box cannot improve the
+  // bound, no other group can affect the near plane either.
+  const auto farther = [](const Candidate& a, const Candidate& b) {
+    return a.depth > b.depth;
+  };
+  std::make_heap(candidates.begin(), candidates.end(), farther);
+  double nearest = std::numeric_limits<double>::infinity();
+  while (!candidates.empty() && candidates.front().depth < nearest) {
+    const auto& candidate = candidates.front();
+    nearest = std::min(nearest, candidate.filter->refineClippingGroup(candidate.group));
+    std::pop_heap(candidates.begin(), candidates.end(), farther);
+    candidates.pop_back();
+  }
+  return nearest;
 }
 
 void Z3DSwcView::docSwcsAdded(const std::vector<size_t>& objs)

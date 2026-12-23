@@ -1,5 +1,6 @@
 #include "z3dtiledescriptor.h"
 #include "z3dcamera.h"
+#include "z3dperspectivebounds.h"
 #include "z3draysetup.h"
 #include "z3dvolumeprojection.h"
 #include "zmesh.h"
@@ -32,6 +33,52 @@ const Z3DTileDescriptor& descriptorAt(const std::vector<Z3DTileDescriptor>& desc
   });
   CHECK(tileIt != descriptors.end());
   return *tileIt;
+}
+
+TEST(Z3DCameraClippingTest, NearPlanePreservesFramingAndFallsBackForOrthographicViews)
+{
+  const ZBBox<glm::dvec3> bounds({-900., -900., -900.}, {900., 900., 900.});
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    Z3DCamera camera(backend);
+    camera.setCamera({0.f, 0.f, 100.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+    camera.setWindowAspectRatio(1.37f);
+    camera.resetCameraNearFarPlane(bounds);
+    const auto original = camera;
+    camera.resetCameraNearFarPlane(bounds, 80.);
+    EXPECT_FLOAT_EQ(camera.nearDist(), original.nearDist() * 64.f);
+    EXPECT_FLOAT_EQ(camera.farDist(), original.farDist());
+    for (const auto eye : {MonoEye, LeftEye, RightEye}) {
+      for (int column = 0; column < 3; ++column) {
+        EXPECT_EQ(glm::vec2(camera.projectionMatrix(eye)[column]), glm::vec2(original.projectionMatrix(eye)[column]));
+      }
+    }
+    camera.resetCameraNearFarPlane(bounds, std::numeric_limits<double>::infinity());
+    EXPECT_EQ(camera, original);
+    camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+    camera.resetCameraNearFarPlane(bounds, 80.);
+    EXPECT_FLOAT_EQ(camera.nearDist(), original.nearDist());
+  }
+}
+
+TEST(Z3DCameraClippingTest, FullFrameBoundsContainBothEyeFrustaAcrossConvergence)
+{
+  Z3DCamera camera;
+  camera.setCamera({100.f, -200.f, 300.f}, {11.f, 18.f, 0.f}, {0.f, 1.f, 0.f});
+  camera.setWindowAspectRatio(1.6f);
+  const Z3DPerspectiveBounds view(camera);
+  for (const auto eye : {MonoEye, LeftEye, RightEye}) {
+    const auto& projection = camera.projectionMatrix(eye);
+    for (const float depth : {1.f, camera.centerDist(), 2.f * camera.centerDist()}) {
+      for (const float x : {-1.f, 1.f}) {
+        for (const float y : {-1.f, 1.f}) {
+          const glm::vec2 slope =
+            (glm::vec2(x, y) + glm::vec2(projection[2])) / glm::vec2(projection[0].x, projection[1].y);
+          const auto point = camera.inverseViewMatrix(eye) * glm::vec4(slope * depth, -depth, 1.f);
+          EXPECT_LE(view.nearestDepth(ZBBox<glm::dvec3>(glm::dvec3(point))), depth);
+        }
+      }
+    }
+  }
 }
 
 void expectTileProjectionMatchesFullCamera(RenderBackend backend, Z3DCamera::ProjectionType projectionType)

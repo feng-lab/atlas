@@ -1,6 +1,7 @@
 #pragma once
 
 #include "z3dgeometryfilter.h"
+#include "z3dperspectivebounds.h"
 #include "zoptionparameter.h"
 #include "zswcpack.h"
 #include "zcolormap.h"
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -39,6 +41,10 @@ public:
   ~Z3DSwcFilter() override;
 
   void setData(ZSwcPack& swcPack);
+
+  [[nodiscard]] bool supportsTightClipping() const;
+  [[nodiscard]] std::span<const double> clippingGroupDepths(const Z3DPerspectiveBounds& view);
+  [[nodiscard]] double refineClippingGroup(size_t group);
 
   bool isReady(Z3DEye eye) const override;
 
@@ -112,6 +118,7 @@ protected:
   void renderPicking(Z3DEye eye) override;
 
   void prepareData();
+  void prepareGeometry();
 
   void updateData();
 
@@ -160,6 +167,12 @@ private:
   ZSwc* m_pressedSwc = nullptr;
   const ZSwc::SwcTreeNode* m_pressedSwcTreeNode = nullptr;
 
+  // Object-space center bounds and radius range. Camera and transform changes reuse them.
+  std::vector<ZBBox<glm::vec4>> m_clippingGroups;
+  std::optional<Z3DPerspectiveBounds> m_clippingView;
+  std::vector<double> m_groupDepths;
+  bool m_geometryDirty = true;
+  bool m_hasNodeSelection = false;
   std::vector<glm::vec4> m_baseAndBaseRadius;
   std::vector<glm::vec4> m_axisAndTopRadius;
   std::vector<glm::vec4> m_swcColors1;
