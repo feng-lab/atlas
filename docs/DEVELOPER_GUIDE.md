@@ -286,6 +286,15 @@ Native TIFF And OME-TIFF
 - BigTIFF output is selected automatically for `.ome.tf2/.ome.tf8/.ome.btf` filenames or when the projected full-resolution plus pyramid payload is too large for classic TIFF offsets.
 - Targeted regression coverage lives in `test/zimgtifftest.cpp`, `test/zimgometifftest.cpp`, and `test/zimgometiffpacktest.cpp`; fixtures are generated at runtime for native TIFF tiled/stripped paging, multi-series `TiffData` mapping, multi-file and binary-only metadata resolution, SubIFD pyramid reads, tiled pyramidal writes, and pack overview selection.
 
+### Native CZI mosaics
+
+- At acquisition resolution the highest valid mosaic index (M) wins within each plane and channel.
+  Z selects the focal plane. Atlas preserves directory order for ties, missing indices and reduced
+  pyramid levels. See the [ZEISS scaling accessor](https://github.com/ZEISS/libczi/blob/main/Src/libCZI/SingleChannelScalingTileAccessor.cpp#L181-L240).
+- Missing channels and invalid pixels leave earlier measurements visible. For restitching, a
+  full-resolution crop matching a unique, complete, unmasked acquisition can extract that tile.
+  `test/zimgczioverlaptest.cpp` exercises direct, paged and tracing reads.
+
 ### Bio-Formats Image Bridge
 
 - Atlas reads Bio-Formats-backed image files through `ZImgBioFormats`.

@@ -1914,7 +1914,7 @@ The tables below include the common names, vendor names, and aliases users usual
 | OME-TIFF, Open Microscopy Environment TIFF | `.ome.tif`, `.ome.tiff`, `.ome.tf2`, `.ome.tf8`, `.ome.btf` | TIFF pixels plus OME-XML acquisition and dimension metadata. | Native Atlas reader/writer. Atlas writes tiled pyramidal OME-TIFF with SubIFD overviews and BigTIFF when required. |
 | OME-XML companion metadata | `.ome.xml`, `.companion.ome`, `.ome` | OME metadata files that may accompany pixel data. | Dependency-backed; usually useful only with the related image files present. |
 | Zeiss LSM, Laser Scanning Microscope | `.lsm` | Zeiss confocal microscopy stacks in a TIFF-derived container. | Native Atlas reader. |
-| Zeiss CZI, Carl Zeiss Image | `.czi` | Zeiss microscopy container with scenes, channels, pyramids, and metadata. | Native reader first; Bio-Formats fallback can cover additional variants. |
+| Zeiss CZI, Carl Zeiss Image | `.czi` | Zeiss microscopy scenes and tiled pyramids, including Zstd compression and valid-pixel masks. | Native reader first; Bio-Formats fallback can cover additional variants. |
 | Zeiss AxioVision ZVI | `.zvi` | Zeiss AxioVision microscopy images. | Bio-Formats-backed. |
 | Leica LIF, LOF, XLEF | `.lif`, `.lof`, `.xlef`, `.lei` | Leica microscope project/image containers and sidecar metadata. | Native reader for `.lif`/`.lof`/`.xlef`; Bio-Formats fallback. Keep related sidecar files together. |
 | Vaa3D raw, V3DRAW | `.v3draw`, `.raw` | Minimal XYZCT raw stacks used by Vaa3D and neuron-imaging workflows. | Native Atlas reader/writer. |

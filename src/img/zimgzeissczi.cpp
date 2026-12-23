@@ -1,5 +1,7 @@
 #include "zimgzeissczi.h"
 
+#include "zczipixelmask.h"
+#include "zczizstd.h"
 #include "zimgjpegxr.h"
 #include "zimgjpeg.h"
 #include "zimgopenimageio.h"
@@ -20,7 +22,6 @@
 #include <utility>
 
 // #define DUMP_CZI_INFO
-#define NO_MIXED_TILE
 
 namespace {
 
@@ -130,7 +131,7 @@ ZImgInfo readCZITileInfo(std::ifstream& inputFileStream, const CZITile& tile)
   return info;
 }
 
-ZImg readCZITile(std::ifstream& inputFileStream, const CZITile& tile)
+ZImg readCZITile(std::ifstream& inputFileStream, const CZITile& tile, std::optional<ZCziPixelMask>* mask = nullptr)
 {
   ZImg res;
   SegmentHeader sh;
@@ -148,7 +149,18 @@ ZImg readCZITile(std::ifstream& inputFileStream, const CZITile& tile)
   index_t directoryEntrySize = compactSize<DirectoryEntryDV>() + directoryEntriesSize;
   auto fill = std::max(0_z, 256 - directoryEntrySize - 16);
 
-  inputFileStream.seekg(directoryEntriesSize + fill + sb.metaDataSize, std::ios_base::cur);
+  const auto bytes = sh.usedSize > 0 ? sh.usedSize : sh.allocatedSize;
+  const auto overhead = 16 + directoryEntrySize + fill + static_cast<int64_t>(sb.metaDataSize) + sb.attachmentSize;
+  if (sh.usedSize > sh.allocatedSize || sb.directoryEntry.dimensionCount < 0 || sb.metaDataSize < 0 ||
+      sb.attachmentSize < 0 || sb.dataSize < 0 || bytes < overhead || sb.dataSize > bytes - overhead) {
+    throw ZException("Invalid CZI sub-block extent");
+  }
+  if (mask && sb.attachmentSize) {
+    inputFileStream.seekg(directoryEntriesSize + fill, std::ios_base::cur);
+    *mask = ZCziPixelMask::read(inputFileStream, sb.metaDataSize, sb.dataSize, sb.attachmentSize);
+  } else {
+    inputFileStream.seekg(directoryEntriesSize + fill + sb.metaDataSize, std::ios_base::cur);
+  }
 
   if (sb.dataSize > 0) {
     std::vector<uint8_t, boost::alignment::aligned_allocator<uint8_t, 64>> fileBuf(192 + sb.dataSize);
@@ -242,6 +254,25 @@ ZImg readCZITile(std::ifstream& inputFileStream, const CZITile& tile)
         res = ZImg(info);
         ZImgFormat::fixDimensionOrder(fileBuf.data(), dimensionOrder, res, pixelTypeIsBGR(sb.directoryEntry.pixelType));
         break;
+      case 5: // Zstd0
+      case 6: { // Zstd1
+        res = ZImg(info);
+        const std::span<const uint8_t> compressed(fileBuf.data(), static_cast<size_t>(sb.dataSize));
+        if (info.depth == 1 && info.numTimes == 1 && info.numChannels == 1 && dimensionOrder.startsWith(u"XY")) {
+          decodeCziZstd(compressed,
+                        sb.directoryEntry.compression,
+                        sb.directoryEntry.pixelType,
+                        {res.timeData<uint8_t>(0), info.byteNumber()});
+        } else {
+          auto pixels = std::make_unique_for_overwrite<uint8_t[]>(info.byteNumber());
+          decodeCziZstd(compressed,
+                        sb.directoryEntry.compression,
+                        sb.directoryEntry.pixelType,
+                        {pixels.get(), info.byteNumber()});
+          ZImgFormat::fixDimensionOrder(pixels.get(), dimensionOrder, res, pixelTypeIsBGR(sb.directoryEntry.pixelType));
+        }
+        break;
+      }
       case 2: // LZW
       {
         res = ZImg(info);
@@ -309,88 +340,128 @@ ZImg readCZITile(std::ifstream& inputFileStream, const CZITile& tile)
   return res;
 }
 
+// Paste in stored-pixel coordinates. A zero-valued measurement is valid unless
+// the mask excludes it. Invalid pixels leave the earlier observation intact.
+void pasteCZI(ZImg& dest, const ZImg& source, const ZVoxelCoordinate& offset, const std::optional<ZCziPixelMask>& mask)
+{
+  if (!mask) {
+    dest.pasteImg(source, offset);
+    return;
+  }
+  if (!source.isSameType(dest.info())) {
+    throw ZException("Incompatible masked CZI pixel types");
+  }
+  const auto begin = max(-offset, ZVoxelCoordinate(0, 0, 0, 0, 0));
+  const auto end = min(source.endCoord(), dest.endCoord() - offset);
+  if (begin.x >= end.x) {
+    return;
+  }
+  for (auto t = begin.t; t < end.t; ++t) {
+    for (auto c = begin.c; c < end.c; ++c) {
+      for (auto z = begin.z; z < end.z; ++z) {
+        for (auto y = begin.y; y < end.y; ++y) {
+          mask->forEachRun(y, begin.x, end.x, [&](size_t left, size_t right) {
+            const ZVoxelCoordinate p(left, y, z, c, t);
+            std::copy_n(source.data(p), (right - left) * source.voxelByteNumber(), dest.data(p + offset));
+          });
+        }
+      }
+    }
+  }
+}
+
+auto planeKey(const CZITile& tile)
+{
+  return std::tie(tile.ratio, tile.start.t, tile.start.z);
+}
+
+auto footprintKey(const CZITile& tile)
+{
+  return std::tie(tile.mIndex,
+                  tile.start.x,
+                  tile.start.y,
+                  tile.size.x,
+                  tile.size.y,
+                  tile.storedSize.x,
+                  tile.storedSize.y);
+}
+
 } // namespace
 
 namespace nim {
 
-bool operator<(const CZITile& lhs, const CZITile& rhs)
-{
-  return std::tie(lhs.ratio, lhs.start.x, lhs.start.y, lhs.start.z, lhs.start.t, lhs.start.c) <
-         std::tie(rhs.ratio, rhs.start.x, rhs.start.y, rhs.start.z, rhs.start.t, rhs.start.c);
-}
-
 ZImgCZISubBlock::ZImgCZISubBlock(QString fileName,
-                                 std::vector<CZITile>& tiles,
-                                 bool mixedTiles,
-                                 size_t numChannels,
-                                 size_t bytePerVoxel,
-                                 VoxelFormat vf)
-  : ZImgSubBlock(tiles[0].start.t,
-                 tiles[0].start.x,
-                 tiles[0].start.y,
-                 tiles[0].start.z,
-                 tiles[0].size.x,
-                 tiles[0].size.y,
+                                 std::shared_ptr<const std::vector<CZITile>> plane,
+                                 size_t first,
+                                 size_t end,
+                                 size_t channels)
+  : ZImgSubBlock((*plane)[first].start.t,
+                 (*plane)[first].start.x,
+                 (*plane)[first].start.y,
+                 (*plane)[first].start.z,
+                 (*plane)[first].size.x,
+                 (*plane)[first].size.y,
                  1,
-                 tiles[0].ratio,
-                 tiles[0].ratio,
+                 (*plane)[first].ratio,
+                 (*plane)[first].ratio,
                  1)
   , m_filename(std::move(fileName))
-  , m_mixedTiles(mixedTiles)
-  , m_mixedTilesStart(ZVoxelCoordinate::Init::Maximum)
-  , m_numChannels(numChannels)
-  , m_bytePerVoxel(bytePerVoxel)
-  , m_voxelFormat(vf)
+  , m_plane(std::move(plane))
+  , m_first(first)
+  , m_end(end)
+  , m_numChannels(channels)
 {
-  m_tiles.swap(tiles);
-  if (m_mixedTiles) {
-    index_t endx = std::numeric_limits<index_t>::min();
-    index_t endy = std::numeric_limits<index_t>::min();
-    for (const auto& tile : m_tiles) {
-      m_mixedTilesStart = min(m_mixedTilesStart, tile.start);
-      endx = std::max(endx, tile.start.x + tile.size.x);
-      endy = std::max(endy, tile.start.y + tile.size.y);
-    }
-    m_mixedTilesStart.c = 0;
-    x = m_mixedTilesStart.x;
-    y = m_mixedTilesStart.y;
-    width = endx - x;
-    height = endy - y;
-    m_scale = 1.0 / xRatio;
-    m_width = std::ceil(width * m_scale);
-    m_height = std::ceil(height * m_scale);
-  }
 }
 
 std::shared_ptr<ZImg> ZImgCZISubBlock::read() const
 {
   try {
-    if (m_tiles.empty()) {
-      throw ZException("empty czi sub block");
-    }
-    auto res = std::make_shared<ZImg>();
-    std::ifstream inputFileStream = openIFStream(m_filename, std::ios_base::in | std::ios_base::binary);
-    if (m_mixedTiles) {
-      *res = ZImg(ZImgInfo(m_width, m_height, 1, m_numChannels, 1, m_bytePerVoxel, m_voxelFormat));
-      for (const auto& tile : m_tiles) {
-        ZImg img = readCZITile(inputFileStream, tile);
-        ZVoxelCoordinate tileStart = tile.start - m_mixedTilesStart;
-        tileStart.x = std::round(tileStart.x * m_scale);
-        tileStart.y = std::round(tileStart.y * m_scale);
-        res->pasteImg(img, tileStart);
+    auto stream = openIFStream(m_filename, std::ios_base::in | std::ios_base::binary);
+    const auto tiles = std::span(*m_plane).subspan(m_first, m_end - m_first);
+    std::vector<ZImg> images(tiles.size());
+    std::vector<std::optional<ZCziPixelMask>> masks(tiles.size());
+    std::vector<bool> covered(m_numChannels);
+    for (size_t i = 0; i < tiles.size(); ++i) {
+      images[i] = readCZITile(stream, tiles[i], &masks[i]);
+      const auto c = static_cast<size_t>(tiles[i].start.c);
+      if (c >= m_numChannels || images[i].numChannels() > m_numChannels - c) {
+        throw ZException("CZI tile channel outside scene");
       }
-    } else {
-      if (m_tiles.size() == 1) {
-        *res = readCZITile(inputFileStream, m_tiles[0]);
-      } else {
-        std::vector<ZImg> imgs(m_tiles.size());
-        for (size_t i = 0; i < m_tiles.size(); ++i) {
-          imgs[i] = readCZITile(inputFileStream, m_tiles[i]);
+      if (!masks[i]) {
+        std::fill_n(covered.begin() + c, images[i].numChannels(), true);
+      }
+    }
+    const bool complete = std::ranges::all_of(covered, std::identity{});
+    if (complete && images.size() == 1) {
+      return std::make_shared<ZImg>(std::move(images.front()));
+    }
+
+    // Cached tiles are opaque. For sparse or masked channels only, fill the
+    // background from earlier intersecting sub-blocks in this plane. No
+    // full-plane allocation or recursive reads through the tile cache.
+    auto info = images.front().info();
+    info.numChannels = m_numChannels;
+    info.createDefaultDescriptions();
+    auto result = std::make_shared<ZImg>(info);
+    if (!complete) {
+      const auto& origin = tiles.front();
+      const auto scale = static_cast<index_t>(origin.ratio);
+      for (const auto& below : std::span(*m_plane).first(m_first)) {
+        const index_t dx = (below.start.x - origin.start.x) / scale;
+        const index_t dy = (below.start.y - origin.start.y) / scale;
+        if (dx >= result->sWidth() || dy >= result->sHeight() || dx + below.storedSize.x <= 0 ||
+            dy + below.storedSize.y <= 0) {
+          continue;
         }
-        *res = ZImg::cat(imgs, Dimension::C);
+        std::optional<ZCziPixelMask> mask;
+        const auto image = readCZITile(stream, below, &mask);
+        pasteCZI(*result, image, {dx, dy, 0, below.start.c, 0}, mask);
       }
     }
-    return res;
+    for (size_t i = 0; i < tiles.size(); ++i) {
+      pasteCZI(*result, images[i], {0, 0, 0, tiles[i].start.c, 0}, masks[i]);
+    }
+    return result;
   }
   catch (const ZException& e) {
     throw ZException(fmt::format("read {} error: {}", m_filename, e.what()));
@@ -399,27 +470,11 @@ std::shared_ptr<ZImg> ZImgCZISubBlock::read() const
 
 ZImgInfo ZImgCZISubBlock::readInfo() const
 {
-  try {
-    if (m_tiles.empty()) {
-      throw ZException("empty czi sub block");
-    }
-    ZImgInfo res;
-    std::ifstream inputFileStream = openIFStream(m_filename, std::ios_base::in | std::ios_base::binary);
-    if (m_mixedTiles) {
-      res = ZImgInfo(m_width, m_height, 1, m_numChannels, 1, m_bytePerVoxel, m_voxelFormat);
-    } else {
-      res = readCZITileInfo(inputFileStream, m_tiles[0]);
-      for (const auto& tile : m_tiles) {
-        auto tmpInfo = readCZITileInfo(inputFileStream, tile);
-        res.numChannels += tmpInfo.numChannels;
-      }
-      res.createDefaultDescriptions();
-    }
-    return res;
-  }
-  catch (const ZException& e) {
-    throw ZException(fmt::format("read {} error: {}", m_filename, e.what()));
-  }
+  auto stream = openIFStream(m_filename, std::ios_base::in | std::ios_base::binary);
+  auto info = readCZITileInfo(stream, (*m_plane)[m_first]);
+  info.numChannels = m_numChannels;
+  info.createDefaultDescriptions();
+  return info;
 }
 
 ZImgZeissCZI& ZImgZeissCZI::instance()
@@ -579,7 +634,8 @@ ZImg ZImgZeissCZI::correctShading(const QString& filename,
   }
   for (const auto& tile : m_sceneTiles[scene]) {
     if (tile.ratio == 1_uz && tile.start.c == static_cast<index_t>(ch)) {
-      ZImg origtile = readCZITile(inputFileStream, tile);
+      std::optional<ZCziPixelMask> mask;
+      ZImg origtile = readCZITile(inputFileStream, tile, &mask);
       ZImg tileImg = origtile.castTo<double>();
       origtile.clear();
       if (tileImg.isSameSize(modelV)) {
@@ -600,7 +656,10 @@ ZImg ZImgZeissCZI::correctShading(const QString& filename,
       } else {
         throw ZException("model type or size doesn't match image tile");
       }
-      img.pasteImg(tileImg, ZVoxelCoordinate(tile.start.x, tile.start.y, 0));
+      if (mask) {
+        tileImg = tileImg.castTo(info.voxelFormat, info.bytesPerVoxel);
+      }
+      pasteCZI(img, tileImg, ZVoxelCoordinate(tile.start.x, tile.start.y, tile.start.z, 0, tile.start.t), mask);
     }
   }
   return img;
@@ -661,147 +720,26 @@ void ZImgZeissCZI::readInfo(const QString& filename,
   if (m_someTilesAreNot2D) {
     VLOG(1) << "has 3d tiles";
     createDefaultSubBlocks(filename, infos, subBlocks);
-  } else {
-    if (subBlocks) {
-      subBlocks->resize(infos.size());
-      for (size_t s = 0; s < infos.size(); ++s) {
-        std::vector<CZITile> tiles;
-#ifdef NO_MIXED_TILE
-        bool hasMissingTiles = false;
-
-        size_t currnetRatio = 0;
-        index_t currentX = -1;
-        index_t currentY = -1;
-        index_t currentZ = -1;
-        index_t currentT = -1;
-        for (const auto& tile : m_sceneTiles[s]) {
-          if (currnetRatio < 1_uz || tile.ratio != currnetRatio || tile.start.x != currentX ||
-              tile.start.y != currentY || tile.start.z != currentZ || tile.start.t != currentT) {
-            if (tiles.size() > infos[s].numChannels) {
-              throw ZException("invalid tiles: too many channels");
-            } else if (tiles.size() == infos[s].numChannels) {
-              (*subBlocks)[s].emplace_back(std::make_shared<ZImgCZISubBlock>(filename, tiles));
-            } else if (!tiles.empty()) {
-              hasMissingTiles = true;
-              (*subBlocks)[s].emplace_back(std::make_shared<ZImgCZISubBlock>(filename,
-                                                                             tiles,
-                                                                             true,
-                                                                             infos[s].numChannels,
-                                                                             infos[s].bytesPerVoxel,
-                                                                             infos[s].voxelFormat));
-            }
-            tiles.clear();
-            currnetRatio = tile.ratio;
-            currentX = tile.start.x;
-            currentY = tile.start.y;
-            currentZ = tile.start.z;
-            currentT = tile.start.t;
+  } else if (subBlocks) {
+    subBlocks->resize(infos.size());
+    for (size_t s = 0; s < infos.size(); ++s) {
+      const auto& tiles = m_sceneTiles[s];
+      for (auto it = tiles.begin(); it != tiles.end();) {
+        const auto next = std::find_if(it, tiles.end(), [&](const CZITile& tile) {
+          return planeKey(tile) != planeKey(*it);
+        });
+        auto plane = std::make_shared<const std::vector<CZITile>>(it, next);
+        for (size_t first = 0; first < plane->size();) {
+          size_t end = first + 1;
+          while (end < plane->size() && footprintKey((*plane)[end]) == footprintKey((*plane)[first]) &&
+                 (*plane)[end].start.c != (*plane)[end - 1].start.c) {
+            ++end;
           }
-          tiles.push_back(tile);
+          (*subBlocks)[s].push_back(
+            std::make_shared<ZImgCZISubBlock>(filename, plane, first, end, infos[s].numChannels));
+          first = end;
         }
-        if (!tiles.empty()) {
-          (*subBlocks)[s].emplace_back(std::make_shared<ZImgCZISubBlock>(filename, tiles));
-          tiles.clear();
-        }
-
-        if (hasMissingTiles) {
-          LOG(INFO) << "scene " << s << " has missing tiles";
-        }
-#else
-        std::set<CZITile, MixedTilesSort> allMixedTiles;
-
-        // if image tiles can be grouped into multiple channel tiles (tiles has same location and size but different
-        // channel), we group these tiles and build normal ZImgCZISubBlock if image tiles can not be grouped into
-        // multiple channel tiles (different channel tiles of similar location are slightly shifted, e.g. channel 1 tile
-        // starts at (120, 20) while channel 2 tile starts at (122, 22)), we instead build mixed tiles ZImgCZISubBlock.
-        // That is we read all tiles together, which can be slow if image is large. If mixAllTilesIfNecessary is false,
-        // then we group tiles that can be grouped, and build mixed tiles ZImgCZISubBlock from tiles that can not be
-        // grouped. This approach has a potential problem that if one grouped tile is surrounded by a mixed tile. That
-        // grouped tile has to be drawn after the mixed tile, otherwise there will be a hole in the image since mixed
-        // tile occlude grouped tile.
-        bool mixAllTilesIfNecessary = true;
-        bool hasMixedTiles = false;
-
-        size_t currnetRatio = 0;
-        index_t currentX = -1;
-        index_t currentY = -1;
-        index_t currentZ = -1;
-        index_t currentT = -1;
-        for (const auto& tile : m_sceneTiles[s]) {
-          if (currnetRatio < 1_uz || tile.ratio != currnetRatio || tile.start.x != currentX ||
-              tile.start.y != currentY || tile.start.z != currentZ || tile.start.t != currentT) {
-            if (tiles.size() == infos[s].numChannels) {
-              (*subBlocks)[s].emplace_back(std::make_shared<ZImgCZISubBlock>(filename, tiles));
-            } else if (!tiles.empty()) {
-              hasMixedTiles = true;
-
-              //              VLOG(1) << "";
-              //              VLOG(1) << "";
-              //              VLOG(1) << "";
-              //              for (size_t tp=0; tp<tiles.size(); ++tp) {
-              //                VLOG(1) << tiles[tp].ratio << " " << tiles[tp].start << " " << tiles[tp].size;
-              //              }
-
-              if (mixAllTilesIfNecessary) {
-                (*subBlocks)[s].clear();
-                break;
-              } else {
-                allMixedTiles.insert(tiles.begin(), tiles.end());
-              }
-            }
-            tiles.clear();
-            currnetRatio = tile.ratio;
-            currentX = tile.start.x;
-            currentY = tile.start.y;
-            currentZ = tile.start.z;
-            currentT = tile.start.t;
-          }
-          tiles.push_back(tile);
-        }
-        if (!tiles.empty() && (!mixAllTilesIfNecessary || !hasMixedTiles)) {
-          (*subBlocks)[s].emplace_back(std::make_shared<ZImgCZISubBlock>(filename, tiles));
-          tiles.clear();
-        }
-
-        if (hasMixedTiles) {
-          LOG(INFO) << "scene " << s << " with mixed tiles";
-          if (mixAllTilesIfNecessary) {
-            CHECK(allMixedTiles.empty());
-            allMixedTiles.insert(m_sceneTiles[s].cbegin(), m_sceneTiles[s].cend());
-          }
-
-          // process mixed tiles
-          currnetRatio = 0;
-          currentZ = -1;
-          currentT = -1;
-          for (const auto& tile : allMixedTiles) {
-            if (currnetRatio < 1_uz || tile.ratio != currnetRatio || tile.start.z != currentZ ||
-                tile.start.t != currentT) {
-              if (!tiles.empty()) {
-                (*subBlocks)[s].emplace_back(std::make_shared<ZImgCZISubBlock>(filename,
-                                                                               tiles,
-                                                                               true,
-                                                                               infos[s].numChannels,
-                                                                               infos[s].bytesPerVoxel,
-                                                                               infos[s].voxelFormat));
-                tiles.clear();
-              }
-              currnetRatio = tile.ratio;
-              currentZ = tile.start.z;
-              currentT = tile.start.t;
-            }
-            tiles.push_back(tile);
-          }
-          if (!tiles.empty()) {
-            (*subBlocks)[s].emplace_back(std::make_shared<ZImgCZISubBlock>(filename,
-                                                                           tiles,
-                                                                           true,
-                                                                           infos[s].numChannels,
-                                                                           infos[s].bytesPerVoxel,
-                                                                           infos[s].voxelFormat));
-          }
-        }
-#endif
+        it = next;
       }
     }
   }
@@ -894,13 +832,14 @@ void ZImgZeissCZI::readImg(const QString& filename,
     img = ZImg(info);
     for (const auto& tile : m_sceneTiles[scene]) {
       if (tile.ratio == readRatio) {
-        ZImg tileImg = readCZITile(inputFileStream, tile);
+        std::optional<ZCziPixelMask> mask;
+        ZImg tileImg = readCZITile(inputFileStream, tile, &mask);
         ZVoxelCoordinate start = tile.start;
         if (readRatio > 1) {
-          start.x *= scale;
-          start.y *= scale;
+          start.x = std::round(start.x * scale);
+          start.y = std::round(start.y * scale);
         }
-        img.pasteImg(tileImg, start);
+        pasteCZI(img, tileImg, start, mask);
       }
       if (tile.ratio > readRatio) {
         break;
@@ -915,52 +854,58 @@ void ZImgZeissCZI::readImg(const QString& filename,
       resInfo.voxelSizeY /= scale;
     }
     img = ZImg(resInfo);
-    // czi tiles usually overlap with each other because of the stitching.
-    // if our target region (in xy plane) matches exactly to some internal CZI tiles, then we probably only wanted those
-    // internal tiles, even though there might be some other tiles overlap a little bit with our target region, we can
-    // safely ignore or probably want to ignore those duplicated signals this is useful if we are extracting internal 3d
-    // blocks for restitching we check readRatio is 1 and the region can be exactly covered in x-y direction by 1 CZI
-    // tile
-    size_t totalWritten = 0_uz;
-    if (readRatio == 1) {
-      ZBBox<ZVoxelCoordinate> imgBox(rgn.start, rgn.end - 1);
+    // Full-resolution extraction of a unique acquisition footprint is
+    // used for restitching. Ambiguous or masked ROIs need normal composition.
+    bool extract = readRatio == 1 && !m_someTilesAreNot2D;
+    if (extract) {
+      std::set<std::tuple<index_t, index_t, index_t>> planes;
       for (const auto& tile : m_sceneTiles[scene]) {
-        if (tile.ratio == readRatio) {
-          ZBBox<ZVoxelCoordinate> tileBox(tile.start, tile.start + tile.size - 1);
-          if (imgBox.conjoint(tileBox) && rgn.start.x == tile.start.x && rgn.start.y == tile.start.y &&
-              rgn.end.x == tile.start.x + tile.size.x && rgn.end.y == tile.start.y + tile.size.y) {
-            ZImg tileImg = readCZITile(inputFileStream, tile);
-            ZVoxelCoordinate start = tile.start - rgn.start;
-            img.pasteImg(tileImg, start);
-            totalWritten += tileImg.voxelNumber();
-          }
-        }
-        if (tile.ratio > readRatio) {
+        if (tile.ratio != readRatio) {
           break;
         }
+        if (tile.start.x != rgn.start.x || tile.start.y != rgn.start.y || tile.start.x + tile.size.x != rgn.end.x ||
+            tile.start.y + tile.size.y != rgn.end.y || tile.start.z < rgn.start.z || tile.start.z >= rgn.end.z ||
+            tile.start.t < rgn.start.t || tile.start.t >= rgn.end.t || tile.start.c < rgn.start.c ||
+            tile.start.c >= rgn.end.c) {
+          continue;
+        }
+        if (!planes.emplace(tile.start.z, tile.start.t, tile.start.c).second) {
+          extract = false;
+          break;
+        }
+        std::optional<ZCziPixelMask> mask;
+        auto tileImg = readCZITile(inputFileStream, tile, &mask);
+        if (mask || tileImg.numChannels() != 1) {
+          extract = false;
+          break;
+        }
+        img.pasteImg(tileImg, tile.start - rgn.start);
+      }
+      extract = extract && planes.size() == resInfo.depth * resInfo.numChannels * resInfo.numTimes;
+      if (!extract && !planes.empty()) {
+        img = ZImg(resInfo);
       }
     }
-    // it is possible that even totalWritten >= img.voxelNumber() we still haven't read enough like in mixedTile plus 3D
-    // tile situation if that happens we need to write a lot more code
-    if (totalWritten < img.voxelNumber()) {
-      VLOG(1) << "not internal tiles";
-      if (totalWritten > 0) {
-        LOG(WARNING) << "mixedTile?";
-      }
-      img = ZImg(resInfo);
-      // not special case
-      ZBBox<ZVoxelCoordinate> imgBox(rgn.start, rgn.end - 1);
+    if (!extract) {
+      // Start with the pyramid pixel containing the first requested voxel.
+      const auto step = static_cast<index_t>(readRatio);
+      auto origin = rgn.start;
+      origin.x -= origin.x % step;
+      origin.y -= origin.y % step;
+      auto end = rgn.end;
+      end.x = origin.x + resInfo.sWidth() * step;
+      end.y = origin.y + resInfo.sHeight() * step;
+      ZBBox<ZVoxelCoordinate> imgBox(origin, end - 1);
       for (const auto& tile : m_sceneTiles[scene]) {
         if (tile.ratio == readRatio) {
           ZBBox<ZVoxelCoordinate> tileBox(tile.start, tile.start + tile.size - 1);
           if (imgBox.conjoint(tileBox)) {
-            ZImg tileImg = readCZITile(inputFileStream, tile);
-            ZVoxelCoordinate start = tile.start - rgn.start;
-            if (readRatio > 1) {
-              start.x *= scale;
-              start.y *= scale;
-            }
-            img.pasteImg(tileImg, start);
+            std::optional<ZCziPixelMask> mask;
+            ZImg tileImg = readCZITile(inputFileStream, tile, &mask);
+            ZVoxelCoordinate start = tile.start - origin;
+            start.x /= step;
+            start.y /= step;
+            pasteCZI(img, tileImg, start, mask);
           }
         }
         if (tile.ratio > readRatio) {
@@ -968,9 +913,6 @@ void ZImgZeissCZI::readImg(const QString& filename,
         }
       }
     }
-    //    else {
-    //      LOG(INFO) << "region matches internal tiles";
-    //    }
   }
 
   if (readOptions.includeMetadata) {
@@ -1442,6 +1384,13 @@ void ZImgZeissCZI::detectInfos(std::vector<ZImgInfo>& infos, std::ifstream& inpu
       QString dimStr = QString::fromUtf8(dimE.dimension.data(), 4);
       dimStr = dimStr.trimmed();
       dimStr.remove(QChar::Null);
+      if (dimStr == "M") {
+        // M enumerates sub-blocks, it is not a stored voxel dimension.
+        if (dimE.start != std::numeric_limits<int32_t>::min() && dimE.start != std::numeric_limits<int32_t>::max()) {
+          tile.mIndex = dimE.start;
+        }
+        continue;
+      }
       if (dimE.size <= 0 || dimE.storedSize <= 0) {
         tileValid = false;
         break;
@@ -1759,8 +1708,30 @@ void ZImgZeissCZI::detectInfos(std::vector<ZImgInfo>& infos, std::ifstream& inpu
         }
       }
       tile.start -= start;
-      m_sceneTiles.back().insert(tile);
+      if (tile.ratio > 1) {
+        // Align once in scene space. A cropped read must use the same
+        // decoded pixel bounds as a full read, even at half-pixel origins.
+        const auto step = static_cast<index_t>(tile.ratio);
+        tile.start.x = std::llround(double(tile.start.x) / step) * step;
+        tile.start.y = std::llround(double(tile.start.y) / step) * step;
+        tile.size.x = tile.storedSize.x * step;
+        tile.size.y = tile.storedSize.y * step;
+      }
+      if (pixelTypeIsBGR(tile.pixelType)) {
+        // Packed BGR occupies one stored component group, but a logical
+        // channel crop can intersect any of its decoded RGB(A) channels.
+        tile.size.c = tile.pixelType == 9 ? 4 : 3;
+      }
+      m_sceneTiles.back().push_back(std::move(tile));
     }
+    // Like libCZI's scaling accessor, use M only at native resolution.
+    // Stable ties preserve directory order, including unindexed tiles.
+    std::stable_sort(m_sceneTiles.back().begin(), m_sceneTiles.back().end(), [](const CZITile& a, const CZITile& b) {
+      if (planeKey(a) != planeKey(b)) {
+        return planeKey(a) < planeKey(b);
+      }
+      return a.ratio == 1 && a.mIndex < b.mIndex;
+    });
 
 #ifdef DUMP_CZI_INFO
     for (size_t j = 0; j < 20; ++j) {

@@ -5,6 +5,7 @@
 #include <QXmlStreamReader>
 #include <boost/uuid.hpp>
 #include <array>
+#include <optional>
 #include <set>
 
 // todo : support multiple files czi
@@ -190,6 +191,7 @@ struct CZITile
     sceneIdx[5] = std::numeric_limits<int32_t>::max();
   }
 
+  std::optional<int32_t> mIndex; // Mosaic tile index within one plane.
   size_t ratio = 0; // size / storedsize
   ZVoxelCoordinate start = ZVoxelCoordinate(std::numeric_limits<int32_t>::max(),
                                             std::numeric_limits<int32_t>::max(),
@@ -205,43 +207,25 @@ struct CZITile
   QString dimensionOrder;
 };
 
-bool operator<(const CZITile& lhs, const CZITile& rhs);
-
-struct MixedTilesSort
-{
-  bool operator()(const CZITile& lhs, const CZITile& rhs) const
-  {
-    return std::tie(lhs.ratio, lhs.start.z, lhs.start.t, lhs.start.c, lhs.start.x, lhs.start.y) <
-           std::tie(rhs.ratio, rhs.start.z, rhs.start.t, rhs.start.c, rhs.start.x, rhs.start.y);
-  }
-};
-
 class ZImgCZISubBlock : public ZImgSubBlock
 {
 public:
-  // mixed tiles has different x and y location
   ZImgCZISubBlock(QString fileName,
-                  std::vector<CZITile>& tiles,
-                  bool mixedTiles = false,
-                  size_t numChannels = 0,
-                  size_t bytePerVoxel = 0,
-                  VoxelFormat vf = VoxelFormat::Unsigned);
+                  std::shared_ptr<const std::vector<CZITile>> plane,
+                  size_t first,
+                  size_t end,
+                  size_t channels);
 
   [[nodiscard]] std::shared_ptr<ZImg> read() const override;
 
   [[nodiscard]] ZImgInfo readInfo() const override;
 
-protected:
+private:
   QString m_filename;
-  std::vector<CZITile> m_tiles; // cat in Dimension::C or mixed
-  bool m_mixedTiles;
-  ZVoxelCoordinate m_mixedTilesStart;
+  std::shared_ptr<const std::vector<CZITile>> m_plane;
+  size_t m_first;
+  size_t m_end;
   size_t m_numChannels;
-  size_t m_bytePerVoxel;
-  VoxelFormat m_voxelFormat;
-  double m_scale = 0.0;
-  size_t m_width = 0;
-  size_t m_height = 0;
 };
 
 class ZImgZeissCZI : public ZImgFormat
@@ -373,7 +357,7 @@ private:
   bool m_shouldSeparateChannelsToDifferentScenes = false;
   bool m_someTilesAreNot2D = false;
 
-  std::vector<std::set<CZITile>> m_sceneTiles;
+  std::vector<std::vector<CZITile>> m_sceneTiles;
   std::vector<ZVoxelCoordinate> m_sceneStart;
   std::vector<ZVoxelCoordinate> m_sceneEnd;
 };

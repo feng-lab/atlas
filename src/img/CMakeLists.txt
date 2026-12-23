@@ -51,7 +51,7 @@ set(IMG_SOURCES
         zimgtiff.h zimgtiff.cpp
         zint128.h
         zimgv3draw.h zimgv3draw.cpp
-        zimgzeissczi.h zimgzeissczi.cpp
+        zimgzeissczi.h zimgzeissczi.cpp zczipixelmask.h zczizstd.h
         zimgzeisslsm.h zimgzeisslsm.cpp
         zioutils.h zioutils.cpp
         zioreadstats.h zioreadstats.cpp

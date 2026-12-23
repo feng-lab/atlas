@@ -182,6 +182,7 @@ add_atlas_gtest_executable(zvulkanpipelinecontexttest)
 add_atlas_gtest_executable(zvulkanreadbackretirementtest)
 add_atlas_gtest_executable(zvulkandevicesupporttest)
 add_atlas_gtest_executable(zimgometiffpacktest)
+add_atlas_gtest_executable(zimgczioverlaptest)
 
 # Consolidate the heaviest Atlas-linked tests into a single executable to avoid paying
 # the large atlas_lib link cost multiple times. This currently includes:
