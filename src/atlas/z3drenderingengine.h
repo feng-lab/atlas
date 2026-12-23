@@ -18,6 +18,7 @@
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -147,6 +148,9 @@ public:
   [[nodiscard]] bool saveRawMIPImageForObject(size_t id, const QString& path, std::string& error);
   [[nodiscard]] bool
   screenSpaceSufficiencyAuditForObject(size_t id, ScreenSpaceSufficiencyAudit& audit, std::string& error);
+
+  // Apply a complete set of animation tracks synchronously on the engine thread.
+  void applyAnimationFrame(const std::function<void()>& applyTracks);
 
   void export3DAnimation(const ZAnimation* animation,
                          const QString& fn,

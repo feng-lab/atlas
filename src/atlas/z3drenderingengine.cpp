@@ -1884,6 +1884,21 @@ void Z3DRenderingEngine::takeScreenShot(const QString& filename, Z3DScreenShotTy
   }
 }
 
+void Z3DRenderingEngine::applyAnimationFrame(const std::function<void()>& applyTracks)
+{
+  CHECK(QThread::currentThread() == thread());
+  CHECK(m_clippingUpdate == ClippingUpdate::Immediate);
+  // Keep bounds and cut planes current. Scan visible geometry only after
+  // all camera, visibility and transform tracks have reached this frame.
+  m_clippingUpdate = ClippingUpdate::Deferred;
+  auto flush = folly::makeGuard([this]() {
+    if (std::exchange(m_clippingUpdate, ClippingUpdate::Immediate) == ClippingUpdate::Pending) {
+      resetCameraClippingRange();
+    }
+  });
+  applyTracks();
+}
+
 void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
                                            const QString& fn,
                                            int framePerSecond,
@@ -2030,17 +2045,9 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
     }
     QDir tmpdir(imageOuputFolder ? *imageOuputFolder : tempdir->path());
     const auto applyFrame = [&](int i) {
-      // Export applies the tracks synchronously on the engine thread. Keep bounds
-      // and cut planes current, but scan visible geometry only after all tracks
-      // have supplied their camera, visibility and transforms for this frame.
-      CHECK(m_clippingUpdate == ClippingUpdate::Immediate);
-      m_clippingUpdate = ClippingUpdate::Deferred;
-      auto flush = folly::makeGuard([this]() {
-        if (std::exchange(m_clippingUpdate, ClippingUpdate::Immediate) == ClippingUpdate::Pending) {
-          resetCameraClippingRange();
-        }
+      applyAnimationFrame([&] {
+        animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
       });
-      animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
     };
     if (tileSize == 0 || (tileSize >= width && tileSize >= height)) {
       for (int i = startFrame; i < endFrame; ++i) {

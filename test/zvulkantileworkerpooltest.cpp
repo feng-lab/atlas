@@ -64,6 +64,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QSurfaceFormat>
 #include <QTemporaryDir>
@@ -2520,6 +2521,127 @@ TEST(Z3DGeometryTest, VulkanSwcClippingPreservesWorldRadii)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC scaling smoke";
   }
   runSwcScaleSmoke(RenderBackend::Vulkan);
+}
+
+void runQueuedSwcAnimationSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  ZSwc swc;
+  swc.appendRoot(SwcNode(1, 3, 0., 0., 0., 8., -1));
+  swc.appendRoot(SwcNode(2, 3, -30., 0., 592., 1., -1));
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("scrub.swc"));
+
+  QThread thread;
+  auto* engine = new Z3DRenderingEngine(doc);
+  engine->moveToThread(&thread);
+  QObject::connect(&thread, &QThread::finished, engine, &QObject::deleteLater);
+  thread.start();
+  const auto cleanup = folly::makeGuard([&] {
+    QMetaObject::invokeMethod(engine,
+                              &Z3DRenderingEngine::drainVulkanFrameExecutorForTeardown,
+                              Qt::BlockingQueuedConnection);
+    thread.quit();
+    thread.wait();
+  });
+  constexpr int size = 129;
+  const auto output = directory.filePath(QStringLiteral("scrub.png"));
+  const auto capture = [&] {
+    EXPECT_TRUE(engine->takeFixedSizeScreenShot(output, size, size));
+    return QImage(output);
+  };
+  QMetaObject::invokeMethod(
+    engine,
+    [&] {
+      engine->init();
+      ASSERT_EQ(static_cast<RenderBackend>(engine->globalParas().renderBackend.associatedData()), backend);
+      engine->setOutputSize(glm::uvec2(size));
+      engine->globalParas().setDevicePixelRatio(1.f);
+      engine->globalParas().geometriesAAMode.select(QStringLiteral("None"));
+    },
+    Qt::BlockingQueuedConnection);
+
+  // At B the transform brings the nearby node onto the moving camera's axis.
+  Z3DAnimation animation(doc);
+  animation.bindView(engine);
+  std::array<Z3DCamera, 2> cameras;
+  std::array<QImage, 2> images;
+  for (int i : {0, 1}) {
+    QMetaObject::invokeMethod(
+      engine,
+      [&] {
+        json::object state;
+        engine->write(id, state);
+        state["Rendering Mode StringIntOption"] = "Normal";
+        state["Bound Box StringIntOption"] = "No Bound Box";
+        auto& transform = state.at("Coord Transform 3DTransform").as_object();
+        transform["Translation Vec3"] = json::value_from(glm::vec3(32.f * i, 0.f, 0.f));
+        engine->read(id, state);
+        engine->camera().setCamera({2.f * i, 0.f, 600.f + i}, {2.f * i, 0.f, 0.f}, {0.f, 1.f, 0.f});
+        images[i] = capture();
+        cameras[i] = engine->camera().get();
+      },
+      Qt::BlockingQueuedConnection);
+    ASSERT_FALSE(images[i].isNull());
+    ASSERT_TRUE(animation.addKeyFrame(i));
+  }
+  ASSERT_GT(cameras[0].nearDist(), cameras[1].nearDist());
+  ASSERT_NE(images[0], images[1]);
+
+  QSemaphore resume;
+  QSemaphore observed;
+  const auto scrub = [&](int i) {
+    animation.setCurrentTime(i);
+    QMetaObject::invokeMethod(
+      engine,
+      [&, i] {
+        const auto& view = engine->camera().get();
+        EXPECT_EQ(view.eye(), cameras[i].eye());
+        EXPECT_FLOAT_EQ(view.nearDist(), cameras[i].nearDist());
+        EXPECT_FLOAT_EQ(view.farDist(), cameras[i].farDist());
+        EXPECT_EQ(capture(), images[i]);
+        observed.release();
+      },
+      Qt::QueuedConnection);
+  };
+  // Queue all three seeks behind a busy engine. An immediate key capture
+  // must see the last A, even though the engine started at B.
+  QMetaObject::invokeMethod(
+    engine,
+    [&] {
+      EXPECT_TRUE(resume.tryAcquire(1, 5000)) << "Scrubbing must not block the UI on the engine";
+    },
+    Qt::QueuedConnection);
+  scrub(0);
+  scrub(1);
+  scrub(0);
+  resume.release();
+  ASSERT_TRUE(animation.addKeyFrame(0.));
+  EXPECT_EQ(observed.available(), 3);
+  scrub(1);
+  scrub(0);
+  QMetaObject::invokeMethod(engine, [] {}, Qt::BlockingQueuedConnection);
+  EXPECT_EQ(observed.available(), 5);
+}
+
+TEST(Z3DGeometryTest, OpenGLQueuedSwcScrubAndKeyCapture)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the SWC timeline smoke";
+  }
+  runQueuedSwcAnimationSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanQueuedSwcScrubAndKeyCapture)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC timeline smoke";
+  }
+  runQueuedSwcAnimationSmoke(RenderBackend::Vulkan);
 }
 
 void runQueuedSwcEditSmoke(RenderBackend backend)

@@ -78,14 +78,14 @@ bool ZCameraParameterAnimation::setInterpolationMethod(const QString& method)
 std::unique_ptr<ZParameterKey> ZCameraParameterAnimation::createKey(double secs) const
 {
   CHECK(secs >= 0);
-  CHECK(m_boundPara);
+  CHECK(boundParameter());
 
-  return std::make_unique<ZCameraParameterKey>(secs, *static_cast<Z3DCameraParameter*>(m_boundPara));
+  return std::make_unique<ZCameraParameterKey>(secs, *static_cast<Z3DCameraParameter*>(boundParameter()));
 }
 
 void ZCameraParameterAnimation::updateParaToTime(double secs, ZParameter* para) const
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   CHECK(para->type() == m_type);
   CHECK(secs >= 0);
 
@@ -204,7 +204,7 @@ void ZCameraParameterAnimation::write(json::object& json) const
 
 void ZCameraParameterAnimation::buildSpline()
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   m_pathSegments.clear();
 
   if (m_keys.size() < 2) {

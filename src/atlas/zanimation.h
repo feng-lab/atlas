@@ -73,7 +73,10 @@ public:
 
   ~ZAnimation() override;
 
-  void addKeyFrame(double time);
+  // Capture waits for earlier scrubs. Both operations fail if the engine shuts down.
+  [[nodiscard]] bool waitForPendingFrame() const;
+
+  bool addKeyFrame(double time);
 
   [[nodiscard]] double duration() const
   {

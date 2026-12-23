@@ -2033,8 +2033,11 @@ Stereo and Screenshots
   scene range for mixed geometry, selection overlays, bounding boxes and other SWC modes. Reuse
   object-space groups across transforms, but invalidate their projected depths on any bounds change.
   Apply the object transform to centers and the size scale to world-space radii. The perspective
-  clipping range must contain those radii even when the transform contracts an axis. During animation
-  export, resolve requested clipping changes after applying the frame's tracks and before drawing any tile.
+  clipping range must contain those radii even when the transform contracts an axis.
+- For playback and export, resolve requested clipping changes once after the frame's tracks run on
+  the engine thread. Keep bounds and cut planes current throughout. Queue engine-bound tracks together
+  in backend, camera and object order. Discard an update if its original binding no longer exists.
+  Scrubbing stays asynchronous. Key capture waits for pending seeks before reading the pose.
 - Convert pan and object drag distances at the focal plane from the screen delta. Changing only
   depth precision must leave the same drag displacement.
 - Geometry picking uses top-left widget coordinates. After device scaling, convert to bottom-left

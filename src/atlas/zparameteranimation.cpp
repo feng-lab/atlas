@@ -21,27 +21,31 @@ ZParameterAnimation::ZParameterAnimation(QString name, QString type, const QColo
 
 ZParameterAnimation::~ZParameterAnimation()
 {
-  if (m_boundPara) {
-    releaseParameter();
-  }
+  releaseParameter();
 }
 
 void ZParameterAnimation::bindParameter(ZParameter& para)
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   CHECK(para.type() == m_type);
-  m_boundPara = &para;
+  ++m_binding->revision;
+  m_binding->parameter = &para;
+  m_binding->owner = para.thread();
+  m_binding->track = this;
 }
 
 void ZParameterAnimation::releaseParameter()
 {
-  std::scoped_lock lock(m_keysMutex);
-  m_boundPara = nullptr;
+  std::scoped_lock lock(keysMutex());
+  ++m_binding->revision;
+  m_binding->parameter.clear();
+  m_binding->owner = nullptr;
+  m_binding->track = nullptr;
 }
 
 void ZParameterAnimation::deleteKey(ZParameterKey* key)
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   Q_EMIT keyAboutToDelete(key);
   const size_t oldSize = m_keys.size();
   std::erase_if(m_keys, [key](const auto& ckey) { return ckey.get() == key; });
@@ -52,7 +56,7 @@ void ZParameterAnimation::deleteKey(ZParameterKey* key)
 
 void ZParameterAnimation::addKey(std::unique_ptr<ZParameterKey> key, bool keepRedundant)
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   CHECK(key);
   CHECK(key->time() >= 0.0);
   CHECK(key->value().type() == m_type);
@@ -100,7 +104,7 @@ void ZParameterAnimation::addKey(std::unique_ptr<ZParameterKey> key, bool keepRe
 
 void ZParameterAnimation::sortKeys()
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   std::ranges::sort(m_keys, {}, &ZParameterKey::time);
 }
 
@@ -171,7 +175,7 @@ ZParameterAnimation* ZParameterAnimation::create(const QString& key, const json:
 
 void ZParameterAnimation::write(json::object& json) const
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   json::object obj;
   // obj["color"] = json::value_from(toQString(m_color));
   obj["color"] = json::value_from(m_color);
@@ -188,40 +192,62 @@ void ZParameterAnimation::write(json::object& json) const
 std::unique_ptr<ZParameterKey> ZParameterAnimation::createKey(double secs) const
 {
   CHECK(secs >= 0);
-  CHECK(m_boundPara);
+  CHECK(boundParameter());
 
-  return std::make_unique<ZParameterKey>(secs, *m_boundPara);
+  return std::make_unique<ZParameterKey>(secs, *boundParameter());
 }
 
-void ZParameterAnimation::setCurrentTime(double secs) const
+void ZParameterAnimation::Frame::Update::apply(double secs) const
 {
-  ZParameter* bound = nullptr;
-  {
-    std::scoped_lock lock(m_keysMutex);
-    bound = m_boundPara;
+  std::scoped_lock lock(binding->mutex);
+  // Rebinding even to the same parameter invalidates an already posted edit.
+  if (revision != binding->revision || !binding->parameter) {
+    return;
   }
+  CHECK(binding->parameter->thread() == QThread::currentThread());
+  binding->track->updateParaToTime(secs, binding->parameter.data());
+}
+
+void ZParameterAnimation::Frame::dispatch(const ZParameterAnimation& track)
+{
+  const auto& binding = track.m_binding;
+  std::scoped_lock lock(binding->mutex);
+  auto* bound = binding->parameter.data();
   if (!bound) {
     return;
   }
-  // Ensure parameter updates run on the parameter's owning thread.
-  if (bound->thread() == QThread::currentThread()) {
-    updateParaToTime(secs, bound);
+  // The binding fixes the target's thread. For the engine batch, avoid
+  // dereferencing a remote target until its owner consumes the queued update.
+  if (m_owner && binding->owner == m_owner && m_owner != QThread::currentThread()) {
+    m_updates.push_back({binding, binding->revision});
+  } else if (bound->thread() == QThread::currentThread()) {
+    track.updateParaToTime(m_secs, bound);
   } else {
+    const Update update{binding, binding->revision};
     QMetaObject::invokeMethod(
       bound,
-      [this, secs, bound]() {
-        std::scoped_lock lock(m_keysMutex);
-        if (bound == m_boundPara) {
-          updateParaToTime(secs, bound);
-        }
+      [update, secs = m_secs] {
+        update.apply(secs);
       },
       Qt::QueuedConnection);
   }
 }
 
+void ZParameterAnimation::Frame::applyQueuedUpdates() const
+{
+  for (const auto& update : m_updates) {
+    update.apply(m_secs);
+  }
+}
+
+void ZParameterAnimation::setCurrentTime(double secs) const
+{
+  Frame(secs, nullptr).dispatch(*this);
+}
+
 void ZParameterAnimation::updateParaToTime(double secs, ZParameter* para) const
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   CHECK(para->type() == m_type);
   CHECK(secs >= 0);
 
@@ -243,7 +269,7 @@ void ZParameterAnimation::updateParaToTime(double secs, ZParameter* para) const
 
 void ZParameterAnimation::removeRedundantKeys()
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   if (m_keys.size() < 2) {
     return;
   }
@@ -275,7 +301,7 @@ void ZParameterAnimation::removeRedundantKeys()
 
 void ZParameterAnimation::replaceKeys(std::vector<std::unique_ptr<ZParameterKey>> keys)
 {
-  std::scoped_lock lock(m_keysMutex);
+  std::scoped_lock lock(keysMutex());
   for (const auto& k : keys) {
     CHECK(k);
     CHECK(k->time() >= 0.0);

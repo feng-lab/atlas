@@ -1033,7 +1033,14 @@ changes.
 - [x] **Batch clipping requests during animation export.** Updating 201 SWC transforms triggered
   402 clipping resets per step in the M5 Pro probe. Resolving the final bounds once preserved the
   near plane. Both APIs reproduced all exported frames with animated transforms, visibility,
-  field of view and camera pose. Keep queued interactive updates independent.
+  field of view and camera pose.
+- [x] **Apply queued animation tracks together.** With 201 SWCs at 1280 × 960 on the M5 Pro,
+  reducing 403 clipping resets to one preserved all 34 captures. Median input-to-paint time for
+  16 settled seeks fell from 49 to 28 ms on Vulkan and 50 to 31 ms on OpenGL. In a separate
+  16 ms cadence test, Qt painted all 96 requested poses per API, including runs requesting
+  cancellation. With per-track dispatch, Qt painted 49 times on Vulkan and 14 on OpenGL.
+  One Vulkan render began before the last track finished and matched neither adjacent pose.
+  Back-to-back seeks still evaluate every pose even when only the final one paints.
 
 ## Release checks
 

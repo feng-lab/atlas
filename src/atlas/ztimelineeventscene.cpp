@@ -43,11 +43,14 @@ void EventBoundRectItem::contextMenuEvent(QGraphicsSceneContextMenuEvent* event)
   QAction* selectedAction = menu.exec(event->screenPos());
 
   if (selectedAction == addKeyHereAction) {
+    auto& anim = m_timeline.animation();
+    if (!anim.waitForPendingFrame()) {
+      return;
+    }
     if (!m_displayPack.paraAnimation->boundParameter()) {
       LOG(WARNING) << "Add Key Here: parameter not bound";
       return;
     }
-    auto& anim = m_timeline.animation();
     auto before = anim.captureUndoSnapshot();
     m_displayPack.paraAnimation->addKey(m_displayPack.paraAnimation->createKey(time));
     anim.pushUndoSnapshotCommand("Add Key", std::move(before));

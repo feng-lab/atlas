@@ -23,6 +23,12 @@ public:
                                                                   ZRandom::instance().randInt(255)),
                                      QObject* parent = nullptr);
 
+  ~ZCameraParameterAnimation() override
+  {
+    // Stop queued evaluations before the derived spline data is destroyed.
+    releaseParameter();
+  }
+
   static void configureInterpolationMethodParameter(ZStringIntOptionParameter& parameter);
 
   ZStringIntOptionParameter& interpolationMethodPara()

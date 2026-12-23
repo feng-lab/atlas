@@ -5,6 +5,9 @@
 #include "zparameter.h"
 #include <QObject>
 #include <QColor>
+#include <QPointer>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -13,6 +16,8 @@ namespace nim {
 class ZParameterAnimation : public QObject
 {
   Q_OBJECT
+
+  struct Binding;
 
 public:
   ZParameterAnimation(QString name,
@@ -27,7 +32,8 @@ public:
   // not valid means parameter type is wrong or no key
   [[nodiscard]] bool isValid() const
   {
-    return m_boundPara && !m_keys.empty();
+    std::scoped_lock lock(keysMutex());
+    return boundParameter() && !m_keys.empty();
   }
 
   void bindParameter(ZParameter& para);
@@ -36,7 +42,7 @@ public:
 
   [[nodiscard]] ZParameter* boundParameter() const
   {
-    return m_boundPara;
+    return m_binding->parameter.data();
   }
 
   [[nodiscard]] QString name() const
@@ -105,6 +111,39 @@ public:
 
   void setCurrentTime(double secs) const;
 
+  // Collect only the tracks bound to one remote thread. Local parameters
+  // update synchronously and all others retain per-parameter dispatch.
+  class Frame
+  {
+  public:
+    Frame(double secs, /*nullable*/ QThread* owner)
+      : m_secs(secs)
+      , m_owner(owner)
+    {}
+
+    void dispatch(const ZParameterAnimation& track);
+
+    [[nodiscard]] bool hasQueuedUpdates() const
+    {
+      return !m_updates.empty();
+    }
+
+    void applyQueuedUpdates() const;
+
+  private:
+    struct Update
+    {
+      std::shared_ptr<Binding> binding;
+      uint64_t revision;
+
+      void apply(double secs) const;
+    };
+
+    double m_secs;
+    QThread* m_owner;
+    std::vector<Update> m_updates;
+  };
+
   void removeRedundantKeys();
 
   // Replace the entire key list and emit a single keysChanged().
@@ -133,18 +172,30 @@ protected:
     return *m_keys.back();
   }
 
-protected:
+  [[nodiscard]] std::recursive_mutex& keysMutex() const
+  {
+    return m_binding->mutex;
+  }
+
   QString m_name;
   QString m_type;
   QColor m_color;
   std::vector<std::unique_ptr<ZParameterKey>> m_keys;
-  ZParameter* m_boundPara = nullptr;
-  // Animation key evaluation can run on the bound parameter's owning thread
-  // (e.g., the Z3DRenderingEngine thread), while UI edits happen on the UI thread.
-  // Protect the key list and related derived caches (e.g., camera splines) against
-  // concurrent access. Recursive to allow direct Qt signal handlers (keysChanged →
-  // buildSpline) to re-enter while mutations hold the lock.
-  mutable std::recursive_mutex m_keysMutex;
+
+private:
+  // A queued edit can outlive the track and its target. Serialize unbinding
+  // with evaluation, key edits and spline rebuilds. Direct keysChanged slots
+  // can rebuild a spline while the key editor already holds this mutex.
+  struct Binding
+  {
+    std::recursive_mutex mutex;
+    QPointer<ZParameter> parameter;
+    QThread* owner = nullptr;
+    const ZParameterAnimation* track = nullptr;
+    uint64_t revision = 0;
+  };
+
+  const std::shared_ptr<Binding> m_binding = std::make_shared<Binding>();
 };
 
 } // namespace nim

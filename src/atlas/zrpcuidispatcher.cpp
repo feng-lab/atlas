@@ -2415,7 +2415,12 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::addAnimationKeyFrame(const AddKey
   } else {
     anim->setCurrentTime(req.timeSec);
   }
-  anim->addKeyFrame(req.timeSec);
+  if (!anim->addKeyFrame(req.timeSec)) {
+    out.ok = false;
+    out.errorKind = ErrorKind::FailedPrecondition;
+    out.error = "engine stopped before keyframe capture";
+    return out;
+  }
 
   out.ok = true;
   return out;

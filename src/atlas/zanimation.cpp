@@ -5,6 +5,7 @@
 #include "zdoc.h"
 #include "zobjdoc.h"
 #include "zparameteranimation.h"
+#include "zqobjectthreadinvoker.h"
 #include "zcameraparameterkey.h"
 #include "zbenchtimer.h"
 #include "zexception.h"
@@ -23,6 +24,7 @@
 #include <QProgressDialog>
 #include <QThread>
 #include <memory>
+#include <optional>
 #include <utility>
 #include "zlog.h"
 
@@ -305,10 +307,28 @@ ZAnimation::~ZAnimation()
   releaseParameters();
 }
 
-void ZAnimation::addKeyFrame(double time)
+bool ZAnimation::waitForPendingFrame() const
+{
+  auto* engine = dynamic_cast<Z3DRenderingEngine*>(m_engine);
+  if (!engine || engine->thread() == QThread::currentThread()) {
+    return true;
+  }
+  // Queue behind any pending seeks before reading live values for a key.
+  // The engine can shut down while the timeline is still open.
+  auto result = invokeOnObjectThreadWait(engine, [] {}, "Capture animation key");
+  if (!result.ok) {
+    LOG(WARNING) << result.error;
+  }
+  return result.ok;
+}
+
+bool ZAnimation::addKeyFrame(double time)
 {
   CHECK(time >= 0.0);
   CHECK(m_engine);
+  if (!waitForPendingFrame()) {
+    return false;
+  }
 
   UndoSnapshot before = captureUndoSnapshot();
 
@@ -400,6 +420,7 @@ void ZAnimation::addKeyFrame(double time)
   }
   pushUndoSnapshotCommand("Add Key Frame", std::move(before));
   LOG(INFO) << "Added key frame at time " << time;
+  return true;
 }
 
 void ZAnimation::setExpanded(size_t id, bool v)
@@ -472,52 +493,52 @@ void ZAnimation::setCurrentTime(double time) const
     }
   }
 
-  // Apply global parameters first so expensive object-side effects (e.g.
-  // renderer backend switch) happen before per-object track application.
-  //
-  // This reduces wasted work when the first time application (time=0) triggers
-  // a global backend change (OpenGL -> Vulkan) during headless export: object
-  // updates should observe the final backend and avoid doing OpenGL-only setup
-  // that will be immediately discarded.
-  const auto applyGlobals = [&]() {
-    for (const auto& pa : m_globalParaAnimations) {
-      pa->setCurrentTime(time);
-    }
-  };
-  const auto applyObjects = [&]() {
-    for (const auto& obj : m_objList) {
-      if (obj->boundId == 0) {
-        continue;
-      }
-      for (const auto& pa : obj->objParaAnimations) {
-        if (pa.get() == renderBackendAnimation) {
-          continue;
-        }
-        pa->setCurrentTime(time);
-      }
-    }
-  };
+  // Keep engine updates together in track order. Other targets (including
+  // 2D views) still use their own affinity and normal per-parameter dispatch.
+  auto* engine = dynamic_cast<Z3DRenderingEngine*>(m_engine);
+  ZParameterAnimation::Frame frame(time, engine ? engine->thread() : nullptr);
 
+  std::optional<ZBenchTimer> timer;
   if (time == 0.0 && VLOG_IS_ON(1)) {
-    ZBenchTimer bt("ZAnimation::setCurrentTime(0)");
-    if (renderBackendAnimation) {
-      renderBackendAnimation->setCurrentTime(time);
-    }
-    bt.recordEvent("renderBackend");
-    applyGlobals();
-    bt.recordEvent("globals");
-    applyObjects();
-    bt.recordEvent("objects");
-    bt.stop();
-    VLOG(1) << bt;
-    return;
+    timer.emplace("ZAnimation::setCurrentTime(0)");
   }
-
   if (renderBackendAnimation) {
-    renderBackendAnimation->setCurrentTime(time);
+    frame.dispatch(*renderBackendAnimation);
   }
-  applyGlobals();
-  applyObjects();
+  if (timer) {
+    timer->recordEvent("renderBackend");
+  }
+  for (const auto& pa : m_globalParaAnimations) {
+    frame.dispatch(*pa);
+  }
+  if (timer) {
+    timer->recordEvent("globals");
+  }
+  for (const auto& obj : m_objList) {
+    if (obj->boundId == 0) {
+      continue;
+    }
+    for (const auto& pa : obj->objParaAnimations) {
+      if (pa.get() != renderBackendAnimation) {
+        frame.dispatch(*pa);
+      }
+    }
+  }
+  if (frame.hasQueuedUpdates()) {
+    CHECK(QMetaObject::invokeMethod(
+      engine,
+      [engine, frame = std::move(frame)] {
+        engine->applyAnimationFrame([&] {
+          frame.applyQueuedUpdates();
+        });
+      },
+      Qt::QueuedConnection));
+  }
+  if (timer) {
+    timer->recordEvent("objects");
+    timer->stop();
+    VLOG(1) << *timer;
+  }
 }
 
 void ZAnimation::cancelRenderingAndSetCurrentTime(double time) const
@@ -535,6 +556,9 @@ void ZAnimation::removeObj(size_t id)
   AnimationObj* aniObj = findUniqueId(id, &idx);
   if (aniObj) {
     UndoSnapshot before = captureUndoSnapshot();
+    for (const auto& track : aniObj->objParaAnimations) {
+      track->releaseParameter();
+    }
     m_objList.erase(m_objList.begin() + idx);
     buildDisplayPacks();
     Q_EMIT objChanged();
@@ -1283,6 +1307,7 @@ void ZAnimation::readContent(const QString& fn, const QString& jsonKey, bool sho
     for (auto& gp : globalParaAnimations) {
       for (auto& globalParaAnimation : m_globalParaAnimations) {
         if (gp->name() == globalParaAnimation->name() && gp->type() == globalParaAnimation->type()) {
+          globalParaAnimation->releaseParameter();
           globalParaAnimation = std::move(gp);
           break;
         }
@@ -1480,6 +1505,8 @@ void ZAnimation::restoreFromUndoSnapshot(const UndoSnapshot& snapshot)
   CHECK(nextUniqueV.is_uint64()) << "Undo snapshot next_unique_id must be uint64";
   m_nextUniqueId = static_cast<size_t>(nextUniqueV.as_uint64());
 
+  // Invalidate queued evaluations before replacing keys or destroying tracks.
+  releaseParameters();
   const json::object& globalTracks = snapshot.state.at(kUndoGlobalTracks).as_object();
   for (const auto& pa : m_globalParaAnimations) {
     const std::string key = pa->jsonKey().toStdString();

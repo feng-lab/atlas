@@ -3,6 +3,8 @@
 #include "zparameteranimation.h"
 #include "zparameterkey.h"
 #include "ztest.h"
+#include <QThread>
+#include <thread>
 
 using namespace nim;
 
@@ -95,6 +97,49 @@ TEST(ZCutSpanParameterTest, ReadValueAcceptsIntegerJsonForFloatingSpan)
   EXPECT_FLOAT_EQ(p.maximum(), 34.0f);
   EXPECT_FLOAT_EQ(p.get()[0], 12.0f);
   EXPECT_FLOAT_EQ(p.get()[1], 34.0f);
+}
+
+TEST(ZParameterAnimationTest, QueuedFrameSkipsReleasedReboundAndDestroyedBindings)
+{
+  ZFloatParameter parameter("P", 0.f, 0.f, 10.f);
+  auto track = [&](float value) {
+    ZFloatParameter key("P", value, 0.f, 10.f);
+    auto animation = std::make_unique<ZParameterAnimation>("P", key.type());
+    animation->addKey(std::make_unique<ZParameterKey>(0., key));
+    animation->bindParameter(parameter);
+    return animation;
+  };
+  auto first = track(1.f);
+  auto last = track(2.f);
+  auto released = track(3.f);
+  auto rebound = track(4.f);
+  auto removed = track(5.f);
+  auto expired = track(6.f);
+  auto temporary = std::make_unique<ZFloatParameter>("P", 0.f, 0.f, 10.f);
+  expired->bindParameter(*temporary);
+
+  ZParameterAnimation::Frame frame(0., QThread::currentThread());
+  // Collect from a different thread, but control exactly when the owner
+  // consumes the frame, without depending on event-loop timing.
+  std::thread sender([&] {
+    for (const auto* item : {first.get(), last.get(), released.get(), rebound.get(), removed.get(), expired.get()}) {
+      frame.dispatch(*item);
+    }
+  });
+  sender.join();
+  ASSERT_TRUE(frame.hasQueuedUpdates());
+  ASSERT_FLOAT_EQ(parameter.get(), 0.f);
+  released->releaseParameter();
+  rebound->releaseParameter();
+  rebound->bindParameter(parameter);
+  removed.reset();
+  temporary.reset();
+  EXPECT_EQ(expired->boundParameter(), nullptr);
+  frame.applyQueuedUpdates();
+  EXPECT_FLOAT_EQ(parameter.get(), 2.f);
+
+  rebound->setCurrentTime(0.);
+  EXPECT_FLOAT_EQ(parameter.get(), 4.f);
 }
 
 TEST(ZParameterAnimationTest, RemoveRedundantKeysAlwaysKeepsLastKey)
