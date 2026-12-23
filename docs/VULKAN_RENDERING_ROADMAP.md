@@ -954,6 +954,14 @@ changes.
   On the M5 Pro at 1280 × 960, one run of 24 warm camera moves per backend gave median input
   to paint times of 96 ms on OpenGL and 65 ms on Vulkan. Qt took about 1 ms in each.
 - [ ] Repeat the translucent SWC checks and timings on Radeon and Intel before choosing a default backend.
+- [x] **Bound image-only depth peeling.** With two translucent volumes at 1280 × 960, both
+  backends needed one peel and no convergence wait. Separate M5 Pro runs cut OpenGL capture
+  time by about 10% in both orders. Vulkan saved GPU work, but total times varied with run
+  order. On a translucent 30 GiB volume with an opaque slice, Vulkan went from seven submissions
+  to six and saved about 0.28 ms in peeling and blending. Total capture times varied on both APIs.
+  Keep the existing geometry checks. Checking every fourth OpenGL peel helped 15
+  layers but hurt 1 and 32. Skipping the Vulkan front copy and count dispatch on direct
+  draws had little impact on the mixed SWC scene.
 - [x] **Profile PPLL readback and reduce storage.** At 1920 × 1440 the median CPU prefix sum took
   7 µs on the M5 Pro. The wait included the preceding GPU work and supplied the exact allocation
   size. Keep that check. Removing record padding saved a quarter of fragment storage at full

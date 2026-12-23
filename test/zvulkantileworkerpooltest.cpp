@@ -96,6 +96,7 @@
 #include <vector>
 
 ABSL_DECLARE_FLAG(nim::RenderBackend, atlas_default_render_backend);
+ABSL_DECLARE_FLAG(int32_t, atlas_ddp_max_passes);
 ABSL_DECLARE_FLAG(uint64_t, atlas_mesh_preferred_triangle_budget_per_segment);
 
 namespace nim {
@@ -4399,13 +4400,15 @@ void runTwoVolumeTransparencySmoke(RenderBackend backend)
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
   ZDoc doc;
-  std::array<size_t, 2> ids{};
+  constexpr std::array<int, 3> peaks{16, 76, 48};
+  const std::array colors{glm::col4(255, 0, 0, 128), glm::col4(0, 0, 255, 128), glm::col4(0, 255, 0, 128)};
+  std::array<size_t, 3> ids{};
   for (size_t i = 0; i < ids.size(); ++i) {
-    const QString source = directory.filePath(i == 0 ? QStringLiteral("red.tif") : QStringLiteral("blue.tif"));
+    const QString source = directory.filePath(QStringLiteral("volume%1.tif").arg(i));
     ZImg volume(ZImgInfo(128, 96, 96));
     volume.fill(0);
-    std::fill_n(volume.data<uint8_t>(0, 0, i == 0 ? 16 : 76), 128 * 96, 255);
-    // Keep an opaque green slice behind both peaks for either viewing direction.
+    std::fill_n(volume.data<uint8_t>(0, 0, peaks[i]), 128 * 96, 255);
+    // Keep an opaque green slice behind the peaks for either viewing direction.
     for (int z : {10, 85}) {
       std::fill_n(volume.data<uint8_t>(0, 0, z), 128 * 96, 48);
     }
@@ -4428,26 +4431,27 @@ void runTwoVolumeTransparencySmoke(RenderBackend backend)
       engine.write(ids[i], state);
       configureMipAndSlice(state, reverse ? 10 : 85, 2.);
       state["Show Z Slice Bool"] = i == 0;
+      state["Visible Bool"] = i != 2;
       state["Bound Box StringIntOption"] = "No Bound Box";
       state["Compositing StringIntOption"] = "Maximum Intensity Projection";
       const Z3DTransferFunctionParameter color(QStringLiteral("Transfer Function 1"),
                                                0.,
                                                1.,
                                                glm::col4(0, 0, 0, 0),
-                                               i == 0 ? glm::col4(255, 0, 0, 128) : glm::col4(0, 0, 255, 128),
+                                               colors[i],
                                                256);
       state["Transfer Function 1 3DTransferFunction"] = color.jsonValue();
       engine.read(ids[i], state);
     }
     setOrthographicTestView(engine, reverse ? 190.f : -94.f);
-    const auto checkLayers = [&](int nearValue, int farValue) {
+    const auto checkLayers = [&](int nearValue, int farValue, int greenValue = 12) {
       ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
       const QImage pixels(output);
       ASSERT_EQ(pixels.size(), QSize(320, 240));
       const auto color = pixels.pixelColor(160, 120);
       EXPECT_NEAR(reverse ? color.blue() : color.red(), nearValue, 3);
       EXPECT_NEAR(reverse ? color.red() : color.blue(), farValue, 3);
-      EXPECT_NEAR(color.green(), 12, 2);
+      EXPECT_NEAR(color.green(), greenValue, 2);
     };
     // Dual peeling must preserve the front-to-back order of the two image layers.
     parameters.transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
@@ -4462,6 +4466,21 @@ void runTwoVolumeTransparencySmoke(RenderBackend backend)
     checkLayers(163, 29);
     parameters.weightedBlendedDepthScale.set(4.f);
     checkLayers(96, 96);
+
+    // A third depth requires a second peel. A deliberate one-peel limit
+    // leaves the middle layer out. With two peels green is 64 plus 6 from
+    // the opaque slice behind all three half-transparent volumes.
+    json::object middle;
+    engine.write(ids[2], middle);
+    middle["Visible Bool"] = true;
+    engine.read(ids[2], middle);
+    absl::FlagSaver limits;
+    absl::SetFlag(&FLAGS_atlas_ddp_max_passes, 2);
+    parameters.transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+    checkLayers(128, 64);
+    absl::SetFlag(&FLAGS_atlas_ddp_max_passes, 3);
+    engine.compositor().invalidateResult();
+    checkLayers(128, 32, 70);
   }
 }
 

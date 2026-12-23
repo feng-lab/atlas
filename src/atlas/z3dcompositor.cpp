@@ -43,7 +43,10 @@ ABSL_FLAG(bool, atlas_vk_copy_yflip_in_shader, true, "Use y-flip in Vulkan final
 ABSL_DECLARE_FLAG(bool, atlas_vk_ddp_indirect_count);
 ABSL_DECLARE_FLAG(bool, run_export_3d_scene);
 ABSL_DECLARE_FLAG(bool, run_export_3d_animation);
-ABSL_FLAG(int32_t, atlas_ddp_max_passes, 100, "Maximum dual-depth peeling peel passes (applies to GL and Vulkan)");
+ABSL_FLAG(int32_t,
+          atlas_ddp_max_passes,
+          100,
+          "Maximum dual depth peeling passes including initialization (OpenGL and Vulkan)");
 ABSL_FLAG(int32_t,
           atlas_vk_ddp_cpu_chunk_passes,
           4,
@@ -53,6 +56,18 @@ ABSL_FLAG(int32_t,
 
 namespace {
 using namespace nim;
+
+// The configured limit includes initialization. A composited image supplies at
+// most one depth per pixel, and each peel removes both ends of the interval
+// (or its last depth). A geometry draw can supply arbitrarily many depths.
+uint32_t ddpPeelLimit(bool hasTransparentGeometry, size_t imageLayers)
+{
+  const auto configured = static_cast<uint32_t>(std::max(1, absl::GetFlag(FLAGS_atlas_ddp_max_passes)) - 1);
+  if (hasTransparentGeometry) {
+    return configured;
+  }
+  return static_cast<uint32_t>(std::min<size_t>(configured, imageLayers / 2 + imageLayers % 2));
+}
 
 // Only dedicated export processes have no picking consumer. Desktop screenshots
 // and interactive tiles can still be queried for the object under the cursor.
@@ -4128,7 +4143,7 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
 
   const GLenum minMaxDepthDrawBuffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT7};
 
-  const size_t maxPeelPasses = static_cast<size_t>(std::max(1, absl::GetFlag(FLAGS_atlas_ddp_max_passes)));
+  const size_t maxPeelPasses = ddpPeelLimit(!filters.empty(), imageColorTexList.size());
 
 #define MAX_DEPTH 1.0
 
@@ -4186,7 +4201,7 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
 
   size_t currId = 0;
   size_t executedPasses = 0;
-  for (size_t pass = 1; pass < maxPeelPasses; pass++) {
+  for (size_t pass = 1; pass <= maxPeelPasses; pass++) {
     currId = pass % 2;
     auto prevId = 1 - currId;
     auto bufId = currId * 3;
@@ -4236,9 +4251,13 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
     if (depthTexture) {
       glDisable(GL_DEPTH_TEST);
     }
-    GLuint queryId;
-    glGenQueries(1, &queryId);
-    glBeginQuery(GL_SAMPLES_PASSED, queryId);
+    // Only wait for the GPU when the result can cancel another peel.
+    const bool checkConvergence = pass < maxPeelPasses;
+    GLuint queryId = 0;
+    if (checkConvergence) {
+      glGenQueries(1, &queryId);
+      glBeginQuery(GL_SAMPLES_PASSED, queryId);
+    }
 
     CHECK(m_ddpBlendShader != nullptr);
     m_ddpBlendShader->bind();
@@ -4253,16 +4272,18 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
     Z3DPrimitiveRenderer::renderScreenQuad(*m_screenQuadVAO, *m_ddpBlendShader);
     m_ddpBlendShader->release();
 
-    glEndQuery(GL_SAMPLES_PASSED);
     if (depthTexture) {
       glEnable(GL_DEPTH_TEST);
     }
-    GLuint sampleCount;
-    glGetQueryObjectuiv(queryId, GL_QUERY_RESULT, &sampleCount);
-    glDeleteQueries(1, &queryId);
     executedPasses++;
-    if (sampleCount == 0) {
-      break;
+    if (checkConvergence) {
+      glEndQuery(GL_SAMPLES_PASSED);
+      GLuint sampleCount;
+      glGetQueryObjectuiv(queryId, GL_QUERY_RESULT, &sampleCount);
+      glDeleteQueries(1, &queryId);
+      if (sampleCount == 0) {
+        break;
+      }
     }
   }
   VLOG(1) << fmt::format("DDP GL executed {} peel passes", executedPasses);
@@ -4838,7 +4859,6 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     return;
   }
 
-  const size_t kMaxPasses = static_cast<size_t>(std::max(1, absl::GetFlag(FLAGS_atlas_ddp_max_passes)));
   // Initialization clears front ping 0. It remains the final ping if the
   // configured pass limit leaves no peel passes after initialization.
   size_t finalPingIdx = 0;
@@ -4989,7 +5009,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     return segBlend;
   };
 
-  const uint32_t totalOrchestratedPasses = static_cast<uint32_t>(kMaxPasses > 0 ? (kMaxPasses - 1) : 0);
+  const uint32_t totalOrchestratedPasses = ddpPeelLimit(!filters.empty(), imageLayers.size());
   ZVulkanLinearScript::SegmentHandle segLast = segInit;
 
   auto recordDdpPeelPass = [&](uint32_t pass,

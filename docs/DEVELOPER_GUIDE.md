@@ -1999,6 +1999,10 @@ Transparency Methods
       The selection is controlled by the `Transparency` parameter (`Dual Depth Peeling` vs `Per-Pixel Fragment List (PPLL Exact)`).
     - Dual depth peeling must continue while a depth interval still contains interior fragments, even when
       the rear layer is transparent. Test opaque depth on the geometry, never on the fullscreen back-color blend.
+    - When only composited images enter a peel, each supplies at most one depth per pixel.
+      One peel removes both endpoints, so round half the image count up and respect the configured
+      pass limit, which includes initialization. Translucent geometry can contribute many depths.
+      Skip convergence checks when no further peel can run.
     - Vulkan DDP reads the remaining-work flag between chunks of `--atlas_vk_ddp_cpu_chunk_passes` passes.
       With `drawIndirectCount` enabled, later passes in each chunk can skip geometry after convergence.
       A nonpositive chunk size records the full loop in one submission for diagnostics.
