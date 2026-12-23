@@ -254,7 +254,12 @@ the five methods on the same attachments. Disable this check for timing runs bec
 - [x] **Batch ready bricks.** `ZVulkanPagedImageBlockUploader` preserves the shadow-first order and assigns
   cache slots to the ready prefix in request order. `ZVulkanTexture` copies disjoint regions with one staging
   map, transition pair and wait per group. A repeated slot or the staging target starts a new group. The full
-  directory and page table follow the content. Unchanged metadata costs no transfers.
+  directory and changed page-table entries follow the content. Unchanged metadata costs no transfers.
+- [x] **Group consecutive R8 uploads along X.** On the M5 Pro, 32 adjacent 64³ bricks took
+  1.15 ms separately, 0.70 ms packed by row and 0.49 ms with the common row width known at compile
+  time. Reversed destinations stayed separate. The original grouping patch helped the Radeon but
+  slowed this transfer on UHD 630. Retest the shorter row copies there. Across 50 4K frames, M5 Pro
+  copy regions fell from 14,994 to 1,684 with identical frames, transfer bytes and waits.
 - [x] **Overlap reads and transfers within a fill.** The existing parallel readers continue on the CPU executor
   while the rendering lane transfers completed groups. The lane joins the reader before leaving the fill.
   `ZVulkanImagePagingTest.BatchesPreserveBrickOrderAcrossEmptyPagesAndEviction` checks GPU bytes, empty pages,
@@ -268,6 +273,12 @@ the five methods on the same attachments. Disable this check for timing runs bec
   in paging and 14.70 → 14.27 s rendering. All 200 frames and 1,336 paging records matched the
   reference, excluding timings. Median time to full detail on movements requiring reads went from
   56.9 to 53.3 ms on OpenGL and 44.6 to 42.9 ms on Vulkan. Resident frames changed little.
+- [x] **Measure padded brick resizing and interrupted fills.** Skip unused source planes, avoid
+  resampling unchanged integer XY planes and retain page-table changes across cancelled fills.
+  For the nine views requiring reads in a 48-move M5 Pro traversal, median time to full detail
+  fell from about 43 to 29 ms on Vulkan and 59 to 40 ms on OpenGL. Resident views and the
+  number of source reads were stable. The complete traversals measure resizing, while the
+  cancellation tests check deferred uploads and full recovery after a generation gap.
 
 ### Upload comparison
 

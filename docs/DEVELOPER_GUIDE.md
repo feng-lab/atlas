@@ -1742,8 +1742,9 @@ Notes
     requires a source request. CPU workers read remaining bricks in parallel while the render thread
     consumes the ready prefix in request order. This preserves LRU assignment across different worker schedules.
     Round `--atlas_vk_paging_upload_batch_bytes` down to whole padded bricks with a minimum of one.
-    Each batch pins the R8 image, maps the reusable staging buffer once and copies
-    disjoint regions with one transition pair and fence wait. Slot reuse starts a separate copy.
+    Each batch pins the R8 image, maps staging once and copies disjoint regions with one transition
+    pair and fence wait. Consecutive X slots in the same row and slice share a copy region.
+    Count committed bricks separately from regions. Slot reuse starts a new batch.
   - Vulkan limits concurrent local brick reads to the CPU pool width. Each brick can still read tiles in
     parallel. Cancellation wakes the uploader immediately. Join all readers before releasing the queue and
     retain completed slots. Neuroglancer keeps its own request limits.

@@ -1742,14 +1742,48 @@ void ZVulkanTexture::uploadR8Blocks(vk::Extent3D extent, std::span<const R8Block
       CHECK(static_cast<uint32_t>(pos.x) <= m_extent.width - extent.width &&
             static_cast<uint32_t>(pos.y) <= m_extent.height - extent.height &&
             static_cast<uint32_t>(pos.z) <= m_extent.depth - extent.depth);
-      const size_t offset = regions.size() * blockBytes;
-      std::memcpy(mapped.as<uint8_t>() + offset, block.data.data(), blockBytes);
+    }
+
+    // Adjacent cache slots along X can share a wide transfer. Interleave their
+    // rows directly in staging, keeping gaps and changes of Y or Z separate.
+    for (size_t first = 0; first < blocks.size();) {
+      const auto& pos = blocks[first].offset;
+      auto regionExtent = extent;
+      size_t end = first + 1;
+      while (end < blocks.size() && blocks[end].offset.y == pos.y && blocks[end].offset.z == pos.z &&
+             static_cast<uint32_t>(blocks[end].offset.x) == static_cast<uint32_t>(pos.x) + regionExtent.width) {
+        regionExtent.width += extent.width;
+        ++end;
+      }
+      const auto run = blocks.subspan(first, end - first);
+      const size_t offset = first * blockBytes;
+      auto* dst = mapped.as<uint8_t>() + offset;
+      if (run.size() == 1) {
+        std::memcpy(dst, run.front().data.data(), blockBytes);
+      } else {
+        const auto packRows = [&](size_t width) {
+          for (size_t row = 0; row < blockBytes; row += width) {
+            for (const auto& block : run) {
+              std::memcpy(dst, block.data.data() + row, width);
+              dst += width;
+            }
+          }
+        };
+        // Let the compiler inline the short row copies for 64³ R8 bricks.
+        constexpr size_t shortRowBytes = 64;
+        if (extent.width == shortRowBytes) {
+          packRows(shortRowBytes);
+        } else {
+          packRows(extent.width);
+        }
+      }
       regions.push_back(vk::BufferImageCopy{
         .bufferOffset = offset,
         .imageSubresource = {m_aspectMask, 0u, 0u, 1u},
         .imageOffset = pos,
-        .imageExtent = extent
+        .imageExtent = regionExtent
       });
+      first = end;
     }
   }
   submitStagedUpload(staging.buffer(), bytes, regions, vk::ImageLayout::eShaderReadOnlyOptimal);

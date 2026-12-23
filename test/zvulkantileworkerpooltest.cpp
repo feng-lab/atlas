@@ -1043,6 +1043,58 @@ TEST(ZVulkanImagePagingTest, AllocateChannelMetadataAtAttachAndRestoreIndependen
   EXPECT_EQ(metadataCount(), metadataPerImage);
 }
 
+TEST(ZVulkanImagePagingTest, R8UploadsJoinAdjacentBricksWithinEachRowAndSlice)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the image paging smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  constexpr vk::Extent3D volume{32, 4, 4};
+  constexpr vk::Extent3D brick{4, 2, 2};
+  constexpr size_t brickBytes = brick.width * brick.height * brick.depth;
+  auto info = ZVulkanTexture::CreateInfo::make3D(volume.width, volume.height, volume.depth, vk::Format::eR8Unorm);
+  info.usage |= vk::ImageUsageFlagBits::eTransferSrc;
+  auto texture = device->createTexture(info);
+  ASSERT_NE(texture, nullptr);
+  std::vector<uint8_t> pixels(volume.width * volume.height * volume.depth, 0xa5);
+  texture->uploadData(pixels.data(), pixels.size(), vk::ImageLayout::eShaderReadOnlyOptimal);
+
+  // A gap separates two runs. The last two bricks advance by one brick in X
+  // but change Y and then Z, so both must start a new copy.
+  constexpr std::array<vk::Offset3D, 7> origins{
+    {{0, 0, 0}, {4, 0, 0}, {8, 0, 0}, {16, 0, 0}, {20, 0, 0}, {24, 2, 0}, {28, 2, 2}}
+  };
+  std::array<std::array<uint8_t, brickBytes>, origins.size()> data{};
+  std::array<ZVulkanTexture::R8BlockUpload, origins.size()> blocks{};
+  auto expected = pixels;
+  for (size_t i = 0; i < origins.size(); ++i) {
+    const auto& pos = origins[i];
+    blocks[i] = {pos, data[i]};
+    for (size_t j = 0; j < brickBytes; ++j) {
+      const size_t x = pos.x + j % brick.width;
+      const size_t y = pos.y + j / brick.width % brick.height;
+      const size_t z = pos.z + j / (brick.width * brick.height);
+      data[i][j] = static_cast<uint8_t>(i * brickBytes + j);
+      expected[(z * volume.height + y) * volume.width + x] = data[i][j];
+    }
+  }
+  auto& perf = Z3DPerfCollector::instance();
+  const auto before = perf.immediateStats();
+  texture->uploadR8Blocks(brick, blocks);
+  const auto transfers = perf.immediateStats().since(before);
+  EXPECT_EQ(transfers.submissions, 1u);
+  EXPECT_EQ(transfers.uploads, 1u);
+  EXPECT_EQ(transfers.uploadRegions, 4u);
+  EXPECT_EQ(transfers.uploadBytes, blocks.size() * brickBytes);
+  texture->downloadData(pixels.data(), pixels.size());
+  EXPECT_EQ(pixels, expected);
+}
+
 TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEviction)
 {
   if (!vulkanSmokeEnabled()) {
@@ -1146,7 +1198,7 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
     EXPECT_EQ(transfers.hostRestores, expectedHostHits);
     EXPECT_EQ(transfers.submissions, 3u + 2u);
     EXPECT_EQ(transfers.uploads, 3u + 2u);
-    EXPECT_EQ(transfers.uploadRegions, uploads + 2u);
+    EXPECT_EQ(transfers.uploadRegions, 3u + 2u);
     EXPECT_EQ(transfers.uploadBytes, uploads * brickBytes + table.size_bytes() + directoryView.size_bytes());
     EXPECT_EQ(directoryView.front().w, order.size() + 1u);
     EXPECT_EQ(table[empty], image.emptyPageTableEntry());
@@ -1206,8 +1258,10 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   const auto beforePan = perf.immediateStats();
   ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(away, 0, {}, timer).filled);
   const auto pan = perf.immediateStats().since(beforePan);
+  // The first pair wraps from slot 5 to 0. The next two pairs are contiguous.
+  EXPECT_EQ(pan.submissions, 3u + 2u);
+  EXPECT_EQ(pan.uploadRegions, 4u + 2u);
   // Old entries 0–5 and new entries 6–11 fit in one 12-texel box.
-  EXPECT_EQ(pan.uploadRegions, away.size() + 2u);
   EXPECT_EQ(pan.uploadBytes, away.size() * brickBytes + directoryBytes + 12u * sizeof(glm::uvec4));
   verifyMetadata();
   const auto panned = residency.pagingMemoryStats();
@@ -1261,6 +1315,7 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   const auto interrupted = perf.immediateStats().since(beforeCancel);
   EXPECT_EQ(interrupted.submissions, 1u);
   EXPECT_EQ(interrupted.uploadRegions, 2u);
+  EXPECT_EQ(interrupted.uploadBytes, 2u * brickBytes);
   EXPECT_EQ(table[4].w, 1u);
   EXPECT_EQ(table[5].w, 1u);
   EXPECT_EQ(table[0].w, 0u);
@@ -1291,7 +1346,8 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   const auto retry = perf.immediateStats().since(beforeRetry);
   EXPECT_EQ(retry.hostRestores, 1u);
   EXPECT_EQ(retry.submissions, 1u + 2u);
-  EXPECT_EQ(retry.uploadRegions, 2u + 2u);
+  EXPECT_EQ(retry.uploadRegions, 1u + 2u);
+  EXPECT_EQ(retry.uploadBytes, 2u * brickBytes + directoryBytes + 13u * sizeof(glm::uvec4));
   verifyMetadata();
   std::vector<uint8_t> pixels(order.size() * brickBytes);
   uploader.imageCacheTexture(image, 0)->downloadData(pixels.data(), pixels.size());
@@ -1356,7 +1412,7 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches({base + tableEdge + 2}, 0, {}, timer).filled);
   const auto merged = perf.immediateStats().since(beforeMerge);
   EXPECT_EQ(merged.submissions, 3u + 2u);
-  EXPECT_EQ(merged.uploadRegions, 5u + 1u + 2u);
+  EXPECT_EQ(merged.uploadRegions, 3u + 1u + 2u);
   EXPECT_EQ(merged.uploadBytes, 5u * brickBytes + directoryBytes + (13u + 3u) * sizeof(glm::uvec4));
   verifyMetadata();
 
@@ -1385,11 +1441,34 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   const auto beforeFull = perf.immediateStats();
   const auto partial = image.updateAndUploadPageDirectoryCaches(demand, 0, {}, timer, round);
   const auto full = perf.immediateStats().since(beforeFull);
-  ASSERT_GE(full.uploadRegions, 2u);
-  EXPECT_EQ(full.uploadBytes, (full.uploadRegions - 2u) * brickBytes + directoryBytes + table.size_bytes());
+  EXPECT_EQ(full.submissions, 3u + 2u);
+  EXPECT_EQ(full.uploadRegions, 3u + 2u);
+  EXPECT_EQ(full.uploadBytes, order.size() * brickBytes + directoryBytes + table.size_bytes());
   EXPECT_FALSE(partial.filled);
   EXPECT_EQ(partial.failedBlockCount, 0u);
   EXPECT_EQ(image.pageDirectoryView(0).front().w, order.size() + 1u);
+  verifyMetadata();
+
+  // A display-range reset clears mappings outside the deferred boxes. The
+  // original textures are still resident, but the generation gap requires a full copy.
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_partial_page_table", "true"));
+  const auto beforeGap = perf.immediateStats();
+  const auto publishedGeneration = image.pageCacheGeneration(0);
+  ASSERT_NO_FATAL_FAILURE(cancelOnRead({base + 8, base + 9, base + tableEdge + 4}));
+  ASSERT_EQ(perf.immediateStats().since(beforeGap).uploadBytes, 2u * brickBytes);
+  const auto deferredGeneration = image.pageCacheGeneration(0);
+  ASSERT_GT(deferredGeneration, publishedGeneration);
+  image.setChannelDisplayRanges({
+    {0., 128.}
+  });
+  ASSERT_GT(image.pageCacheGeneration(0), deferredGeneration);
+  ASSERT_TRUE(directoryTexture->resident());
+  ASSERT_TRUE(tableTexture->resident());
+  const auto beforeResetBind = perf.immediateStats();
+  EXPECT_EQ(uploader.pageDirectoryTexture(image, 0), directoryTexture);
+  EXPECT_EQ(uploader.pageTableTexture(image, 0), tableTexture);
+  EXPECT_EQ(perf.immediateStats().since(beforeResetBind).uploadBytes,
+            directoryBytes + image.pageTableCacheView(0).size_bytes());
   verifyMetadata();
 }
 
