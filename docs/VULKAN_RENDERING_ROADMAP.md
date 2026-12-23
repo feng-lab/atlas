@@ -1018,11 +1018,18 @@ changes.
   at 1,823 pixel positions on OpenGL and 1,610 on Vulkan when toggling the depth adjustment.
   Converting the screen delta directly eliminated those differences. The SWC regressions also
   cover contracted coordinate axes, stale clicks after tree edits and unsaved nodes sharing an ID.
-- [ ] **Inspect the remaining junctions.** Of the 1,023 large disagreements, 884 had an adjoining
-  cone and sphere as the two nearest modeled hits. In 795 cases the two surfaces were within two
-  depth increments. Check actual GPU intersections and depth values before changing shading.
-  Repeat the orbit and stereo comparisons on a discrete GPU and measure updates that animate
-  many trees together.
+- [x] **Inspect the remaining junctions.** Of the 1,023 large disagreements, 849 matched the
+  predicted colors of a cone and its endpoint sphere. Isolated GPU passes found both shapes on
+  both APIs at 846 of these pixels. At 696, just one API produced a depth tie. The sphere won
+  every tie. Keep the depth test and draw order. Three OpenGL samples missed an end cap.
+- [ ] **Review SWC highlights separately.** Node spheres ignore the object's specular color and
+  shininess. Sharing the cone material reduced large disagreements from 1,023 to 222 but changed
+  over eight RGB levels at about 12% of opaque pixels on each API. Review existing scenes before
+  changing their appearance. Repeat the orbit and stereo comparisons on a discrete GPU.
+- [x] **Batch clipping requests during animation export.** Updating 201 SWC transforms triggered
+  402 clipping resets per step in the M5 Pro probe. Resolving the final bounds once preserved the
+  near plane. Both APIs reproduced all exported frames with animated transforms, visibility,
+  field of view and camera pose. Keep queued interactive updates independent.
 
 ## Release checks
 

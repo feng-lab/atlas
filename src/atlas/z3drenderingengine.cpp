@@ -1468,11 +1468,15 @@ void Z3DRenderingEngine::resetCameraClippingRange()
     // deriving a different projection from its independently updated views.
     return;
   }
-  if (m_resettingClippingRange || camera().isApplyingRenderRegionFrustum()) {
+  if (m_clippingUpdate == ClippingUpdate::Resetting || camera().isApplyingRenderRegionFrustum()) {
+    return;
+  }
+  if (m_clippingUpdate != ClippingUpdate::Immediate) {
+    m_clippingUpdate = ClippingUpdate::Pending;
     return;
   }
   // Updating the camera parameter emits valueChanged synchronously.
-  const QScopedValueRollback<bool> guard(m_resettingClippingRange, true);
+  const QScopedValueRollback guard(m_clippingUpdate, ClippingUpdate::Resetting);
   auto bounds = m_boundBox;
   const double nearest = camera().get().isPerspectiveProjection() ? adjustPerspectiveClippingBounds(bounds) : 0.;
   camera().resetCameraNearFarPlane(bounds, nearest);
@@ -2025,12 +2029,25 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
       }
     }
     QDir tmpdir(imageOuputFolder ? *imageOuputFolder : tempdir->path());
+    const auto applyFrame = [&](int i) {
+      // Export applies the tracks synchronously on the engine thread. Keep bounds
+      // and cut planes current, but scan visible geometry only after all tracks
+      // have supplied their camera, visibility and transforms for this frame.
+      CHECK(m_clippingUpdate == ClippingUpdate::Immediate);
+      m_clippingUpdate = ClippingUpdate::Deferred;
+      auto flush = folly::makeGuard([this]() {
+        if (std::exchange(m_clippingUpdate, ClippingUpdate::Immediate) == ClippingUpdate::Pending) {
+          resetCameraClippingRange();
+        }
+      });
+      animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
+    };
     if (tileSize == 0 || (tileSize >= width && tileSize >= height)) {
       for (int i = startFrame; i < endFrame; ++i) {
         maybeCancel(token);
         Q_EMIT progressChanged(std::clamp<int>(std::floor((i - startFrame) * 1. / numFrame * 100.), 0, 99));
 
-        animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
+        applyFrame(i);
         QString filename = QString("%1%2.png").arg(namePrefix).arg(i, fieldWidth, 10, QChar('0'));
         QString filepath = tmpdir.filePath(filename);
 
@@ -2070,7 +2087,7 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
       std::vector<bool> flipYForSave(composeFrameCount);
       const auto selectFrame = [&](int i) {
         maybeCancel(token);
-        animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
+        applyFrame(i);
         // A backend keyframe can change readback orientation within the range.
         const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
         flipYForSave[i - startFrame] = shouldFlipYWhenSaving(backend);

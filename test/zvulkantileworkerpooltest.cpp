@@ -2267,6 +2267,7 @@ void runSwcClippingSmoke(RenderBackend backend)
   const float tightened = engine.camera().get().nearDist();
   EXPECT_GT(tightened, 100.f);
 
+  const QImage distant(output);
   // Both changes take place without moving the camera. Drawing the box
   // needs the full range. Translating the tree puts the close node on axis.
   state["Bound Box StringIntOption"] = "Bound Box";
@@ -2278,10 +2279,59 @@ void runSwcClippingSmoke(RenderBackend backend)
   transform["Translation Vec3"] = json::value_from(glm::vec3(30.f, 0.f, 0.f));
   engine.read(id, state);
   checkPicking(7.f);
+  const QImage nearby(output);
   transform["Translation Vec3"] = json::value_from(glm::vec3(0.f));
   engine.read(id, state);
   checkPicking(592.f);
   EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+
+  // The camera track precedes the transform. Clipping must see the final
+  // transform before the first tile and tighten again on the return frame.
+  {
+    // At this distance from the center only the close sphere is visible.
+    constexpr int sampleX = center + 10;
+    ASSERT_EQ(qAlpha(distant.pixel(sampleX, center)), 0);
+    ASSERT_GT(qAlpha(nearby.pixel(sampleX, center)), 0);
+    Z3DAnimation animation(doc);
+    animation.bindView(&engine);
+    animation.addKeyFrame(0.);
+    transform["Translation Vec3"] = json::value_from(glm::vec3(30.f, 0.f, 0.f));
+    engine.read(id, state);
+    animation.addKeyFrame(1.);
+    transform["Translation Vec3"] = json::value_from(glm::vec3(0.f));
+    engine.read(id, state);
+    animation.addKeyFrame(2.);
+    QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+    constexpr int movieSize = size + 1; // Even dimensions for animation export.
+    for (int tileSize : {movieSize, 80}) {
+      SCOPED_TRACE(tileSize);
+      QTemporaryDir frames;
+      ASSERT_TRUE(frames.isValid());
+      const QString folder = frames.path();
+      engine.export3DAnimation(&animation,
+                               {},
+                               1,
+                               0,
+                               3,
+                               glm::ivec2(movieSize),
+                               true,
+                               Z3DScreenShotType::MonoView,
+                               &folder,
+                               true,
+                               tileSize,
+                               16);
+      ASSERT_TRUE(errors.isEmpty());
+      const auto files = QDir(folder).entryList({QStringLiteral("*.png")}, QDir::Files);
+      ASSERT_EQ(files.size(), 3);
+      for (int i = 0; i < 3; ++i) {
+        const QImage image(frames.filePath(files[i]));
+        ASSERT_EQ(image.size(), QSize(movieSize, movieSize));
+        EXPECT_GT(qAlpha(image.pixel(center, center)), 0);
+        EXPECT_EQ(qAlpha(image.pixel(sampleX, center)) > 0, i == 1);
+      }
+      EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+    }
+  }
 
   auto& pack = doc.swcDoc().swcPack(id);
   pack.setSelectedNodes({pack.rootNodes().front()});

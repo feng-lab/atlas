@@ -689,7 +689,14 @@ private:
 
   boost::unordered_flat_set<QEvent::Type> m_eventTypes;
 
-  bool m_resettingClippingRange = false;
+  enum class ClippingUpdate
+  {
+    Immediate,
+    Deferred,
+    Pending,
+    Resetting
+  };
+  ClippingUpdate m_clippingUpdate = ClippingUpdate::Immediate;
 
   double m_progress = 0;
   bool m_vulkanInteractivePresentationActive = false;

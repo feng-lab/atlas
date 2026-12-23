@@ -2031,11 +2031,13 @@ Stereo and Screenshots
   scene range for mixed geometry, selection overlays, bounding boxes and other SWC modes. Reuse
   object-space groups across transforms, but invalidate their projected depths on any bounds change.
   Apply the object transform to centers and the size scale to world-space radii. The perspective
-  clipping range must contain those radii even when the transform contracts an axis.
+  clipping range must contain those radii even when the transform contracts an axis. During animation
+  export, resolve requested clipping changes after applying the frame's tracks and before drawing any tile.
 - Convert pan and object drag distances at the focal plane from the screen delta. Changing only
   depth precision must leave the same drag displacement.
 - Geometry picking uses top-left widget coordinates. After device scaling, convert to bottom-left
-  attachment rows with `height - 1 - y` for object, depth and neighborhood queries.
+  attachment rows with `height - 1 - y` for object, depth and neighborhood queries. Camera helpers
+  use window depth in [0, 1]. Only OpenGL needs a conversion between that range and clip-space Z/W.
 - Select runtime mesh detail once for both eyes before cropping the frame. Include chunks visible to either
   eye and use the finer requested detail where both see a chunk. Resolve parent fallback on that shared
   selection so a coarse parent cannot overlap detail requested by the other eye.
