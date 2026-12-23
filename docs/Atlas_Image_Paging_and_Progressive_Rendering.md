@@ -362,8 +362,10 @@ Raycaster Progressive Accumulation (3D)
 
 - State: per eye `m_channelIdx[eye]`, `m_round[eye]`, and `m_progressiveLayerLease` for intermediate multi‑channel images. Ping‑pong accumulators (`m_lastRaycastAccum` and `m_currentRaycastAccum`) store last color/depth and current outputs for iterative refinement.
   - File: src/atlas/z3dimgraycasterrenderer.h:128
-- First progressive call shows a fast result and initializes state; returns ~0.5 progress to the engine.
-  - File: src/atlas/z3dimgraycasterrenderer.cpp:1000
+- Interactive rendering draws a preview for each visible channel before refinement.
+  A blocking full-resolution capture skips the preview raycast. Vulkan still clears every channel
+  layer so intermediate merges can safely read channels that are waiting for their first draw.
+  Both paths keep the resident preview texture available for coarse samples.
 - Each round:
   - Discover bricks, upload missing ones, then render the active channel using `m_image3DRaycasterShader` with:
     - Entry/exit texture (layer 0/1)

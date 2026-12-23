@@ -1516,6 +1516,13 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressivePreviewLayers(Z3D
   CHECK(!payload.fastPathOnly) << "ProgressivePreviewLayers stage requires fastPathOnly=false";
   CHECK(payload.channelIndexRaw < 0) << "ProgressivePreviewLayers stage requires channelIndexRaw < 0";
 
+  // Blocking volume captures replace each layer before presenting it. The pass
+  // clear initializes pending channels for intermediate merges. Refinement
+  // still binds the resident preview texture for coarse samples.
+  if (!payload.interactiveProgressivePaging && !payload.planarGeometry) {
+    return;
+  }
+
   const uint32_t channelCount = static_cast<uint32_t>(payload.visibleChannels.size());
   if (channelCount == 0u) {
     return;

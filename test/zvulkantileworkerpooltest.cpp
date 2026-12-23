@@ -3498,6 +3498,22 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
     ASSERT_EQ(progress.last().at(0).toInt(), 100);
     EXPECT_GT(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
     EXPECT_EQ(complete, resizedReturn);
+
+    if (hiddenFirstChannel) {
+      // Expand to two volume layers. A blocking capture starts with cleared
+      // layers, while interactive refinement starts with both preview draws.
+      state["Show Channel 1 Bool"] = true;
+      state["Show Z Slice Bool"] = false;
+      engine.read(id, state);
+      QImage refined, captured;
+      ASSERT_NO_FATAL_FAILURE(converge(refined));
+      ASSERT_NO_FATAL_FAILURE(evictPages(2u));
+      const QString output = directory.filePath(QStringLiteral("bothChannels.png"));
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, resizedReturn.width(), resizedReturn.height()));
+      EXPECT_GT(residency.pagingMemoryStats().gpuImageCacheBytes, 0u);
+      copyReadyFrame(engine, backend, captured);
+      EXPECT_EQ(captured, refined);
+    }
   }
 }
 

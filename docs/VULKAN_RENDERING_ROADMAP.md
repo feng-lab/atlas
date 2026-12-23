@@ -1003,6 +1003,14 @@ changes.
   A single volume attachment still carries four IDs per pixel.
   Including the local read scheduling change, two opposite-order 50-frame 4K comparisons matched
   all 100 frames and 668 paging records. Average rendering time fell from 15.06 to 14.41 s.
+- [x] **Skip the hidden volume preview raycast in blocking captures.** At 1280 × 960 the
+  30 GiB overview kept all 169 depth planes in its preview. Shader counters recorded
+  415 million samples there and 25 million during refinement. Zooming in brought both
+  to 415 million. On the M5 Pro, two opposite-order 50-frame 4K comparisons per budget
+  matched all 200 PNGs and 2,128 paging records. Mean rendering time fell from 21.31 to
+  19.69 s with automatic residency and from 26.98 to 25.15 s at 1,680 MiB.
+  Keep the interactive shader unchanged. Explicit texture LOD and groups of three or five
+  samples gave no consistent improvement over the 7.54 ms median pan-to-paint time.
 - [ ] **Validate compute discovery on other drivers before changing the default.** Compare
   first-frame cost, refinement, exact requests and scratch usage under both budgets. Include
   simultaneous tile workers on the Intel Mac and a native discrete GPU driver.

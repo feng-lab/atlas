@@ -1742,7 +1742,7 @@ Notes
   - Vulkan raycaster and slice compaction read the small headers at the frame-completion boundary, then read each
     non-empty exact ID/bitset payload needed by that result. Capacity mismatches remain hard failures; payloads are never
     truncated.
-  - Keep the first preview independent. Each subsequent Vulkan refinement step pairs one channel's block-ID
+  - Keep the first interactive preview independent. Each Vulkan refinement step pairs one channel's block-ID
     discovery and its draw in the same image-filter evaluation. End discovery at the cache fill, then check
     cancellation. Draw overlays and merge layers only when a pass produces pixels. Protect the source
     channel's resident R8 cache through draw preparation and submission, where the usual
