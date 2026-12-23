@@ -6,6 +6,7 @@
 #include <QTemporaryDir>
 #include <cstddef>
 #include <vector>
+#include <zlib.h>
 
 namespace {
 
@@ -47,6 +48,85 @@ H5Z_filter_t mainDataFilter(const QString& filename)
 }
 
 } // namespace
+
+TEST(ImgHDF5Deflate, RoundTripsPaddedEdgeChunks)
+{
+  using namespace nim;
+
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const QString filename = tmp.filePath("edge.nim");
+  // Cross both 512-pixel chunk boundaries so the final chunk has padding on both axes.
+  const ZImg source = createCompressibleImage<uint16_t>(521, 517);
+  source.save(filename, FileFormat::HDF5Img, {.compression = Compression::DEFLATE});
+  ASSERT_EQ(mainDataFilter(filename), H5Z_FILTER_DEFLATE);
+
+  std::vector<std::vector<std::shared_ptr<ZImgSubBlock>>> subBlocks;
+  ZImg::readImgInfos(filename, &subBlocks, FileFormat::HDF5Img);
+  ASSERT_EQ(subBlocks.size(), 1u);
+  size_t fullResolutionBlocks = 0;
+  for (const auto& block : subBlocks.front()) {
+    if (block->xRatio != 1 || block->yRatio != 1) {
+      continue;
+    }
+    ++fullResolutionBlocks;
+    const auto decoded = block->read();
+    ASSERT_TRUE(decoded);
+    const ZImgRegion region(block->x, block->x + block->width, block->y, block->y + block->height);
+    EXPECT_EQ(source.crop(region), *decoded);
+  }
+  EXPECT_EQ(fullResolutionBlocks, 4u);
+  EXPECT_EQ(source, ZImg(filename, ZImgRegion(), 0, 1, 1, 1, FileFormat::HDF5Img));
+}
+
+TEST(ImgHDF5Deflate, RejectsMalformedRawChunks)
+{
+  using namespace nim;
+
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const ZImg source = createCompressibleImage<uint8_t>(96, 72);
+  auto expectRejected = [&](const char* name, const std::vector<uint8_t>& chunk) {
+    SCOPED_TRACE(name);
+    const QString filename = tmp.filePath(QString::fromLatin1(name));
+    source.save(filename, FileFormat::HDF5Img, {.compression = Compression::DEFLATE});
+    {
+      H5::H5File file(filename.toStdString(), H5F_ACC_RDWR);
+      H5::DataSet dataset = file.openDataSet("Img/TimePoint0/Channel0/Z0/Data");
+      const hsize_t offset[] = {0, 0};
+      // Write the zlib stream verbatim, with the DEFLATE filter marked as applied.
+      ASSERT_GE(H5Dwrite_chunk(dataset.getId(), H5P_DEFAULT, 0, offset, chunk.size(), chunk.data()), 0);
+    }
+    std::vector<std::vector<std::shared_ptr<ZImgSubBlock>>> subBlocks;
+    ZImg::readImgInfos(filename, &subBlocks, FileFormat::HDF5Img);
+    ASSERT_EQ(subBlocks.size(), 1u);
+    ASSERT_EQ(subBlocks.front().size(), 1u);
+    EXPECT_THROW((void)subBlocks.front().front()->read(), ZException);
+    EXPECT_THROW((void)ZImg(filename, ZImgRegion(), 0, 1, 1, 1, FileFormat::HDF5Img), ZException);
+  };
+
+  const auto bytes = static_cast<uLong>(source.timeByteNumber());
+  auto compressed = [](uLong count) {
+    const std::vector<uint8_t> pixels(count, 42);
+    uLongf size = compressBound(count);
+    std::vector<uint8_t> stream(size);
+    EXPECT_EQ(compress(stream.data(), &size, pixels.data(), count), Z_OK);
+    stream.resize(size);
+    return stream;
+  };
+  auto chunk = compressed(bytes);
+  ASSERT_FALSE(chunk.empty());
+  chunk.push_back(0);
+  expectRejected("trailing.nim", chunk);
+  chunk.pop_back();
+  chunk.back() ^= 1;
+  expectRejected("checksum.nim", chunk);
+  chunk.pop_back();
+  expectRejected("truncated.nim", chunk);
+
+  expectRejected("short-output.nim", compressed(bytes - 1));
+  expectRejected("long-output.nim", compressed(bytes + 1));
+}
 
 TEST(ImgHDF5Zstd, RoundTripsNimFile)
 {

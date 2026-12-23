@@ -1,7 +1,6 @@
 #pragma once
 
 #include "zimgformat.h"
-// #include <folly/compression/Compression.h>
 
 namespace nim {
 
@@ -46,7 +45,6 @@ protected:
   size_t m_y;
 
   std::vector<HDF5ChunkInfo> m_hdf5Tiles;
-  // std::unique_ptr<folly::io::Codec> m_codec;
   ZImgInfo m_chunkImgInfo;
   bool m_emptyBlock = false;
   ZMemoryMappedFile* m_mmf = nullptr;

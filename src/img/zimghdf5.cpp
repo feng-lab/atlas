@@ -13,7 +13,7 @@
 #include "zh5zzstd.h"
 #include "zimgjpegxr.h"
 #include <QFile>
-#include <folly/compression/Compression.h>
+#include <OpenEXR/openexr_compression.h>
 #include <zstd.h>
 #include <array>
 #include <bit>
@@ -876,12 +876,17 @@ struct HDF5RawChunkReadJob
   size_t destT = 0;
 };
 
+class HDF5DeflateError final : public ZException
+{
+public:
+  using ZException::ZException;
+};
+
 struct HDF5RawChunkReadScratch
 {
   std::unique_ptr<std::ifstream> inputStream;
   ZImg chunkImg;
   std::vector<uint8_t> compressedBuffer;
-  std::unique_ptr<folly::compression::StreamCodec> zlibStreamCodec;
 };
 
 size_t ceilDiv(size_t value, size_t divisor)
@@ -1031,18 +1036,25 @@ void readRawHDF5ChunkToImg(const QString& filename,
     return;
   }
 
-  if (!scratch.zlibStreamCodec) {
-    scratch.zlibStreamCodec = folly::compression::getStreamCodec(folly::compression::CodecType::ZLIB,
-                                                                 folly::compression::COMPRESSION_LEVEL_DEFAULT);
+  CHECK(hdf5Tile.compression == Compression::DEFLATE);
+  // HDF5 DEFLATE chunks are independent zlib streams. OpenEXRCore's buffer
+  // decoder checks the stream and its checksum, but permits shorter output.
+  const size_t expected = img.timeByteNumber();
+  size_t decoded = 0;
+  const auto result = exr_uncompress_buffer(nullptr,
+                                            scratch.compressedBuffer.data(),
+                                            hdf5Tile.length,
+                                            img.timeData(0),
+                                            expected,
+                                            &decoded);
+  if (result != EXR_ERR_SUCCESS || decoded != expected) {
+    throw HDF5DeflateError(
+      fmt::format("Cannot decode HDF5 DEFLATE chunk at offset {} (status {}, decoded {} of {} bytes)",
+                  hdf5Tile.offset,
+                  result,
+                  decoded,
+                  expected));
   }
-  scratch.zlibStreamCodec->resetStream(static_cast<uint64_t>(img.timeByteNumber()));
-  folly::ByteRange input(scratch.compressedBuffer.data(), hdf5Tile.length);
-  folly::MutableByteRange output(img.timeData(0), img.timeByteNumber());
-  const bool finished =
-    scratch.zlibStreamCodec->uncompressStream(input, output, folly::compression::StreamCodec::FlushOp::END);
-  CHECK(finished);
-  CHECK(input.empty()) << input.size();
-  CHECK(output.empty()) << output.size();
 }
 
 void copyRawHDF5ChunkOverlapToImage(const ZImg& chunkImg, const HDF5RawChunkReadJob& job, ZImg& img)
@@ -1185,6 +1197,11 @@ bool tryReadHDF5ImgWithRawChunks(const QString& filename,
   catch (const std::bad_alloc&) {
     throw;
   }
+  catch (const HDF5DeflateError&) {
+    // The HDF5 API may accept a truncated output or trailing bytes. A corrupt
+    // stream must fail identically for full-image and paged reads.
+    throw;
+  }
   catch (const std::exception& e) {
     LOG(WARNING) << "HDF5 raw chunk image read failed for " << filename << ": " << e.what()
                  << ". Falling back to serialized HDF5 reads.";
@@ -1257,7 +1274,6 @@ ZImgHDF5SubBlock::ZImgHDF5SubBlock(QString fileName,
   , m_y(y_)
 {
   CHECK(m_tiles.size() == m_info.numChannels) << m_tiles.size() << " " << m_info.numChannels;
-  // m_codec = folly::io::getCodec(folly::io::CodecType::ZLIB, folly::io::COMPRESSION_LEVEL_DEFAULT);
   m_chunkImgInfo = m_info;
   m_chunkImgInfo.width = chunkWidth;
   m_chunkImgInfo.height = chunkHeight;
@@ -1274,11 +1290,6 @@ std::shared_ptr<ZImg> ZImgHDF5SubBlock::read() const
   std::shared_ptr<ZImg> res;
   try {
     if (m_hdf5Tiles.size() == m_tiles.size()) {
-      //      if (true) {
-      //        res = std::make_shared<ZImg>(m_info);
-      //        res->fill(10000);
-      //        return res;
-      //      }
       if (m_emptyBlock) {
         res = std::make_shared<ZImg>(m_info);
         return res;
@@ -1315,7 +1326,7 @@ std::shared_ptr<ZImg> ZImgHDF5SubBlock::read() const
     }
   }
   catch (const std::exception& e) {
-    throw ZException(fmt::format("read {} folly:{}", m_filename, e.what()), ZException::Option::CheckErrno);
+    throw ZException(fmt::format("read {} HDF5 chunk: {}", m_filename, e.what()));
   }
 
   LOG(WARNING) << "fall back to single thread hdf5 image reading!";

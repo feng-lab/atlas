@@ -420,6 +420,7 @@ set(ATLAS_IMG_FORMAT_LINK_LIBRARIES
         ${JPEGXR_LIBRARIES}
         TIFF::CXX
         WebP::webp
+        OpenEXR::OpenEXRCore
         OpenImageIO::OpenImageIO)
 
 target_link_libraries(${LIBRARY_NAME} PUBLIC ${ITK_INTERFACE_LIBRARIES} cpuinfo::cpuinfo hwy::hwy

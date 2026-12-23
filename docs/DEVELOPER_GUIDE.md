@@ -267,6 +267,12 @@ Testing
   - It compares Atlas’ tracing outputs against a reference implementation for a set of curated fixtures in `atlas_test_data`.
   - Some tests are developer-only and auto-skip when large local datasets are not available.
 
+Native Atlas HDF5 images
+
+- Paged and full-image reads share the [direct chunk decoder](../src/img/zimghdf5.cpp). Each DEFLATE
+  chunk must contain one complete zlib stream that expands to the full padded chunk size. Propagate
+  corrupt-stream errors to the caller. Retrying through HDF5 can silently accept malformed data.
+
 Native TIFF And OME-TIFF
 
 - Plain TIFF and OME-TIFF share the native `ZTiff` parser/decoder. `ZImgTiff::readInfo` detects tiled normal TIFF IFDs and creates `ZImgTileSubBlock`s that match the file's tile size; stripped TIFFs use 512x512 logical subblocks. `ZImgTiff::readImg` uses `ZTiff::readRegionFromIFD` so region requests decode only intersecting tiles or, when the file's `RowsPerStrip` permits it, only intersecting strips. One-strip-per-plane TIFFs still require libtiff to decode that strip, but Atlas no longer allocates and copies a full output plane for small region reads.
