@@ -1428,33 +1428,35 @@ void Z3DRenderingEngine::resetCameraCenter()
   camera().resetCamera(m_boundBox, Z3DCamera::ResetOption::PreserveViewVector);
 }
 
-double Z3DRenderingEngine::nearestVisibleDepth() const
+double Z3DRenderingEngine::adjustPerspectiveClippingBounds(ZBBox<glm::dvec3>& bounds) const
 {
-  const auto& viewCamera = m_globalParas->camera.get();
-  if (!viewCamera.isPerspectiveProjection()) {
-    return 0.;
-  }
-
-  // The ordinary scene range remains authoritative for mixed scenes, including
-  // volumes and multiscale meshes whose resident geometry can change mid-frame.
   const Z3DSwcView* swcs = nullptr;
+  bool canTighten = true;
   for (const auto& view : m_3dObjViews) {
     if (auto* swcView = dynamic_cast<const Z3DSwcView*>(view.get())) {
       swcs = swcView;
-    } else {
-      if (!view->boundBox().empty()) {
-        return 0.;
+      for (const auto& [id, filter] : swcs->idToFilter()) {
+        if (filter->isVisible() || filter->isSelected()) {
+          bounds.expand(filter->perspectiveClippingBounds());
+        }
       }
-      // A loading object or a pending visibility update can have empty document bounds.
+    } else if (!view->boundBox().empty()) {
+      // Visible volumes and multiscale meshes can change geometry mid-frame.
+      canTighten = false;
+    } else {
+      // View-driven visibility changes can precede the queued document update.
       for (auto* filter : view->filters()) {
         const auto* bounded = dynamic_cast<const Z3DBoundedFilter*>(filter);
-        if (!bounded || bounded->isVisible() || bounded->isSelected()) {
-          return 0.;
+        if (!bounded) {
+          canTighten = false;
+        } else if (bounded->isVisible() || bounded->isSelected()) {
+          bounds.expand(bounded->axisAlignedBoundBox());
+          canTighten = false;
         }
       }
     }
   }
-  return swcs ? swcs->nearestVisibleDepth(viewCamera) : 0.;
+  return canTighten && swcs ? swcs->nearestVisibleDepth(m_globalParas->camera.get()) : 0.;
 }
 
 void Z3DRenderingEngine::resetCameraClippingRange()
@@ -1471,7 +1473,9 @@ void Z3DRenderingEngine::resetCameraClippingRange()
   }
   // Updating the camera parameter emits valueChanged synchronously.
   const QScopedValueRollback<bool> guard(m_resettingClippingRange, true);
-  camera().resetCameraNearFarPlane(m_boundBox, nearestVisibleDepth());
+  auto bounds = m_boundBox;
+  const double nearest = camera().get().isPerspectiveProjection() ? adjustPerspectiveClippingBounds(bounds) : 0.;
+  camera().resetCameraNearFarPlane(bounds, nearest);
 }
 
 bool Z3DRenderingEngine::takeFixedSizeScreenShot(const QString& filename,

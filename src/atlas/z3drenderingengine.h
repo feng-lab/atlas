@@ -529,7 +529,7 @@ private:
   // towards sources, using the engine's output size as the global target.
   void setRenderSize(const glm::uvec2& attachment, const glm::uvec2& fullExtent);
   void updateAllFilterSizes();
-  [[nodiscard]] double nearestVisibleDepth() const;
+  [[nodiscard]] double adjustPerspectiveClippingBounds(ZBBox<glm::dvec3>& bounds) const;
 
   std::vector<Z3DMeshFilter*> resolveMeshBoundsForExport(folly::CancellationToken cancellationToken);
 

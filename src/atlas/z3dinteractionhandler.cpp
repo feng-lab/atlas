@@ -481,16 +481,19 @@ void Z3DTrackballInteractionHandler::wheelEvent(QWheelEvent* e, int, int)
 
 void Z3DTrackballInteractionHandler::shift(const glm::ivec2& mouseStart, const glm::ivec2& mouseEnd, int w, int h)
 {
-  glm::ivec4 viewport(0, 0, w, h);
-  float centerDepth = m_camera->get().worldToScreen(m_camera->get().center(), viewport).z;
-  glm::vec3 startInWorld = m_camera->get().screenToWorld(glm::vec3(glm::vec2(mouseStart), centerDepth), viewport);
-  glm::vec3 endInWorld = m_camera->get().screenToWorld(glm::vec3(glm::vec2(mouseEnd), centerDepth), viewport);
-  glm::vec3 vec = endInWorld - startInWorld;
+  // At the focal plane both points have the same clip W. Convert the pixel
+  // delta directly so depth rounding and large world origins cannot bias a drag.
+  const auto& camera = m_camera->get();
+  const auto& projection = camera.projectionMatrix(MonoEye);
+  const float clipW = camera.isPerspectiveProjection() ? camera.centerDist() : 1.f;
+  const glm::vec2 delta = 2.f * glm::vec2(mouseEnd - mouseStart) / glm::vec2(w, h);
+  const glm::vec3 vec =
+    camera.vectorEyeToWorld({delta.x * clipW / projection[0][0], delta.y * clipW / projection[1][1], 0.f});
   if (m_moveObjects) {
     Q_EMIT objectsMoved(vec.x, vec.y, vec.z);
   } else {
     // camera move in opposite direction
-    m_camera->setCamera(m_camera->get().eye() - vec, m_camera->get().center() - vec);
+    m_camera->setCamera(camera.eye() - vec, camera.center() - vec);
   }
 }
 

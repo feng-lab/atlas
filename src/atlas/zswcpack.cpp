@@ -755,6 +755,7 @@ void ZSwcPack::updateDerivedData()
 
 void ZSwcPack::updateViewRelatedData()
 {
+  ++m_nodeRevision;
   m_rootNodes.clear();
   m_rootToChildrenNodes.clear();
   m_selectedNodes.clear();

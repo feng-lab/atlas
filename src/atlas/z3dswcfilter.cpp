@@ -3,6 +3,9 @@
 #include "zrandom.h"
 #include "zlog.h"
 
+#include <QMetaObject>
+#include <utility>
+
 namespace nim {
 
 Z3DSwcFilter::Z3DSwcFilter(Z3DGlobalParameters& globalParas, QObject* parent, size_t objectId)
@@ -135,6 +138,7 @@ void Z3DSwcFilter::registerPickingObjects()
   if (!m_pickingObjectsRegistered) {
     CHECK(m_swcPack != nullptr);
     CHECK(m_swcPickingTokens.empty());
+    m_pickingRevision = m_swcPack->nodeRevision();
     m_swcPickingColors.clear();
     m_linePickingColors.clear();
     m_pointPickingColors.clear();
@@ -200,7 +204,6 @@ void Z3DSwcFilter::setData(ZSwcPack& swcPack)
       Q_EMIT boundBoxChanged();
     }
   });
-  connect(this, &Z3DSwcFilter::treeNodeSelected, m_swcPack, &ZSwcPack::onTreeNodeSelected);
   connect(m_swcPack, &ZSwcPack::swcChanged, this, &Z3DSwcFilter::updateData);
   connect(m_swcPack, &ZSwcPack::lockedStateChanged, this, &Z3DSwcFilter::invalidateResult);
 }
@@ -596,16 +599,6 @@ void Z3DSwcFilter::prepareData()
   m_dataIsInvalid = false;
 }
 
-void Z3DSwcFilter::treeBound(ZSwcPack* swcPack, ZBBox<glm::dvec3>& res) const
-{
-  res.reset();
-  ZBBox<glm::dvec3> nodeBound;
-  for (auto tn = swcPack->swc().begin(); tn != swcPack->swc().end(); ++tn) {
-    treeNodeBound(tn, nodeBound);
-    res.expand(nodeBound);
-  }
-}
-
 void Z3DSwcFilter::updateData()
 {
   cancelMouseGesture();
@@ -620,31 +613,30 @@ void Z3DSwcFilter::updateData()
   updateBoundBox();
 }
 
-void Z3DSwcFilter::treeNodeBound(const ZSwc::ConstSwcTreeNode& tn, ZBBox<glm::dvec3>& result) const
+void Z3DSwcFilter::updateNotTransformedBoundBoxImpl()
 {
-  glm::dvec3 cent = glm::dvec3(glm::applyMatrix(coordTransform(), glm::vec3(tn->x, tn->y, tn->z)));
-  result.setMinCorner(cent - std::max(.5, tn->radius) * (m_renderingPrimitive.isSelected("Line") ? 1 : sizeScale()));
-  result.setMaxCorner(cent + std::max(.5, tn->radius) * (m_renderingPrimitive.isSelected("Line") ? 1 : sizeScale()));
-}
-
-void Z3DSwcFilter::notTransformedTreeBound(ZSwcPack* swcPack, ZBBox<glm::dvec3>& res) const
-{
-  res.reset();
-  ZBBox<glm::dvec3> nodeBound;
-  for (auto tn = swcPack->swc().begin(); tn != swcPack->swc().end(); ++tn) {
-    notTransformedTreeNodeBound(tn, nodeBound);
-    res.expand(nodeBound);
+  m_notTransformedBoundBox.reset();
+  m_maxNodeRadius = 0.;
+  const double scale = m_renderingPrimitive.isSelected("Line") ? 1. : sizeScale();
+  for (auto tn = m_swcPack->swc().begin(); tn != m_swcPack->swc().end(); ++tn) {
+    const glm::dvec3 center(tn->x, tn->y, tn->z);
+    const double radius = std::max(.5, tn->radius) * scale;
+    m_notTransformedBoundBox.expand(center - radius);
+    m_notTransformedBoundBox.expand(center + radius);
+    m_maxNodeRadius = std::max(m_maxNodeRadius, radius);
   }
 }
 
-// void Z3DSwcFilter::updateAxisAlignedBoundBoxImpl()
-//{
-//   getTreeBound(m_swcTree, m_axisAlignedBoundBox);
-// }
-
-void Z3DSwcFilter::updateNotTransformedBoundBoxImpl()
+ZBBox<glm::dvec3> Z3DSwcFilter::perspectiveClippingBounds() const
 {
-  notTransformedTreeBound(m_swcPack, m_notTransformedBoundBox);
+  // The transformed local box already includes r times the absolute row sum on
+  // each world axis. The shader transforms centers but keeps radii in world units.
+  // Restore any missing extent without changing object-space cuts or framing.
+  const auto m = coordTransform();
+  const auto extent = glm::abs(glm::dvec3(m[0])) + glm::abs(glm::dvec3(m[1])) + glm::abs(glm::dvec3(m[2]));
+  const auto padding = m_maxNodeRadius * glm::max(1. - extent, glm::dvec3(0.));
+  const auto& box = axisAlignedBoundBox();
+  return {box.minCorner - padding, box.maxCorner + padding};
 }
 
 void Z3DSwcFilter::addSelectionLines()
@@ -668,13 +660,6 @@ void Z3DSwcFilter::addEditingSelectionLines()
   for (const auto& tn : m_swcPack->selectedNodes()) {
     addSelectionBox(tn, m_editingSelectionLines);
   }
-}
-
-void Z3DSwcFilter::notTransformedTreeNodeBound(const ZSwc::ConstSwcTreeNode& tn, ZBBox<glm::dvec3>& result) const
-{
-  glm::dvec3 cent(tn->x, tn->y, tn->z);
-  result.setMinCorner(cent - std::max(.5, tn->radius) * (m_renderingPrimitive.isSelected("Line") ? 1 : sizeScale()));
-  result.setMaxCorner(cent + std::max(.5, tn->radius) * (m_renderingPrimitive.isSelected("Line") ? 1 : sizeScale()));
 }
 
 void Z3DSwcFilter::prepareColor()
@@ -815,8 +800,8 @@ void Z3DSwcFilter::selectSwc(QMouseEvent* e, int w, int h)
   // can not accept the event in button press, because we don't know if it is a selection or interaction
   if (e->type() == QEvent::MouseButtonPress) {
     m_mousePressStart.reset();
-    m_pressedSwcTreeNode = nullptr;
-    if (!m_swcPack || m_swcPack->isLocked()) {
+    m_pressedNodeIndex.reset();
+    if (!m_swcPack || m_swcPack->isLocked() || m_pickingRevision != m_swcPack->nodeRevision()) {
       return;
     }
     const Z3DPickingManager::PickingObject pickingObject =
@@ -830,9 +815,10 @@ void Z3DSwcFilter::selectSwc(QMouseEvent* e, int w, int h)
       return;
     }
 
-    // Check if any point was selected...
-    auto it = m_swcPack->allNodesSet().find(static_cast<const ZSwc::SwcTreeNode*>(obj));
-    m_pressedSwcTreeNode = it != m_swcPack->allNodesSet().end() ? *it : nullptr;
+    const auto* node = static_cast<const ZSwc::SwcTreeNode*>(obj);
+    if (m_swcPack->allNodesSet().contains(node)) {
+      m_pressedNodeIndex = static_cast<size_t>(node - m_swcPack->decomposedNodes().data());
+    }
     return;
   }
 
@@ -842,19 +828,17 @@ void Z3DSwcFilter::selectSwc(QMouseEvent* e, int w, int h)
     }
     const glm::ivec2 pressStart = *m_mousePressStart;
     m_mousePressStart.reset();
-    const ZSwc::SwcTreeNode* const pressedSwcTreeNode = m_pressedSwcTreeNode;
-    m_pressedSwcTreeNode = nullptr;
-    if (!m_swcPack || m_swcPack->isLocked() ||
-        (pressedSwcTreeNode != nullptr && !m_swcPack->allNodesSet().contains(pressedSwcTreeNode))) {
+    const auto pressedNodeIndex = std::exchange(m_pressedNodeIndex, std::nullopt);
+    if (!m_swcPack || m_swcPack->isLocked() || m_pickingRevision != m_swcPack->nodeRevision()) {
       return;
     }
     if (std::abs(e->position().x() - pressStart.x) < 2 && std::abs(pressStart.y - e->position().y()) < 2) {
-      if (m_interactionMode == InteractionMode::ConnectSwcNode && pressedSwcTreeNode) {
-        Q_EMIT request3dSwcConnectToTarget(m_swcPack, (*pressedSwcTreeNode)->id);
+      if (m_interactionMode == InteractionMode::ConnectSwcNode && pressedNodeIndex) {
+        Q_EMIT request3dSwcConnectToTarget(m_swcPack, m_swcPack->decomposedNodes().at(*pressedNodeIndex)->id);
         e->accept();
       } else if ((m_interactionMode == InteractionMode::AddSwcNode ||
                   m_interactionMode == InteractionMode::PlainExtendSwcNode) &&
-                 isNodeRendering() && !pressedSwcTreeNode) {
+                 isNodeRendering() && !pressedNodeIndex) {
         const glm::ivec2 widgetPos(static_cast<int>(e->position().x()), static_cast<int>(e->position().y()));
 
         const ZSwc::SwcTreeNode* anchorNodePtr = nullptr;
@@ -920,10 +904,8 @@ void Z3DSwcFilter::selectSwc(QMouseEvent* e, int w, int h)
           e->accept();
         }
       } else {
-        Q_EMIT treeNodeSelected(pressedSwcTreeNode,
-                                e->modifiers() == Qt::ControlModifier,
-                                e->modifiers() == Qt::ShiftModifier);
-        if (pressedSwcTreeNode) {
+        selectPickedNode(pressedNodeIndex, e->modifiers());
+        if (pressedNodeIndex) {
           e->accept();
         }
       }
@@ -935,7 +917,7 @@ void Z3DSwcFilter::cancelMouseGesture() noexcept
 {
   Z3DBoundedFilter::cancelMouseGesture();
   m_mousePressStart.reset();
-  m_pressedSwcTreeNode = nullptr;
+  m_pressedNodeIndex.reset();
 }
 
 void Z3DSwcFilter::contextMenuEvent(QContextMenuEvent* e, int, int)
@@ -971,12 +953,27 @@ glm::dvec3 Z3DSwcFilter::projectPointOnRay(const glm::dvec3& pt, const glm::dvec
   return v1 + glm::dot(pt - v1, v2 - v1) * (v2 - v1);
 }
 
+void Z3DSwcFilter::selectPickedNode(std::optional<size_t> index, Qt::KeyboardModifiers modifiers)
+{
+  // The document may rebuild its node array between picking and delivery. Drop
+  // obsolete clicks, including empty ones, instead of changing a newer selection.
+  QMetaObject::invokeMethod(m_swcPack, [pack = m_swcPack, revision = m_pickingRevision, index, modifiers]() {
+    if (pack->isLocked() || revision != pack->nodeRevision()) {
+      return;
+    }
+    const auto* node = index ? &pack->decomposedNodes().at(*index) : nullptr;
+    pack->onTreeNodeSelected(node, modifiers == Qt::ControlModifier, modifiers == Qt::ShiftModifier);
+  });
+}
+
 void Z3DSwcFilter::deleteSelectedNodes()
 {
-  if (m_swcPack->isLocked()) {
-    return;
-  }
-  m_swcPack->deleteSelectedNodes();
+  // Preserve the order of clicks and edits on the thread owning the undo stack.
+  QMetaObject::invokeMethod(m_swcPack, [pack = m_swcPack, revision = m_pickingRevision]() {
+    if (!pack->isLocked() && revision == pack->nodeRevision()) {
+      pack->deleteSelectedNodes();
+    }
+  });
 }
 
 } // namespace nim

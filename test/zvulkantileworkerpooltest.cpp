@@ -11,6 +11,7 @@
 #include "z3drenderglobalstate.h"
 #include "z3drenderingengine.h"
 #include "z3dscratchresourcepool.h"
+#include "z3dswcview.h"
 #include "z3dtiledescriptor.h"
 #include "z3dtransferfunction.h"
 #include "z3dtransformparameter.h"
@@ -59,6 +60,7 @@
 #include <QEvent>
 #include <QGraphicsPixmapItem>
 #include <QImage>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
@@ -66,6 +68,7 @@
 #include <QSurfaceFormat>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
 
 #include <algorithm>
 #include <array>
@@ -2241,6 +2244,217 @@ TEST(Z3DGeometryTest, VulkanSwcClippingProtectsStereoAndPicking)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC clipping smoke";
   }
   runSwcClippingSmoke(RenderBackend::Vulkan);
+}
+
+void runSwcScaleSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  ZSwc swc;
+  swc.appendRoot(SwcNode(1, 3, 0., 0., 0., 10., -1));
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("scale.swc"));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  constexpr int size = 129;
+  constexpr int center = size / 2;
+  engine.setOutputSize(glm::uvec2(size));
+  engine.globalParas().setDevicePixelRatio(1.f);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  engine.camera().setCamera({0.f, 0.f, 100.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+  json::object state;
+  engine.write(id, state);
+  state["Rendering Mode StringIntOption"] = "Normal";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+  const auto output = directory.filePath(QStringLiteral("sphere.png"));
+  const auto checkSurface = [&](float radius) {
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+    const auto& view = engine.camera().get();
+    EXPECT_LT(view.nearDist(), 100.f - radius);
+    EXPECT_GT(view.farDist(), 100.f + radius);
+    auto& picking = engine.globalParas().pickingManager;
+    EXPECT_EQ(picking.pickingObjectAtWidgetPos({center, center}).objectId, id);
+    const float depth =
+      (1.f - view.nearDist() / (100.f - radius)) * view.farDist() / (view.farDist() - view.nearDist());
+    EXPECT_NEAR(picking.depthAtWidgetPos({center, center}), depth, 1e-5f);
+  };
+  checkSurface(10.f);
+  const QImage reference(output);
+  ASSERT_FALSE(reference.isNull());
+  // Scaling only the centers along Z leaves this sphere at the origin unchanged.
+  auto& transform = state.at("Coord Transform 3DTransform").as_object();
+  transform["Scale Vec3"] = json::value_from(glm::vec3(1.f, 1.f, .1f));
+  engine.read(id, state);
+  checkSurface(10.f);
+  EXPECT_EQ(QImage(output), reference);
+
+  // Editing uses a separate drawing mode and must also respect the size control.
+  state["Rendering Mode StringIntOption"] = "Sphere";
+  state["Size Scale Float"] = 1.5;
+  engine.read(id, state);
+  checkSurface(15.f);
+}
+
+TEST(Z3DGeometryTest, OpenGLSwcClippingPreservesWorldRadii)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the SWC scaling smoke";
+  }
+  runSwcScaleSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanSwcClippingPreservesWorldRadii)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC scaling smoke";
+  }
+  runSwcScaleSmoke(RenderBackend::Vulkan);
+}
+
+void runQueuedSwcEditSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  const SwcNode centerNode(11, 3, 0., 0., 0., 10., -1);
+  const SwcNode otherNode(22, 3, 22., 0., 0., 5., -1);
+  ZSwc tree;
+  tree.appendRoot(centerNode);
+  tree.appendRoot(otherNode);
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(tree), QStringLiteral("select.swc"));
+  auto& pack = doc.swcDoc().swcPack(id);
+  pack.setLocked(false);
+
+  QThread thread;
+  auto* engine = new Z3DRenderingEngine(doc);
+  engine->moveToThread(&thread);
+  QObject::connect(&thread, &QThread::finished, engine, &QObject::deleteLater);
+  thread.start();
+  const auto cleanup = folly::makeGuard([&] {
+    QMetaObject::invokeMethod(engine,
+                              &Z3DRenderingEngine::drainVulkanFrameExecutorForTeardown,
+                              Qt::BlockingQueuedConnection);
+    thread.quit();
+    thread.wait();
+  });
+
+  constexpr int size = 129;
+  constexpr int center = size / 2;
+  Z3DSwcFilter* filter = nullptr;
+  QMetaObject::invokeMethod(
+    engine,
+    [&] {
+      engine->init();
+      ASSERT_EQ(static_cast<RenderBackend>(engine->globalParas().renderBackend.associatedData()), backend);
+      engine->setOutputSize(glm::uvec2(size));
+      engine->globalParas().setDevicePixelRatio(1.f);
+      engine->globalParas().geometriesAAMode.select(QStringLiteral("None"));
+      engine->applyView3DForId(id,
+                               json::object{
+                                 {"Rendering Mode StringIntOption", "Sphere"      },
+                                 {"Bound Box StringIntOption",      "No Bound Box"}
+      });
+      engine->camera().setCamera({0.f, 0.f, 100.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+      for (const auto& view : engine->objViews()) {
+        if (auto* swcs = dynamic_cast<Z3DSwcView*>(view.get())) {
+          filter = swcs->idToFilter().at(id).get();
+        }
+      }
+    },
+    Qt::BlockingQueuedConnection);
+  ASSERT_NE(filter, nullptr);
+
+  const auto clickCenter = [&] {
+    const QPointF pos(center, center);
+    QMouseEvent press(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, pos, pos, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QMetaObject::invokeMethod(
+      engine,
+      [&] {
+        ASSERT_TRUE(engine->takeFixedSizeScreenShot(directory.filePath(QStringLiteral("pick.png")), size, size));
+        filter->onEvent(&press, size, size);
+        filter->onEvent(&release, size, size);
+        EXPECT_TRUE(release.isAccepted());
+      },
+      Qt::BlockingQueuedConnection);
+  };
+  // Finish refreshes from the last edit before mutating the tree again.
+  const auto drainRefresh = [&] {
+    QMetaObject::invokeMethod(engine, [] {}, Qt::BlockingQueuedConnection);
+  };
+
+  // Hold the UI event loop until the clicked node occupies a different array slot.
+  clickCenter();
+  EXPECT_TRUE(pack.selectedNodes().empty());
+  ZSwc reordered;
+  reordered.appendRoot(otherNode);
+  reordered.appendRoot(centerNode);
+  pack.replaceSwcWithUndo(QStringLiteral("Reorder"), std::move(reordered));
+  drainRefresh();
+  QCoreApplication::sendPostedEvents(&pack, QEvent::MetaCall);
+  EXPECT_TRUE(pack.selectedNodes().empty());
+
+  // New, unsaved nodes share ID zero. Pick the second one, then delete it.
+  ZSwc unsaved;
+  unsaved.appendRoot(otherNode)->id = 0;
+  unsaved.appendRoot(centerNode)->id = 0;
+  pack.replaceSwcWithUndo(QStringLiteral("Unsaved nodes"), std::move(unsaved));
+  clickCenter();
+  QCoreApplication::sendPostedEvents(&pack, QEvent::MetaCall);
+  ASSERT_EQ(pack.selectedNodes().size(), 1u);
+  EXPECT_EQ((*pack.selectedNodes().begin())->x, centerNode.x);
+
+  QKeyEvent remove(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+  QMetaObject::invokeMethod(
+    engine,
+    [&] {
+      filter->onEvent(&remove, size, size);
+    },
+    Qt::BlockingQueuedConnection);
+  EXPECT_EQ(pack.decomposedNodes().size(), 2u);
+  QCoreApplication::sendPostedEvents(&pack, QEvent::MetaCall);
+  drainRefresh();
+  ASSERT_EQ(pack.decomposedNodes().size(), 1u);
+  EXPECT_EQ(pack.decomposedNodes().front()->x, otherNode.x);
+  pack.undoStack()->undo();
+  ASSERT_EQ(pack.decomposedNodes().size(), 2u);
+
+  // The target disappeared before delivery. Preserve the current selection.
+  clickCenter();
+  ZSwc replacement;
+  replacement.appendRoot(otherNode)->selected = true;
+  pack.replaceSwcWithUndo(QStringLiteral("Remove clicked node"), std::move(replacement));
+  drainRefresh();
+  QCoreApplication::sendPostedEvents(&pack, QEvent::MetaCall);
+  ASSERT_EQ(pack.selectedNodes().size(), 1u);
+  EXPECT_EQ((*pack.selectedNodes().begin())->id, otherNode.id);
+}
+
+TEST(Z3DGeometryTest, OpenGLQueuedSwcSelectionRejectsStalePicks)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the SWC editing smoke";
+  }
+  runQueuedSwcEditSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanQueuedSwcSelectionRejectsStalePicks)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC editing smoke";
+  }
+  runQueuedSwcEditSmoke(RenderBackend::Vulkan);
 }
 
 void runTiledBackgroundSmoke(RenderBackend backend)

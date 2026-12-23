@@ -42,6 +42,7 @@ public:
 
   void setData(ZSwcPack& swcPack);
 
+  [[nodiscard]] ZBBox<glm::dvec3> perspectiveClippingBounds() const;
   [[nodiscard]] bool supportsTightClipping() const;
   [[nodiscard]] std::span<const double> clippingGroupDepths(const Z3DPerspectiveBounds& view);
   [[nodiscard]] double refineClippingGroup(size_t group);
@@ -82,8 +83,6 @@ public:
   void renderTransparent(Z3DEye eye) override;
 
 Q_SIGNALS:
-  void treeNodeSelected(const ZSwc::SwcTreeNode*, bool append, bool extend);
-
   void connectingSwcTreeNode(ZSwc::SwcTreeNode);
 
   void treeNodeSelectConnection();
@@ -122,22 +121,11 @@ protected:
 
   void updateData();
 
-  // get bounding box of swc tree in world coordinate
-  void treeBound(ZSwcPack* swcPack, ZBBox<glm::dvec3>& result) const;
-
-  // get bounding box of swc tree node in world coordinate
-  void treeNodeBound(const ZSwc::ConstSwcTreeNode& tn, ZBBox<glm::dvec3>& result) const;
-
-  void notTransformedTreeBound(ZSwcPack* swcPack, ZBBox<glm::dvec3>& result) const;
-
-  // void updateAxisAlignedBoundBoxImpl() override;
   void updateNotTransformedBoundBoxImpl() override;
 
   void addSelectionLines() override;
 
   void addEditingSelectionLines() override;
-
-  void notTransformedTreeNodeBound(const ZSwc::ConstSwcTreeNode& tn, ZBBox<glm::dvec3>& result) const;
 
 private:
   static glm::dvec3 projectPointOnRay(const glm::dvec3& pt, const glm::dvec3& v1, const glm::dvec3& v2);
@@ -148,6 +136,8 @@ private:
                        std::vector<glm::vec3>& lines);
 
   void addSelectionBox(const ZSwc::ConstSwcTreeNode& tn, std::vector<glm::vec3>& lines);
+
+  void selectPickedNode(std::optional<size_t> index, Qt::KeyboardModifiers modifiers);
 
   void deleteSelectedNodes();
 
@@ -164,10 +154,11 @@ private:
   ZEventListenerParameter m_deleteSelectedNodesEvent;
   ZEventListenerParameter m_contextMenuEvent;
   std::optional<glm::ivec2> m_mousePressStart;
-  ZSwc* m_pressedSwc = nullptr;
-  const ZSwc::SwcTreeNode* m_pressedSwcTreeNode = nullptr;
+  std::optional<size_t> m_pressedNodeIndex;
+  uint64_t m_pickingRevision = 0;
 
   // Object-space center bounds and radius range. Camera and transform changes reuse them.
+  double m_maxNodeRadius = 0.;
   std::vector<ZBBox<glm::vec4>> m_clippingGroups;
   std::optional<Z3DPerspectiveBounds> m_clippingView;
   std::vector<double> m_groupDepths;

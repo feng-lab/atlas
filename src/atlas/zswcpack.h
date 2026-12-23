@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 #include <set>
+#include <atomic>
 #include <cstdint>
 
 namespace nim {
@@ -88,6 +89,13 @@ public:
   const std::vector<std::pair<ZSwc::SwcTreeNode, ZSwc::SwcTreeNode>>& decompsedNodePairs() const
   {
     return m_decompsedNodePairs;
+  }
+
+  // A picking result indexes one particular decomposition. Unsaved nodes
+  // can share an SWC ID and edits can reuse the same vector storage.
+  [[nodiscard]] uint64_t nodeRevision() const
+  {
+    return m_nodeRevision.load();
   }
 
   const std::vector<ZSwc::SwcTreeNode>& decomposedNodes() const
@@ -257,6 +265,7 @@ private:
   std::set<ZSwc::SwcTreeNode> m_selectedNodes;
   std::set<ZSwc::SwcTreeNode>::iterator m_extentedSelectionAnchor;
   std::vector<std::pair<ZSwc::SwcTreeNode, ZSwc::SwcTreeNode>> m_decompsedNodePairs;
+  std::atomic<uint64_t> m_nodeRevision{0};
   std::vector<ZSwc::SwcTreeNode> m_decomposedNodes;
   std::set<const ZSwc::SwcTreeNode*> m_allNodesSet; // for fast search
   std::set<int> m_allNodeType; // all node type of current swc, used for adjust widget (hide irrelavant stuff)

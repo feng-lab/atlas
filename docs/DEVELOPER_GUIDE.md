@@ -224,6 +224,9 @@ GUI Integration
   - Left-click trace is handled in the 3D canvas/view layer and uses image-volume picking to determine the seed location
     (`src/atlas/z3dcanvas.*`, `src/atlas/z3dimgfilter.*`).
 - SWC editing:
+  - Keep node selection and deletion ordered on the document thread. A pick refers to one entry
+    in the rendered tree revision. Discard stale picks after edits or undo. Unsaved nodes can share
+    an ID, and rebuilding the node array can reuse an address for a different node.
   - The SWC node context menu is built from `ZSwcPack` and shared between 2D and 3D views, with view-specific wrappers as needed
     (`src/atlas/zswcpack.*`, `src/atlas/zswcfilter.*`, `src/atlas/z3dcanvas.*`).
 
@@ -2025,7 +2028,10 @@ Stereo and Screenshots
   frame and both eyes together, then use the same range for drawing, picking and all tiles. Keep the
   scene range for mixed geometry, selection overlays, bounding boxes and other SWC modes. Reuse
   object-space groups across transforms, but invalidate their projected depths on any bounds change.
-  Apply the object transform to centers and the size scale to world-space radii.
+  Apply the object transform to centers and the size scale to world-space radii. The perspective
+  clipping range must contain those radii even when the transform contracts an axis.
+- Convert pan and object drag distances at the focal plane from the screen delta. Changing only
+  depth precision must leave the same drag displacement.
 - Geometry picking uses top-left widget coordinates. After device scaling, convert to bottom-left
   attachment rows with `height - 1 - y` for object, depth and neighborhood queries.
 - Select runtime mesh detail once for both eyes before cropping the frame. Include chunks visible to either

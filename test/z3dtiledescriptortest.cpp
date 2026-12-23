@@ -1,5 +1,7 @@
 #include "z3dtiledescriptor.h"
 #include "z3dcamera.h"
+#include "z3dcameraparameter.h"
+#include "z3dinteractionhandler.h"
 #include "z3dperspectivebounds.h"
 #include "z3draysetup.h"
 #include "z3dvolumeprojection.h"
@@ -57,6 +59,50 @@ TEST(Z3DCameraClippingTest, NearPlanePreservesFramingAndFallsBackForOrthographic
     camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
     camera.resetCameraNearFarPlane(bounds, 80.);
     EXPECT_FLOAT_EQ(camera.nearDist(), original.nearDist());
+  }
+}
+
+TEST(Z3DCameraClippingTest, TrackballPanAndObjectDragFollowScreenDelta)
+{
+  struct Trackball : Z3DTrackballInteractionHandler
+  {
+    using Z3DTrackballInteractionHandler::Z3DTrackballInteractionHandler;
+    using Z3DTrackballInteractionHandler::shift;
+  };
+  const glm::ivec2 start(300, 220);
+  const glm::ivec2 delta(13, -7);
+  const glm::ivec4 viewport(0, 0, 1280, 960);
+  const ZBBox<glm::dvec3> bounds({-900., -900., -900.}, {900., 900., 900.});
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    for (const auto projection : {Z3DCamera::ProjectionType::Perspective, Z3DCamera::ProjectionType::Orthographic}) {
+      Z3DCamera camera(backend);
+      camera.setProjectionType(projection);
+      camera.setCamera({48.f, 20.f, 110.f}, {1.f, 2.f, 0.f}, {0.f, 1.f, 0.f});
+      camera.setWindowAspectRatio(4.f / 3.f);
+      camera.resetCameraNearFarPlane(bounds);
+      Z3DCameraParameter parameter(QStringLiteral("Camera"), camera);
+      Trackball trackball(QStringLiteral("Pan"), &parameter);
+      glm::vec3 move(0.f);
+      QObject::connect(&trackball, &Trackball::objectsMoved, [&](double x, double y, double z) {
+        move = glm::vec3(x, y, z);
+      });
+      trackball.setMoveObjects(true);
+      trackball.shift(start, start + delta, viewport.z, viewport.w);
+      const auto& p = camera.projectionMatrix(MonoEye);
+      const auto eye = camera.vectorWorldToEye(move);
+      const float w = camera.isPerspectiveProjection() ? camera.centerDist() : 1.f;
+      EXPECT_NEAR(eye.x * p[0][0] * viewport.z / (2.f * w), delta.x, 1e-4f);
+      EXPECT_NEAR(eye.y * p[1][1] * viewport.w / (2.f * w), delta.y, 1e-4f);
+      EXPECT_NEAR(eye.z, 0.f, 1e-5f);
+      const auto original = move;
+      parameter.resetCameraNearFarPlane(bounds, 80.);
+      trackball.shift(start, start + delta, viewport.z, viewport.w);
+      EXPECT_EQ(move, original);
+      trackball.setMoveObjects(false);
+      trackball.shift(start, start + delta, viewport.z, viewport.w);
+      EXPECT_EQ(parameter.get().eye(), camera.eye() - original);
+      EXPECT_EQ(parameter.get().center(), camera.center() - original);
+    }
   }
 }
 

@@ -998,8 +998,20 @@ changes.
   poses selected for risk. The shared stereo envelope preserved coverage and reduced large
   disagreements from 18,228 to 6,796. The picking check exposed an OpenGL row offset in direct
   object, depth and neighborhood reads. Both APIs now pass the same surface-depth regression.
-- [ ] Repeat the orbit and stereo comparisons on a discrete GPU. Check continuous interaction with
-  edited trees and monitor the cost of rebuilding bounds on large animated collections.
+- [x] **Check continuous SWC navigation and editing.** With 201 trees at 1280 × 960 and input about
+  every 16 ms on M5 Pro, Qt painted 348 → 349 of 352 positions during motion on OpenGL and
+  339 → 339 on Vulkan with near-plane tightening enabled. Median input-to-paint time rose by
+  0.34 and 0.42 ms respectively. Moving a node 64 times, undoing, redoing and returning the tree
+  transform reproduced the settled images on both APIs.
+- [x] **Separate drag distance from depth rounding.** A pan and subsequent zoom changed coverage
+  at 1,823 pixel positions on OpenGL and 1,610 on Vulkan when toggling the depth adjustment.
+  Converting the screen delta directly eliminated those differences. The SWC regressions also
+  cover contracted coordinate axes, stale clicks after tree edits and unsaved nodes sharing an ID.
+- [ ] **Inspect the remaining junctions.** Of the 1,023 large disagreements, 884 had an adjoining
+  cone and sphere as the two nearest modeled hits. In 795 cases the two surfaces were within two
+  depth increments. Check actual GPU intersections and depth values before changing shading.
+  Repeat the orbit and stereo comparisons on a discrete GPU and measure updates that animate
+  many trees together.
 
 ## Release checks
 
