@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 namespace {
 
@@ -156,6 +157,36 @@ void expectHighwayResizeSupportsType()
 
   const nim::ZImg img3D = makeSyntheticResizeImage<T>(18, 16, 10);
   expectResizeMatchesReference<T>(img3D, 11, 12, 7, nim::Interpolant::Cubic, true, false);
+}
+
+template<typename T>
+void expectPaddedResizeMatchesExactly()
+{
+  constexpr size_t width = 17, height = 9, depth = 24;
+  constexpr size_t planeSize = width * height;
+  nim::ZImg img = makeSyntheticResizeImage<T>(width, height, depth);
+  T* src = img.timeData<T>(0);
+  // Include fully blank output windows, a gap between populated planes and a lone voxel in the SIMD tail.
+  std::fill_n(src, 6 * planeSize, T{});
+  std::fill_n(src + 10 * planeSize, 3 * planeSize, T{});
+  std::fill_n(src + 18 * planeSize, 6 * planeSize, T{});
+  src[12 * planeSize - 1] = std::numeric_limits<T>::max();
+
+  auto check = [&](size_t w, size_t h, size_t d, nim::Interpolant kernel) {
+    std::vector<T> expected(w * h * d);
+    std::vector<T> actual(expected.size(), T{1}); // Blank output planes must be written, too.
+    nim::image3DResize(src, width, height, depth, expected.data(), w, h, d, kernel);
+    nim::image3DResizeHighway(src, width, height, depth, actual.data(), w, h, d, kernel, true, false, true);
+    for (size_t i = 0; i < expected.size(); ++i) {
+      ASSERT_EQ(expected[i], actual[i]) << w << "x" << h << "x" << d << " voxel " << i;
+    }
+  };
+
+  // Factor-of-two cubic weights are exact in binary, so FMA cannot change rounding for these inputs.
+  check(width, height, depth / 2, nim::Interpolant::Cubic);
+  check(width, height, depth * 2, nim::Interpolant::Cubic);
+  check(width * 2, height * 2, depth / 2, nim::Interpolant::Cubic);
+  check(width * 2, height, depth / 2, nim::Interpolant::Nearest); // A single tap need not be identity.
 }
 
 } // namespace
@@ -853,6 +884,13 @@ TEST(ZImageUtils, HighwayResize3DIntegerOutputMatchesReference)
 
   const ZImg img16 = makeSyntheticResizeImage<uint16_t>(32, 40, 24);
   expectResizeMatchesReference<uint16_t>(img16, 27, 31, 17, Interpolant::Linear, false, false);
+}
+
+TEST(ZImageUtils, HighwayResize3DPaddedIntegerPlanesMatchExactly)
+{
+  expectPaddedResizeMatchesExactly<uint8_t>();
+  expectPaddedResizeMatchesExactly<uint16_t>();
+  expectPaddedResizeMatchesExactly<int16_t>();
 }
 
 TEST(ZImageUtils, HighwayResizeSupportsAllZImgVoxelTypes)

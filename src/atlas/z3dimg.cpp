@@ -1171,6 +1171,7 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
               return std::get<1>(task)->w != 0u;
             })) {
           bumpPageCacheGeneration(c);
+          m_vulkanImageBlockUploader->deferPageTableUpdate(*this, c, std::move(update));
         }
         return;
       }

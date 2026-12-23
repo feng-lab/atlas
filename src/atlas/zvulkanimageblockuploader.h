@@ -16,7 +16,7 @@ class Z3DImg;
 class ZBenchTimer;
 class ZVulkanTexture;
 
-// A fill owns its changes until publication. Each physical page-table block
+// A fill owns its changes until publication or deferral. Each physical page-table block
 // contributes at most one disjoint box, even when multiple slots are reused.
 struct ZVulkanPageTableUpdate
 {
@@ -28,6 +28,7 @@ struct ZVulkanPageTableUpdate
 
   void beginFill(const Z3DImg& image, size_t channel);
   void mark(glm::uvec3 position, bool wholeBlock = false);
+  void includeEarlierChanges(const ZVulkanPageTableUpdate& earlier);
 
   glm::uvec3 blockSize{0};
   glm::uvec3 grid{0};
@@ -61,6 +62,7 @@ public:
                                           const folly::CancellationToken& cancellationToken,
                                           ZBenchTimer& timer) = 0;
 
+  virtual void deferPageTableUpdate(Z3DImg& image, size_t channel, ZVulkanPageTableUpdate&& update) = 0;
   virtual void uploadPageCaches(Z3DImg& image, size_t channel, ZVulkanPageTableUpdate& update, ZBenchTimer& timer) = 0;
 
   virtual void

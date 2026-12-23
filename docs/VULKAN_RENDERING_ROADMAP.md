@@ -491,8 +491,8 @@ changes.
   Check both devices under pressure and avoid double-counting shared payloads.
 - [x] Evaluate `--atlas_vk_partial_page_table` across discrete, integrated and Apple Silicon GPUs. The earlier
   experiment in `3187b19b` uploaded individual 32³ blocks. The shared ownership and generation checks from
-  `83db2b28` now let one fill publish smaller regions together and recover with a full copy after eviction
-  or interruption. Use partial table updates by default and retain the full directory copy.
+  `83db2b28` let one fill publish smaller regions together. Interrupted fills can retain changes across
+  consecutive generations. Eviction still requires a full copy. Keep the full directory copy.
   - With 1080-pixel tiles and a 64-pixel border, both orders of the 50-frame 4K export favored
     partial updates. Mean worker time fell from 51.75 to 40.86 seconds on Radeon Pro 5600M
     and from 19.77 to 18.85 seconds on M5 Pro with full profiling. All 200 frames per GPU

@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <cstdint>
 #include <vector>
@@ -34,6 +35,7 @@ public:
                                   const folly::CancellationToken& cancellationToken,
                                   ZBenchTimer& timer) override;
 
+  void deferPageTableUpdate(Z3DImg& image, size_t channel, ZVulkanPageTableUpdate&& update) override;
   void uploadPageCaches(Z3DImg& image, size_t channel, ZVulkanPageTableUpdate& update, ZBenchTimer& timer) override;
 
   void logPagingMemory(const Z3DImg& image,
@@ -50,6 +52,15 @@ public:
 private:
   struct ChannelResources
   {
+    // One union of physical boxes, regardless of how many fills were interrupted.
+    struct DeferredUpdate
+    {
+      uint64_t generation;
+      ZVulkanPageTableUpdate changes;
+    };
+    std::optional<DeferredUpdate> deferred;
+    bool prepareTableUpdate(ZVulkanPageTableUpdate& update, uint64_t generation);
+
     glm::uvec3 pageDirectorySize{0u};
     glm::uvec3 pageTableCacheSize{0u};
     std::unique_ptr<ZVulkanTexture> pageDirectory;

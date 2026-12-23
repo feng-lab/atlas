@@ -796,42 +796,35 @@ void Z3DBoundedFilter::appendBoundboxLines(const ZBBox<glm::dvec3>& bound, std::
   lines.emplace_back(xmax, ymax, zmax);
 }
 
+namespace {
+template<typename T>
+void unprojectRay(const Z3DCamera& camera, glm::vec<3, T>& v1, glm::vec<3, T>& v2, int x, int y, int width, int height)
+{
+  // SWC editing uses double precision for both the inverse and the ray direction.
+  const glm::mat<4, 4, T> projection(camera.projectionMatrix(MonoEye));
+  const glm::mat<4, 4, T> modelview(camera.viewMatrix(MonoEye));
+  const glm::ivec4 viewport(0, 0, width, height);
+  const auto unproject = [&](T depth) {
+    const glm::vec<3, T> point(x, height - y, depth);
+    return camera.getBackend() == RenderBackend::Vulkan ? glm::unProjectZO(point, modelview, projection, viewport)
+                                                        : glm::unProjectNO(point, modelview, projection, viewport);
+  };
+  v1 = unproject(0);
+  const auto rayDirection = unproject(1) - v1;
+  DCHECK(std::isfinite(glm::dot(rayDirection, rayDirection)));
+  DCHECK(glm::dot(rayDirection, rayDirection) > 0);
+  v2 = glm::normalize(rayDirection) + v1;
+}
+} // namespace
+
 void Z3DBoundedFilter::rayUnderScreenPoint(glm::vec3& v1, glm::vec3& v2, int x, int y, int width, int height)
 {
-  const glm::mat4& projection = m_globalParameters.camera.get().projectionMatrix(MonoEye);
-  const glm::mat4& modelview = m_globalParameters.camera.get().viewMatrix(MonoEye);
-
-  glm::ivec4 viewport;
-  viewport[0] = 0;
-  viewport[1] = 0;
-  viewport[2] = width;
-  viewport[3] = height;
-
-  v1 = glm::unProject(glm::vec3(x, height - y, 0.f), modelview, projection, viewport);
-  v2 = glm::unProject(glm::vec3(x, height - y, 1.f), modelview, projection, viewport);
-  const glm::vec3 rayDirection = v2 - v1;
-  DCHECK(std::isfinite(glm::dot(rayDirection, rayDirection)));
-  DCHECK(glm::dot(rayDirection, rayDirection) > 0.0f);
-  v2 = glm::normalize(rayDirection) + v1;
+  unprojectRay(m_globalParameters.camera.get(), v1, v2, x, y, width, height);
 }
 
 void Z3DBoundedFilter::rayUnderScreenPoint(glm::dvec3& v1, glm::dvec3& v2, int x, int y, int width, int height)
 {
-  const glm::dmat4& projection = glm::dmat4(m_globalParameters.camera.get().projectionMatrix(MonoEye));
-  const glm::dmat4& modelview = glm::dmat4(m_globalParameters.camera.get().viewMatrix(MonoEye));
-
-  glm::ivec4 viewport;
-  viewport[0] = 0;
-  viewport[1] = 0;
-  viewport[2] = width;
-  viewport[3] = height;
-
-  v1 = glm::unProject(glm::dvec3(x, height - y, 0.f), modelview, projection, viewport);
-  v2 = glm::unProject(glm::dvec3(x, height - y, 1.f), modelview, projection, viewport);
-  const glm::dvec3 rayDirection = v2 - v1;
-  DCHECK(std::isfinite(glm::dot(rayDirection, rayDirection)));
-  DCHECK(glm::dot(rayDirection, rayDirection) > 0.0);
-  v2 = glm::normalize(rayDirection) + v1;
+  unprojectRay(m_globalParameters.camera.get(), v1, v2, x, y, width, height);
 }
 
 void Z3DBoundedFilter::updateAxisAlignedBoundBoxImpl()

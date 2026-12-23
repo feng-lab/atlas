@@ -1266,15 +1266,21 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   EXPECT_EQ(table[0].w, 0u);
   EXPECT_EQ(table[12].w, 0u);
 
-  // A draw before the next fill must refresh the interrupted generation exactly once.
-  EXPECT_GT(image.pageCacheGeneration(0), generation);
+  // A second cancellation with no progress must preserve the pending update.
+  const auto interruptedGeneration = image.pageCacheGeneration(0);
+  EXPECT_GT(interruptedGeneration, generation);
+  ASSERT_NO_FATAL_FAILURE(cancelOnRead({base + 12}));
+  EXPECT_EQ(image.pageCacheGeneration(0), interruptedGeneration);
+  EXPECT_EQ(perf.immediateStats().since(beforeCancel).submissions, 1u);
+
+  // Publish the reserved range 0–12, including displaced mappings, exactly once.
   for (unsigned expectedUploads : {2u, 0u}) {
     const auto beforeBind = perf.immediateStats();
     ASSERT_NE(uploader.pageDirectoryTexture(image, 0), nullptr);
     ASSERT_NE(uploader.pageTableTexture(image, 0), nullptr);
     const auto refresh = perf.immediateStats().since(beforeBind);
     EXPECT_EQ(refresh.uploads, expectedUploads);
-    EXPECT_EQ(refresh.uploadBytes, expectedUploads ? directoryBytes + table.size_bytes() : 0u);
+    EXPECT_EQ(refresh.uploadBytes, expectedUploads ? directoryBytes + 13u * sizeof(glm::uvec4) : 0u);
   }
   verifyMetadata();
 
@@ -1299,11 +1305,14 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
 
   // The broker only evicts metadata on the render thread. This isolated device
   // has no render executor, so release the idle backing directly as eviction
-  // would. Even with a matching generation the next fill must upload it all.
+  // would. Losing the backing invalidates the pending regional update.
   auto* directoryTexture = uploader.pageDirectoryTexture(image, 0);
   auto* tableTexture = uploader.pageTableTexture(image, 0);
   ASSERT_NE(directoryTexture, nullptr);
   ASSERT_NE(tableTexture, nullptr);
+  ASSERT_NO_FATAL_FAILURE(cancelOnRead({base + 3, base + 6, base + tableEdge}));
+  ASSERT_EQ(table[3].w, 1u);
+  ASSERT_EQ(table[6].w, 1u);
   directoryTexture->releaseDeviceResources();
   tableTexture->releaseDeviceResources();
   ASSERT_FALSE(directoryTexture->resident());
@@ -1336,6 +1345,19 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   EXPECT_EQ(cross.submissions, 3u);
   EXPECT_EQ(cross.uploadRegions, 4u);
   EXPECT_EQ(cross.uploadBytes, brickBytes + directoryBytes + 2u * sizeof(glm::uvec4));
+  verifyMetadata();
+
+  // Two interrupted shadow batches displace 0, 12, 3 and 6. A fill before
+  // binding must publish their union with its own changes in one table copy.
+  const auto beforeMerge = perf.immediateStats();
+  ASSERT_NO_FATAL_FAILURE(cancelOnRead({base + 4, base + 5, base + tableEdge + 1}));
+  ASSERT_NO_FATAL_FAILURE(cancelOnRead({base + 7, base + 8, base + tableEdge + 3}));
+  EXPECT_EQ(perf.immediateStats().since(beforeMerge).uploadBytes, 4u * brickBytes);
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches({base + tableEdge + 2}, 0, {}, timer).filled);
+  const auto merged = perf.immediateStats().since(beforeMerge);
+  EXPECT_EQ(merged.submissions, 3u + 2u);
+  EXPECT_EQ(merged.uploadRegions, 5u + 1u + 2u);
+  EXPECT_EQ(merged.uploadBytes, 5u * brickBytes + directoryBytes + (13u + 3u) * sizeof(glm::uvec4));
   verifyMetadata();
 
   // Reusing the first physical block for an empty page must clear all of
@@ -2143,7 +2165,10 @@ void runSwcClippingSmoke(RenderBackend backend)
     auto& picking = engine.globalParas().pickingManager;
     EXPECT_EQ(picking.pickingObjectAtWidgetPos({center, center}).objectId, id);
     const float depth = (1.f - view.nearDist() / frontDistance) * view.farDist() / (view.farDist() - view.nearDist());
-    EXPECT_NEAR(picking.depthAtWidgetPos({center, center}), depth, 1e-5f);
+    const float pickedDepth = picking.depthAtWidgetPos({center, center});
+    EXPECT_NEAR(pickedDepth, depth, 1e-5f);
+    const auto world = view.screenToWorld({center + 0.5f, center + 0.5f, pickedDepth}, {0, 0, size, size});
+    EXPECT_NEAR(world.z, view.eye().z - frontDistance, 1e-3f);
     // The topmost covered row detects a one-pixel Y error in either picking path.
     const QImage image(output);
     ASSERT_FALSE(image.isNull());

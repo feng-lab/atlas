@@ -27,7 +27,9 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <utility>
 
+ABSL_DECLARE_FLAG(bool, atlas_vk_partial_page_table);
 ABSL_DECLARE_FLAG(uint32_t, atlas_log_folly_global_executor_status_interval_in_seconds);
 ABSL_DECLARE_FLAG(uint32_t, atlas_3d_paging_queue_poll_interval_ms);
 
@@ -179,6 +181,7 @@ void ZVulkanPagedImageBlockUploader::invalidatePageCaches(Z3DImg& image, size_t 
 
   resources.pageDirectoryUploaded = false;
   resources.pageTableCacheUploaded = false;
+  resources.deferred.reset();
   resources.pageDirectoryUploadedGeneration = 0u;
   resources.pageTableCacheUploadedGeneration = 0u;
 }
@@ -426,6 +429,39 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   return emptyBlockCount;
 }
 
+bool ZVulkanPagedImageBlockUploader::ChannelResources::prepareTableUpdate(ZVulkanPageTableUpdate& update,
+                                                                          uint64_t generation)
+{
+  auto earlier = std::exchange(deferred, std::nullopt);
+  if (!update.partial || !pageTableCacheUploaded || !hasMetadataContents(*pageTableCache) ||
+      update.previousGeneration + 1u != generation) {
+    return false;
+  }
+  if (earlier && earlier->generation == update.previousGeneration) {
+    update.includeEarlierChanges(earlier->changes);
+  }
+  return pageTableCacheUploadedGeneration == update.previousGeneration;
+}
+
+void ZVulkanPagedImageBlockUploader::deferPageTableUpdate(Z3DImg& image,
+                                                          size_t channel,
+                                                          ZVulkanPageTableUpdate&& update)
+{
+  // Cancellation must not allocate GPU resources or submit work. Keep only
+  // the affected coordinates. The next upload reads the latest CPU entries.
+  std::scoped_lock lock(m_mutex);
+  auto it = m_resources.find(&image);
+  if (it == m_resources.end()) {
+    return; // No backing to patch on the first bind.
+  }
+  CHECK_LT(channel, it->second.channels.size());
+  auto& slot = it->second.channels[channel];
+  const auto generation = image.pageCacheGeneration(channel);
+  if (slot.prepareTableUpdate(update, generation)) {
+    slot.deferred = ChannelResources::DeferredUpdate{generation, std::move(update)};
+  }
+}
+
 void ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image,
                                                       size_t channel,
                                                       ZVulkanPageTableUpdate& update,
@@ -483,16 +519,15 @@ void ZVulkanPagedImageBlockUploader::uploadPageCaches(Z3DImg& image,
 
   auto pageTableSpan = image.pageTableCacheView(channel);
   if (pageTableCache && !pageTableSpan.empty()) {
-    // Only patch the exact previous generation, and only after pinning
-    // the destination. An interrupted fill or reclaim needs a full refresh.
+    // Consume any contiguous changes while pinning the destination. Until
+    // the transfer succeeds a retry must assume its contents are unknown.
     {
       std::scoped_lock lock(m_mutex);
       auto& resources = ensureImageResourcesLocked(image);
       CHECK_LT(channel, resources.channels.size());
       auto& slot = resources.channels[channel];
-      update.usedPartial = update.partial && hasMetadataContents(*pageTableCache) && slot.pageTableCacheUploaded &&
-                           slot.pageTableCacheUploadedGeneration == update.previousGeneration &&
-                           update.previousGeneration + 1u == pageCacheGeneration;
+      update.usedPartial = slot.prepareTableUpdate(update, pageCacheGeneration);
+      slot.pageTableCacheUploaded = false;
       uint32_t& pinCount = slot.pageTableCachePinCount;
       CHECK_LT(pinCount, std::numeric_limits<uint32_t>::max()) << "Paged-image page-table upload pin count overflow";
       ++pinCount;
@@ -704,15 +739,23 @@ void ZVulkanPagedImageBlockUploader::ensurePageTableResident(Z3DImg& image, size
         slot.pageTableCacheUploadedGeneration == pageCacheGeneration) {
       return;
     }
-    slot.pageTableCacheUploaded = false;
   }
 
   auto protection = m_device.residencyManager().protectResidentPagedImageCache(image, channel);
+  std::optional<ChannelResources::DeferredUpdate> deferred;
   {
     std::scoped_lock lock(m_mutex);
     auto& resources = ensureImageResourcesLocked(image);
     CHECK_LT(channel, resources.channels.size());
-    uint32_t& pinCount = resources.channels[channel].pageTableCachePinCount;
+    auto& slot = resources.channels[channel];
+    if (slot.deferred && slot.deferred->generation == pageCacheGeneration && slot.pageTableCacheUploaded &&
+        slot.pageTableCacheUploadedGeneration == slot.deferred->changes.previousGeneration &&
+        hasMetadataContents(texture) && absl::GetFlag(FLAGS_atlas_vk_partial_page_table)) {
+      deferred = std::move(slot.deferred);
+    }
+    slot.deferred.reset();
+    slot.pageTableCacheUploaded = false;
+    uint32_t& pinCount = slot.pageTableCachePinCount;
     CHECK_LT(pinCount, std::numeric_limits<uint32_t>::max()) << "Paged-image page-table restore pin count overflow";
     ++pinCount;
   }
@@ -725,7 +768,11 @@ void ZVulkanPagedImageBlockUploader::ensurePageTableResident(Z3DImg& image, size
   }
   auto pageTableSpan = image.pageTableCacheView(channel);
   CHECK(!pageTableSpan.empty()) << "Paged-image page-table restore source is empty";
-  texture.uploadData(pageTableSpan.data(), pageTableSpan.size_bytes(), vk::ImageLayout::eShaderReadOnlyOptimal);
+  if (deferred) {
+    texture.uploadPageTableRegions(pageTableSpan.data(), pageTableSpan.size_bytes(), deferred->changes);
+  } else {
+    texture.uploadData(pageTableSpan.data(), pageTableSpan.size_bytes(), vk::ImageLayout::eShaderReadOnlyOptimal);
+  }
 
   std::scoped_lock lock(m_mutex);
   auto& resources = ensureImageResourcesLocked(image);
@@ -819,6 +866,7 @@ ZVulkanPagedImageBlockUploader::ensureChannelResourcesLocked(Z3DImg& image,
       resources.pageTableCache = std::move(table);
       resources.pageTableCacheSize = ptSize;
       resources.pageTableCacheUploaded = false;
+      resources.deferred.reset();
       resources.pageTableCacheUploadedGeneration = 0u;
       resources.pageTableCacheLastUsedTick = m_usageTick++;
     }
@@ -912,6 +960,10 @@ ZVulkanPagedImageBlockUploader::evictMetadataCandidate(const ZVulkanResidencyMan
 
   const uint64_t releasedBytes = texture->allocationSizeBytes();
   texture->releaseDeviceResources();
+  if (pageTable) {
+    resources.deferred.reset();
+    resources.pageTableCacheUploaded = false;
+  }
   stats.resourcesReleased = 1u;
   stats.bytesReleased = releasedBytes;
   VLOG(1) << fmt::format("VK paged-image metadata evict: kind={} owner={} channel={} bytes={}B reason='{}'",

@@ -466,6 +466,23 @@ void resize3DToDouble(const T* HWY_RESTRICT img,
 }
 
 template<typename T>
+bool isZeroPlane(const T* data, size_t count)
+{
+  static_assert(std::is_integral_v<T>);
+  const hn::ScalableTag<T> d;
+  const size_t lanes = hn::Lanes(d);
+  size_t i = 0;
+  for (; count - i >= lanes; i += lanes) {
+    if (!hn::AllBits0(d, hn::LoadU(d, data + i))) {
+      return false;
+    }
+  }
+  return std::all_of(data + i, data + count, [](T value) {
+    return value == 0;
+  });
+}
+
+template<typename T>
 void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
                               size_t width,
                               size_t height,
@@ -480,6 +497,7 @@ void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
                               const double* HWY_RESTRICT yWeights,
                               const size_t* HWY_RESTRICT yIndices,
                               size_t yKernelWidth,
+                              bool identityXY,
                               const size_t* HWY_RESTRICT zContributionOffsets,
                               const size_t* HWY_RESTRICT zContributionOutIndices,
                               const double* HWY_RESTRICT zContributionWeights,
@@ -493,7 +511,7 @@ void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
   const size_t targetPlaneSize = checkedMulOrDie(outWidth, outHeight);
   constexpr size_t npos = std::numeric_limits<size_t>::max();
 
-  std::vector<double> xTmp(checkedMulOrDie(height, outWidth));
+  std::vector<double> xTmp(identityXY ? 0 : checkedMulOrDie(height, outWidth));
   std::vector<double> plane(targetPlaneSize);
   std::vector<double> accum(checkedMulOrDie(maxActiveOutputPlanes, targetPlaneSize));
   std::vector<size_t> slotByOutZ(outDepth, npos);
@@ -520,25 +538,44 @@ void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
   };
 
   for (size_t z = 0; z < depth; ++z) {
-    resizePlaneToDouble(img + z * sourcePlaneSize,
-                        width,
-                        height,
-                        xWeights,
-                        xIndices,
-                        xKernelWidth,
-                        yWeights,
-                        yIndices,
-                        yKernelWidth,
-                        plane.data(),
-                        outWidth,
-                        outHeight,
-                        xTmp.data(),
-                        useMultithreading);
+    if (zContributionOffsets[z] == zContributionOffsets[z + 1]) {
+      continue; // Finalization always coincides with the last contribution.
+    }
+    const T* src = img + z * sourcePlaneSize;
+    // Padded bricks can contain long runs of blank planes. Keep the output
+    // slots live even for those planes so all-zero windows still write zeros.
+    bool blank = false;
+    if constexpr (std::is_integral_v<T>) {
+      blank = isZeroPlane(src, sourcePlaneSize);
+    }
+    if (!blank) {
+      if (identityXY) {
+        std::copy_n(src, targetPlaneSize, plane.data());
+      } else {
+        resizePlaneToDouble(src,
+                            width,
+                            height,
+                            xWeights,
+                            xIndices,
+                            xKernelWidth,
+                            yWeights,
+                            yIndices,
+                            yKernelWidth,
+                            plane.data(),
+                            outWidth,
+                            outHeight,
+                            xTmp.data(),
+                            useMultithreading);
+      }
+    }
 
     for (size_t offset = zContributionOffsets[z]; offset < zContributionOffsets[z + 1]; ++offset) {
       const size_t outZ = zContributionOutIndices[offset];
       const double weight = zContributionWeights[offset];
-      addScaledPlane(accumulatorForOutputZ(outZ), plane.data(), targetPlaneSize, weight, useMultithreading);
+      double* dst = accumulatorForOutputZ(outZ);
+      if (!blank) {
+        addScaledPlane(dst, plane.data(), targetPlaneSize, weight, useMultithreading);
+      }
     }
 
     for (size_t offset = zFinalizeOffsets[z]; offset < zFinalizeOffsets[z + 1]; ++offset) {
@@ -686,6 +723,7 @@ ATLAS_DEFINE_RESIZE_TO_OUTPUT_FUNCTIONS(F64, double)
                                           const double* HWY_RESTRICT yWeights,                \
                                           const size_t* HWY_RESTRICT yIndices,                \
                                           size_t yKernelWidth,                                \
+                                          bool identityXY,                                    \
                                           const size_t* HWY_RESTRICT zContributionOffsets,    \
                                           const size_t* HWY_RESTRICT zContributionOutIndices, \
                                           const double* HWY_RESTRICT zContributionWeights,    \
@@ -708,6 +746,7 @@ ATLAS_DEFINE_RESIZE_TO_OUTPUT_FUNCTIONS(F64, double)
                                      yWeights,                                                \
                                      yIndices,                                                \
                                      yKernelWidth,                                            \
+                                     identityXY,                                              \
                                      zContributionOffsets,                                    \
                                      zContributionOutIndices,                                 \
                                      zContributionWeights,                                    \
@@ -1094,6 +1133,8 @@ void dispatchResize3DToOutputWindowed(const T* img,
                                       const SourceZContributionFinalization& sourceZFinalization,
                                       bool useMultithreading)
 {
+  const bool identityXY = std::is_integral_v<T> && width == outWidth && height == outHeight &&
+                          xContributions.kernelIsTrivial && yContributions.kernelIsTrivial;
 #define ATLAS_DISPATCH_RESIZE_3D(Type, Function)                              \
   if constexpr (std::is_same_v<T, Type>) {                                    \
     HWY_DYNAMIC_DISPATCH(Function)(img,                                       \
@@ -1110,6 +1151,7 @@ void dispatchResize3DToOutputWindowed(const T* img,
                                    yContributions.weights.data(),             \
                                    yContributions.indices.data(),             \
                                    yContributions.kernelWidth,                \
+                                   identityXY,                                \
                                    sourceZContributions.offsets.data(),       \
                                    sourceZContributions.outIndices.data(),    \
                                    sourceZContributions.weights.data(),       \

@@ -37,6 +37,34 @@ const Z3DTileDescriptor& descriptorAt(const std::vector<Z3DTileDescriptor>& desc
   return *tileIt;
 }
 
+TEST(Z3DCameraClippingTest, ScreenDepthMatchesTheDepthAttachment)
+{
+  const glm::ivec4 viewport(11, 17, 320, 240);
+  constexpr float nearPlane = 1.f;
+  constexpr float farPlane = 16.f;
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    Z3DCamera camera(backend);
+    camera.setCamera({0.f, 0.f, 0.f}, {0.f, 0.f, -4.f}, {0.f, 1.f, 0.f});
+    camera.setFrustum(glm::radians(45.f), 1.f, nearPlane, farPlane);
+    for (const auto projection : {Z3DCamera::ProjectionType::Perspective, Z3DCamera::ProjectionType::Orthographic}) {
+      camera.setProjectionType(projection);
+      for (const auto eye : {MonoEye, LeftEye, RightEye}) {
+        for (const float distance : {nearPlane, 4.f, farPlane}) {
+          // Use independently computed window depth. Two incorrect mappings can still round-trip.
+          const float depth = camera.isPerspectiveProjection()
+                                ? (1.f - nearPlane / distance) * farPlane / (farPlane - nearPlane)
+                                : (distance - nearPlane) / (farPlane - nearPlane);
+          const glm::vec3 world(0.125f, -0.25f, -distance);
+          const auto screen = camera.worldToScreen(world, viewport, eye);
+          EXPECT_NEAR(screen.z, depth, 1e-6f);
+          const auto picked = camera.screenToWorld({screen.x, screen.y, depth}, viewport, eye);
+          EXPECT_NEAR(glm::distance(picked, world), 0.f, 1e-4f);
+        }
+      }
+    }
+  }
+}
+
 TEST(Z3DCameraClippingTest, NearPlanePreservesFramingAndFallsBackForOrthographicViews)
 {
   const ZBBox<glm::dvec3> bounds({-900., -900., -900.}, {900., 900., 900.});

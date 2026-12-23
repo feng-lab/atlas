@@ -42,6 +42,21 @@ void ZVulkanPageTableUpdate::mark(glm::uvec3 position, bool wholeBlock)
   }
 }
 
+void ZVulkanPageTableUpdate::includeEarlierChanges(const ZVulkanPageTableUpdate& earlier)
+{
+  CHECK(grid == earlier.grid && blockSize == earlier.blockSize);
+  CHECK_EQ(boxes.size(), earlier.boxes.size());
+  for (size_t i = 0; i < boxes.size(); ++i) {
+    const auto& src = earlier.boxes[i];
+    if (src.end.x != 0) {
+      auto& dst = boxes[i];
+      dst.begin = dst.end.x == 0 ? src.begin : glm::min(dst.begin, src.begin);
+      dst.end = glm::max(dst.end, src.end);
+    }
+  }
+  previousGeneration = earlier.previousGeneration;
+}
+
 void ZVulkanImageBlockUploader::bindToImage(Z3DImg& image)
 {
   image.attachVulkanImageBlockUploader(this);

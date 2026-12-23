@@ -330,13 +330,18 @@ glm::vec3 Z3DCamera::worldToScreen(const glm::vec3& wpt, const glm::ivec4& viewp
   if (clipSpacePos.w == 0.f) {
     return {-1.f, -1.f, -1.f};
   }
-  glm::vec3 ndcSpacePos = clipSpacePos.xyz() / clipSpacePos.w;
-  return ((ndcSpacePos + 1.f) / 2.f) * glm::vec3(viewport.z, viewport.w, 1.f) + glm::vec3(viewport.x, viewport.y, 0.f);
+  const glm::vec3 ndc = clipSpacePos.xyz() / clipSpacePos.w;
+  const glm::vec2 pixel =
+    ((glm::vec2(ndc) + 1.f) * 0.5f) * glm::vec2(viewport.z, viewport.w) + glm::vec2(viewport.x, viewport.y);
+  // Vulkan's projection already produces the [0, 1] depth read by picking.
+  const float depth = m_backend == RenderBackend::Vulkan ? ndc.z : (ndc.z + 1.f) * 0.5f;
+  return {pixel, depth};
 }
 
 glm::vec3 Z3DCamera::screenToWorld(const glm::vec3& spt, const glm::ivec4& viewport, Z3DEye eye) const
 {
-  return glm::unProject(spt, viewMatrix(eye), projectionMatrix(eye), viewport);
+  return m_backend == RenderBackend::Vulkan ? glm::unProjectZO(spt, viewMatrix(eye), projectionMatrix(eye), viewport)
+                                            : glm::unProjectNO(spt, viewMatrix(eye), projectionMatrix(eye), viewport);
 }
 
 void Z3DCamera::updateCamera()

@@ -1757,9 +1757,10 @@ Notes
     one bounding box per physical table block. Track newly reserved entries (including empty pages),
     displaced brick mappings and the entire cleared block when a table slot changes owners. After reads finish,
     pack the final CPU rows directly into one staging allocation. Copy all disjoint boxes with one transition
-    pair and one wait. Patch only an initialized, pinned texture holding the exact preceding generation.
-    A generation gap, recreated backing, full coverage or `--atlas_vk_partial_page_table=false` requires
-    a full copy. Cancelled fills discard their boxes and use the usual generation-based recovery.
+    pair and one wait. A cancelled fill can defer its boxes until the next bind or combine them with
+    another fill. Patch only an initialized, pinned texture when the tracked changes cover every generation
+    since its last successful upload. A generation gap, recreated backing, full coverage or
+    `--atlas_vk_partial_page_table=false` requires a full copy.
   - `--atlas_vk_log_paging_memory` adds a `VK paging memory` record after each completed nonempty fill.
     Match it to `VK paging` by frame, channel, round and generation. Brick, directory and table times include
     host work and waits. Table bytes count actual copies during the fill, while box bytes include unchanged
