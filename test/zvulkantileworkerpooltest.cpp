@@ -4881,6 +4881,60 @@ TEST(Z3DGeometryTest, OpenGLMeshReplacementRefreshesVertexColors)
   runMeshReplacementSmoke(RenderBackend::OpenGL);
 }
 
+void runTranslucentSwcPeelingSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  ZSwc swc;
+  // Isolate an analytic sphere and a separate tube against transparent black.
+  swc.appendRoot(SwcNode(1, 3, 64., 48., 48., 8., -1));
+  swc.addLine({glm::dvec3(42., 68., 48.), glm::dvec3(86., 68., 48.)}, 4.);
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("peel.swc"));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Rendering Mode StringIntOption"] = "Normal";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Opacity Float"] = 0.5;
+  engine.read(id, state);
+  setOrthographicTestView(engine, -134.f);
+  auto& params = engine.globalParas();
+  params.setDevicePixelRatio(1.f);
+  params.geometriesAAMode.select(QStringLiteral("2x2"));
+  params.transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+  const auto path = directory.filePath(QStringLiteral("peel.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  const QImage image(path);
+  ASSERT_EQ(image.size(), QSize(320, 240));
+  EXPECT_EQ(image.pixelColor(0, 0).alpha(), 0);
+  EXPECT_NEAR(image.pixelColor(160, 120).alpha(), 128, 1);
+  EXPECT_NEAR(image.pixelColor(160, 170).alpha(), 128, 1);
+}
+
+TEST(Z3DGeometryTest, OpenGLPeelsTranslucentSwc)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the OpenGL peeling smoke";
+  }
+  runTranslucentSwcPeelingSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanPeelsTranslucentSwc)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan peeling smoke";
+  }
+  runTranslucentSwcPeelingSmoke(RenderBackend::Vulkan);
+}
+
 void runTransparentRearPeelingSmoke(RenderBackend backend)
 {
   auto app = makeSmokeTestApplicationIfNeeded(backend);

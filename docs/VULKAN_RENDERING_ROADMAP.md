@@ -949,6 +949,11 @@ changes.
   layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on
   three multiscale mesh views but added redundant passes on the 15- and 32-layer controls.
   Keep the existing default and repeat on a device with indirect draw counts.
+- [x] **Measure presentation with matching geometry.** OpenGL previously omitted two translucent
+  SWCs in `testscene2.scene`. After the peel fix, hiding either SWC changed both backends' output.
+  On the M5 Pro at 1280 × 960, one run of 24 warm camera moves per backend gave median input
+  to paint times of 96 ms on OpenGL and 65 ms on Vulkan. Qt took about 1 ms in each.
+- [ ] Repeat the translucent SWC checks and timings on Radeon and Intel before choosing a default backend.
 - [x] **Profile PPLL readback and reduce storage.** At 1920 × 1440 the median CPU prefix sum took
   7 µs on the M5 Pro. The wait included the preceding GPU work and supplied the exact allocation
   size. Keep that check. Removing record padding saved a quarter of fragment storage at full

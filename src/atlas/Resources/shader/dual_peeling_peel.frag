@@ -62,44 +62,23 @@ void main(void)
 	vec4 forwardTemp = texture(FrontBlenderTex, gl_FragCoord.xy * screen_dim_RCP);
 	#endif
 
-	// Depths and 1.0-alphaMult always increase
-	// so we can use pass-through by default with MAX blending
-	//FragData0.xy = depthBlender;
-
-	// Front colors always increase (DST += SRC*ALPHA_MULT)
-	// so we can use pass-through by default with MAX blending
+	// Keep one exit. With early returns, Apple OpenGL can drop all
+	// contributions from analytic SWC primitives in the first peel.
+	FragData0.xy = vec2(-MAX_DEPTH);
 	FragData1 = forwardTemp;
-
-	// Because over blending makes color increase or decrease,
-	// we cannot pass-through by default.
-	// Each pass, only one fragment writes a color greater than 0
 	FragData2 = vec4(0.0);
 
 	float nearestDepth = -depthBlender.x;
 	float farthestDepth = depthBlender.y;
-
-	if (fragDepth < nearestDepth || fragDepth > farthestDepth) {
-		// Skip this depth in the peeling algorithm
-		FragData0.xy = vec2(-MAX_DEPTH);
-		return;
-	}
-
-	if (fragDepth > nearestDepth && fragDepth < farthestDepth) {
-		// This fragment needs to be peeled again
-		FragData0.xy = vec2(-fragDepth, fragDepth);
-		return;
-	}
-
-	// If we made it here, this fragment is on the peeled layer from last pass
-	// therefore, we need to shade it, and make sure it is not peeled any farther
-	FragData0.xy = vec2(-MAX_DEPTH);
-
-	if (fragDepth == nearestDepth) {
-		//FragData1.a = forwardTemp.a + (1.0 - forwardTemp.a) * color.a;
-		//FragData1.rgb = (forwardTemp.rgb * forwardTemp.a + color.rgb * color.a * (1.0 - forwardTemp.a)) / FragData1.a;
-		// use premultiplied alpha
-		FragData1 = forwardTemp + (1.0 - forwardTemp.a) * color;
-	} else {
-		FragData2 += color;
+	if (fragDepth >= nearestDepth && fragDepth <= farthestDepth) {
+		if (fragDepth > nearestDepth && fragDepth < farthestDepth) {
+			// Interior fragments participate in the next peel.
+			FragData0.xy = vec2(-fragDepth, fragDepth);
+		} else if (fragDepth == nearestDepth) {
+			// A single remaining layer contributes only to the front.
+			FragData1 = forwardTemp + (1.0 - forwardTemp.a) * color;
+		} else {
+			FragData2 = color;
+		}
 	}
 }
