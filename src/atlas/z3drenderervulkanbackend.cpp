@@ -1594,62 +1594,48 @@ void Z3DRendererVulkanBackend::endRender(Z3DRendererBase& renderer)
   m_lastSubmittedFrameKey = submittedFrameKey;
 
   if (needFenceWait) {
-    // If the caller requested a synchronous safe-point boundary, do not rely on
-    // the engine's opportunistic pollVulkanCompletionsOnce(). Instead, wait
-    // here until the current submission reaches the backend's frame completion
-    // safe point (applyPendingArenaReset), so hooks that gate progressive flow
-    // (paging cache uploads, compaction readbacks, etc.) are observed before we
-    // return to client code.
-    //
-    // Important cancellation invariant:
-    // Some callers (notably ZVulkanLinearScript::readbackBufferTo) register
-    // fence-gated completion hooks that copy GPU readback data into *caller*
-    // memory (often stack-allocated vectors). Those APIs are documented to
-    // return only after the completion safe point has executed, precisely so
-    // that the destination pointer remains valid.
-    //
-    // Therefore, we must not throw cancellation while waiting for the safe
-    // point. If cancellation is requested during this wait, defer propagation
-    // until AFTER the waited submission reaches the safe point and all hooks
-    // have run. Otherwise, we can unwind the caller stack and later scribble
-    // into freed memory from a completion callback (heap corruption / malloc
-    // checksum failures on macOS).
+    // Synchronous readbacks (e.g. ZVulkanLinearScript::readbackBufferTo) may copy
+    // into caller-owned memory. Neither cancellation nor another slot's failing
+    // callback may unwind the caller until this submission's hooks have run.
+    std::exception_ptr completionFailure;
+    auto poll = [&] {
+      try {
+        pollCompletionsAndPumpSafePoints(m_completedFrameKeysScratch);
+      }
+      catch (...) {
+        // Polling records the retired keys before rethrowing a callback failure.
+        if (!completionFailure) {
+          completionFailure = std::current_exception();
+        }
+      }
+    };
+
     constexpr auto kPollInterval = std::chrono::milliseconds(1);
     const folly::CancellationToken cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
-    void* waitedKey = frameHandle.key();
-    bool waitedKeyCompleted = false;
+    auto& executor = device().frameExecutor();
     bool countedBlockingWait = false;
     bool cancellationRequested = false;
-    while (!waitedKeyCompleted) {
+    while (true) {
       cancellationRequested |= cancellationToken.isCancellationRequested();
-
-      pollCompletionsAndPumpSafePoints(m_completedFrameKeysScratch);
-      if (!m_completedFrameKeysScratch.empty()) {
-        for (void* key : m_completedFrameKeysScratch) {
-          if (key == waitedKey) {
-            waitedKeyCompleted = true;
-            break;
-          }
-        }
+      poll();
+      if (std::ranges::find(m_completedFrameKeysScratch, submittedFrameKey) != m_completedFrameKeysScratch.end()) {
+        break;
       }
 
-      if (!waitedKeyCompleted) {
-        if (!countedBlockingWait) {
-          CHECK_LT(frame.fenceWaits, std::numeric_limits<uint32_t>::max())
-            << "Vulkan submission fence-wait count overflow";
-          ++frame.fenceWaits;
-          countedBlockingWait = true;
-        }
-        // Wake as soon as this submission finishes, but keep polling other
-        // slots and cancellation while it runs. Only the poll above retires it.
-        device().frameExecutor().waitForFenceOrTimeout(frameHandle, kPollInterval);
+      if (!countedBlockingWait) {
+        CHECK_LT(frame.fenceWaits, std::numeric_limits<uint32_t>::max())
+          << "Vulkan submission fence-wait count overflow";
+        ++frame.fenceWaits;
+        countedBlockingWait = true;
       }
+      executor.waitForFenceOrTimeout(frameHandle, kPollInterval);
     }
 
-    // We reached the safe point for the active submission; opportunistically
-    // drain any other completions as well.
-    pollCompletionsAndPumpSafePoints(m_completedFrameKeysScratch);
-
+    // Drain any other completions that arrived while processing our hooks.
+    poll();
+    if (completionFailure) {
+      std::rethrow_exception(completionFailure);
+    }
     if (cancellationRequested) {
       throw ZCancellationException();
     }

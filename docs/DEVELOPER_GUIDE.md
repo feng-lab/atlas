@@ -877,6 +877,8 @@ Vulkan Notes
   `FollowRenderQuality`, which preserves asynchronous progressive readback and completion-waiting final readback. A worker
   tile uses `ReturnAfterSubmit`. Between completion polls, a worker can wait on any submitted fence
   with one timeout shared by all slots. Only the poll retires submissions and runs completion hooks.
+  Synchronous readback can write into caller-owned memory. Even if another completion callback
+  fails, finish the awaited submission's hooks before propagating the error or cancellation.
   A lane must collect the expected frame token for every requested eye before it changes regions,
   accepts a new tile or stops for cancellation.
 - Geometry cut planes: Vulkan geometry draw shaders export active local/global clip distances through both `gl_ClipDistance` (up to the fixed-function budget) and an ordinary fragment-stage varying; fragment shaders must apply the clip helper so drivers cannot silently ignore the fixed-function path.

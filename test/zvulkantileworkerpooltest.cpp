@@ -74,6 +74,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -406,6 +407,54 @@ TEST(ZVulkanLinearScriptTest, CompletedUploadPagesCanFollowSynchronousWorkAcross
     EXPECT_TRUE(separate.buffer != buffers[1]);
     executor.waitForCompletion(frame);
   });
+}
+
+TEST(ZVulkanLinearScriptTest, SynchronousWaitDrainsAfterOtherCompletionFails)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the synchronous completion smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_frames_in_flight", "2"));
+  bool earlierCompletionRan = false;
+  int waitedSlotReleases = 0;
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  ZVulkanLinearScript script(renderer, *backend, "synchronous_completion");
+
+  auto overlap = [&](Z3DRendererVulkanBackend& active) {
+    active.requireCompletionSafePointWaitForActiveSubmission();
+    ASSERT_TRUE(active.pinExternalResidencyResourceForActiveSubmission(&waitedSlotReleases, [&] {
+      ++waitedSlotReleases;
+    }));
+    auto& executor = active.device().frameExecutor();
+    auto earlier = executor.beginFrame();
+    auto& cmd = earlier.commandBuffer();
+    cmd.begin(vk::CommandBufferBeginInfo{});
+    cmd.end();
+    executor.scheduleAfterCompletion(earlier, [&] {
+      earlierCompletionRan = true;
+      throw ZException("Earlier completion failed");
+    });
+    const vk::CommandBuffer raw = *cmd;
+    const vk::SubmitInfo submit{.commandBufferCount = 1, .pCommandBuffers = &raw};
+    active.device().context().graphicsQueue().submit(submit, *earlier.fence());
+    executor.markSubmitted(earlier);
+    // Observe the fence but leave its callback for the synchronous submission's first poll.
+    executor.waitForFenceOrTimeout(earlier, std::chrono::seconds(5));
+  };
+  EXPECT_THROW(script.commands("overlap", {}, overlap), ZException);
+  EXPECT_TRUE(earlierCompletionRan);
+  EXPECT_EQ(waitedSlotReleases, 1);
+  EXPECT_FALSE(backend->hasInFlightFrames());
+  EXPECT_FALSE(renderer.isVulkanFrameActive());
 }
 
 TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)
