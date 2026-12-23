@@ -227,6 +227,8 @@ GUI Integration
   - Keep node selection and deletion ordered on the document thread. A pick refers to one entry
     in the rendered tree revision. Discard stale picks after edits or undo. Unsaved nodes can share
     an ID, and rebuilding the node array can reuse an address for a different node.
+  - Aliases share the tree and selection. Each view owns its editing mode and coordinate transform.
+    End persistent edits on the old view before changing the context menu target to another view.
   - The SWC node context menu is built from `ZSwcPack` and shared between 2D and 3D views, with view-specific wrappers as needed
     (`src/atlas/zswcpack.*`, `src/atlas/zswcfilter.*`, `src/atlas/z3dcanvas.*`).
 

@@ -35,6 +35,7 @@
 #include "zswc.h"
 #include "zswcdoc.h"
 #include "zswcpack.h"
+#include "ztracesettings.h"
 #include "zvulkanbindlessdescriptorset.h"
 #include "zvulkanblockidplan.h"
 #include "zvulkanbuffer.h"
@@ -2753,6 +2754,35 @@ TEST(Z3DGeometryTest, SwcCanvasActionsTargetThePickedUnsavedNode)
   pack.undoStack()->undo();
   EXPECT_EQ(pack.rootNodes().size(), 2u);
   canvas.setRenderingEngine(nullptr);
+
+  // An alias shares the selected node. Volume clicks must count it once
+  // and must never extend a different tree if selection changes.
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("trace.tif"));
+  ZImg(ZImgInfo(32, 32, 4)).save(path, FileFormat::Tiff);
+  QString error;
+  const ZImgSource source(path, ZImgRegion(), 0, FileFormat::Tiff);
+  const auto imageId = doc.imgDoc().loadFile(json::value_from(source), error);
+  ASSERT_NE(imageId, 0u) << error.toStdString();
+  doc.traceSettings().setSourceSelection(imageId, 0);
+  const auto secondView = doc.swcDoc().makeAlias(id);
+  pack.setSelectedNodes({nodes[0]});
+  canvas.showSwcNodeContextMenu({}, {&pack, secondView, pack.nodeRevision(), 0});
+  trigger(QStringLiteral("Extend"));
+  const auto extend = [&] {
+    canvas.pointInVolumeLeftClicked({}, imageId, 0, 8.f, 4.f, 1.f, Qt::ControlModifier);
+  };
+  extend();
+  ASSERT_EQ(nodes.size(), 3u);
+  const auto otherId = doc.swcDoc().addSwcFromMemory(ZSwc{}, QStringLiteral("other.swc"));
+  auto& other = doc.swcDoc().swcPack(otherId);
+  other.setLocked(false);
+  other.addIsolatedNodeLegacyLike({1., 1., 1.}, 1.);
+  other.setSelectedNodes({other.decomposedNodes().front()});
+  pack.setSelectedNodes({});
+  extend();
+  EXPECT_EQ(other.decomposedNodes().size(), 1u);
 }
 
 TEST(Z3DGeometryTest, SwcMenuRejectsReusedDocumentIds)
@@ -2935,6 +2965,59 @@ void runQueuedSwcEditSmoke(RenderBackend backend)
   QCoreApplication::sendPostedEvents(&pack, QEvent::MetaCall);
   ASSERT_EQ(pack.selectedNodes().size(), 1u);
   EXPECT_EQ((*pack.selectedNodes().begin())->id, otherNode.id);
+
+  // The original view and its alias share the selection but have different transforms.
+  const auto alias = doc.swcDoc().makeAlias(id);
+  QMetaObject::invokeMethod(
+    engine,
+    [&] {
+      json::object state;
+      engine->write(id, state);
+      auto& transform = state.at("Coord Transform 3DTransform").as_object();
+      transform["Scale Vec3"] = json::value_from(glm::vec3(2.f, 1.f, 1.f));
+      engine->read(id, state);
+    },
+    Qt::BlockingQueuedConnection);
+  Z3DCanvas canvas(QString(), size, size);
+  canvas.setDoc(&doc);
+  canvas.setRenderingEngine(engine);
+  const auto detach = folly::makeGuard([&] {
+    canvas.setRenderingEngine(nullptr);
+  });
+  const auto activate = [&](size_t viewId, const QString& label) {
+    canvas.showSwcNodeContextMenu({}, {&pack, viewId, pack.nodeRevision(), 0});
+    auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    ASSERT_NE(menu, nullptr);
+    for (auto* action : menu->actions()) {
+      if (action->text() == label) {
+        ASSERT_TRUE(action->isEnabled());
+        ASSERT_FALSE(action->isChecked());
+        menu->close();
+        action->trigger();
+        drainRefresh();
+        return;
+      }
+    }
+    FAIL() << "Missing SWC action " << label.toStdString();
+  };
+  const auto move = QStringLiteral("Move Selected (Shift+Mouse)");
+  activate(id, move);
+  canvas.on3dObjectsMoved(8., 0., 0.);
+  drainRefresh();
+  EXPECT_DOUBLE_EQ(pack.decomposedNodes().front()->x, otherNode.x + 4.);
+  activate(alias, move);
+  canvas.on3dObjectsMoved(8., 0., 0.);
+  drainRefresh();
+  EXPECT_DOUBLE_EQ(pack.decomposedNodes().front()->x, otherNode.x + 12.);
+  activate(id, QStringLiteral("Add neuron node"));
+  activate(alias, QStringLiteral("Extend"));
+  QMetaObject::invokeMethod(
+    engine,
+    [&] {
+      EXPECT_EQ(filter->interactionMode(), Z3DSwcFilter::InteractionMode::Select);
+      EXPECT_FALSE(engine->globalParas().interactionHandler.isMovingObjects());
+    },
+    Qt::BlockingQueuedConnection);
 }
 
 TEST(Z3DGeometryTest, OpenGLQueuedSwcSelectionRejectsStalePicks)

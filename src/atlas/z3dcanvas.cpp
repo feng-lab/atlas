@@ -992,6 +992,13 @@ void Z3DCanvas::showSwcNodeContextMenu(QPoint globalPos, Z3DSwcNodePick pick)
   }
 
   ensure3dSwcNodeActions();
+  // Each rendered alias owns its interaction mode and world-to-local transform.
+  // Clear any persistent modes on the previous view before changing targets.
+  if (m_active3dSwcPick.pack != pick.pack || m_active3dSwcPick.objectId != pick.objectId) {
+    m_toggle3dAddNeuronNodeAction->setChecked(false);
+    m_toggle3dExtendAction->setChecked(false);
+    m_toggle3dMoveSelectedAction->setChecked(false);
+  }
   m_active3dSwcPick = pick;
   auto* swcPack = pick.pack.data();
 
@@ -1100,28 +1107,23 @@ void Z3DCanvas::pointInVolumeLeftClicked(QPoint,
     return;
   }
 
-  // neuTube parity: extend is enabled when there is exactly one SWC node selected globally.
-  // In Atlas we may have multiple SWC objects, so resolve the selected node by scanning all SWC packs.
-  ZSwcPack* pack = nullptr;
-  ZSwc::SwcTreeNode parentNode;
-  size_t numSelected = 0;
+  // Extend only the active tree, and only if it owns the sole selected node.
+  // Multiple views of that tree share a single selection.
+  if (!isEditableSwc(m_active3dSwcPick)) {
+    return;
+  }
+  auto* pack = m_active3dSwcPick.pack.data();
+  if (pack->selectedNodes().size() != 1) {
+    return;
+  }
   for (const size_t swcId : m_doc->swcDoc().objs()) {
-    ZSwcPack& sp = m_doc->swcDoc().swcPack(swcId);
-    numSelected += sp.selectedNodes().size();
-    if (sp.selectedNodes().size() == 1) {
-      pack = &sp;
-      parentNode = *sp.selectedNodes().begin();
-    }
-    if (numSelected > 1) {
-      break;
+    const auto& other = m_doc->swcDoc().swcPack(swcId);
+    if (&other != pack && !other.selectedNodes().empty()) {
+      return;
     }
   }
-  if (numSelected != 1 || pack == nullptr || ZSwc::isNull(parentNode)) {
-    return;
-  }
-  if (pack->isLocked()) {
-    return;
-  }
+  const auto parentNode = *pack->selectedNodes().begin();
+  CHECK(!ZSwc::isNull(parentNode));
 
   const glm::dvec3 center(static_cast<double>(x), static_cast<double>(y), static_cast<double>(z));
   const double radius = parentNode->radius;
