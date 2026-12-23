@@ -834,7 +834,7 @@ void Z3DSwcFilter::selectSwc(QMouseEvent* e, int w, int h)
     }
     if (std::abs(e->position().x() - pressStart.x) < 2 && std::abs(pressStart.y - e->position().y()) < 2) {
       if (m_interactionMode == InteractionMode::ConnectSwcNode && pressedNodeIndex) {
-        Q_EMIT request3dSwcConnectToTarget(m_swcPack, m_swcPack->decomposedNodes().at(*pressedNodeIndex)->id);
+        Q_EMIT request3dSwcConnectToTarget({m_swcPack, m_objectId, m_pickingRevision, *pressedNodeIndex});
         e->accept();
       } else if ((m_interactionMode == InteractionMode::AddSwcNode ||
                   m_interactionMode == InteractionMode::PlainExtendSwcNode) &&
@@ -895,11 +895,13 @@ void Z3DSwcFilter::selectSwc(QMouseEvent* e, int w, int h)
           const glm::dvec3 projWorld = projectPointOnRay(nodeWorld, v1, v2);
           const glm::dvec3 projLocal = glm::dvec3(glm::inverse(xform) * glm::dvec4(projWorld, 1.0));
           const double r = (*anchorNodePtr)->radius;
+          const auto index = static_cast<size_t>(anchorNodePtr - m_swcPack->decomposedNodes().data());
+          const Z3DSwcNodePick anchor{m_swcPack, m_objectId, m_pickingRevision, index};
 
           if (m_interactionMode == InteractionMode::AddSwcNode) {
-            Q_EMIT request3dSwcAddNeuronNode(m_swcPack, projLocal.x, projLocal.y, projLocal.z, r);
+            Q_EMIT request3dSwcAddNeuronNode(anchor, projLocal.x, projLocal.y, projLocal.z, r);
           } else {
-            Q_EMIT request3dSwcPlainExtend(m_swcPack, projLocal.x, projLocal.y, projLocal.z, r);
+            Q_EMIT request3dSwcPlainExtend(anchor, projLocal.x, projLocal.y, projLocal.z, r);
           }
           e->accept();
         }
@@ -922,10 +924,7 @@ void Z3DSwcFilter::cancelMouseGesture() noexcept
 
 void Z3DSwcFilter::contextMenuEvent(QContextMenuEvent* e, int, int)
 {
-  if (m_swcPack == nullptr || m_swcPack->isLocked()) {
-    return;
-  }
-  if (!isVisible()) {
+  if (!m_swcPack || m_swcPack->isLocked() || m_pickingRevision != m_swcPack->nodeRevision() || !isVisible()) {
     return;
   }
 
@@ -944,7 +943,8 @@ void Z3DSwcFilter::contextMenuEvent(QContextMenuEvent* e, int, int)
     return;
   }
 
-  Q_EMIT showSwcNodeContextMenu(e->globalPos(), m_swcPack, (*nodePtr)->id);
+  const auto index = static_cast<size_t>(nodePtr - m_swcPack->decomposedNodes().data());
+  Q_EMIT showSwcNodeContextMenu(e->globalPos(), {m_swcPack, m_objectId, m_pickingRevision, index});
   e->accept();
 }
 

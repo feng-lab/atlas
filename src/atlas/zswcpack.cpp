@@ -78,16 +78,6 @@ const QString& ZSwcPack::info() const
   return m_info;
 }
 
-ZSwc::SwcTreeNode ZSwcPack::findNodeByIdOrNull(int64_t id)
-{
-  for (auto it = m_swc.begin(); it != m_swc.end(); ++it) {
-    if (it->id == id) {
-      return it;
-    }
-  }
-  return {};
-}
-
 QMenu& ZSwcPack::contextMenu()
 {
   const bool haveSelection = !m_selectedNodes.empty();
@@ -696,12 +686,16 @@ void ZSwcPack::translateSelectedNodesLegacyLike(double dx, double dy, double dz)
     return;
   }
 
-  std::vector<int64_t> selectedIds;
-  selectedIds.reserve(m_selectedNodes.size());
-  for (const auto& n : m_selectedNodes) {
-    selectedIds.push_back(n->id);
+  // Consecutive translations preserve traversal order. Distinct unsaved nodes
+  // can have the same file ID and must still get separate undo steps.
+  std::vector<size_t> selectionIndices;
+  selectionIndices.reserve(m_selectedNodes.size());
+  for (size_t i = 0; i < m_decomposedNodes.size(); ++i) {
+    if (m_decomposedNodes[i]->selected) {
+      selectionIndices.push_back(i);
+    }
   }
-  std::sort(selectedIds.begin(), selectedIds.end());
+  CHECK_EQ(selectionIndices.size(), m_selectedNodes.size());
 
   ZSwc swcBeforeChange = m_swc;
   for (const auto& n : m_selectedNodes) {
@@ -712,7 +706,7 @@ void ZSwcPack::translateSelectedNodesLegacyLike(double dx, double dy, double dz)
 
   m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Move Selected Node"),
                                        ZSwcEditCommand::Kind::MoveSelectedNodes,
-                                       std::move(selectedIds),
+                                       std::move(selectionIndices),
                                        *this,
                                        swcBeforeChange));
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "z3dswcnodepick.h"
 #include "z3dglobalparameters.h"
 #include "z3dcontext.h"
 #include "z3drenderedtile.h"
@@ -57,7 +58,6 @@ class Z3DScratchResourcePool;
 class ZVulkanContext;
 class ZVulkanDevice;
 class ZQtExecutor;
-class ZSwcPack;
 struct ScreenSpaceSufficiencyAudit;
 
 class Z3DRenderingEngine
@@ -388,13 +388,12 @@ Q_SIGNALS:
                                 float z,
                                 Qt::KeyboardModifiers modifiers);
 
-  // Emitted on the UI thread to show the SWC-node context menu for 3D editing.
-  void showSwcNodeContextMenu(QPoint globalPos, ZSwcPack* swcPack, int64_t clickedNodeId);
+  // The UI thread validates each queued SWC pick before applying an edit.
+  void showSwcNodeContextMenu(QPoint globalPos, Z3DSwcNodePick pick);
 
-  // Emitted on the UI thread to apply SWC-node edit operations driven by 3D interaction modes.
-  void request3dSwcAddNeuronNode(ZSwcPack* swcPack, double x, double y, double z, double r);
-  void request3dSwcPlainExtend(ZSwcPack* swcPack, double x, double y, double z, double r);
-  void request3dSwcConnectToTarget(ZSwcPack* swcPack, int64_t targetNodeId);
+  void request3dSwcAddNeuronNode(Z3DSwcNodePick anchor, double x, double y, double z, double r);
+  void request3dSwcPlainExtend(Z3DSwcNodePick anchor, double x, double y, double z, double r);
+  void request3dSwcConnectToTarget(Z3DSwcNodePick target);
 
 protected:
   bool event(QEvent* e) override;

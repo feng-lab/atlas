@@ -61,8 +61,6 @@ public:
     return m_swc;
   }
 
-  [[nodiscard]] ZSwc::SwcTreeNode findNodeByIdOrNull(int64_t id);
-
   // Replace the underlying SWC tree as a single undoable edit.
   //
   // This is intended for operations (like tracing) that compute a new tree state off the UI thread and then apply it to
@@ -286,13 +284,13 @@ public:
 
   ZSwcEditCommand(const QString& text,
                   Kind kind,
-                  std::vector<int64_t> selectionIds,
+                  std::vector<size_t> selectionIndices,
                   ZSwcPack& sp,
                   ZSwc& swcBeforeChange)
     : QUndoCommand(text)
     , m_swcPack(sp)
     , m_kind(kind)
-    , m_selectionIds(std::move(selectionIds))
+    , m_selectionIndices(std::move(selectionIndices))
   {
     m_swcBeforeChange.swap(swcBeforeChange);
   }
@@ -338,7 +336,7 @@ public:
     if (m_kind != oth->m_kind) {
       return false;
     }
-    if (m_selectionIds != oth->m_selectionIds) {
+    if (m_selectionIndices != oth->m_selectionIndices) {
       return false;
     }
     return true;
@@ -349,7 +347,7 @@ protected:
   ZSwc m_swcBeforeChange;
   bool m_firstTimeRedo = true;
   Kind m_kind = Kind::Generic;
-  std::vector<int64_t> m_selectionIds;
+  std::vector<size_t> m_selectionIndices;
 };
 
 } // namespace nim

@@ -652,7 +652,7 @@ set(SOURCES
     z3dpunctaview.h z3dpunctaview.cpp
     z3dpunctafilter.h z3dpunctafilter.cpp
     z3dmeshfilter.h z3dmeshfilter.cpp
-    z3dswcfilter.h z3dswcfilter.cpp z3dperspectivebounds.h
+    z3dswcfilter.h z3dswcfilter.cpp z3dswcnodepick.h z3dperspectivebounds.h
     zmeshdoc.h zmeshdoc.cpp
     zskeletondoc.h zskeletondoc.cpp
     zswcdoc.h zswcdoc.cpp

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "z3dswcnodepick.h"
 #include "zglmutils.h"
 #include <QGraphicsView>
 #include <QGraphicsScene>
@@ -25,7 +26,6 @@ namespace nim {
 class Z3DRenderingEngine;
 class Z3DTileDescriptor;
 class ZDoc;
-class ZSwcPack;
 class ZSwcTypeDialog;
 
 #ifdef ATLAS_USE_OPENGLWIDGET
@@ -73,11 +73,11 @@ public:
                                 float z,
                                 Qt::KeyboardModifiers modifiers);
 
-  void showSwcNodeContextMenu(QPoint globalPos, ZSwcPack* swcPack, int64_t clickedNodeId);
+  void showSwcNodeContextMenu(QPoint globalPos, Z3DSwcNodePick pick);
 
-  void request3dSwcAddNeuronNode(ZSwcPack* swcPack, double x, double y, double z, double r);
-  void request3dSwcPlainExtend(ZSwcPack* swcPack, double x, double y, double z, double r);
-  void request3dSwcConnectToTarget(ZSwcPack* swcPack, int64_t targetNodeId);
+  void request3dSwcAddNeuronNode(Z3DSwcNodePick anchor, double x, double y, double z, double r);
+  void request3dSwcPlainExtend(Z3DSwcNodePick anchor, double x, double y, double z, double r);
+  void request3dSwcConnectToTarget(Z3DSwcNodePick target);
 
   void on3dObjectsMoved(double x, double y, double z);
 
@@ -161,12 +161,14 @@ private:
 
   void ensure3dSwcNodeActions();
 
-  void setActive3dSwcPackForEditing(ZSwcPack* swcPack, int64_t clickedNodeId);
+  [[nodiscard]] bool isEditableSwc(const Z3DSwcNodePick& pick) const;
+  [[nodiscard]] bool isSelectedSwcAnchor(const Z3DSwcNodePick& pick) const;
 
   void update3dSwcNodeActionEnabledState();
 
   void toggle3dSwcExtendMode(bool on);
   void start3dSwcConnectToMode();
+  void end3dSwcConnectToMode();
   void toggle3dSwcMoveSelectedMode(bool on);
   void locate3dSwcNodesIn2D();
   void change3dSwcNodeType();
@@ -196,8 +198,7 @@ private:
   QPointer<Z3DRenderingEngine> m_engine;
 
   // 3D SWC-node context menu (UI thread ownership).
-  QPointer<ZSwcPack> m_active3dSwcPack;
-  int64_t m_active3dClickedNodeId = -1;
+  Z3DSwcNodePick m_active3dSwcPick{};
 
   QAction* m_toggle3dExtendAction = nullptr;
   QAction* m_connectTo3dSwcNodeAction = nullptr;
@@ -207,7 +208,6 @@ private:
   QAction* m_toggle3dAddNeuronNodeAction = nullptr;
 
   bool m_connectTo3dSwcModeActive = false;
-  std::optional<size_t> m_connectTo3dSwcObjId;
 
   // For 3D move-selected: cache inverse linear transform (rotation * scale) so we can
   // convert world-space deltas from the interaction handler into SWC-local deltas.

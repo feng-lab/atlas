@@ -1,5 +1,6 @@
 #pragma once
 
+#include "z3dswcnodepick.h"
 #include "z3dgeometryfilter.h"
 #include "z3dperspectivebounds.h"
 #include "zoptionparameter.h"
@@ -91,13 +92,13 @@ Q_SIGNALS:
 
   void extendSwcTreeNode(double x, double y, double z);
 
-  void request3dSwcAddNeuronNode(ZSwcPack* swcPack, double x, double y, double z, double r);
+  void request3dSwcAddNeuronNode(Z3DSwcNodePick anchor, double x, double y, double z, double r);
 
-  void request3dSwcPlainExtend(ZSwcPack* swcPack, double x, double y, double z, double r);
+  void request3dSwcPlainExtend(Z3DSwcNodePick anchor, double x, double y, double z, double r);
 
-  void request3dSwcConnectToTarget(ZSwcPack* swcPack, int64_t targetNodeId);
+  void request3dSwcConnectToTarget(Z3DSwcNodePick target);
 
-  void showSwcNodeContextMenu(QPoint globalPos, ZSwcPack* swcPack, int64_t clickedNodeId);
+  void showSwcNodeContextMenu(QPoint globalPos, Z3DSwcNodePick pick);
 
 protected:
   void cancelMouseGesture() noexcept override;

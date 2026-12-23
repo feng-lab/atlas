@@ -57,19 +57,24 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QContextMenuEvent>
+#include <QDialog>
 #include <QEvent>
 #include <QGraphicsPixmapItem>
 #include <QImage>
 #include <QKeyEvent>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
 #include <QSemaphore>
 #include <QSignalSpy>
+#include <QSpinBox>
 #include <QSurfaceFormat>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
+#include <QTimer>
 
 #include <algorithm>
 #include <array>
@@ -2644,6 +2649,136 @@ TEST(Z3DGeometryTest, VulkanQueuedSwcScrubAndKeyCapture)
   runQueuedSwcAnimationSmoke(RenderBackend::Vulkan);
 }
 
+TEST(Z3DGeometryTest, SwcCanvasActionsTargetThePickedUnsavedNode)
+{
+  auto app = makeSmokeTestApplicationIfNeeded();
+  ZDoc doc;
+  const size_t id = doc.swcDoc().addSwcFromMemory(ZSwc{}, QStringLiteral("actions.swc"));
+  auto& pack = doc.swcDoc().swcPack(id);
+  pack.setLocked(false);
+  Z3DRenderingEngine engine(doc);
+  Z3DCanvas canvas(QString(), 128, 128);
+  canvas.setDoc(&doc);
+  const auto pick = [&](size_t index) {
+    return Z3DSwcNodePick{&pack, id, pack.nodeRevision(), index};
+  };
+  pack.addIsolatedNodeLegacyLike({0., 0., 0.}, 5.);
+  canvas.request3dSwcAddNeuronNode(pick(0), 22., 0., 0., 5.);
+  const auto& nodes = pack.decomposedNodes();
+  ASSERT_EQ(nodes.size(), 2u);
+  ASSERT_EQ(nodes[0]->id, nodes[1]->id);
+  const double firstX = nodes[0]->x;
+  const double secondX = nodes[1]->x;
+  const auto trigger = [&](const QString& text) {
+    auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    ASSERT_NE(menu, nullptr);
+    for (auto* action : menu->actions()) {
+      if (action->text() == text) {
+        ASSERT_TRUE(action->isEnabled());
+        menu->close();
+        action->trigger();
+        return;
+      }
+    }
+    FAIL() << "Missing SWC action " << text.toStdString();
+  };
+
+  const auto stale = pick(1);
+  canvas.showSwcNodeContextMenu({}, stale);
+  ASSERT_EQ(pack.selectedNodes().size(), 1u);
+  EXPECT_TRUE(pack.selectedNodes().contains(nodes[1]));
+  trigger(QStringLiteral("Delete"));
+  ASSERT_EQ(nodes.size(), 1u);
+  EXPECT_EQ(nodes[0]->x, firstX);
+  pack.undoStack()->undo();
+  ASSERT_EQ(nodes.size(), 2u);
+  pack.setSelectedNodes({nodes[0]});
+  canvas.showSwcNodeContextMenu({}, stale);
+  EXPECT_EQ(QApplication::activePopupWidget(), nullptr);
+  EXPECT_TRUE(pack.selectedNodes().contains(nodes[0]));
+
+  pack.setSelectedNodes({nodes[0], nodes[1]});
+  canvas.showSwcNodeContextMenu({}, pick(1));
+  EXPECT_EQ(pack.selectedNodes().size(), 2u);
+  pack.setSelectedNodes({nodes[1]});
+  EXPECT_EQ(QApplication::activePopupWidget(), nullptr);
+
+  canvas.request3dSwcPlainExtend(pick(0), 5., 0., 0., 1.);
+  ASSERT_EQ(nodes.size(), 2u);
+  // The type dialog edits a copy and must preserve the exact selection.
+  canvas.showSwcNodeContextMenu({}, pick(0));
+  QTimer::singleShot(0, &canvas, [&] {
+    auto* dlg = canvas.findChild<QDialog*>();
+    ASSERT_NE(dlg, nullptr);
+    auto* spin = dlg->findChild<QSpinBox*>();
+    if (spin) {
+      spin->setValue(7);
+    }
+    dlg->accept();
+  });
+  trigger(QStringLiteral("Change type"));
+  EXPECT_EQ(nodes[0]->type, 7);
+  EXPECT_NE(nodes[1]->type, 7);
+  EXPECT_TRUE(pack.selectedNodes().contains(nodes[0]));
+  pack.undoStack()->undo();
+
+  // Repeated moves of one node merge. Switching between zero-ID nodes starts a new step.
+  pack.setSelectedNodes({nodes[0]});
+  pack.translateSelectedNodesLegacyLike(1., 0., 0.);
+  pack.translateSelectedNodesLegacyLike(2., 0., 0.);
+  pack.setSelectedNodes({nodes[1]});
+  pack.translateSelectedNodesLegacyLike(4., 0., 0.);
+  pack.undoStack()->undo();
+  EXPECT_EQ(nodes[0]->x, firstX + 3.);
+  EXPECT_EQ(nodes[1]->x, secondX);
+  pack.undoStack()->undo();
+  EXPECT_EQ(nodes[0]->x, firstX);
+
+  const size_t alias = doc.swcDoc().makeAlias(id);
+  canvas.showSwcNodeContextMenu({}, {&pack, alias, pack.nodeRevision(), 1});
+  doc.removeObjsNoPrompt({alias});
+  EXPECT_EQ(QApplication::activePopupWidget(), nullptr);
+  canvas.showSwcNodeContextMenu({}, {&pack, alias, pack.nodeRevision(), 0});
+  EXPECT_TRUE(pack.selectedNodes().contains(nodes[1]));
+
+  canvas.setRenderingEngine(&engine);
+  canvas.showSwcNodeContextMenu({}, pick(0));
+  trigger(QStringLiteral("Connect to"));
+  canvas.request3dSwcConnectToTarget(stale);
+  ASSERT_EQ(pack.rootNodes().size(), 2u);
+  canvas.showSwcNodeContextMenu({}, pick(0));
+  trigger(QStringLiteral("Connect to"));
+  canvas.request3dSwcConnectToTarget(pick(1));
+  ASSERT_EQ(pack.rootNodes().size(), 1u);
+  pack.undoStack()->undo();
+  EXPECT_EQ(pack.rootNodes().size(), 2u);
+  canvas.setRenderingEngine(nullptr);
+}
+
+TEST(Z3DGeometryTest, SwcMenuRejectsReusedDocumentIds)
+{
+  auto app = makeSmokeTestApplicationIfNeeded();
+  ZDoc doc;
+  Z3DCanvas canvas(QString(), 128, 128);
+  canvas.setDoc(&doc);
+  ZSwc original;
+  original.appendRoot(SwcNode(1, 3, 0., 0., 0., 5., -1));
+  original.appendRoot(SwcNode(2, 3, 22., 0., 0., 5., -1));
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(original), QStringLiteral("original.swc"));
+  auto& pack = doc.swcDoc().swcPack(id);
+  const Z3DSwcNodePick oldPick{&pack, id, pack.nodeRevision(), 1};
+  doc.removeAllObjs();
+
+  ZSwc replacement;
+  replacement.appendRoot(SwcNode(1, 3, 0., 0., 0., 5., -1));
+  const auto newId = doc.swcDoc().addSwcFromMemory(std::move(replacement), QStringLiteral("replacement.swc"));
+  auto& current = doc.swcDoc().swcPack(newId);
+  current.setLocked(false);
+  canvas.showSwcNodeContextMenu({}, oldPick);
+  EXPECT_TRUE(current.selectedNodes().empty());
+  EXPECT_EQ(QApplication::activePopupWidget(), nullptr);
+}
+
 void runQueuedSwcEditSmoke(RenderBackend backend)
 {
   auto app = makeSmokeTestApplicationIfNeeded(backend);
@@ -2754,6 +2889,42 @@ void runQueuedSwcEditSmoke(RenderBackend backend)
   EXPECT_EQ(pack.decomposedNodes().front()->x, otherNode.x);
   pack.undoStack()->undo();
   ASSERT_EQ(pack.decomposedNodes().size(), 2u);
+
+  // These signals travel through the engine to the UI. Neither may collapse
+  // the second zero-ID node onto the first one.
+  std::optional<Z3DSwcNodePick> menuPick;
+  std::optional<Z3DSwcNodePick> connectPick;
+  QObject::connect(engine, &Z3DRenderingEngine::showSwcNodeContextMenu, &doc, [&](QPoint, Z3DSwcNodePick pick) {
+    menuPick = pick;
+  });
+  QObject::connect(engine, &Z3DRenderingEngine::request3dSwcConnectToTarget, &doc, [&](Z3DSwcNodePick pick) {
+    connectPick = pick;
+  });
+  QMetaObject::invokeMethod(
+    engine,
+    [&] {
+      ASSERT_TRUE(engine->takeFixedSizeScreenShot(directory.filePath(QStringLiteral("menu.png")), size, size));
+      const QPoint pos(center, center);
+      QContextMenuEvent menu(QContextMenuEvent::Mouse, pos, pos);
+      filter->onEvent(&menu, size, size);
+      filter->setInteractionMode(Z3DSwcFilter::InteractionMode::ConnectSwcNode);
+    },
+    Qt::BlockingQueuedConnection);
+  clickCenter();
+  QCoreApplication::sendPostedEvents(&doc, QEvent::MetaCall);
+  for (const auto& pick : {menuPick, connectPick}) {
+    ASSERT_TRUE(pick);
+    EXPECT_EQ(pick->pack.data(), &pack);
+    EXPECT_EQ(pick->objectId, id);
+    EXPECT_EQ(pick->revision, pack.nodeRevision());
+    EXPECT_EQ(pick->nodeIndex, 1u);
+  }
+  QMetaObject::invokeMethod(
+    engine,
+    [&] {
+      filter->setInteractionMode(Z3DSwcFilter::InteractionMode::Select);
+    },
+    Qt::BlockingQueuedConnection);
 
   // The target disappeared before delivery. Preserve the current selection.
   clickCenter();

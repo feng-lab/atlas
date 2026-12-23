@@ -35,7 +35,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <unordered_map>
 
 ABSL_DECLARE_FLAG(bool, atlas_vk_copy_yflip_in_shader);
 
@@ -400,24 +399,7 @@ void Z3DCanvas::contextMenuEvent(QContextMenuEvent* e)
 {
   // neuTube parity: in interactive connect-to mode, right click exits the mode (and does not show menus).
   if (m_connectTo3dSwcModeActive) {
-    m_connectTo3dSwcModeActive = false;
-    const std::optional<size_t> swcObjIdOpt = m_connectTo3dSwcObjId;
-    m_connectTo3dSwcObjId.reset();
-
-    if (m_engine && swcObjIdOpt.has_value()) {
-      m_engine->cancelActiveRender();
-      const size_t swcObjId = *swcObjIdOpt;
-      QMetaObject::invokeMethod(
-        m_engine,
-        [enginePtr = QPointer<Z3DRenderingEngine>(m_engine), swcObjId]() {
-          if (!enginePtr) {
-            return;
-          }
-          setSwcFilterInteractionMode(*enginePtr, swcObjId, Z3DSwcFilter::InteractionMode::Select);
-        },
-        Qt::QueuedConnection);
-    }
-
+    end3dSwcConnectToMode();
     e->accept();
     return;
   }
@@ -601,23 +583,25 @@ void Z3DCanvas::ensure3dSwcNodeActions()
   connect(m_toggle3dAddNeuronNodeAction, &QAction::toggled, this, &Z3DCanvas::toggle3dAddNeuronNodeMode);
 }
 
-void Z3DCanvas::setActive3dSwcPackForEditing(ZSwcPack* swcPack, int64_t clickedNodeId)
+bool Z3DCanvas::isEditableSwc(const Z3DSwcNodePick& pick) const
 {
-  if (swcPack == nullptr) {
-    m_active3dSwcPack = nullptr;
-    m_active3dClickedNodeId = -1;
-    return;
-  }
+  // The pack can outlive a removed alias, and a document reload can reuse its ID.
+  return m_doc && pick.pack && !pick.pack->isLocked() && m_doc->swcDoc().hasObjWithID(pick.objectId) &&
+         &m_doc->swcDoc().swcPack(pick.objectId) == pick.pack;
+}
 
-  m_active3dSwcPack = swcPack;
-  m_active3dClickedNodeId = clickedNodeId;
+bool Z3DCanvas::isSelectedSwcAnchor(const Z3DSwcNodePick& pick) const
+{
+  // Selection can change without rebuilding the tree.
+  return isEditableSwc(pick) && pick.pack->nodeRevision() == pick.revision && pick.pack->selectedNodes().size() == 1 &&
+         pick.pack->selectedNodes().contains(pick.pack->decomposedNodes().at(pick.nodeIndex));
 }
 
 void Z3DCanvas::update3dSwcNodeActionEnabledState()
 {
-  const bool havePack = (m_active3dSwcPack != nullptr);
-  const bool haveSelection = havePack && !m_active3dSwcPack->selectedNodes().empty();
-  const bool haveSingleNode = havePack && (m_active3dSwcPack->selectedNodes().size() == 1);
+  const bool havePack = (m_active3dSwcPick.pack != nullptr);
+  const bool haveSelection = havePack && !m_active3dSwcPick.pack->selectedNodes().empty();
+  const bool haveSingleNode = havePack && (m_active3dSwcPick.pack->selectedNodes().size() == 1);
 
   if (m_toggle3dExtendAction) {
     m_toggle3dExtendAction->setEnabled(haveSingleNode);
@@ -641,7 +625,7 @@ void Z3DCanvas::update3dSwcNodeActionEnabledState()
 
 void Z3DCanvas::toggle3dSwcExtendMode(bool)
 {
-  if (m_active3dSwcPack == nullptr) {
+  if (m_active3dSwcPick.pack == nullptr) {
     if (m_toggle3dExtendAction) {
       const QSignalBlocker blocker(*m_toggle3dExtendAction);
       m_toggle3dExtendAction->setChecked(false);
@@ -667,7 +651,7 @@ void Z3DCanvas::toggle3dSwcExtendMode(bool)
                                                                  : Z3DSwcFilter::InteractionMode::PlainExtendSwcNode)
                                                 : Z3DSwcFilter::InteractionMode::Select;
 
-  const size_t swcObjId = m_active3dSwcPack->id();
+  const size_t swcObjId = m_active3dSwcPick.objectId;
   m_engine->cancelActiveRender();
   QMetaObject::invokeMethod(
     m_engine,
@@ -682,17 +666,12 @@ void Z3DCanvas::toggle3dSwcExtendMode(bool)
 
 void Z3DCanvas::start3dSwcConnectToMode()
 {
-  if (m_active3dSwcPack == nullptr || m_engine == nullptr) {
-    return;
-  }
-  if (m_active3dSwcPack->selectedNodes().size() != 1) {
+  if (!m_engine || !isSelectedSwcAnchor(m_active3dSwcPick)) {
     return;
   }
 
   m_connectTo3dSwcModeActive = true;
-  m_connectTo3dSwcObjId = m_active3dSwcPack->id();
-
-  const size_t swcObjId = m_active3dSwcPack->id();
+  const size_t swcObjId = m_active3dSwcPick.objectId;
   m_engine->cancelActiveRender();
   QMetaObject::invokeMethod(
     m_engine,
@@ -705,6 +684,20 @@ void Z3DCanvas::start3dSwcConnectToMode()
     Qt::QueuedConnection);
 }
 
+void Z3DCanvas::end3dSwcConnectToMode()
+{
+  m_connectTo3dSwcModeActive = false;
+  if (m_engine) {
+    m_engine->cancelActiveRender();
+    QMetaObject::invokeMethod(
+      m_engine,
+      [engine = m_engine, objectId = m_active3dSwcPick.objectId] {
+        setSwcFilterInteractionMode(*engine, objectId, Z3DSwcFilter::InteractionMode::Select);
+      },
+      Qt::QueuedConnection);
+  }
+}
+
 void Z3DCanvas::toggle3dSwcMoveSelectedMode(bool)
 {
   const bool on = m_toggle3dMoveSelectedAction && m_toggle3dMoveSelectedAction->isChecked();
@@ -715,9 +708,9 @@ void Z3DCanvas::toggle3dSwcMoveSelectedMode(bool)
   }
 
   m_engine->cancelActiveRender();
-  if (on && m_active3dSwcPack != nullptr) {
+  if (on && m_active3dSwcPick.pack != nullptr) {
     json::object viewJson;
-    const size_t swcObjId = m_active3dSwcPack->id();
+    const size_t swcObjId = m_active3dSwcPick.objectId;
 
     QMetaObject::invokeMethod(
       m_engine,
@@ -745,13 +738,13 @@ void Z3DCanvas::toggle3dSwcMoveSelectedMode(bool)
 
 void Z3DCanvas::locate3dSwcNodesIn2D()
 {
-  if (m_active3dSwcPack == nullptr) {
+  if (m_active3dSwcPick.pack == nullptr) {
     return;
   }
-  if (m_active3dSwcPack->isLocked()) {
+  if (m_active3dSwcPick.pack->isLocked()) {
     return;
   }
-  if (m_active3dSwcPack->selectedNodes().empty()) {
+  if (m_active3dSwcPick.pack->selectedNodes().empty()) {
     return;
   }
 
@@ -762,7 +755,7 @@ void Z3DCanvas::locate3dSwcNodesIn2D()
   double maxY = -std::numeric_limits<double>::infinity();
   double maxZ = -std::numeric_limits<double>::infinity();
 
-  for (const auto& n : m_active3dSwcPack->selectedNodes()) {
+  for (const auto& n : m_active3dSwcPick.pack->selectedNodes()) {
     minX = std::min(minX, n->x);
     minY = std::min(minY, n->y);
     minZ = std::min(minZ, n->z);
@@ -802,18 +795,16 @@ void Z3DCanvas::locate3dSwcNodesIn2D()
 
 void Z3DCanvas::change3dSwcNodeType()
 {
-  if (m_active3dSwcPack == nullptr) {
-    return;
-  }
-  if (m_active3dSwcPack->isLocked()) {
-    return;
-  }
-  if (m_active3dSwcPack->selectedNodes().empty()) {
+  const auto pick = m_active3dSwcPick;
+  const auto pack = pick.pack;
+  if (!isEditableSwc(pick) || pack->selectedNodes().empty()) {
     return;
   }
 
   ZSwcTypeDialog dlg(ZSwcTypeDialog::SelectionMode::SwcNode, this);
-  if (dlg.exec() != QDialog::Accepted) {
+  connect(pack, &ZSwcPack::selectionChanged, &dlg, &QDialog::reject);
+  connect(pack, &ZSwcPack::swcChanged, &dlg, &QDialog::reject);
+  if (dlg.exec() != QDialog::Accepted || !isEditableSwc(pick) || pack->nodeRevision() != pick.revision) {
     return;
   }
 
@@ -824,21 +815,23 @@ void Z3DCanvas::change3dSwcNodeType()
   // - Longest leaf: path from the first selected node to its furthest leaf (geodesic)
   const int newType = dlg.type();
 
-  std::vector<int64_t> selectedIds;
-  selectedIds.reserve(m_active3dSwcPack->selectedNodes().size());
-  for (const auto& n : m_active3dSwcPack->selectedNodes()) {
-    selectedIds.push_back(n->id);
+  // A tree copy preserves traversal order and selection flags, including when
+  // several unsaved nodes have ID zero. Keep the original LongestLeaf anchor.
+  ZSwc newSwc = pack->swc();
+  std::vector<ZSwc::SwcTreeNode> selected;
+  selected.reserve(pack->selectedNodes().size());
+  auto source = pack->swc().begin();
+  for (auto it = newSwc.begin(); it != newSwc.end(); ++it, ++source) {
+    if (it->selected) {
+      selected.push_back(it);
+      if (source == *pack->selectedNodes().begin()) {
+        std::swap(selected.front(), selected.back());
+      }
+    }
   }
+  CHECK_EQ(selected.size(), pack->selectedNodes().size());
 
-  ZSwc newSwc = m_active3dSwcPack->swc();
   bool anyChange = false;
-
-  std::unordered_map<int64_t, ZSwc::SwcTreeNode> idToNode;
-  idToNode.reserve(newSwc.size());
-  for (auto it = newSwc.begin(); it != newSwc.end(); ++it) {
-    idToNode[it->id] = it;
-  }
-
   const auto setTypeIfDiff = [&](const ZSwc::SwcTreeNode& n) {
     if (ZSwc::isNull(n)) {
       return;
@@ -851,63 +844,30 @@ void Z3DCanvas::change3dSwcNodeType()
 
   switch (dlg.pickingMode()) {
     case ZSwcTypeDialog::PickingMode::Individual: {
-      for (const int64_t id : selectedIds) {
-        const auto it = idToNode.find(id);
-        if (it != idToNode.end()) {
-          setTypeIfDiff(it->second);
-        }
+      for (const auto& node : selected) {
+        setTypeIfDiff(node);
       }
       break;
     }
     case ZSwcTypeDialog::PickingMode::Downstream: {
-      for (const int64_t id : selectedIds) {
-        const auto rootIt = idToNode.find(id);
-        if (rootIt == idToNode.end()) {
-          continue;
-        }
-        for (auto it = newSwc.begin(rootIt->second); it != newSwc.end(rootIt->second); ++it) {
+      for (const auto& root : selected) {
+        for (auto it = newSwc.begin(root); it != newSwc.end(root); ++it) {
           setTypeIfDiff(it);
         }
       }
       break;
     }
     case ZSwcTypeDialog::PickingMode::Connection: {
-      if (selectedIds.empty()) {
-        break;
-      }
-
-      // Find common ancestor across the entire selection (neuTube: SwcTreeNode::commonAncestor).
-      ZSwc::SwcTreeNode ancestor;
-      {
-        const auto firstIt = idToNode.find(selectedIds.front());
-        if (firstIt == idToNode.end()) {
-          break;
-        }
-        ancestor = firstIt->second;
-      }
-
-      for (size_t i = 1; i < selectedIds.size(); ++i) {
-        const auto it = idToNode.find(selectedIds[i]);
-        if (it == idToNode.end()) {
-          ancestor = ZSwc::SwcTreeNode{};
-          break;
-        }
-        ancestor = newSwc.lowestCommonAncestor(ancestor, it->second);
+      auto ancestor = selected.front();
+      for (size_t i = 1; i < selected.size(); ++i) {
+        ancestor = newSwc.lowestCommonAncestor(ancestor, selected[i]);
         if (ZSwc::isNull(ancestor)) {
-          break;
+          return; // The selected nodes belong to different trees.
         }
       }
 
-      if (ZSwc::isNull(ancestor)) {
-        break;
-      }
-
-      for (const int64_t id : selectedIds) {
-        const auto it = idToNode.find(id);
-        if (it == idToNode.end()) {
-          continue;
-        }
-        for (auto up = newSwc.beginAncestor(it->second); up != newSwc.endAncestor(it->second); ++up) {
+      for (const auto& node : selected) {
+        for (auto up = newSwc.beginAncestor(node); up != newSwc.endAncestor(node); ++up) {
           setTypeIfDiff(up);
           if (up == ancestor) {
             break;
@@ -917,16 +877,7 @@ void Z3DCanvas::change3dSwcNodeType()
       break;
     }
     case ZSwcTypeDialog::PickingMode::LongestLeaf: {
-      if (selectedIds.empty()) {
-        break;
-      }
-
-      // neuTube uses only the first selected node for LONGEST_LEAF.
-      const auto startIt = idToNode.find(selectedIds.front());
-      if (startIt == idToNode.end()) {
-        break;
-      }
-      const ZSwc::SwcTreeNode start = startIt->second;
+      const auto start = selected.front();
 
       // Find furthest downstream node by geodesic distance.
       double bestDist = -1.0;
@@ -969,23 +920,12 @@ void Z3DCanvas::change3dSwcNodeType()
     return;
   }
 
-  m_active3dSwcPack->replaceSwcWithUndo(QStringLiteral("Change SWC Node Type"), std::move(newSwc));
-
-  std::set<ZSwc::SwcTreeNode> restored;
-  for (const int64_t id : selectedIds) {
-    const ZSwc::SwcTreeNode it = m_active3dSwcPack->findNodeByIdOrNull(id);
-    if (!ZSwc::isNull(it)) {
-      restored.insert(it);
-    }
-  }
-  if (!restored.empty()) {
-    m_active3dSwcPack->setSelectedNodes(restored);
-  }
+  pack->replaceSwcWithUndo(QStringLiteral("Change SWC Node Type"), std::move(newSwc));
 }
 
 void Z3DCanvas::toggle3dAddNeuronNodeMode(bool)
 {
-  if (m_active3dSwcPack == nullptr) {
+  if (m_active3dSwcPick.pack == nullptr) {
     if (m_toggle3dAddNeuronNodeAction) {
       const QSignalBlocker blocker(*m_toggle3dAddNeuronNodeAction);
       m_toggle3dAddNeuronNodeAction->setChecked(false);
@@ -1002,7 +942,7 @@ void Z3DCanvas::toggle3dAddNeuronNodeMode(bool)
   if (m_engine == nullptr) {
     return;
   }
-  const size_t swcObjId = m_active3dSwcPack->id();
+  const size_t swcObjId = m_active3dSwcPick.objectId;
   const Z3DSwcFilter::InteractionMode mode =
     on ? Z3DSwcFilter::InteractionMode::AddSwcNode : Z3DSwcFilter::InteractionMode::Select;
 
@@ -1045,34 +985,36 @@ void appendClonedMenuActions3dSwcDocParity(QMenu& dst, const QMenu& src)
 
 } // namespace
 
-void Z3DCanvas::showSwcNodeContextMenu(QPoint globalPos, ZSwcPack* swcPack, int64_t clickedNodeId)
+void Z3DCanvas::showSwcNodeContextMenu(QPoint globalPos, Z3DSwcNodePick pick)
 {
-  if (swcPack == nullptr || swcPack->isLocked()) {
-    return;
-  }
-  if (m_doc == nullptr) {
+  if (!isEditableSwc(pick) || pick.revision != pick.pack->nodeRevision() || m_connectTo3dSwcModeActive) {
     return;
   }
 
   ensure3dSwcNodeActions();
-  setActive3dSwcPackForEditing(swcPack, clickedNodeId);
+  m_active3dSwcPick = pick;
+  auto* swcPack = pick.pack.data();
 
-  // neuTube selection semantics: right-clicking an unselected node should make it the active selection
-  // so actions apply to that node.
-  const ZSwc::SwcTreeNode clickedNodeIt = swcPack->findNodeByIdOrNull(clickedNodeId);
-  const bool clickedNodeFound = !ZSwc::isNull(clickedNodeIt);
-  const bool clickedNodeIsSelected = clickedNodeFound && swcPack->selectedNodes().contains(clickedNodeIt);
-
-  if (clickedNodeFound && !clickedNodeIsSelected) {
-    std::set<ZSwc::SwcTreeNode> selection;
-    selection.insert(clickedNodeIt);
-    swcPack->setSelectedNodes(selection);
+  // Keep the existing multi-selection if this node is already part of it.
+  const auto clicked = swcPack->decomposedNodes().at(pick.nodeIndex);
+  if (!swcPack->selectedNodes().contains(clicked)) {
+    swcPack->setSelectedNodes({clicked});
   }
 
   update3dSwcNodeActionEnabledState();
 
   auto* menu = new QMenu(this);
   menu->setAttribute(Qt::WA_DeleteOnClose);
+
+  // Actions are shared with the document and operate on its live selection.
+  connect(swcPack, &ZSwcPack::swcChanged, menu, &QMenu::close);
+  connect(swcPack, &ZSwcPack::selectionChanged, menu, &QMenu::close);
+  connect(swcPack, &ZSwcPack::lockedStateChanged, menu, &QMenu::close);
+  connect(&m_doc->swcDoc(), &ZSwcDoc::objAboutToBeRemoved, menu, [menu, id = pick.objectId](size_t removed) {
+    if (removed == id) {
+      menu->close();
+    }
+  });
 
   menu->addAction(m_toggle3dExtendAction);
   menu->addAction(m_connectTo3dSwcNodeAction);
@@ -1088,51 +1030,30 @@ void Z3DCanvas::showSwcNodeContextMenu(QPoint globalPos, ZSwcPack* swcPack, int6
   menu->popup(globalPos);
 }
 
-void Z3DCanvas::request3dSwcAddNeuronNode(ZSwcPack* swcPack, double x, double y, double z, double r)
+void Z3DCanvas::request3dSwcAddNeuronNode(Z3DSwcNodePick anchor, double x, double y, double z, double r)
 {
-  if (swcPack == nullptr || swcPack->isLocked()) {
-    return;
+  if (isEditableSwc(anchor) && anchor.revision == anchor.pack->nodeRevision()) {
+    anchor.pack->addIsolatedNodeLegacyLike(glm::dvec3(x, y, z), r);
   }
-  swcPack->addIsolatedNodeLegacyLike(glm::dvec3(x, y, z), r);
 }
 
-void Z3DCanvas::request3dSwcPlainExtend(ZSwcPack* swcPack, double x, double y, double z, double r)
+void Z3DCanvas::request3dSwcPlainExtend(Z3DSwcNodePick anchor, double x, double y, double z, double r)
 {
-  if (swcPack == nullptr || swcPack->isLocked()) {
-    return;
+  if (isSelectedSwcAnchor(anchor)) {
+    anchor.pack->extendSelectedNodePlain(glm::dvec3(x, y, z), r);
   }
-  swcPack->extendSelectedNodePlain(glm::dvec3(x, y, z), r);
 }
 
-void Z3DCanvas::request3dSwcConnectToTarget(ZSwcPack* swcPack, int64_t targetNodeId)
+void Z3DCanvas::request3dSwcConnectToTarget(Z3DSwcNodePick target)
 {
-  if (swcPack == nullptr || swcPack->isLocked()) {
+  const auto anchor = m_active3dSwcPick;
+  if (!m_connectTo3dSwcModeActive || target.objectId != anchor.objectId || target.pack != anchor.pack) {
     return;
   }
 
-  if (!m_connectTo3dSwcModeActive) {
-    return;
-  }
-
-  const ZSwc::SwcTreeNode target = swcPack->findNodeByIdOrNull(targetNodeId);
-  if (!ZSwc::isNull(target)) {
-    const bool connected = swcPack->connectSelectedNodeToLegacyLike(target);
-    (void)connected;
-  }
-
-  m_connectTo3dSwcModeActive = false;
-  m_connectTo3dSwcObjId.reset();
-  if (m_engine) {
-    const size_t swcObjId = swcPack->id();
-    QMetaObject::invokeMethod(
-      m_engine,
-      [enginePtr = QPointer<Z3DRenderingEngine>(m_engine), swcObjId]() {
-        if (!enginePtr) {
-          return;
-        }
-        setSwcFilterInteractionMode(*enginePtr, swcObjId, Z3DSwcFilter::InteractionMode::Select);
-      },
-      Qt::QueuedConnection);
+  end3dSwcConnectToMode();
+  if (target.revision == anchor.revision && isSelectedSwcAnchor(anchor)) {
+    (void)anchor.pack->connectSelectedNodeToLegacyLike(anchor.pack->decomposedNodes().at(target.nodeIndex));
   }
 }
 
@@ -1141,10 +1062,10 @@ void Z3DCanvas::on3dObjectsMoved(double x, double y, double z)
   if (!m_toggle3dMoveSelectedAction || !m_toggle3dMoveSelectedAction->isChecked()) {
     return;
   }
-  if (m_active3dSwcPack == nullptr || m_active3dSwcPack->isLocked()) {
+  if (!isEditableSwc(m_active3dSwcPick)) {
     return;
   }
-  if (m_active3dSwcPack->selectedNodes().empty()) {
+  if (m_active3dSwcPick.pack->selectedNodes().empty()) {
     return;
   }
 
@@ -1152,7 +1073,7 @@ void Z3DCanvas::on3dObjectsMoved(double x, double y, double z)
   if (m_active3dSwcLinearInv.has_value()) {
     delta = (*m_active3dSwcLinearInv) * delta;
   }
-  m_active3dSwcPack->translateSelectedNodesLegacyLike(delta.x, delta.y, delta.z);
+  m_active3dSwcPick.pack->translateSelectedNodesLegacyLike(delta.x, delta.y, delta.z);
 }
 
 void Z3DCanvas::pointInVolumeLeftClicked(QPoint,
