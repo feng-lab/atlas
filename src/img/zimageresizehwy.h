@@ -16,14 +16,15 @@ uint64_t image2DResizeHighwayExtraBytes(size_t height,
                                         size_t maxConcurrency);
 
 template<typename T>
-uint64_t image3DResizeHighwayExtraBytes(size_t height,
-                                        size_t depth,
-                                        size_t outWidth,
-                                        size_t outHeight,
-                                        size_t outDepth,
-                                        Interpolant interpolant,
-                                        bool antialiasing,
-                                        bool antialiasingForNearest);
+bool image3DResizeHighwayFitsBudget(size_t height,
+                                    size_t depth,
+                                    size_t outWidth,
+                                    size_t outHeight,
+                                    size_t outDepth,
+                                    Interpolant interpolant,
+                                    bool antialiasing,
+                                    bool antialiasingForNearest,
+                                    uint64_t budgetBytes);
 
 template<typename T>
 void image2DResizeHighway(const T* img,

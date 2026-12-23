@@ -279,6 +279,10 @@ the five methods on the same attachments. Disable this check for timing runs bec
   fell from about 43 to 29 ms on Vulkan and 59 to 40 ms on OpenGL. Resident views and the
   number of source reads were stable. The complete traversals measure resizing, while the
   cancellation tests check deferred uploads and full recovery after a generation gap.
+- [x] **Measure empty output planes in padded bricks.** Skip clearing and converting an accumulator
+  when all contributing integer planes are blank. On the M5 Pro, a single-thread cubic resize of a 64 × 64 × 2048
+  R8 brick to 64³ with 169 populated planes took 0.97 → 0.76 ms. Fully populated input took
+  6.29 → 6.18 ms. Four alternating pairs reproduced every output byte across integer and float inputs.
 
 ### Upload comparison
 

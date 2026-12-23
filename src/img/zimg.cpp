@@ -1698,15 +1698,17 @@ ZImg ZImg::resized(size_t desWidth,
                                                            interpolant,
                                                            antialiasing,
                                                            antialiasingForNearest,
-                                                           useMultithreading ? ZCpuInfo::instance().nLogicalCores : 1)
-                          : image3DResizeHighwayExtraBytes<TVoxel>(height(),
+                                                           useMultithreading ? ZCpuInfo::instance().nLogicalCores
+                                                                             : 1) <= highwayResizeBudget
+                          : image3DResizeHighwayFitsBudget<TVoxel>(height(),
                                                                    depth(),
                                                                    res.width(),
                                                                    res.height(),
                                                                    res.depth(),
                                                                    interpolant,
                                                                    antialiasing,
-                                                                   antialiasingForNearest)) <= highwayResizeBudget;
+                                                                   antialiasingForNearest,
+                                                                   highwayResizeBudget));
 
     for (size_t t = 0; t < numTimes(); ++t) {
       for (size_t c = 0; c < numChannels(); ++c) {

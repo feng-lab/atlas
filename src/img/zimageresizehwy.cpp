@@ -510,6 +510,8 @@ void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
   const size_t sourcePlaneSize = checkedMulOrDie(width, height);
   const size_t targetPlaneSize = checkedMulOrDie(outWidth, outHeight);
   constexpr size_t npos = std::numeric_limits<size_t>::max();
+  // Distinguish a never-used output from one whose slot has already been released.
+  const size_t finalized = maxActiveOutputPlanes;
 
   std::vector<double> xTmp(identityXY ? 0 : checkedMulOrDie(height, outWidth));
   std::vector<double> plane(targetPlaneSize);
@@ -542,8 +544,7 @@ void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
       continue; // Finalization always coincides with the last contribution.
     }
     const T* src = img + z * sourcePlaneSize;
-    // Padded bricks can contain long runs of blank planes. Keep the output
-    // slots live even for those planes so all-zero windows still write zeros.
+    // A blank integer plane contributes nothing, but it can still close an output window.
     bool blank = false;
     if constexpr (std::is_integral_v<T>) {
       blank = isZeroPlane(src, sourcePlaneSize);
@@ -567,34 +568,38 @@ void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
                             xTmp.data(),
                             useMultithreading);
       }
-    }
 
-    for (size_t offset = zContributionOffsets[z]; offset < zContributionOffsets[z + 1]; ++offset) {
-      const size_t outZ = zContributionOutIndices[offset];
-      const double weight = zContributionWeights[offset];
-      double* dst = accumulatorForOutputZ(outZ);
-      if (!blank) {
-        addScaledPlane(dst, plane.data(), targetPlaneSize, weight, useMultithreading);
+      for (size_t offset = zContributionOffsets[z]; offset < zContributionOffsets[z + 1]; ++offset) {
+        double* dst = accumulatorForOutputZ(zContributionOutIndices[offset]);
+        addScaledPlane(dst, plane.data(), targetPlaneSize, zContributionWeights[offset], useMultithreading);
       }
     }
 
     for (size_t offset = zFinalizeOffsets[z]; offset < zFinalizeOffsets[z + 1]; ++offset) {
       const size_t outZ = zFinalizeOutIndices[offset];
       CHECK(outZ < outDepth);
-      const size_t slot = slotByOutZ[outZ];
-      CHECK(slot != npos);
+      const size_t slot = std::exchange(slotByOutZ[outZ], finalized);
+      if constexpr (std::is_integral_v<T>) {
+        if (slot == npos) {
+          // Every contributing plane was blank. The destination may contain old data.
+          std::fill_n(imgOut + outZ * targetPlaneSize, targetPlaneSize, T{});
+          continue;
+        }
+      }
       CHECK(slot < maxActiveOutputPlanes);
       CHECK(slotOutZ[slot] == outZ);
 
       double* slotData = accum.data() + slot * targetPlaneSize;
       convertPlaneFromDouble(slotData, targetPlaneSize, imgOut + outZ * targetPlaneSize, useMultithreading);
-      slotByOutZ[outZ] = npos;
       slotOutZ[slot] = npos;
       freeSlots.push_back(slot);
     }
   }
 
   CHECK(freeSlots.size() == maxActiveOutputPlanes);
+  CHECK(std::ranges::all_of(slotByOutZ, [finalized](size_t slot) {
+    return slot == finalized;
+  }));
 }
 
 } // namespace detail
@@ -1334,14 +1339,15 @@ uint64_t image2DResizeHighwayExtraBytes(size_t height,
 }
 
 template<typename T>
-uint64_t image3DResizeHighwayExtraBytes(size_t height,
-                                        size_t depth,
-                                        size_t outWidth,
-                                        size_t outHeight,
-                                        size_t outDepth,
-                                        Interpolant interpolant,
-                                        bool antialiasing,
-                                        bool antialiasingForNearest)
+bool image3DResizeHighwayFitsBudget(size_t height,
+                                    size_t depth,
+                                    size_t outWidth,
+                                    size_t outHeight,
+                                    size_t outDepth,
+                                    Interpolant interpolant,
+                                    bool antialiasing,
+                                    bool antialiasingForNearest,
+                                    uint64_t budgetBytes)
 {
   CHECK(height > 0);
   CHECK(depth > 0);
@@ -1351,35 +1357,35 @@ uint64_t image3DResizeHighwayExtraBytes(size_t height,
 
   uint64_t xTmpElements = 0;
   uint64_t planeElements = 0;
-  uint64_t accumulatorElements = 0;
   uint64_t xTmpBytes = 0;
   uint64_t planeBytes = 0;
-  uint64_t accumulatorBytes = 0;
   uint64_t totalBytes = 0;
   if (!checkedMulUint64(static_cast<uint64_t>(height), static_cast<uint64_t>(outWidth), xTmpElements) ||
       !checkedMulUint64(static_cast<uint64_t>(outWidth), static_cast<uint64_t>(outHeight), planeElements) ||
       !checkedElementBytes(xTmpElements, sizeof(double), xTmpBytes) ||
       !checkedElementBytes(planeElements, sizeof(double), planeBytes) ||
-      !checkedAddUint64(xTmpBytes, planeBytes, totalBytes)) {
-    return std::numeric_limits<uint64_t>::max();
+      !checkedAddUint64(xTmpBytes, planeBytes, totalBytes) || totalBytes > budgetBytes) {
+    return false;
   }
 
-  if constexpr (!std::is_same_v<T, double>) {
+  if constexpr (std::is_same_v<T, double>) {
+    return true; // Double output is its own accumulator.
+  } else {
+    // If even the entire output fits, avoid building the Z tables twice. A tighter
+    // budget can still accommodate the actual sliding window of live planes.
+    const uint64_t availablePlanes = (budgetBytes - totalBytes) / planeBytes;
+    if (availablePlanes >= outDepth) {
+      return true;
+    }
+    if (availablePlanes == 0) {
+      return false;
+    }
+
     const auto zContributions = resizeContributions(depth, outDepth, interpolant, antialiasing, antialiasingForNearest);
     const auto sourceZContributions = buildSourceZContributionTable(depth, outDepth, zContributions);
     const auto sourceZFinalization = buildSourceZContributionFinalization(depth, outDepth, sourceZContributions);
-    const uint64_t accumulatorPlaneCount = static_cast<uint64_t>(sourceZFinalization.maxActiveOutputPlanes);
-
-    uint64_t withAccumulator = 0;
-    if (!checkedMulUint64(planeElements, accumulatorPlaneCount, accumulatorElements) ||
-        !checkedElementBytes(accumulatorElements, sizeof(double), accumulatorBytes) ||
-        !checkedAddUint64(totalBytes, accumulatorBytes, withAccumulator)) {
-      return std::numeric_limits<uint64_t>::max();
-    }
-    totalBytes = withAccumulator;
+    return sourceZFinalization.maxActiveOutputPlanes <= availablePlanes;
   }
-
-  return totalBytes;
 }
 
 template<typename T>
@@ -1434,12 +1440,12 @@ void image3DResizeHighway(const T* img,
                            useMultithreading);
 }
 
-#define ATLAS_INSTANTIATE_RESIZE_HIGHWAY(Type)                                                                   \
-  template uint64_t                                                                                              \
-  image3DResizeHighwayExtraBytes<Type>(size_t, size_t, size_t, size_t, size_t, Interpolant, bool, bool);         \
-  template void                                                                                                  \
-  image2DResizeHighway<Type>(const Type*, size_t, size_t, Type*, size_t, size_t, Interpolant, bool, bool, bool); \
-  template void image3DResizeHighway<                                                                            \
+#define ATLAS_INSTANTIATE_RESIZE_HIGHWAY(Type)                                                                     \
+  template bool                                                                                                    \
+  image3DResizeHighwayFitsBudget<Type>(size_t, size_t, size_t, size_t, size_t, Interpolant, bool, bool, uint64_t); \
+  template void                                                                                                    \
+  image2DResizeHighway<Type>(const Type*, size_t, size_t, Type*, size_t, size_t, Interpolant, bool, bool, bool);   \
+  template void image3DResizeHighway<                                                                              \
     Type>(const Type*, size_t, size_t, size_t, Type*, size_t, size_t, size_t, Interpolant, bool, bool, bool);
 
 ATLAS_INSTANTIATE_RESIZE_HIGHWAY(uint8_t)

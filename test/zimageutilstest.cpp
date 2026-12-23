@@ -172,11 +172,11 @@ void expectPaddedResizeMatchesExactly()
   std::fill_n(src + 18 * planeSize, 6 * planeSize, T{});
   src[12 * planeSize - 1] = std::numeric_limits<T>::max();
 
-  auto check = [&](size_t w, size_t h, size_t d, nim::Interpolant kernel) {
+  auto check = [&](size_t w, size_t h, size_t d, nim::Interpolant kernel, bool parallel = true) {
     std::vector<T> expected(w * h * d);
     std::vector<T> actual(expected.size(), T{1}); // Blank output planes must be written, too.
     nim::image3DResize(src, width, height, depth, expected.data(), w, h, d, kernel);
-    nim::image3DResizeHighway(src, width, height, depth, actual.data(), w, h, d, kernel, true, false, true);
+    nim::image3DResizeHighway(src, width, height, depth, actual.data(), w, h, d, kernel, true, false, parallel);
     for (size_t i = 0; i < expected.size(); ++i) {
       ASSERT_EQ(expected[i], actual[i]) << w << "x" << h << "x" << d << " voxel " << i;
     }
@@ -187,6 +187,10 @@ void expectPaddedResizeMatchesExactly()
   check(width, height, depth * 2, nim::Interpolant::Cubic);
   check(width * 2, height * 2, depth / 2, nim::Interpolant::Cubic);
   check(width * 2, height, depth / 2, nim::Interpolant::Nearest); // A single tap need not be identity.
+
+  std::fill_n(src, depth * planeSize, T{});
+  check(width, height, depth / 2, nim::Interpolant::Cubic, false);
+  check(width * 2, height, depth * 2, nim::Interpolant::Linear);
 }
 
 } // namespace
@@ -891,6 +895,35 @@ TEST(ZImageUtils, HighwayResize3DPaddedIntegerPlanesMatchExactly)
   expectPaddedResizeMatchesExactly<uint8_t>();
   expectPaddedResizeMatchesExactly<uint16_t>();
   expectPaddedResizeMatchesExactly<int16_t>();
+}
+
+TEST(ZImageUtils, HighwayResize3DBudgetUsesPeakLivePlanes)
+{
+  using namespace nim;
+  constexpr uint64_t plane = 3 * 2 * sizeof(double);
+  constexpr uint64_t base = 2 * plane; // X scratch and one resized XY plane.
+  auto fits = []<typename T>(T, uint64_t bytes) {
+    return image3DResizeHighwayFitsBudget<T>(2, 2, 3, 2, 4, Interpolant::Linear, true, false, bytes);
+  };
+
+  // Upsampling 2 to 4 with linear interpolation has two shared outputs and
+  // one clamped endpoint at either input plane. Only three slots are live.
+  EXPECT_FALSE(fits(uint8_t{}, base + 3 * plane - 1));
+  EXPECT_TRUE(fits(uint8_t{}, base + 3 * plane));
+  EXPECT_TRUE(fits(uint8_t{}, base + 4 * plane));
+  EXPECT_FALSE(fits(float{}, base + 3 * plane - 1));
+  EXPECT_TRUE(fits(float{}, base + 3 * plane));
+  EXPECT_FALSE(fits(double{}, base - 1));
+  EXPECT_TRUE(fits(double{}, base));
+  EXPECT_FALSE(image3DResizeHighwayFitsBudget<uint8_t>(2,
+                                                       2,
+                                                       std::numeric_limits<size_t>::max(),
+                                                       2,
+                                                       4,
+                                                       Interpolant::Linear,
+                                                       true,
+                                                       false,
+                                                       std::numeric_limits<uint64_t>::max()));
 }
 
 TEST(ZImageUtils, HighwayResizeSupportsAllZImgVoxelTypes)
