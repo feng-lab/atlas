@@ -764,6 +764,18 @@ changes.
   52 ms apart, Qt painted 161 → 208 of 208 positions and input-to-paint p95 fell from 61 to 29 ms.
   At 33 ms both painted all 208. All 96 settled positions matched in pixels, reads and rounds.
   Repeat on the Radeon with brief pauses and compare time to full detail after release.
+- [x] **Trace refinement after releasing a rotation.** On the M5 Pro, the first full-detail pass on
+  a 30 GiB DEFLATE volume read over a thousand source chunks. In four paired Vulkan runs, using
+  OpenEXRCore's buffer decoder reduced median release-to-paint time from 110 to 95 ms. Both builds
+  painted all 208 moving previews. OpenGL timings varied. Repeat on the Intel Mac with the same
+  source compression. Shortening the completion polling interval yielded little benefit.
+- [x] **Reduce repeated work assembling local bricks.** Reuse completed regions after late cancellation,
+  trim only the unused tail of padded cubic Z reductions and order overlapping tile writes. In four
+  paired M5 Pro runs with fresh disk caches and the same decoder, median Vulkan release-to-paint
+  time after smooth rotation fell from 94 to 70 ms. Both builds painted 208 of 208 moves. OpenGL
+  improved in three pairs. Serializing a whole 8192 × 8192 plane took 152 ms versus 22 ms for
+  disjoint parallel reads. Keep XY parallelism where the reader can prove exact bounds. Repeat on
+  a stitched CZI mosaic and on the Intel Mac before drawing broader performance conclusions.
 - [x] **Let slower geometry previews reach the screen.** Sharing the 32 ms idle interval with the preview
   deadline cancelled every rotation and pan preview on the 201-SWC dual-depth-peeling scene. Giving a
   preview up to 100 ms before requesting cancellation and cancelling outdated work on release restored

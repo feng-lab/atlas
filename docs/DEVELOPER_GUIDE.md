@@ -355,6 +355,10 @@ Neuroglancer Precomputed (HTTP)
   - `ZImgCache` keys decoded tiles by shared `ZImgSubBlock` identity. Aliases share a pack.
     Atlas removes its entries on save, failed open or final close. Readers retain their pixels,
     and fingerprinted regions remain reusable across opens.
+  - Local region, preview and tracing reads follow the reader's tile order. Parallel copies must
+    write disjoint pixels. Native planar mosaics copy only visible spans where tiles overlap.
+    Pyramid queries must include the decoded edges. Cache only complete regions, even when a
+    late cancellation prevents delivery to the caller.
   - Paged image sequences can occupy every worker of Folly's global CPU executor with tile reads.
     When a worker reads sequence metadata synchronously, `ZImgIO::readInfos` collects the file
     headers inline. Queuing them back to that pool would leave every worker waiting for another

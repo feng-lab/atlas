@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace nim {
 
@@ -132,7 +133,10 @@ public:
                                             0);
     }
 
-    const std::optional<size_t> tileIndexOpt = m_imgPack->tryFindBaseTileIndexForVoxel(ux, uy, uz, m_t);
+    // Refresh coverage on a tile change. Ordinary non-overlapping images
+    // keep the one-tile fast path without a spatial query on each sample.
+    m_cachedTileImg.reset();
+    const auto tileIndexOpt = m_imgPack->tryFindBaseTileIndexForVoxel(ux, uy, uz, m_t, &m_occlusions);
     if (!tileIndexOpt.has_value()) {
       return 0.0;
     }
@@ -141,7 +145,6 @@ public:
     const ZImgSubBlock& tile = m_imgPack->tileByIndex(tileIndex);
     std::shared_ptr<ZImg> tileImg = m_imgPack->readTileBlocking(tileIndex);
 
-    m_cachedTileIndex = tileIndex;
     m_cachedTileImg = std::move(tileImg);
     m_cachedTileX = tile.x;
     m_cachedTileY = tile.y;
@@ -175,9 +178,19 @@ private:
     const size_t y0 = static_cast<size_t>(m_cachedTileY);
     const size_t z0 = static_cast<size_t>(m_cachedTileZ);
 
-    return x >= x0 && x < x0 + static_cast<size_t>(m_cachedTileWidth) && y >= y0 &&
-           y < y0 + static_cast<size_t>(m_cachedTileHeight) && z >= z0 &&
-           z < z0 + static_cast<size_t>(m_cachedTileDepth);
+    if (x < x0 || x >= x0 + static_cast<size_t>(m_cachedTileWidth) || y < y0 ||
+        y >= y0 + static_cast<size_t>(m_cachedTileHeight) || z < z0 ||
+        z >= z0 + static_cast<size_t>(m_cachedTileDepth)) {
+      return false;
+    }
+    for (const auto& region : m_occlusions) {
+      if (static_cast<index_t>(x) >= region.start.x && static_cast<index_t>(x) < region.end.x &&
+          static_cast<index_t>(y) >= region.start.y && static_cast<index_t>(y) < region.end.y &&
+          static_cast<index_t>(z) >= region.start.z && static_cast<index_t>(z) < region.end.z) {
+        return false;
+      }
+    }
+    return true;
   }
 
 private:
@@ -196,7 +209,7 @@ private:
   ZVoxelValueType m_valueType = ZVoxelValueType::Uint8;
 
   // One-tile cache for disk-cached datasets.
-  mutable std::optional<size_t> m_cachedTileIndex;
+  mutable std::vector<ZImgRegion> m_occlusions;
   mutable std::shared_ptr<ZImg> m_cachedTileImg;
   mutable index_t m_cachedTileX = 0;
   mutable index_t m_cachedTileY = 0;

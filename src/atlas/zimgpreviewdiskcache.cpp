@@ -36,7 +36,7 @@ constexpr char kImgPreviewDiskCacheDbName[] = "imgpreview.sqlite";
 constexpr uint32_t kImgPreviewDiskCacheEntryVersion = 1;
 constexpr std::array<char, 8> kImgPreviewDiskCacheMagic = {'A', 'T', 'L', 'S', 'P', 'V', 'C', '1'};
 
-constexpr std::array<char, 8> kImgPreviewKeyTag = {'I', 'M', 'G', 'P', 'R', 'E', 'V', '1'};
+constexpr std::array<char, 8> kImgPreviewKeyTag = {'I', 'M', 'G', 'P', 'R', 'E', 'V', '2'};
 
 struct ImgPreviewKeyBytes
 {

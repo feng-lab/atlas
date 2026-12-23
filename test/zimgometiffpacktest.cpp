@@ -1,4 +1,5 @@
 #include "z3dimgpagingstats.h"
+#include "zcancellation.h"
 #include "zexception.h"
 #include "zimg.h"
 #include "zimgcache.h"
@@ -191,6 +192,181 @@ TEST(ZImgOmeTiffPack, BlockMaximumUsesSourceValuesAcrossDisplayRangeChanges)
   check(VoxelFormat::Unsigned, uint16_t{4095});
   check(VoxelFormat::Signed, int16_t{-7});
   check(VoxelFormat::Float, -0.25f);
+}
+
+TEST(ZImgOmeTiffPack, OverlappingTilesFollowSourceOrderWithEitherSideCached)
+{
+  // At half resolution a nominal 1000-pixel tile can decode to 501 columns.
+  // Its last column then overlaps the next tile despite disjoint nominal boxes.
+  for (const int ratio : {1, 2}) {
+    for (unsigned warm = 0; warm < 4; ++warm) {
+      SCOPED_TRACE(::testing::Message() << "ratio " << ratio << ", cached mask " << warm);
+      ZImgSource source;
+      source.filenames = {QStringLiteral("overlap.nim")};
+      source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+      ZImgInfo info(2000, 16);
+      const ZImgInfo output(2000 / ratio, 16 / ratio);
+      std::vector<std::shared_ptr<ZImgSubBlock>> tiles;
+      for (int i = 0; i < 2; ++i) {
+        const size_t width = i == 0 ? 1000 / ratio + 1 : 1000 / ratio;
+        auto pixels = std::make_shared<ZImg>(ZImgInfo(width, output.height));
+        pixels->fill(i == 0 ? 37 : 212);
+        const size_t nominalWidth = ratio == 1 ? width : 1000;
+        tiles.push_back(std::make_shared<ZImgPackSubBlock>(pixels, ratio, 0, 0, i * 1000, 0, nominalWidth, 16));
+        if (warm & (1u << i)) {
+          ZImgCache::instance().insert(tiles.back(), pixels);
+        }
+      }
+      if (ratio == 1) {
+        // Supply a pyramid level so the pack retains the original descriptors.
+        auto overview = std::make_shared<ZImg>(ZImgInfo(1000, 8));
+        tiles.push_back(std::make_shared<ZImgPackSubBlock>(overview, 2, 0, 0, 0, 0, 2000, 16));
+      }
+      ZImgPack pack(source, &info, &tiles);
+      constexpr auto bypass = ZImgPack::ReadRegionCachePolicy::Bypass;
+      auto read = pack.readRegionToImgAsync(ratio, 1, 0, 0, 0, 0, 0, output, 0., 255., nullptr, {}, bypass);
+      auto image = folly::coro::blockingWait(std::move(read));
+      ASSERT_TRUE(image);
+      EXPECT_EQ(*image->data<uint8_t>(1000 / ratio - 1, 0), 37);
+      EXPECT_EQ(*image->data<uint8_t>(1000 / ratio, 0), 212);
+      if (ratio == 1) {
+        EXPECT_EQ(*image, pack.crop(ZImgRegion()));
+      }
+    }
+  }
+}
+
+TEST(ZImgOmeTiffPack, PyramidCropIncludesDecodedColumnBeyondNominalBounds)
+{
+  ZImgSource source;
+  source.filenames = {QStringLiteral("edge.nim")};
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgInfo info(2000, 16);
+  std::vector<std::shared_ptr<ZImgSubBlock>> tiles;
+  for (const int x : {1000, 0}) {
+    auto pixels = std::make_shared<ZImg>(ZImgInfo(x == 0 ? 501 : 500, 8));
+    pixels->fill(x == 0 ? 37 : 212);
+    tiles.push_back(std::make_shared<ZImgPackSubBlock>(pixels, 2, 0, 0, x, 0, 1000, 16));
+  }
+  ZImgPack pack(source, &info, &tiles);
+  const ZImgInfo output(2, 8);
+  constexpr auto bypass = ZImgPack::ReadRegionCachePolicy::Bypass;
+  auto region =
+    folly::coro::blockingWait(pack.readRegionToImgAsync(2, 1, 500, 0, 0, 0, 0, output, 0., 255., nullptr, {}, bypass));
+  ASSERT_TRUE(region);
+  EXPECT_EQ(*region->data<uint8_t>(0, 0), 37);
+  EXPECT_EQ(*region->data<uint8_t>(1, 0), 212);
+}
+
+TEST(ZImgOmeTiffPack, OverlappingNativeTilesCopyWholeVoxelsAcrossCroppedRowsAndPlanes)
+{
+  ZImgSource source;
+  source.filenames = {QStringLiteral("overlap16.nim")};
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgInfo info(16, 12, 2, 1, 1, 2, VoxelFormat::Unsigned);
+  std::vector<std::shared_ptr<ZImgSubBlock>> tiles;
+  for (int z = 0; z < 2; ++z) {
+    const auto add = [&](int x, int y, int w, int h, uint16_t v) {
+      auto pixels = std::make_shared<ZImg>(ZImgInfo(w, h, 1, 1, 1, 2, VoxelFormat::Unsigned));
+      pixels->fill(v);
+      tiles.push_back(std::make_shared<ZImgPackSubBlock>(pixels, 1, 0, z, x, y, w, h));
+    };
+    add(0, 0, 16, 12, 0x00ff);
+    add(6, 0, 4, 12, 0xff00);
+    add(0, 4, 16, 4, 0x1616 + z);
+    add(4, 3, 4, 3, 0x2222);
+    add(4, 3, 4, 3, 0x3333);
+  }
+  ZImgPack pack(source, &info, &tiles);
+  const auto reference = pack.crop(ZImgRegion(2, 14, 1, 11, 0, 2));
+  EXPECT_EQ(*reference.data<uint16_t>(0, 0), 0x00ff);
+  EXPECT_EQ(*reference.data<uint16_t>(5, 0), 0xff00);
+  EXPECT_EQ(*reference.data<uint16_t>(5, 3), 0x3333);
+  EXPECT_EQ(*reference.data<uint16_t>(10, 4, 1), 0x1617);
+  auto actual = folly::coro::blockingWait(pack.readRegionToImgAsync(1,
+                                                                    1,
+                                                                    2,
+                                                                    1,
+                                                                    0,
+                                                                    0,
+                                                                    0,
+                                                                    reference.info(),
+                                                                    0.,
+                                                                    65535.,
+                                                                    nullptr,
+                                                                    {},
+                                                                    ZImgPack::ReadRegionCachePolicy::Bypass));
+  ASSERT_TRUE(actual);
+  EXPECT_EQ(*actual, reference);
+  EXPECT_EQ(pack.wholeImg(), pack.crop({}));
+}
+
+TEST(ZImgOmeTiffPack, SparseDepthMatchesFullPaddedCubicResize)
+{
+  ZImgSource source;
+  source.filenames = {QStringLiteral("sparse.nim")};
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgInfo info(32, 32, 17);
+  std::vector<std::shared_ptr<ZImgSubBlock>> tiles;
+  ZImgInfo output(16, 16, 16);
+  output.voxelSizeZ = 0.5;
+  auto padded = output;
+  constexpr index_t step = 4;
+  padded.depth *= step;
+  ZImg expected(padded);
+  for (const index_t z : {0, 8, 16}) {
+    auto pixels = std::make_shared<ZImg>(ZImgInfo(16, 16));
+    pixels->fill(255);
+    tiles.push_back(std::make_shared<ZImgPackSubBlock>(pixels, 2, 0, z, 0, 0, 32, 32));
+    expected.pasteImg(*pixels, ZVoxelCoordinate(0, 0, z + step, 0, 0));
+  }
+  expected.resize(output.width, output.height, output.depth, Interpolant::Cubic, true, false, false);
+  ZImgPack pack(source, &info, &tiles);
+  constexpr auto bypass = ZImgPack::ReadRegionCachePolicy::Bypass;
+  auto read = pack.readRegionToImgAsync(2, step, 0, 0, -1, 0, 0, output, 0., 255., nullptr, {}, bypass);
+  auto image = folly::coro::blockingWait(std::move(read));
+  ASSERT_TRUE(image);
+  EXPECT_EQ(*image, expected);
+  EXPECT_EQ(image->voxelSizeZ(), expected.voxelSizeZ());
+}
+
+TEST(ZImgOmeTiffPack, CancelledTileReadCannotPublishAnIncompleteRegion)
+{
+  struct CancelOnRead final : ZImgReadStatsSink
+  {
+    folly::CancellationSource cancellation;
+    std::optional<ZImgRegionBlockSource> resolved;
+
+    void onSourceTileRead(const ZImgReadStatsContext&, size_t) override
+    {
+      cancellation.requestCancellation();
+    }
+
+    void onImgRegionBlockResolved(const ZImgReadStatsContext&, ZImgRegionBlockSource source, size_t, bool) override
+    {
+      resolved = source;
+    }
+  } sink;
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto file = dir.filePath(QStringLiteral("cancel.tif"));
+  const auto original = singleChannelImage(32, 16);
+  original.save(file, FileFormat::Tiff);
+  ZImgPack pack(ZImgSource(file, ZImgRegion(), 0, FileFormat::Tiff));
+  const auto info = pack.imgInfo();
+  const auto read = [&] {
+    return pack.readRegionToImgAsync(1, 1, 0, 0, 0, 0, 0, info, 0., 255., &sink);
+  };
+  auto cancelled = folly::coro::co_withCancellation(sink.cancellation.getToken(), read());
+  EXPECT_THROW((void)folly::coro::blockingWait(std::move(cancelled)), ZCancellationException);
+  EXPECT_FALSE(sink.resolved.has_value());
+
+  const auto retry = folly::coro::blockingWait(read());
+  ASSERT_TRUE(retry);
+  EXPECT_EQ(*retry, original);
+  EXPECT_EQ(sink.resolved, ZImgRegionBlockSource::SourceRead);
+  EXPECT_EQ(folly::coro::blockingWait(read()), retry);
+  EXPECT_EQ(sink.resolved, ZImgRegionBlockSource::MemoryCache);
 }
 
 TEST(ZImgOmeTiffPack, CountsSourceTileReadsSeparatelyFromAssembledRegions)

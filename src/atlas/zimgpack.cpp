@@ -4,6 +4,7 @@
 #include "zcpuinfo.h"
 #include "zlog.h"
 #include "zimgcache.h"
+#include "zimghdf5.h"
 #include "zimgregioncache.h"
 #include "zimgpreviewdiskcache.h"
 #include "zcancellation.h"
@@ -15,6 +16,7 @@
 #include "zneuroglancerprecomputedskeleton.h"
 #include "zneuroglancersegmentationcolors.h"
 #include <QDateTime>
+#include <QRegion>
 #include <QFileInfo>
 #include <QPoint>
 #include <QMenu>
@@ -34,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <ranges>
 #include <zbenchtimer.h>
 
 ABSL_FLAG(bool,
@@ -173,6 +176,240 @@ void forEachNeuroglancerChunkBestEffortBlocking(const nim::ZNeuroglancerPrecompu
 namespace nim {
 
 namespace {
+
+// For tiles with exact bounds, check ordinary tiled rasters with a row sweep.
+// Staggered rows can conservatively fall back to source order.
+bool disjointTileRows(std::span<size_t> indices, std::span<const std::shared_ptr<ZImgSubBlock>> tiles)
+{
+  std::ranges::sort(indices, {}, [&](size_t i) {
+    const auto& tile = *tiles[i];
+    return std::tie(tile.z, tile.y, tile.x);
+  });
+  const ZImgSubBlock* previous = nullptr;
+  index_t rowBottom = 0;
+  for (size_t i : indices) {
+    const auto& tile = *tiles[i];
+    if (previous && tile.z == previous->z && tile.y == previous->y) {
+      if (tile.x < previous->x + previous->width) {
+        return false;
+      }
+      rowBottom = std::max(rowBottom, tile.y + tile.height);
+    } else {
+      if (previous && tile.z == previous->z && tile.y < rowBottom) {
+        return false;
+      }
+      rowBottom = tile.y + tile.height;
+    }
+    previous = &tile;
+  }
+  return true;
+}
+
+// Work from the top down once. The resulting source-local rectangles are
+// disjoint in the destination, so even overlapping mosaics can copy in
+// parallel. Keep ordered pasting for layouts outside QRect's integer range.
+std::vector<QRegion> visibleTileRegions(const std::vector<size_t>& indices,
+                                        std::span<const std::shared_ptr<ZImgSubBlock>> tiles)
+{
+  std::vector<QRegion> visible(indices.size());
+  QRegion covered;
+  for (size_t n = indices.size(); n-- > 0;) {
+    const auto& tile = *tiles[indices[n]];
+    if (tile.x < 0 || tile.y < 0 || tile.x > std::numeric_limits<int>::max() - tile.width ||
+        tile.y > std::numeric_limits<int>::max() - tile.height) {
+      return {};
+    }
+    if (n + 1 < indices.size() && tile.z != tiles[indices[n + 1]]->z) {
+      covered = QRegion();
+    }
+    const QRect bounds(tile.x, tile.y, tile.width, tile.height);
+    visible[n] = QRegion(bounds).subtracted(covered).translated(-bounds.topLeft());
+    covered += bounds;
+  }
+  return visible;
+}
+
+enum class TileLayout
+{
+  Independent,
+  ByPlane,
+  Ordered
+};
+
+struct TileCopyPlan
+{
+  TileLayout layout;
+  std::vector<QRegion> visible{};
+};
+
+TileCopyPlan orderTiles(std::vector<size_t>& indices,
+                        std::span<const std::shared_ptr<ZImgSubBlock>> tiles,
+                        const std::array<size_t, 3>& ratio)
+{
+  if (indices.size() <= 1) {
+    return {TileLayout::Independent};
+  }
+  const bool planar = ratio[2] == 1 && std::ranges::all_of(indices, [&](size_t i) {
+                        return tiles[i]->depth == 1;
+                      });
+  if (!planar) {
+    std::ranges::sort(indices);
+    return {TileLayout::Ordered};
+  }
+  // Native tiles have exact extents. Aligned NIM pyramid chunks do too.
+  // Other pyramids can round adjacent tiles onto a common output column.
+  const bool exact =
+    (ratio[0] == 1 && ratio[1] == 1) || std::ranges::all_of(indices, [&](size_t i) {
+      const auto& tile = *tiles[i];
+      return dynamic_cast<const ZImgHDF5SubBlock*>(&tile) && tile.x % ratio[0] == 0 && tile.y % ratio[1] == 0;
+    });
+  if (exact && disjointTileRows(indices, tiles)) {
+    return {TileLayout::Independent};
+  }
+  std::ranges::sort(indices, {}, [&](size_t i) {
+    return std::pair{tiles[i]->z, i};
+  });
+  if (ratio[0] == 1 && ratio[1] == 1) {
+    auto visible = visibleTileRegions(indices, tiles);
+    if (!visible.empty()) {
+      return {TileLayout::Independent, std::move(visible)};
+    }
+  }
+  return {TileLayout::ByPlane};
+}
+
+void pasteTile(ZImg& dest, const ZImg& image, ZVoxelCoordinate offset, const QRegion* visible)
+{
+  if (!visible) {
+    dest.pasteImg(image, offset);
+    return;
+  }
+  if (!dest.isSameType(image)) {
+    auto info = image.info();
+    info.voxelFormat = dest.info().voxelFormat;
+    info.bytesPerVoxel = dest.voxelByteNumber();
+    ZImg converted(info);
+    converted.pasteImg(image);
+    pasteTile(dest, converted, offset, visible);
+    return;
+  }
+  CHECK_EQ(image.depth(), 1u);
+  CHECK_EQ(image.numTimes(), 1u);
+  const auto first = max(-offset, ZVoxelCoordinate(0, 0, 0, 0, 0));
+  const auto end = min(image.endCoord(), dest.endCoord() - offset);
+  if (first.z >= end.z || first.t >= end.t) {
+    return;
+  }
+  for (const auto& rect : *visible) {
+    const index_t x = std::max<index_t>(first.x, rect.left());
+    const index_t right = std::min<index_t>(end.x, rect.right() + 1);
+    if (x >= right) {
+      continue;
+    }
+    for (index_t c = first.c; c < end.c; ++c) {
+      for (index_t y = std::max<index_t>(first.y, rect.top()); y < end.y && y <= rect.bottom(); ++y) {
+        const ZVoxelCoordinate p(x, y, 0, c, 0);
+        std::copy_n(image.data(p), (right - x) * image.voxelByteNumber(), dest.data(p + offset));
+      }
+    }
+  }
+}
+
+// The preview, channel, slice and whole-volume paths share the same copy plan.
+void assembleLocalTiles(ZImg& result,
+                        std::span<const std::shared_ptr<ZImgSubBlock>> tiles,
+                        const std::vector<size_t>& indices,
+                        const std::array<size_t, 3>& ratio,
+                        index_t channelOffset,
+                        size_t time,
+                        std::optional<size_t> slice = {},
+                        const folly::CancellationToken& token = {})
+{
+  std::vector<size_t> selected;
+  selected.reserve(indices.size());
+  for (auto i : indices) {
+    const auto& tile = *tiles[i];
+    if (!slice || (static_cast<index_t>(*slice) >= tile.z && static_cast<index_t>(*slice) < tile.z + tile.depth)) {
+      selected.push_back(i);
+    }
+  }
+  const auto [layout, visible] = orderTiles(selected, tiles, ratio);
+  const auto paste = [&](size_t n, const ZImg& image) {
+    const size_t i = selected[n];
+    maybeCancel(token);
+    const auto& tile = *tiles[i];
+    pasteTile(
+      result,
+      image,
+      {std::llround(double(tile.x) / ratio[0]),
+       std::llround(double(tile.y) / ratio[1]),
+       slice ? tile.z - static_cast<index_t>(*slice) : static_cast<index_t>(std::round(double(tile.z) / ratio[2])),
+       channelOffset,
+       static_cast<index_t>(time)},
+      visible.empty() ? nullptr : &visible[n]);
+  };
+  const auto read = [&](size_t i) {
+    maybeCancel(token);
+    return ZImgCache::instance().getOrRead(tiles[i]);
+  };
+  if (layout == TileLayout::Independent) {
+    tbb::parallel_for(size_t{0}, selected.size(), [&](size_t n) {
+      auto i = selected[n];
+      paste(n, *read(i));
+    });
+    return;
+  }
+  // Keep decoded images bounded to the worker count even for large mosaics.
+  // Decode concurrently, then apply the small batch in priority order.
+  const size_t batchSize = std::max(size_t{1}, ZCpuInfo::instance().nLogicalCores);
+  std::vector<std::shared_ptr<ZImg>> images(std::min(batchSize, selected.size()));
+  for (size_t first = 0; first < selected.size(); first += batchSize) {
+    const size_t count = std::min(batchSize, selected.size() - first);
+    tbb::parallel_for(size_t{0}, count, [&](size_t i) {
+      images[i] = read(selected[first + i]);
+    });
+    for (size_t i = 0; i < count; ++i) {
+      paste(first + i, *images[i]);
+      images[i].reset();
+    }
+  }
+}
+
+// Retain whole output cells so the cubic resize has the same scale and phase.
+// Its antialiased support extends two output cells in either direction. Keep
+// enough zero padding for boundary clamping and at least one full kernel.
+size_t paddedResizeDepth(size_t depth, size_t step, size_t sourceEnd)
+{
+  constexpr size_t radius = 2;
+  const auto cells = sourceEnd / step + (sourceEnd % step != 0);
+  return std::min(depth, std::max(2 * radius, cells + radius));
+}
+
+// A tile can cover pixels already written by an earlier source tile.
+// Keep writes to the same plane in the same order as crop().
+template<typename ReadTile>
+folly::coro::Task<void> readTilesInOrder(std::span<const size_t> indices, const ReadTile& read)
+{
+  for (auto index : indices) {
+    co_await read(index);
+  }
+}
+
+ZVoxelCoordinate regionTileOffset(const ZImgSubBlock& tile,
+                                  index_t xyRatio,
+                                  index_t zRatio,
+                                  index_t sx,
+                                  index_t sy,
+                                  index_t sz,
+                                  size_t sc,
+                                  const std::array<size_t, 3>& readRatio)
+{
+  return ZVoxelCoordinate(std::round((static_cast<double>(tile.x) / xyRatio - sx) * xyRatio / readRatio[0]),
+                          std::round((static_cast<double>(tile.y) / xyRatio - sy) * xyRatio / readRatio[1]),
+                          std::round((static_cast<double>(tile.z) / zRatio - sz) * zRatio / readRatio[2]),
+                          -static_cast<index_t>(sc),
+                          0);
+}
 
 // Bricks are already read in parallel. Reduce integer values directly so each
 // worker can vectorize its scan without scheduling a nested reduction.
@@ -509,7 +746,18 @@ ZImgPackSubBlock::ZImgPackSubBlock(const std::shared_ptr<ZImg>& img,
                                    index_t y,
                                    size_t width,
                                    size_t height)
-  : ZImgSubBlock(t, x, y, z, width, height, 1, ratio, ratio, 1)
+  // A rounded overview can cover a column beyond its nominal extent.
+  // The spatial index must include it when a crop starts at that column.
+  : ZImgSubBlock(t,
+                 x,
+                 y,
+                 z,
+                 std::max(width, img->width() * ratio),
+                 std::max(height, img->height() * ratio),
+                 1,
+                 ratio,
+                 ratio,
+                 1)
   , m_img(img)
 {}
 
@@ -1321,6 +1569,7 @@ void ZImgPack::retrieveCoveredImgs(std::vector<std::shared_ptr<ZImg>>& imgs,
       std::vector<RTreeValueType> queryResult;
       tiit->second->query(bgi::intersects(queryBox), std::back_inserter(queryResult));
       if (!queryResult.empty()) {
+        std::ranges::sort(queryResult, {}, &RTreeValueType::second);
         VLOG(1) << "read start " << queryResult.size();
         imgs.resize(queryResult.size());
         locs.resize(queryResult.size());
@@ -1463,19 +1712,10 @@ double ZImgPack::value(size_t x, size_t y, size_t z, size_t c, size_t t, bool mi
     if (mip) {
       CHECK(m_mipImgs[t] && !m_mipImgs[t]->isEmpty());
       return m_mipImgs[t]->value<double>(x, y, 0, c, 0);
-    } else {
-      if (auto tiit = m_rtToTileIndice.find(std::make_tuple(1_uz, 1_uz, 1_uz, t)); tiit != m_rtToTileIndice.end()) {
-        for (const std::vector<size_t>& tileIndice = tiit->second; auto tileIndex : tileIndice) {
-          const ZImgSubBlock& tile = *m_allTiles[tileIndex].get();
-          CHECK(tile.x >= 0 && tile.y >= 0 && tile.z >= 0);
-          if (static_cast<index_t>(x) >= tile.x && static_cast<index_t>(x) < tile.x + tile.width &&
-              static_cast<index_t>(y) >= tile.y && static_cast<index_t>(y) < tile.y + tile.height &&
-              static_cast<index_t>(z) >= tile.z && static_cast<index_t>(z) < tile.z + tile.depth) {
-            std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndex]);
-            return imgPtr->value<double>(x - tile.x, y - tile.y, z - tile.z, c, 0);
-          }
-        }
-      }
+    }
+    if (const auto index = tryFindBaseTileIndexForVoxel(x, y, z, t)) {
+      const auto& tile = tileByIndex(*index);
+      return readTileBlocking(*index)->value<double>(x - tile.x, y - tile.y, z - tile.z, c, 0);
     }
     return 0;
   }
@@ -1486,7 +1726,11 @@ double ZImgPack::value(size_t x, size_t y, size_t z, size_t c, size_t t, bool mi
   return m_img.value<double>(x, y, z, c, t);
 }
 
-std::optional<size_t> ZImgPack::tryFindBaseTileIndexForVoxel(size_t x, size_t y, size_t z, size_t t) const
+std::optional<size_t> ZImgPack::tryFindBaseTileIndexForVoxel(size_t x,
+                                                             size_t y,
+                                                             size_t z,
+                                                             size_t t,
+                                                             std::vector<ZImgRegion>* occlusions) const
 {
   if (!m_diskCached) {
     return std::nullopt;
@@ -1506,10 +1750,24 @@ std::optional<size_t> ZImgPack::tryFindBaseTileIndexForVoxel(size_t x, size_t y,
 
   std::optional<size_t> tileIndexOpt;
   it->second->query(bgi::intersects(queryBox), boost::make_function_output_iterator([&](const auto& val) {
-                      if (!tileIndexOpt.has_value()) {
+                      if (!tileIndexOpt || val.second > *tileIndexOpt) {
                         tileIndexOpt = val.second;
                       }
                     }));
+  if (tileIndexOpt && occlusions) {
+    occlusions->clear();
+    const auto& tile = tileByIndex(*tileIndexOpt);
+    const TileBoxType box(TileCornerType(tile.x, tile.y, tile.z),
+                          TileCornerType(tile.x + tile.width - 1, tile.y + tile.height - 1, tile.z + tile.depth - 1));
+    it->second->query(
+      bgi::intersects(box),
+      boost::make_function_output_iterator([&](const auto& val) {
+        if (val.second > *tileIndexOpt) {
+          const auto& top = tileByIndex(val.second);
+          occlusions->emplace_back(top.x, top.x + top.width, top.y, top.y + top.height, top.z, top.z + top.depth);
+        }
+      }));
+  }
   return tileIndexOpt;
 }
 
@@ -1559,7 +1817,7 @@ double ZImgPack::displayValue(size_t x, size_t y, size_t z, size_t c, size_t t, 
       for (const auto& ratio : m_pyramidalRatios) {
         if (auto tiit = m_rtToTileIndice.find(std::make_tuple(ratio[0], ratio[1], ratio[2], t));
             tiit != m_rtToTileIndice.end()) {
-          for (const std::vector<size_t>& tileIndice = tiit->second; auto tileIndex : tileIndice) {
+          for (const auto tileIndex : tiit->second | std::views::reverse) {
             const ZImgSubBlock& tile = *m_allTiles[tileIndex].get();
             if (ix >= tile.x && ix < tile.x + tile.width && iy >= tile.y && iy < tile.y + tile.height && iz >= tile.z &&
                 iz < tile.z + tile.depth) {
@@ -1574,6 +1832,8 @@ double ZImgPack::displayValue(size_t x, size_t y, size_t z, size_t c, size_t t, 
                                              c,
                                              0);
               }
+              // A cached lower tile is occluded even if the top tile is cold.
+              break;
             }
           }
         }
@@ -1850,27 +2110,7 @@ ZImgPack::resizedImgCachedAsync(size_t width, size_t height, size_t depth, size_
 
     auto tiit = m_rtToTileIndice.find(std::make_tuple(ratio[0], ratio[1], ratio[2], t));
     if (tiit != m_rtToTileIndice.end()) {
-      const std::vector<size_t>& tileIndice = tiit->second;
-      tbb::parallel_for(tbb::blocked_range<size_t>(0, tileIndice.size()), [&](const tbb::blocked_range<size_t>& r) {
-        for (size_t i = r.begin(); i != r.end(); ++i) {
-          maybeCancel(cancellationToken);
-
-          const ZImgSubBlock& tile = *m_allTiles[tileIndice[i]].get();
-          const ZVoxelCoordinate start(std::round(static_cast<double>(tile.x) / ratio[0]),
-                                       std::round(static_cast<double>(tile.y) / ratio[1]),
-                                       std::round(static_cast<double>(tile.z) / ratio[2]),
-                                       0,
-                                       0);
-
-          maybeCancel(cancellationToken);
-
-          std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
-
-          maybeCancel(cancellationToken);
-
-          res.pasteImg(*imgPtr, start);
-        }
-      });
+      assembleLocalTiles(res, m_allTiles, tiit->second, ratio, 0, 0, {}, cancellationToken);
     }
 
     maybeCancel(cancellationToken);
@@ -2320,22 +2560,17 @@ folly::Future<std::shared_ptr<ZImg>> ZImgPack::readRegionToImg(index_t xyRatio,
 }
 #endif
 
-folly::coro::Task<void> ZImgPack::readTileToImgAsync(size_t tileIndex,
-                                                     ZImg* img,
-                                                     index_t xyRatio,
-                                                     index_t zRatio,
-                                                     index_t sx,
-                                                     index_t sy,
-                                                     index_t sz,
-                                                     size_t sc,
-                                                     std::array<size_t, 3> readRatio,
-                                                     ZImgReadStatsSink* statsSink,
-                                                     ZImgReadStatsContext statsContext) const
+namespace {
+folly::coro::Task<void> readLocalTile(const std::shared_ptr<ZImgSubBlock>& tile,
+                                      ZImg* img,
+                                      ZVoxelCoordinate start,
+                                      ZImgReadStatsSink* statsSink,
+                                      ZImgReadStatsContext statsContext,
+                                      const QRegion* visible)
 {
   auto cancellationToken = co_await folly::coro::co_current_cancellation_token;
   maybeCancel(cancellationToken);
 
-  const auto& tile = m_allTiles[tileIndex];
   std::optional<ZIoReadStatsScope> ioScope;
   if (statsSink) {
     ZIoReadStatsHooks hooks;
@@ -2350,15 +2585,33 @@ folly::coro::Task<void> ZImgPack::readTileToImgAsync(size_t tileIndex,
   if (didRead && statsSink) {
     statsSink->onSourceTileRead(statsContext, imgPtr->byteNumber());
   }
-  ZVoxelCoordinate start(std::round((static_cast<double>(tile->x) / xyRatio - sx) * xyRatio / readRatio[0]),
-                         std::round((static_cast<double>(tile->y) / xyRatio - sy) * xyRatio / readRatio[1]),
-                         std::round((static_cast<double>(tile->z) / zRatio - sz) * zRatio / readRatio[2]),
-                         -static_cast<index_t>(sc),
-                         0);
   maybeCancel(cancellationToken);
-  img->pasteImg(*imgPtr, start);
+  pasteTile(*img, *imgPtr, start, visible);
 
   co_return;
+}
+
+} // namespace
+
+folly::coro::Task<void> ZImgPack::readTileToImgAsync(size_t tileIndex,
+                                                     ZImg* img,
+                                                     index_t xyRatio,
+                                                     index_t zRatio,
+                                                     index_t sx,
+                                                     index_t sy,
+                                                     index_t sz,
+                                                     size_t sc,
+                                                     std::array<size_t, 3> readRatio,
+                                                     ZImgReadStatsSink* statsSink,
+                                                     ZImgReadStatsContext statsContext) const
+{
+  const auto& tile = m_allTiles[tileIndex];
+  return readLocalTile(tile,
+                       img,
+                       regionTileOffset(*tile, xyRatio, zRatio, sx, sy, sz, sc, readRatio),
+                       statsSink,
+                       statsContext,
+                       nullptr);
 }
 
 folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t xyRatio,
@@ -2629,16 +2882,68 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
   tmpResInfo.depth = std::ceil(static_cast<double>(resInfo.depth) * zRatio / readRatio[2]);
   tmpResInfo.voxelFormat = m_imgInfo.voxelFormat;
   tmpResInfo.bytesPerVoxel = m_imgInfo.bytesPerVoxel;
+  size_t outputDepth = resInfo.depth;
+  // Integer Z decimation keeps the same sampling grid when we omit whole
+  // output planes. Unsigned padding must stay zero after display conversion.
+  if (readRatio[2] == 1 && zRatio > 1 && std::has_single_bit(static_cast<size_t>(zRatio)) &&
+      tmpResInfo.voxelFormat == VoxelFormat::Unsigned && resInfo.voxelFormat == VoxelFormat::Unsigned &&
+      resInfo.bytesPerVoxel == 1 && displayRangeMin >= 0 && displayRangeMin < displayRangeMax) {
+    index_t last = 0;
+    for (auto index : queryResult) {
+      const auto& tile = *m_allTiles[index];
+      last = std::max(last, tile.z + tile.depth - sz * zRatio);
+    }
+    const auto step = static_cast<size_t>(zRatio);
+    outputDepth = paddedResizeDepth(resInfo.depth, step, static_cast<size_t>(last));
+    tmpResInfo.depth = outputDepth * step;
+  }
   auto res = std::make_shared<ZImg>(tmpResInfo);
 
-  std::vector<folly::coro::TaskWithExecutor<void>> tileTasks;
-  tileTasks.reserve(queryResult.size());
-  for (auto tileIndex : queryResult) {
-    tileTasks.push_back(folly::coro::co_withExecutor(
-      folly::getGlobalCPUExecutor(),
-      readTileToImgAsync(tileIndex, res.get(), xyRatio, zRatio, sx, sy, sz, sc, readRatio, statsSink, statsContext)));
+  const auto [layout, visible] = orderTiles(queryResult, m_allTiles, readRatio);
+  const auto read = [&](size_t i, const QRegion* region = nullptr) {
+    const auto& tile = m_allTiles[i];
+    return readLocalTile(tile,
+                         res.get(),
+                         regionTileOffset(*tile, xyRatio, zRatio, sx, sy, sz, sc, readRatio),
+                         statsSink,
+                         statsContext,
+                         region);
+  };
+  const bool independent = layout == TileLayout::Independent;
+  const bool planar = layout != TileLayout::Ordered;
+
+  std::vector<folly::coro::TaskWithExecutor<void>> reads;
+  reads.reserve(queryResult.size());
+  std::span<const size_t> remaining(queryResult);
+  while (!remaining.empty()) {
+    maybeCancel(cancellationToken);
+    const auto& tile = m_allTiles[remaining.front()];
+    if (!independent) {
+      // A worker can paste a cached prefix directly. Once a tile misses, the
+      // same reader must own all later overlapping writes, including hits.
+      if (auto cached = ZImgCache::instance().get(tile)) {
+        res->pasteImg(*cached, regionTileOffset(*tile, xyRatio, zRatio, sx, sy, sz, sc, readRatio));
+        remaining = remaining.subspan(1);
+        continue;
+      }
+    }
+    size_t count = 1;
+    if (!planar) {
+      count = remaining.size();
+    } else if (!independent) {
+      while (count < remaining.size() && m_allTiles[remaining[count]]->z == tile->z) {
+        ++count;
+      }
+    }
+    const QRegion* clip = visible.empty() ? nullptr : &visible[queryResult.size() - remaining.size()];
+    auto task = count == 1 ? read(remaining.front(), clip) : readTilesInOrder(remaining.first(count), read);
+    reads.push_back(folly::coro::co_withExecutor(folly::getGlobalCPUExecutor(), std::move(task)));
+    remaining = remaining.subspan(count);
   }
-  co_await folly::coro::collectAllRange(std::move(tileTasks));
+  if (!reads.empty()) {
+    // The task factory, tile indices and destination are borrowed until this join.
+    co_await folly::coro::collectAllRange(std::move(reads));
+  }
 
   if (isNewEmptyBlock(*res)) {
     co_return std::shared_ptr<ZImg>();
@@ -2655,17 +2960,29 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
     *res = res->convertTo(displayRangeMin, displayRangeMax, resInfo);
   }
 
-  if (res->width() != resInfo.width || res->height() != resInfo.height || res->depth() != resInfo.depth) {
+  if (res->width() != resInfo.width || res->height() != resInfo.height || res->depth() != outputDepth) {
     maybeCancel(cancellationToken);
     res->resize(resInfo.width,
                 resInfo.height,
-                resInfo.depth,
+                outputDepth,
                 Interpolant::Cubic,
                 true,
                 false,
                 absl::GetFlag(FLAGS_atlas_readRegionToImg_use_multithreaded_resize));
   }
+  if (outputDepth < resInfo.depth) {
+    auto paddedInfo = res->info();
+    paddedInfo.depth = resInfo.depth;
+    auto padded = std::make_shared<ZImg>(paddedInfo);
+    padded->pasteImg(*res);
+    res = std::move(padded);
+  }
 
+  // All source tiles, conversion and resizing have finished. A cancelled
+  // view can still share this complete region with the next camera position.
+  if (memKey.has_value()) {
+    res = ZImgRegionCache::instance().insertOrGet(*memKey, std::move(res));
+  }
   maybeCancel(cancellationToken);
 
   if (statsSink) {
@@ -2673,9 +2990,6 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
                                         ZImgRegionBlockSource::SourceRead,
                                         res ? res->byteNumber() : 0,
                                         /*empty=*/false);
-  }
-  if (memKey.has_value()) {
-    co_return ZImgRegionCache::instance().insertOrGet(*memKey, std::move(res));
   }
   co_return res;
 }
@@ -3290,20 +3604,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio) const
   for (size_t t = 0; t < m_imgInfo.numTimes; ++t) {
     auto tiit = m_rtToTileIndice.find(std::make_tuple(ratio[0], ratio[1], ratio[2], t));
     if (tiit != m_rtToTileIndice.end()) {
-      const std::vector<size_t>& tileIndice = tiit->second;
-      tbb::parallel_for(tbb::blocked_range<size_t>(0, tileIndice.size()), [&](const tbb::blocked_range<size_t>& r) {
-        for (size_t i = r.begin(); i != r.end(); ++i) {
-          const ZImgSubBlock& tile = *m_allTiles[tileIndice[i]].get();
-          ZVoxelCoordinate start(std::round(static_cast<double>(tile.x) / ratio[0]),
-                                 std::round(static_cast<double>(tile.y) / ratio[1]),
-                                 std::round(static_cast<double>(tile.z) / ratio[2]),
-                                 0,
-                                 t);
-
-          std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
-          res.pasteImg(*imgPtr, start);
-        }
-      });
+      assembleLocalTiles(res, m_allTiles, tiit->second, ratio, 0, t);
     }
   }
 
@@ -3372,20 +3673,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t t) const
 
   auto tiit = m_rtToTileIndice.find(std::make_tuple(ratio[0], ratio[1], ratio[2], t));
   if (tiit != m_rtToTileIndice.end()) {
-    const std::vector<size_t>& tileIndice = tiit->second;
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, tileIndice.size()), [&](const tbb::blocked_range<size_t>& r) {
-      for (size_t i = r.begin(); i != r.end(); ++i) {
-        const ZImgSubBlock& tile = *m_allTiles[tileIndice[i]].get();
-        ZVoxelCoordinate start(std::round(static_cast<double>(tile.x) / ratio[0]),
-                               std::round(static_cast<double>(tile.y) / ratio[1]),
-                               std::round(static_cast<double>(tile.z) / ratio[2]),
-                               0,
-                               0);
-
-        std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
-        res.pasteImg(*imgPtr, start);
-      }
-    });
+    assembleLocalTiles(res, m_allTiles, tiit->second, ratio, 0, 0);
   }
 
   // VLOG(1) << "end assemble level " << level;
@@ -3460,20 +3748,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t c, size_t t) cons
 
   auto tiit = m_rtToTileIndice.find(std::make_tuple(ratio[0], ratio[1], ratio[2], t));
   if (tiit != m_rtToTileIndice.end()) {
-    const std::vector<size_t>& tileIndice = tiit->second;
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, tileIndice.size()), [&](const tbb::blocked_range<size_t>& r) {
-      for (size_t i = r.begin(); i != r.end(); ++i) {
-        const ZImgSubBlock& tile = *m_allTiles[tileIndice[i]].get();
-        ZVoxelCoordinate start(std::round(static_cast<double>(tile.x) / ratio[0]),
-                               std::round(static_cast<double>(tile.y) / ratio[1]),
-                               std::round(static_cast<double>(tile.z) / ratio[2]),
-                               -static_cast<index_t>(c),
-                               0);
-
-        std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
-        res.pasteImg(*imgPtr, start);
-      }
-    });
+    assembleLocalTiles(res, m_allTiles, tiit->second, ratio, -static_cast<index_t>(c), 0);
   }
 
   return res;
@@ -3567,22 +3842,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t z, int c, size_t 
 
   auto tiit = m_rtToTileIndice.find(std::make_tuple(ratio[0], ratio[1], ratio[2], t));
   if (tiit != m_rtToTileIndice.end()) {
-    const std::vector<size_t>& tileIndice = tiit->second;
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, tileIndice.size()), [&](const tbb::blocked_range<size_t>& r) {
-      for (size_t i = r.begin(); i != r.end(); ++i) {
-        const ZImgSubBlock& tile = *m_allTiles[tileIndice[i]].get();
-        if (static_cast<index_t>(z) >= tile.z && static_cast<index_t>(z) < tile.z + tile.depth) {
-          ZVoxelCoordinate start(std::round(static_cast<double>(tile.x) / ratio[0]),
-                                 std::round(static_cast<double>(tile.y) / ratio[1]),
-                                 tile.z - static_cast<index_t>(z),
-                                 allChannels ? 0 : -static_cast<index_t>(sc),
-                                 0);
-
-          std::shared_ptr<ZImg> imgPtr = ZImgCache::instance().getOrRead(m_allTiles[tileIndice[i]]);
-          res.pasteImg(*imgPtr, start);
-        }
-      }
-    });
+    assembleLocalTiles(res, m_allTiles, tiit->second, ratio, allChannels ? 0 : -static_cast<index_t>(sc), 0, z);
   }
   return res;
 }

@@ -266,13 +266,18 @@ public:
   // same as value but can use low resolution image value
   double displayValue(size_t x, size_t y, size_t z, size_t c = 0, size_t t = 0, bool mip = false) const;
 
-  // Disk-cached helper: find the base (ratio 1,1,1) tile index covering the specified voxel.
+  // Find the topmost base tile covering the voxel. Tracing can also request the
+  // footprints that hide parts of this tile before reusing it for nearby voxels.
   //
   // Returns nullopt if:
   // - this ZImgPack is not disk-cached,
   // - no base tiles are indexed for the requested time, or
   // - the voxel is out of bounds / not covered by any tile.
-  [[nodiscard]] std::optional<size_t> tryFindBaseTileIndexForVoxel(size_t x, size_t y, size_t z, size_t t) const;
+  [[nodiscard]] std::optional<size_t> tryFindBaseTileIndexForVoxel(size_t x,
+                                                                   size_t y,
+                                                                   size_t z,
+                                                                   size_t t,
+                                                                   std::vector<ZImgRegion>* occlusions = nullptr) const;
 
   // Disk-cached helper: returns the tile descriptor for `tileIndex` (valid for the lifetime of this ZImgPack).
   [[nodiscard]] const ZImgSubBlock& tileByIndex(size_t tileIndex) const;
