@@ -267,14 +267,14 @@ the five methods on the same attachments. Disable this check for timing runs bec
   refresh and retries with a mixed host/source batch. A local HTTP 500 on a fine chunk preserved existing volume
   and slice exports. Both succeeded after recovery. In a wider view, 28 bricks committed and the eight failed
   bricks remained unmapped. The capture still stopped before replacing the output.
-- [ ] **Evaluate starting source reads during host restores.** In an isolated M5 Pro trial
-  with a 1,680 MiB cap, 182 of 454 fills needed both a full host batch and source reads.
-  Starting the reads first saved about 0.65 s of paging per warm 50-frame 4K export.
-  Forcing the source to finish first in the cancellation test left zero batches committed
-  where the test expects one. Keeping the first upload ahead of the reader passed ten
-  forced cancellations and saved 0.33–0.44 s per export in opposite orders. All 100
-  paired frames and 908 paging records matched. Automatic residency needed no restores.
-  Check queued memory and cancellation under heavier load before changing the scheduler.
+- [x] **Overlap small local reads with host restores.** Upload the first host batch before
+  a reader can cancel the fill. Start at most one batch of source reads alongside later
+  full host batches. On the M5 Pro at 1,680 MiB, 106 of 454 fills qualified. Those fills
+  saved 0.26–0.28 s per warm 50-frame 4K export. Across four pairs, all 200 frames and
+  1,816 paging records matched. A separate probe passed 96 cancellation and retry checks,
+  including forcing the reader to finish before the second batch. The Release application
+  matched the baseline with both capped and automatic residency. Automatic residency
+  needed no restores. Keep the existing schedule for Neuroglancer and larger read sets.
 - [x] **Reduce work per new brick.** Both backends need only the source maximum to classify a block.
   Scan integer values in the existing brick worker and keep the floating-point reduction unchanged.
   On the M5 Pro, two opposite-order pairs of 50-frame 4K Vulkan exports averaged 3.13 → 2.71 s

@@ -213,9 +213,11 @@ Dynamic Block Construction & Eviction (On‑Demand Paging)
      the same coordinates, while eviction of a GPU slot leaves the conversion valid. The uploader holds
      a shared reference to each matching brick until the batch completes. It copies the pixels directly
      into staging without allocating a temporary host buffer for each restore.
-  6) Workers fetch missing padded bricks through `ZImgPack::readRegionToImgAsync`. The Vulkan render thread
-     consumes results in request order, skipping empty or failed reads. A partial batch of restored bricks can
-     share a transfer with newly read bricks. Only the render thread assigns LRU slots and updates page entries.
+  6) Workers fetch missing padded bricks through `ZImgPack::readRegionToImgAsync`. After uploading a full
+     batch of host copies, Vulkan can start up to one batch of local reads alongside further restores.
+     The render thread queues host copies first, then consumes results in request order, skipping empty
+     or failed reads. A partial batch of restored bricks can share a transfer with newly read bricks.
+     Only the render thread assigns LRU slots and updates page entries.
   7) `ZVulkanPagedImageBlockUploader` groups disjoint slots by staging capacity. `ZVulkanTexture::uploadR8Blocks`
      copies each group with one synchronous submission. Read workers can continue during the transfer.
      Once the content is ready, publish the full directory. Vulkan copies changed table regions together

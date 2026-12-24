@@ -296,14 +296,35 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   // Preserve shadow-first order, then fill any spare slots with source reads.
   std::vector<std::tuple<glm::uvec4, glm::uvec4*>> sourcePendingTasks;
   sourcePendingTasks.reserve(pendingTasks.size());
+  // Commit the first full batch before a source read can cancel the fill.
+  // Later batches can hide local read latency without changing slot order.
+  const bool canOverlap = !image.imgPack().isNeuroglancerPrecomputed() && pendingTasks.size() > 2 * capacity;
+  std::vector<ReadyBlock> deferredShadows;
   for (const auto& task : pendingTasks) {
     maybeCancel(cancellationToken);
     const auto& [key, entry] = task;
     if (auto shadow = residency.findPagedImageCacheBlockShadow(image, channelIndex, key, extent)) {
-      enqueue({key, entry, std::move(shadow), /*fromShadow=*/true});
+      ReadyBlock block{key, entry, std::move(shadow), /*fromShadow=*/true};
+      if (canOverlap && uploadedBlockCount) {
+        deferredShadows.push_back(std::move(block));
+      } else {
+        enqueue(std::move(block));
+      }
     } else {
       sourcePendingTasks.push_back(task);
     }
+  }
+  const auto restoreDeferred = [&]() {
+    for (auto& block : deferredShadows) {
+      maybeCancel(cancellationToken);
+      enqueue(std::move(block));
+    }
+    deferredShadows.clear();
+  };
+  // Worker concurrency limits active reads, not completed results. Allow at
+  // most one batch of source pixels to queue while restoring host blocks.
+  if (sourcePendingTasks.empty() || sourcePendingTasks.size() > capacity || deferredShadows.size() < capacity) {
+    restoreDeferred();
   }
   if (sourcePendingTasks.empty()) {
     flushBatch();
@@ -342,6 +363,9 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
     }
     LOG(ERROR) << "Vulkan paged-image block reader failed: " << result.exception().what();
   });
+
+  // Install the reader guard first since a restore can throw or be cancelled.
+  restoreDeferred();
 
   struct PendingReadResult
   {

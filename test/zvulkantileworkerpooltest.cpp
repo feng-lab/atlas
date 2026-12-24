@@ -1237,7 +1237,7 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   const auto width = std::max(Z3DGpuInfo::instance().max3DTextureSize() + 1u, (2 * tableEdge + 1) * interior);
   ZImg source(ZImgInfo(width, 32, 8));
   source.fill(0);
-  for (uint32_t x = 0; x <= 12; ++x) {
+  for (uint32_t x = 0; x <= 13; ++x) {
     if (x != empty) {
       *source.data<uint8_t>(x * interior + marker.x, marker.y, marker.z) = static_cast<uint8_t>(17 + x);
     }
@@ -1576,6 +1576,36 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   EXPECT_EQ(perf.immediateStats().since(beforeResetBind).uploadBytes,
             directoryBytes + image.pageTableCacheView(0).size_bytes());
   verifyMetadata();
+
+  // Five host hits span two full batches and a tail. Request a fresh brick
+  // first and cancel from its reader. Only a complete prefix of host batches
+  // can be visible, regardless of whether the reader beats the second batch.
+  image.setChannelDisplayRanges(ranges);
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(ids, 0, {}, timer).filled);
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(away, 0, {}, timer).filled);
+  const std::vector<uint32_t> mixed{base + 13, base + 4, base + 5, base, base + 1, base + 3};
+  const auto beforeMixed = perf.immediateStats();
+  ASSERT_NO_FATAL_FAILURE(cancelOnRead(mixed));
+  const auto cancelled = perf.immediateStats().since(beforeMixed);
+  ASSERT_TRUE(cancelled.hostRestores == 2u || cancelled.hostRestores == 4u);
+  EXPECT_EQ(cancelled.uploadBytes, cancelled.hostRestores * brickBytes);
+  const auto mixedTable = image.pageTableCacheView(0);
+  EXPECT_EQ(mixedTable[13].w, 0u);
+  for (size_t i = 1; i < mixed.size(); ++i) {
+    EXPECT_EQ(mixedTable[mixed[i] - base].w, i <= cancelled.hostRestores ? 1u : 0u);
+  }
+
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(mixed, 0, {}, timer).filled);
+  EXPECT_EQ(perf.immediateStats().since(beforeMixed).hostRestores, 5u);
+  verifyMetadata();
+  uploader.imageCacheTexture(image, 0)->downloadData(pixels.data(), pixels.size());
+  for (auto id : mixed) {
+    const auto x = id - base;
+    ASSERT_EQ(mixedTable[x].w, 1u);
+    const auto offset = markerOffset(mixedTable[x].x);
+    ASSERT_LT(offset, pixels.size());
+    EXPECT_EQ(pixels[offset], 17u + x);
+  }
 }
 
 TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
