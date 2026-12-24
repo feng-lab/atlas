@@ -15,8 +15,9 @@ ABSL_FLAG(uint64_t,
 
 namespace nim {
 
-Z3DConeRenderer::Z3DConeRenderer(Z3DRendererBase& rendererBase)
+Z3DConeRenderer::Z3DConeRenderer(Z3DRendererBase& rendererBase, FogPolicy fog)
   : Z3DPrimitiveRenderer(rendererBase)
+  , m_fogPolicy(fog)
   , m_dataChanged(false)
   , m_pickingDataChanged(false)
 {
@@ -188,7 +189,11 @@ std::string Z3DConeRenderer::generateHeader()
       break;
   }
 
-  return fmt::format("#define {}\n", define);
+  auto header = fmt::format("#define {}\n", define);
+  if (m_fogPolicy == FogPolicy::Disabled) {
+    header += "#undef USE_LINEAR_FOG\n#undef USE_EXPONENTIAL_FOG\n#undef USE_SQUARED_EXPONENTIAL_FOG\n";
+  }
+  return header;
 }
 
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
@@ -898,6 +903,7 @@ Z3DConeRenderer::buildConePayload(size_t instanceStart, size_t instanceCount, ui
   payload.params = m_rendererBase.parameterState();
   payload.paramsCaptured = true;
   payload.wantsLighting = needLighting();
+  payload.useSceneFog = m_fogPolicy == FogPolicy::Scene;
   return payload;
 }
 

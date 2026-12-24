@@ -19,9 +19,14 @@ enum class ConeCapStyle
 class Z3DConeRenderer : public Z3DPrimitiveRenderer
 {
 public:
+  enum class FogPolicy
+  {
+    Scene,
+    Disabled
+  };
   // default use display list and lighting in opengl mode
   // Round cap style might have bug. It only works when we are dealing with cylinder with slightly different radius.
-  explicit Z3DConeRenderer(Z3DRendererBase& rendererBase);
+  explicit Z3DConeRenderer(Z3DRendererBase& rendererBase, FogPolicy fog = FogPolicy::Scene);
 
   // base radius should be smaller than top radius
   void setData(std::vector<glm::vec4>* baseAndBaseRadius, std::vector<glm::vec4>* axisAndTopRadius);
@@ -79,6 +84,7 @@ protected:
   int m_cylinderSubdivisionAlongZ = 1;
 
 private:
+  const FogPolicy m_fogPolicy;
   std::vector<glm::vec4> m_baseAndBaseRadius;
   std::vector<glm::vec4> m_axisAndTopRadius;
   std::vector<glm::vec4> m_coneBaseColors;

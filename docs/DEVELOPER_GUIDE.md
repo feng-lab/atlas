@@ -2130,6 +2130,10 @@ Stereo and Screenshots
 - Evaluate the fog gradient across the full image. Its tile endpoints can extend past the image
   when guards are present. Keep the geometry attachment size through deferred Vulkan submission
   so the supersample resolve cannot change the gradient.
+- Include the active fog mode in Vulkan pipeline keys for lit geometry. Supply the fog and primitive
+  constants together because each specialization call replaces the entire map for that shader stage.
+  Picking, depth initialization and fragment counting stay independent of fog. Keep the orientation
+  arrows lit and exempt from scene fog because their camera has its own depth range.
 - Sphere and cone intersections use the full projection for each eye and the actual draw viewport.
   Keep the signed tile offset and supersampling scale in the pixel mapping, including for picking and
   axis overlays. The rasterized bounds must cover every possible hit. The intersection determines the

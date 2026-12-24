@@ -467,7 +467,8 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
   // Group draws by pipeline instance and prepare a common vertex-binding helper
   const bool drawSurface = payload.wireframeMode != MeshPayload::WireframeMode::OnlyWireframe;
   const bool drawWireframe = payload.wireframeMode != MeshPayload::WireframeMode::NoWireframe;
-  const FogMode fogMode = renderer.sceneState().fog.mode;
+  const FogMode fogMode =
+    vulkan::geometryFogMode(renderer.sceneState().fog.mode, shaderHook, !pickingPass && payload.wantsLighting);
   const vulkan::AttachmentFormats formats = vulkan::extractAttachmentFormats(batch);
   m_backend.validateFormatsOrCrash(formats, "mesh");
 
@@ -1349,36 +1350,14 @@ ZVulkanMeshPipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     const uint32_t use2D = key.colorSource == MeshPayload::ColorSource::Mesh2DTexture ? 1u : 0u;
     const uint32_t use3D = key.colorSource == MeshPayload::ColorSource::Mesh3DTexture ? 1u : 0u;
 
-    std::array<vk::SpecializationMapEntry, 4> vertexEntries{
-      vk::SpecializationMapEntry{.constantID = 40, .offset = 0 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 41, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 42, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 43, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)}
-    };
-    std::array<uint32_t, 4> vertexData{useMeshColor, use1D, use2D, use3D};
-    const uint8_t* vertexPtr = reinterpret_cast<const uint8_t*>(vertexData.data());
-    std::vector<uint8_t> vertexBytes(vertexPtr, vertexPtr + sizeof(vertexData));
-    std::vector<vk::SpecializationMapEntry> vertexSpecs(vertexEntries.begin(), vertexEntries.end());
-    instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eVertex, vertexSpecs, vertexBytes);
-
-    const uint32_t useLinearFog = key.fogMode == FogMode::Linear ? 1u : 0u;
-    const uint32_t useExpFog = key.fogMode == FogMode::Exponential ? 1u : 0u;
-    const uint32_t useExp2Fog = key.fogMode == FogMode::ExponentialSquared ? 1u : 0u;
-
-    std::array<vk::SpecializationMapEntry, 7> fragmentEntries{
-      vk::SpecializationMapEntry{.constantID = 40, .offset = 0 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 41, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 42, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 43, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 20, .offset = 4 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 21, .offset = 5 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-      vk::SpecializationMapEntry{.constantID = 22, .offset = 6 * sizeof(uint32_t), .size = sizeof(uint32_t)}
-    };
-    std::array<uint32_t, 7> fragmentData{useMeshColor, use1D, use2D, use3D, useLinearFog, useExpFog, useExp2Fog};
-    const uint8_t* fragmentPtr = reinterpret_cast<const uint8_t*>(fragmentData.data());
-    std::vector<uint8_t> fragmentBytes(fragmentPtr, fragmentPtr + sizeof(fragmentData));
-    std::vector<vk::SpecializationMapEntry> fragmentSpecs(fragmentEntries.begin(), fragmentEntries.end());
-    instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment, fragmentSpecs, fragmentBytes);
+    vulkan::specializeGeometry(*instance.shader,
+                               key.fogMode,
+                               {
+                                 {40, useMeshColor},
+                                 {41, use1D       },
+                                 {42, use2D       },
+                                 {43, use3D       }
+    });
   }
 
   auto vertexInput = depthOnlyPass ? makeSoAMeshDepthVertexInput() : makeSoAMeshVertexInput(key.colorSource);

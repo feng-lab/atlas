@@ -2401,6 +2401,50 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
         }
       }
     }
+    if (projection == Projection::Orthographic) {
+      // Change only fog on the same streams. The segment midpoint sees the
+      // cone alone, and the isolated node sees the sphere alone. Use the
+      // picked surface depth rather than the node center for attenuation.
+      auto& parameters = engine.globalParas();
+      parameters.fogTopColor.set({1.f, 0.f, 0.f});
+      parameters.fogBottomColor.set({1.f, 0.f, 0.f});
+      parameters.fogRange.set({32, 160});
+      constexpr float density = 0.005f;
+      parameters.fogDensity.set(density);
+      const auto checkFog = [&](const QString& mode, auto transmission) {
+        SCOPED_TRACE(mode.toStdString());
+        parameters.fogMode.select(mode);
+        ASSERT_TRUE(engine.takeFixedSizeScreenShot(full, width, height, type));
+        const QImage fogged(full);
+        ASSERT_EQ(fogged.size(), reference.size());
+        const auto& view = engine.camera().get();
+        const glm::ivec4 viewport(0, 0, width, height);
+        for (const auto& point : {center, sphere}) {
+          const auto p = view.worldToScreen(point, viewport);
+          const glm::ivec2 pixel(static_cast<int>(p.x), height - 1 - static_cast<int>(p.y));
+          SCOPED_TRACE(pixel.x);
+          EXPECT_EQ(picking.pickingObjectAtWidgetPos(pixel).objectId, id);
+          const auto depth = picking.depthAtWidgetPos(pixel);
+          const auto hit = view.screenToWorld({pixel.x + 0.5f, height - pixel.y - 0.5f, depth}, viewport);
+          const auto t = transmission(view.eye().z - hit.z);
+          const auto clear = reference.pixelColor(pixel.x, pixel.y);
+          const auto actual = fogged.pixelColor(pixel.x, pixel.y);
+          ASSERT_LT(clear.red(), 200);
+          EXPECT_EQ(actual.alpha(), clear.alpha());
+          EXPECT_NEAR(actual.red(), clear.red() * t + 255.f * (1.f - t), 3);
+        }
+      };
+      checkFog(QStringLiteral("Linear"), [](float z) {
+        return (160.f - z) / (160.f - 32.f);
+      });
+      checkFog(QStringLiteral("Exponential"), [](float z) {
+        return std::exp(-density * z);
+      });
+      checkFog(QStringLiteral("Squared Exponential"), [](float z) {
+        return std::exp(-density * density * z * z);
+      });
+      parameters.fogMode.select(QStringLiteral("None"));
+    }
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, width, height, type, tile, border));
     const QImage result(tiled);
     ASSERT_EQ(result.size(), reference.size());
@@ -2414,6 +2458,34 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
   check(QStringLiteral("supersampled"), Projection::Perspective, false, QStringLiteral("2x2"));
   check(QStringLiteral("orthographic"), Projection::Orthographic, false, QStringLiteral("None"));
   check(QStringLiteral("stereo"), Projection::Perspective, true, QStringLiteral("2x2"));
+
+  // Only the orientation arrows remain. Their own camera should never
+  // place them behind scene fog, even when the overlay crosses tiles.
+  state["Visible Bool"] = false;
+  engine.read(id, state);
+  engine.read(json::object{
+    {"Compositor",
+     json::object{{"Show Axis Bool", true},
+                  {"Axis Region Ratio Float", 0.8},
+                  {"Mode StringIntOption", "Arrow"},
+                  {"Show Background Bool", false}}}
+  });
+  const auto path = directory.filePath(QStringLiteral("axis.png"));
+  const auto captureAxis = [&]() {
+    EXPECT_TRUE(engine.takeFixedSizeScreenShot(path, width, height, Z3DScreenShotType::MonoView, tile, border));
+    return QImage(path);
+  };
+  const QImage axis = captureAxis();
+  ASSERT_EQ(axis.size(), QSize(width, height));
+  int covered = 0;
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      covered += qAlpha(axis.pixel(x, y)) > 0;
+    }
+  }
+  ASSERT_GT(covered, 0);
+  engine.globalParas().fogMode.select(QStringLiteral("Linear"));
+  EXPECT_EQ(captureAxis(), axis);
 }
 
 TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)

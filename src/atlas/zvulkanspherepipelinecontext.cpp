@@ -284,6 +284,8 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
 
   PipelineKey key;
   key.dynamicMaterial = payload.useDynamicMaterial && !pickingPass;
+  key.fogMode =
+    vulkan::geometryFogMode(renderer.sceneState().fog.mode, shaderHook, !pickingPass && payload.wantsLighting);
   key.shaderHookType = shaderHook;
   key.colorFormats = formats.colorFormats;
   key.depthFormat = formats.depthFormat;
@@ -766,18 +768,11 @@ ZVulkanSpherePipelineContext::PipelineInstance& ZVulkanSpherePipelineContext::en
                                     ZVulkanShader::spirvResourcePath(selectFragmentShader(key.shaderHookType)),
                                     std::nullopt);
 
-  // Dynamic material specialization (match GL's DYNAMIC_MATERIAL_PROPERTY).
-  const std::array<vk::SpecializationMapEntry, 1> dynamicMaterialEntries{
-    vk::SpecializationMapEntry{.constantID = 60, .offset = 0, .size = sizeof(uint32_t)}
-  };
-  const std::array<uint32_t, 1> dynamicMaterialData{key.dynamicMaterial ? 1u : 0u};
-  const std::vector<vk::SpecializationMapEntry> specializationEntries(dynamicMaterialEntries.begin(),
-                                                                      dynamicMaterialEntries.end());
-  const std::vector<uint8_t> specializationData(reinterpret_cast<const uint8_t*>(dynamicMaterialData.data()),
-                                                reinterpret_cast<const uint8_t*>(dynamicMaterialData.data()) +
-                                                  sizeof(dynamicMaterialData));
-  shader->setSpecializationConstants(vk::ShaderStageFlagBits::eVertex, specializationEntries, specializationData);
-  shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment, specializationEntries, specializationData);
+  vulkan::specializeGeometry(*shader,
+                             key.fogMode,
+                             {
+                               {60, key.dynamicMaterial ? 1u : 0u}
+  });
 
   const std::array vertexBindings{
     vk::VertexInputBindingDescription{.binding = 0,

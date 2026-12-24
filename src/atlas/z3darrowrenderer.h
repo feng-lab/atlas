@@ -7,7 +7,7 @@ namespace nim {
 class Z3DArrowRenderer : public Z3DConeRenderer
 {
 public:
-  explicit Z3DArrowRenderer(Z3DRendererBase& rendererBase);
+  using Z3DConeRenderer::Z3DConeRenderer;
 
   // head length is in proportion to whole length
   void setArrowData(std::vector<glm::vec4>* tailPosAndTailRadius,

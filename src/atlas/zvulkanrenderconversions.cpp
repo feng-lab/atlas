@@ -1,11 +1,14 @@
 #include "zvulkanrenderconversions.h"
 
+#include "z3drendererstates.h"
 #include "zlog.h"
+#include "zvulkanshader.h"
 #include "zvulkandevice.h"
 #include "zvulkanbuffer.h"
 #include "zvulkantexture.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace nim {
 
@@ -81,6 +84,44 @@ bool blockIdCompactionMethodIsDense(VulkanBlockIdCompactionMethod method)
 } // namespace nim
 
 namespace nim::vulkan {
+
+FogMode geometryFogMode(FogMode sceneFog, ShaderHookType hook, bool litColor)
+{
+  // Keep pipelines that never output fogged color reusable across fog changes.
+  if (!litColor || hook == ShaderHookType::DualDepthPeelingInit || hook == ShaderHookType::PerPixelFragmentListCount) {
+    return FogMode::None;
+  }
+  return sceneFog;
+}
+
+void specializeGeometry(ZVulkanShader& shader,
+                        FogMode fog,
+                        std::initializer_list<std::pair<uint32_t, uint32_t>> constants,
+                        bool specializeVertex)
+{
+  std::vector<vk::SpecializationMapEntry> entries;
+  std::vector<uint8_t> data;
+  entries.reserve(constants.size() + 3);
+  data.reserve((constants.size() + 3) * sizeof(uint32_t));
+  auto append = [&](uint32_t id, uint32_t value) {
+    const auto offset = static_cast<uint32_t>(data.size());
+    entries.push_back({.constantID = id, .offset = offset, .size = sizeof(value)});
+    data.resize(offset + sizeof(value));
+    std::memcpy(data.data() + offset, &value, sizeof(value));
+  };
+  for (const auto& [id, value] : constants) {
+    append(id, value);
+  }
+  if (specializeVertex) {
+    shader.setSpecializationConstants(vk::ShaderStageFlagBits::eVertex, entries, data);
+  }
+  // setSpecializationConstants replaces the entire map for one stage.
+  append(20, fog == FogMode::Linear);
+  append(21, fog == FogMode::Exponential);
+  append(22, fog == FogMode::ExponentialSquared);
+  shader.setSpecializationConstants(vk::ShaderStageFlagBits::eFragment, entries, data);
+}
+
 namespace {
 
 vk::BlendFactor toVkBlendFactor(BlendFactor factor)

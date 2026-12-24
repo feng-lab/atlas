@@ -378,7 +378,8 @@ Z3DGlobalParameters::Z3DGlobalParameters(Z3DScratchResourcePool& scratchPool, Re
     std::make_pair(QStringLiteral("Exponential"), static_cast<int>(FogMode::Exponential)),
     std::make_pair(QStringLiteral("Squared Exponential"), static_cast<int>(FogMode::ExponentialSquared)));
   fogMode.select(QStringLiteral("None"));
-  fogMode.setDescription(QStringLiteral("Fog model applied in the scene: None, Linear, or Exponential."));
+  fogMode.setDescription(
+    QStringLiteral("Fade lit geometry toward the fog colors with distance. The orientation axis stays clear."));
   addParameter(fogMode);
   fogTopColor.setStyle("COLOR");
   fogBottomColor.setStyle("COLOR");

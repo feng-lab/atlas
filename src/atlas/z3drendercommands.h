@@ -991,6 +991,7 @@ struct ConePayload
   bool useConeShader2 = true;
   bool pickingPass = false;
   bool wantsLighting = false;
+  bool useSceneFog = true;
   // GL parity toggles: whether to apply global renderer transforms/parameters in shader
   bool followCoordTransform = true;
   bool followSizeScale = true;

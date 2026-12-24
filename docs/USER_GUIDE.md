@@ -1248,7 +1248,8 @@ In general:
 - **Transparency**: choose a transparency method (Blend No Depth Mask, Blend Delayed, Dual Depth Peeling, Weighted Average, Weighted Blended).
   - On Vulkan, **Per-Pixel Fragment List (PPLL Exact)** is also available for exact OIT (heavier than Dual Depth Peeling).
 - **Lighting**: adjust scene ambient and per-light parameters (positions/colors/attenuation).
-- **Fog**: choose mode and tune colors/range/density for depth cues.
+- **Fog** fades distant lit objects toward the fog colors. Adjust the range for linear fog or the density
+  for exponential fog. The orientation axis stays clear.
 
 #### Global cuts (scene-wide clipping)
 

@@ -2,10 +2,6 @@
 
 namespace nim {
 
-Z3DArrowRenderer::Z3DArrowRenderer(Z3DRendererBase& rendererBase)
-  : Z3DConeRenderer(rendererBase)
-{}
-
 void Z3DArrowRenderer::setArrowData(std::vector<glm::vec4>* tailPosAndTailRadius,
                                     std::vector<glm::vec4>* headPosAndHeadRadius,
                                     float headLengthProportion)

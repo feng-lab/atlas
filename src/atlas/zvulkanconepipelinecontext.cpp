@@ -330,6 +330,9 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
   key.dynamicMaterial = !pickingPass;
   key.useConeShader2 = payload.useConeShader2;
   key.capsMode = toCapsMode(payload.capStyle);
+  key.fogMode = vulkan::geometryFogMode(renderer.sceneState().fog.mode,
+                                        shaderHook,
+                                        !pickingPass && payload.wantsLighting && payload.useSceneFog);
   key.shaderHookType = shaderHook;
   key.formats = FormatsKey::from(formats);
 
@@ -834,20 +837,13 @@ ZVulkanConePipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
                                     ZVulkanShader::spirvResourcePath(selectFragmentShader(key.shaderHookType)),
                                     std::nullopt);
 
-  std::array<vk::SpecializationMapEntry, 1> specEntries{
-    vk::SpecializationMapEntry{.constantID = 90, .offset = 0, .size = sizeof(int)}
-  };
-  std::array<int, 1> specData{key.capsMode};
   // Only the legacy vertex shader constructs different proxies for each cap style.
-  {
-    auto entries = std::vector<vk::SpecializationMapEntry>(specEntries.begin(), specEntries.end());
-    auto dataVec = std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(specData.data()),
-                                        reinterpret_cast<const uint8_t*>(specData.data()) + sizeof(specData));
-    if (!key.useConeShader2) {
-      instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eVertex, entries, dataVec);
-    }
-    instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment, entries, dataVec);
-  }
+  vulkan::specializeGeometry(*instance.shader,
+                             key.fogMode,
+                             {
+                               {90, static_cast<uint32_t>(key.capsMode)}
+  },
+                             !key.useConeShader2);
 
   auto vertexInput = makeVertexInputState();
   instance.pipeline = device.createPipeline(*instance.shader, vertexInput, vk::PrimitiveTopology::eTriangleList);

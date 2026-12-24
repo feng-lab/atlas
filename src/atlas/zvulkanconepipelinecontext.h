@@ -88,6 +88,7 @@ private:
   struct PipelineKey
   {
     bool dynamicMaterial = true;
+    FogMode fogMode = FogMode::None;
     bool useConeShader2 = false;
     int capsMode = 1;
     Z3DRendererBase::ShaderHookType shaderHookType = Z3DRendererBase::ShaderHookType::Normal;
@@ -95,7 +96,7 @@ private:
 
     auto tie() const
     {
-      return std::tuple(dynamicMaterial, useConeShader2, capsMode, static_cast<int>(shaderHookType), formats);
+      return std::tie(dynamicMaterial, fogMode, useConeShader2, capsMode, shaderHookType, formats);
     }
 
     bool operator<(const PipelineKey& rhs) const

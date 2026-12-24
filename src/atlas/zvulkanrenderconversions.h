@@ -4,7 +4,9 @@
 #include "zvulkan.h"
 
 #include <QString>
+#include <initializer_list>
 #include <optional>
+#include <utility>
 #include <string_view>
 #include <vector>
 
@@ -12,6 +14,8 @@ namespace nim {
 class ZVulkanDevice;
 class ZVulkanBuffer;
 class ZVulkanTexture;
+class ZVulkanShader;
+enum class FogMode;
 
 enum class VulkanBlockIdCompactionMethod
 {
@@ -38,6 +42,15 @@ enum class VulkanBlockIdCompactionInputKind
 } // namespace nim
 
 namespace nim::vulkan {
+
+[[nodiscard]] FogMode geometryFogMode(FogMode sceneFog, ShaderHookType hook, bool litColor);
+
+// The fragment stage shares the primitive's 32-bit specialization constants
+// and adds the fog switches from lighting.glslinc.
+void specializeGeometry(ZVulkanShader& shader,
+                        FogMode fog,
+                        std::initializer_list<std::pair<uint32_t, uint32_t>> constants,
+                        bool specializeVertex = true);
 
 struct AttachmentFormats
 {

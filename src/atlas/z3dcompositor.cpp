@@ -585,7 +585,9 @@ Z3DCompositor::Z3DCompositor(Z3DGlobalParameters& globalParas, QObject* parent)
   , m_wbFinalShader()
   , m_showBackground("Show Background", true)
   , m_lineRenderer(m_rendererBase)
-  , m_arrowRenderer(m_rendererBase)
+  // Axis arrows use an independent camera. Keep their lighting without
+  // attenuating them by the artificial distance to that camera.
+  , m_arrowRenderer(m_rendererBase, Z3DConeRenderer::FogPolicy::Disabled)
   , m_fontRenderer(m_rendererBase)
   , m_showAxis("Show Axis", true)
   , m_XAxisColor("X Axis Color", glm::vec4(1.f, 0.f, 0.f, 1.0f))

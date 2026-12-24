@@ -855,9 +855,18 @@ changes.
   squared exponential modes. In nine 840 × 632 supersampled frames with contrasting fog colors,
   all Vulkan pixels and all but one OpenGL pixel were within ten levels of the untiled frame.
   Vulkan also needs the geometry height before downsampling for untiled exports.
-- [ ] **Apply scene fog to Vulkan spheres and cones.** With strong fog on three SWC-only
-  frames, 167,179 OpenGL pixels changed and zero Vulkan pixels changed. Verify pipeline reuse
-  across fog changes. Check picking and keep the axis readable independently of scene depth.
+- [x] **Apply scene fog to Vulkan spheres and cones.** On the M5 Pro, changing fog previously
+  left the Vulkan SWC image untouched. All three fog modes now affect all 45,655 covered
+  pixels of the stationary 201-SWC view on both backends. Switching fog off restores the
+  opaque frame exactly. The tiled geometry tests check attenuation at the picked surface
+  depth, alpha, object identity and the independent orientation arrows.
+- [x] **Isolate PPLL color differences on repeated views.** Across 18 stationary 420 × 316
+  frames of 201 half-transparent SWCs at 2×2 supersampling, all nine varying pixels contained
+  fragments with identical depth and different colors. Opacity stayed fixed. Each pixel's
+  fragment count agreed with its number of writes.
+  A diagnostic assigning the same shade only to tied fragments eliminated the variation, including
+  on return from fog. Preserve the existing [equal-depth policy](DEVELOPER_GUIDE.md#L2054) until
+  there is a meaningful ordering rule for coincident surfaces.
 - [x] **Check peeling capacity before resizing Vulkan targets.** At 512 MiB, the six-frame
   2560 × 1280 mixed export requested 1280-pixel tiles with a 64-pixel guard and 2×2 supersampling.
   The two required slots alone need 544.5 MiB. Rejecting all 12 parent regions before target

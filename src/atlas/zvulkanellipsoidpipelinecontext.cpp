@@ -254,7 +254,8 @@ void ZVulkanEllipsoidPipelineContext::record(Z3DRendererBase& renderer,
 
   PipelineKey key;
   key.dynamicMaterial = payload.useDynamicMaterial && !pickingPass;
-  key.fogMode = renderer.sceneState().fog.mode;
+  key.fogMode =
+    vulkan::geometryFogMode(renderer.sceneState().fog.mode, shaderHook, !pickingPass && payload.wantsLighting);
   key.shaderHookType = shaderHook;
   key.colorFormats = formats.colorFormats;
   key.depthFormat = formats.depthFormat;
@@ -736,33 +737,11 @@ ZVulkanEllipsoidPipelineContext::ensurePipeline(const PipelineKey& key, const vu
                                     ZVulkanShader::spirvResourcePath(selectFragmentShader(key.shaderHookType)),
                                     std::nullopt);
 
-  const uint32_t useDynamic = key.dynamicMaterial ? 1u : 0u;
-  std::array<vk::SpecializationMapEntry, 1> vertEntries{
-    vk::SpecializationMapEntry{.constantID = 60, .offset = 0, .size = sizeof(uint32_t)}
-  };
-  std::array<uint32_t, 1> vertData{useDynamic};
-  instance.shader->setSpecializationConstants(
-    vk::ShaderStageFlagBits::eVertex,
-    std::vector<vk::SpecializationMapEntry>(vertEntries.begin(), vertEntries.end()),
-    std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(vertData.data()),
-                         reinterpret_cast<const uint8_t*>(vertData.data()) + sizeof(vertData)));
-
-  const uint32_t useLinearFog = key.fogMode == FogMode::Linear ? 1u : 0u;
-  const uint32_t useExpFog = key.fogMode == FogMode::Exponential ? 1u : 0u;
-  const uint32_t useExp2Fog = key.fogMode == FogMode::ExponentialSquared ? 1u : 0u;
-
-  std::array<vk::SpecializationMapEntry, 4> fragEntries{
-    vk::SpecializationMapEntry{.constantID = 60, .offset = 0 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-    vk::SpecializationMapEntry{.constantID = 20, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-    vk::SpecializationMapEntry{.constantID = 21, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-    vk::SpecializationMapEntry{.constantID = 22, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)}
-  };
-  std::array<uint32_t, 4> fragData{useDynamic, useLinearFog, useExpFog, useExp2Fog};
-  instance.shader->setSpecializationConstants(
-    vk::ShaderStageFlagBits::eFragment,
-    std::vector<vk::SpecializationMapEntry>(fragEntries.begin(), fragEntries.end()),
-    std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(fragData.data()),
-                         reinterpret_cast<const uint8_t*>(fragData.data()) + sizeof(fragData)));
+  vulkan::specializeGeometry(*instance.shader,
+                             key.fogMode,
+                             {
+                               {60, key.dynamicMaterial ? 1u : 0u}
+  });
 
   auto vertexInput = makeVertexInputState();
   instance.pipeline = device.createPipeline(*instance.shader, vertexInput, vk::PrimitiveTopology::eTriangleList);
