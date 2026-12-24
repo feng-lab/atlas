@@ -364,6 +364,43 @@ TEST(ZVulkanStaticStreamTest, StreamLookupIncludesAllSegmentsAndMaterials)
   EXPECT_EQ(released, (std::vector<size_t>{2, 3, 4, 5}));
 }
 
+TEST(ZVulkanScratchTest, DeferredTargetChecksBudgetOnlyWhenBackingIsNeeded)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the scratch allocation smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(256u * 1024 * 1024)));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(engine.compositor().rendererBase().backend());
+  ASSERT_NE(backend, nullptr);
+  auto& pool = backend->scratchPool();
+  const auto& residency = backend->device().residencyManager();
+  ASSERT_TRUE(residency.strictBudgetActive());
+  const auto initial = residency.allocationPressureFor(0).usageBytes;
+  // Even the color attachment alone exceeds the budget. Describing it
+  // should neither reclaim other resources nor allocate the backing.
+  auto lease = pool.acquireTempRenderTarget2D(glm::uvec2(6144u),
+                                              ScratchFormat::RGBA16,
+                                              ScratchFormat::Depth32F,
+                                              RenderBackend::Vulkan);
+  ASSERT_TRUE(lease);
+  auto* color = lease.colorAttachment(0);
+  ASSERT_NE(color, nullptr);
+  EXPECT_FALSE(color->resident());
+  EXPECT_EQ(residency.allocationPressureFor(0).usageBytes, initial);
+  const std::array uses{
+    Z3DScratchResourcePool::VulkanScratchTextureUse{color, false}
+  };
+  EXPECT_THROW((void)pool.prepareVulkanScratchTexturesForPass(uses, "oversized"), ZException);
+  EXPECT_FALSE(color->resident());
+  EXPECT_EQ(residency.allocationPressureFor(0).usageBytes, initial);
+}
+
 TEST(ZVulkanStaticStreamTest, StrictBudgetAllocatesOnlyTheRequestedArena)
 {
   if (!vulkanSmokeEnabled()) {
@@ -2533,7 +2570,9 @@ TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)
   opaque["Bound Box StringIntOption"] = "No Bound Box";
   opaque["Opacity Float"] = 1.;
   engine.read(opaqueId, opaque);
-  constexpr int size = 1024;
+  // The scene and peeling targets fit in 256 MiB at this size. Including
+  // the resolve and readback targets must trigger subdivision up front.
+  constexpr int size = 1008;
   constexpr int border = 16;
   engine.setOutputSize(glm::uvec2(size));
   engine.globalParas().geometriesAAMode.select(QStringLiteral("2x2"));
@@ -2561,6 +2600,27 @@ TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(reference, size, size, mono, size / 2, border));
     EXPECT_EQ(QImage(reference), image);
   }
+
+  // Two equal parent tiles fit the scratch estimate, but the opaque mesh
+  // also needs a vertex arena. Only the first attempt should draw it before
+  // subdividing. Raising the budget must immediately allow the parent again.
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+  constexpr int tile = 944;
+  const auto capture = [&](const QString& name, int edge) {
+    return engine
+      .takeFixedSizeScreenShot(directory.filePath(name), tile * 2, tile, Z3DScreenShotType::MonoView, edge, border);
+  };
+  const ScopedLogCapture retries("ATLAS_EXPORT_REGION_RETRY", absl::LogSeverity::kInfo);
+  const ScopedLogCapture preflight("dual depth peeling preflight", absl::LogSeverity::kInfo);
+  ASSERT_TRUE(capture(QStringLiteral("retry.png"), tile));
+  EXPECT_EQ(retries.count(), 2u);
+  EXPECT_EQ(preflight.count(), 1u);
+  ASSERT_TRUE(capture(QStringLiteral("children.png"), tile / 2));
+  EXPECT_EQ(QImage(directory.filePath(QStringLiteral("retry.png"))),
+            QImage(directory.filePath(QStringLiteral("children.png"))));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(512u * 1024 * 1024)));
+  ASSERT_TRUE(capture(QStringLiteral("larger-budget.png"), tile));
+  EXPECT_EQ(retries.count(), 2u);
 }
 
 TEST(Z3DGeometryTest, OpenGLTiledSphereAndConeShading)

@@ -1949,22 +1949,37 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                       transparencyMode == TransparencyMode::WeightedBlended;
   std::vector<Z3DCompositorImageLayer> onTopImageLayers;
   const auto nonOpaqueLayers = collectNonOpaqueImageLayers(eye, useOIT ? &onTopImageLayers : nullptr);
+  const bool onTopHasTrans = !onTopTransparentFilters.empty() || !onTopImageLayers.empty();
   const bool supersample2x2 = (m_rendererBase.sceneState().geometryAAMode == GeometryAAMode::Supersample2x2);
   const auto geometryExtent = supersample2x2 ? m_outputSize * 2_u32 : m_outputSize;
 
-  // Keep the previous child targets intact when even the minimum peeling
-  // working set exceeds the export budget. Actual residency is checked again
-  // before peeling, after the opaque draw and any intervening reclamation.
+  // Preserve reusable child targets before resizing. The authoritative
+  // residency check still runs after the opaque draw, just before peeling.
   if (!m_progressiveRendering && transparencyMode == TransparencyMode::DualDepthPeeling &&
-      (!transparentFilters.empty() || !nonOpaqueLayers.empty())) {
+      (!transparentFilters.empty() || !nonOpaqueLayers.empty() || onTopHasTrans)) {
     const auto& residency = vulkanBackend->device().residencyManager();
     if (residency.strictBudgetActive()) {
       const auto budget = residency.effectiveBrokerBudgetBytes();
-      const auto minimum = Z3DScratchResourcePool::minimumVulkanDualDepthPeelBytes(geometryExtent);
-      if (budget > 0 && minimum > budget) {
+      // Static geometry is reclaimable. Only prefer retaining it after a
+      // real refusal at this extent, with a matching child ready for reuse.
+      uint64_t geometry = 0;
+      const auto& tile = m_globalParameters.renderingTile;
+      if (m_refusedDDPExtent == geometryExtent && !opaqueFilters.empty() && !transparentFilters.empty() &&
+          nonOpaqueLayers.empty() && m_ddpRTLease && tile && tile->validOutputExtent() % 2u == glm::uvec2(0u) &&
+          m_ddpRTLease.descriptor.size ==
+            (m_outputSize - tile->validOutputExtent() / 2u) * (supersample2x2 ? 2u : 1u)) {
+        for (const auto& report : residency.memoryReports()) {
+          if (report.resourceClass == ZVulkanResidencyManager::ResourceClass::StaticGeometry) {
+            geometry += report.residentBytes;
+          }
+        }
+      }
+      const auto estimate =
+        Z3DScratchResourcePool::vulkanDualDepthPeelExportBytes(geometryExtent, m_outputSize, geometry);
+      if (budget > 0 && estimate > budget) {
         throw Z3DExportCapacityError(
-          fmt::format("Vulkan dual depth peeling preflight requires at least {} bytes with a budget of {} bytes.",
-                      minimum,
+          fmt::format("Vulkan dual depth peeling preflight estimates {} bytes with a budget of {} bytes.",
+                      estimate,
                       budget));
       }
     }
@@ -2045,7 +2060,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     oitBlendRenderer.setSourceAttachments1(second.first, second.second);
   };
 
-  const bool onTopHasTrans = !onTopTransparentFilters.empty() || !onTopImageLayers.empty();
   const bool haveAnyNonOpaqueLayer =
     std::any_of(nonOpaqueLayers.begin(), nonOpaqueLayers.end(), [](const Z3DCompositorImageLayer& layer) {
       const auto& c = layer.colorAttachment.handle;
@@ -4188,20 +4202,14 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
   const Z3DTexture* dualFrontBlenderTex[2];
   dualFrontBlenderTex[0] = ddpRT.attachment(GL_COLOR_ATTACHMENT1);
   dualFrontBlenderTex[1] = ddpRT.attachment(GL_COLOR_ATTACHMENT4);
-  const Z3DTexture* dualBackTempTex[2];
-  dualBackTempTex[0] = ddpRT.attachment(GL_COLOR_ATTACHMENT2);
-  dualBackTempTex[1] = ddpRT.attachment(GL_COLOR_ATTACHMENT5);
-  const Z3DTexture* dualBackBlenderTex = ddpRT.attachment(GL_COLOR_ATTACHMENT6);
-  const Z3DTexture* depthTex = ddpRT.attachment(GL_COLOR_ATTACHMENT7);
-  const GLenum drawBuffers[] = {GL_COLOR_ATTACHMENT0,
-                                GL_COLOR_ATTACHMENT1,
-                                GL_COLOR_ATTACHMENT2,
-                                GL_COLOR_ATTACHMENT3,
-                                GL_COLOR_ATTACHMENT4,
-                                GL_COLOR_ATTACHMENT5,
-                                GL_COLOR_ATTACHMENT6};
-
-  const GLenum minMaxDepthDrawBuffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT7};
+  const Z3DTexture* dualBackTempTex = ddpRT.attachment(GL_COLOR_ATTACHMENT2);
+  const Z3DTexture* dualBackBlenderTex = ddpRT.attachment(GL_COLOR_ATTACHMENT5);
+  const Z3DTexture* depthTex = ddpRT.attachment(GL_COLOR_ATTACHMENT6);
+  const GLenum peelBuffers[][3] = {
+    {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2},
+    {GL_COLOR_ATTACHMENT3, GL_COLOR_ATTACHMENT4, GL_COLOR_ATTACHMENT2}
+  };
+  const GLenum minMaxDepthDrawBuffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT6};
 
   const size_t maxPeelPasses = ddpPeelLimit(!filters.empty(), imageColorTexList.size());
 
@@ -4223,7 +4231,7 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
   // Render targets 1 and 2 store the front and back colors
   // Clear to 0.0 and use MAX blending to filter written color
   // At most one front color and one back color can be written every pass
-  glDrawBuffers(2, &drawBuffers[1]);
+  glDrawBuffers(2, &peelBuffers[0][1]);
   glClearColor(0, 0, 0, 0);
   glClear(GL_COLOR_BUFFER_BIT);
 
@@ -4255,7 +4263,7 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
 
   // Since we cannot blend the back colors in the geometry passes,
   // we use another render target to do the alpha blending
-  glDrawBuffer(drawBuffers[6]);
+  glDrawBuffer(GL_COLOR_ATTACHMENT5);
   glClearColor(0, 0, 0, 0);
   glClear(GL_COLOR_BUFFER_BIT);
 
@@ -4264,20 +4272,18 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
   for (size_t pass = 1; pass <= maxPeelPasses; pass++) {
     currId = pass % 2;
     auto prevId = 1 - currId;
-    auto bufId = currId * 3;
-
-    glDrawBuffers(2, &drawBuffers[bufId + 1]);
+    glDrawBuffers(2, &peelBuffers[currId][1]);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    glDrawBuffer(drawBuffers[bufId + 0]);
+    glDrawBuffer(peelBuffers[currId][0]);
     glClearColor(-MAX_DEPTH, -MAX_DEPTH, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
 
     // Render target 0: RG32F MAX blending
     // Render target 1: RGBA MAX blending
     // Render target 2: RGBA MAX blending
-    glDrawBuffers(3, &drawBuffers[bufId + 0]);
+    glDrawBuffers(3, peelBuffers[currId]);
     glBlendEquation(GL_MAX);
 
     for (auto filter : filters) {
@@ -4301,7 +4307,7 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
     }
 
     // Full screen pass to alpha-blend the back color
-    glDrawBuffer(drawBuffers[6]);
+    glDrawBuffer(GL_COLOR_ATTACHMENT5);
 
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -4321,7 +4327,7 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
 
     CHECK(m_ddpBlendShader != nullptr);
     m_ddpBlendShader->bind();
-    m_ddpBlendShader->bindTexture("TempTex", dualBackTempTex[currId]);
+    m_ddpBlendShader->bindTexture("TempTex", dualBackTempTex);
     m_ddpBlendShader->bindTexture("RemainingDepthTex", dualDepthTex[currId]);
     const glm::uvec2 ddpBlendSize = ddpRT.size();
     const glm::vec2 ddpBlendScreenDimRcp(ddpBlendSize.x > 0u ? 1.f / static_cast<float>(ddpBlendSize.x) : 0.f,
@@ -4754,11 +4760,22 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
       depthAttachmentHandle.valid()
         ? depthAttachmentHandle
         : AttachmentHandle{reinterpret_cast<uint64_t>(targetLease.colorAttachment(0)), 0, RenderBackend::Vulkan};
-    checkTransparencyExportBudget(*vulkanBackend, "dual depth peeling", ddpLease, source, imageLayers, 0);
+    try {
+      checkTransparencyExportBudget(*vulkanBackend, "dual depth peeling", ddpLease, source, imageLayers, 0);
+    }
+    catch (const Z3DExportCapacityError&) {
+      if (depthAttachmentHandle.valid() && imageLayers.empty()) {
+        m_refusedDDPExtent = targetSize;
+      }
+      throw;
+    }
+    if (m_refusedDDPExtent == targetSize) {
+      m_refusedDDPExtent = {};
+    }
   }
 
   auto ddpBindings = m_rendererBase.prepareVulkanSurface(ddpLease);
-  CHECK(ddpBindings.colorHandles.size() >= 8 && ddpBindings.surface.colorAttachments.size() >= 8)
+  CHECK(ddpBindings.colorHandles.size() == 7 && ddpBindings.surface.colorAttachments.size() == 7)
     << "Dual depth peeling Vulkan target incomplete.";
 
   auto makeHandle = [&](size_t idx) {
@@ -4767,9 +4784,9 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
 
   std::array<AttachmentHandle, 2> depthPing{makeHandle(0), makeHandle(3)};
   std::array<AttachmentHandle, 2> frontPing{makeHandle(1), makeHandle(4)};
-  std::array<AttachmentHandle, 2> backTempPing{makeHandle(2), makeHandle(5)};
-  AttachmentHandle backBlend = makeHandle(6);
-  AttachmentHandle depthTextureHandle = makeHandle(7);
+  const auto backTemp = makeHandle(2);
+  const auto backBlend = makeHandle(5);
+  const auto depthTextureHandle = makeHandle(6);
 
   auto applyDepthAttachment = [&](RendererFrameState::ActiveSurface& surface, LoadOp loadOp) {
     // GL behavior: when an opaque depth attachment exists, DDP is depth-tested
@@ -4828,28 +4845,20 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
   //  - location 0: depth blender (RG32F, stores -minDepth/maxDepth)
   //  - location 1: depthTex (R32F, stores -minDepth for final gl_FragDepth)
   //
-  // We also attach the ping0 front/back temp targets and the back-blend buffer
+  // We also attach the first front color, back temporary and back-blend buffer
   // here so we can clear them at the start of the frame (GL behavior).
   RendererFrameState::ActiveSurface initSurface;
   initSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[0]);
-  initSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[7]); // depthTex
+  initSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[6]); // depthTex
   initSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[1]); // front ping0 (clear only)
-  initSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[2]); // back temp ping0 (clear only)
-  // Also include the back-blend accumulation buffer (attachment 6) so we can
+  initSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[2]); // back temp (clear only)
+  // Also include the back-blend accumulation buffer so we can
   // clear it at the start of the frame. Otherwise it would retain values across
   // frames and cause trail/ghost artifacts.
-  initSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[6]);
+  initSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[5]);
   initSurface.depthAttachment = ddpBindings.surface.depthAttachment;
-  VLOG(1) << "DDP init: color handles="
-          << (ddpBindings.colorHandles.size() >= 8 ? "8" : std::to_string(ddpBindings.colorHandles.size()))
-          << " [0]=" << (ddpBindings.colorHandles.size() > 0 ? ddpBindings.colorHandles[0].id : 0)
-          << " [1]=" << (ddpBindings.colorHandles.size() > 1 ? ddpBindings.colorHandles[1].id : 0)
-          << " [2]=" << (ddpBindings.colorHandles.size() > 2 ? ddpBindings.colorHandles[2].id : 0)
-          << " [3]=" << (ddpBindings.colorHandles.size() > 3 ? ddpBindings.colorHandles[3].id : 0)
-          << " [4]=" << (ddpBindings.colorHandles.size() > 4 ? ddpBindings.colorHandles[4].id : 0)
-          << " [5]=" << (ddpBindings.colorHandles.size() > 5 ? ddpBindings.colorHandles[5].id : 0)
-          << " [6]=" << (ddpBindings.colorHandles.size() > 6 ? ddpBindings.colorHandles[6].id : 0)
-          << " [7]=" << (ddpBindings.colorHandles.size() > 7 ? ddpBindings.colorHandles[7].id : 0);
+  VLOG(1) << "DDP init: color handles=" << ddpBindings.colorHandles.size() << " depth=" << depthTextureHandle.id
+          << " backTemp=" << backTemp.id << " backBlend=" << backBlend.id;
   for (size_t i = 0; i < initSurface.colorAttachments.size(); ++i) {
     auto& attachment = initSurface.colorAttachments[i];
     attachment.storeOp = StoreOp::Store;
@@ -4956,7 +4965,9 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     RendererFrameState::ActiveSurface peelSurface;
     peelSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[bufOffset + 0]);
     peelSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[bufOffset + 1]);
-    peelSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[bufOffset + 2]);
+    // The preceding blend has already sampled this temporary. Each peel
+    // clears it over the region that its own blend will read.
+    peelSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[2]);
     peelSurface.depthAttachment = ddpBindings.surface.depthAttachment;
     for (size_t i = 0; i < peelSurface.colorAttachments.size(); ++i) {
       auto& attachment = peelSurface.colorAttachments[i];
@@ -5059,7 +5070,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
 
     // Accumulate back colors for this pass immediately after peel.
     RendererFrameState::ActiveSurface blendSurface;
-    blendSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[6]);
+    blendSurface.colorAttachments.push_back(ddpBindings.surface.colorAttachments[5]);
     if (!blendSurface.colorAttachments.empty()) {
       blendSurface.colorAttachments[0].loadOp = LoadOp::Load;
       blendSurface.colorAttachments[0].storeOp = StoreOp::Store;
@@ -5074,7 +5085,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
       m_rendererBase.setActiveSurfaceWithLoadStore(blendSurface, Z3DRendererBase::Preserve);
       TextureDualPeelPayload payload;
       payload.stage = TextureDualPeelPayload::Stage::Blend;
-      payload.tempAttachment = backTempPing[currIdLocal];
+      payload.tempAttachment = backTemp;
       if (step == PeelStep::PeelAndCheck) {
         payload.depthAttachment = depthPing[currIdLocal];
       }

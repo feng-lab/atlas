@@ -481,7 +481,9 @@ public:
   reclaimVulkanScratchBackingCandidate(ScratchImageUsage usage, size_t slotIndex, std::string_view reason = {});
   [[nodiscard]] VulkanScratchPassEstimate
   estimateVulkanScratchTexturesForPass(std::span<const VulkanScratchTextureUse> uses) const;
-  [[nodiscard]] static uint64_t minimumVulkanDualDepthPeelBytes(const glm::uvec2& size);
+  [[nodiscard]] static uint64_t vulkanDualDepthPeelExportBytes(const glm::uvec2& geometrySize,
+                                                               const glm::uvec2& outputSize,
+                                                               uint64_t residentGeometryBytes);
   // Keep this guard through recording, or transfer it to the submission's fence pins.
   [[nodiscard]] VulkanScratchProtectionScope
   prepareVulkanScratchTexturesForPass(std::span<const VulkanScratchTextureUse> uses, std::string_view reason = {});

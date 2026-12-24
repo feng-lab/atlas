@@ -183,15 +183,16 @@ ScratchImageDescriptor makeDualDepthPeelDescriptor(const glm::uvec2& size)
   descriptor.dimension = ScratchImageDimension::Tex2D;
   descriptor.size = size;
   descriptor.layers = 1;
+  // Depth and front color alternate between passes. Each back color is
+  // consumed immediately, so both passes can use the same temporary.
   descriptor.attachments = {
     ScratchAttachmentDesc{ScratchAttachmentKind::Color, 0u, ScratchFormat::RG32F },
     ScratchAttachmentDesc{ScratchAttachmentKind::Color, 1u, ScratchFormat::RGBA16},
-    ScratchAttachmentDesc{ScratchAttachmentKind::Color, 2u, ScratchFormat::RGBA16},
+    ScratchAttachmentDesc{ScratchAttachmentKind::Color, 2u, ScratchFormat::RGBA16}, // back temporary
     ScratchAttachmentDesc{ScratchAttachmentKind::Color, 3u, ScratchFormat::RG32F },
     ScratchAttachmentDesc{ScratchAttachmentKind::Color, 4u, ScratchFormat::RGBA16},
-    ScratchAttachmentDesc{ScratchAttachmentKind::Color, 5u, ScratchFormat::RGBA16},
-    ScratchAttachmentDesc{ScratchAttachmentKind::Color, 6u, ScratchFormat::RGBA16},
-    ScratchAttachmentDesc{ScratchAttachmentKind::Color, 7u, ScratchFormat::R32F  }
+    ScratchAttachmentDesc{ScratchAttachmentKind::Color, 5u, ScratchFormat::RGBA16}, // accumulated back color
+    ScratchAttachmentDesc{ScratchAttachmentKind::Color, 6u, ScratchFormat::R32F  }
   };
   return descriptor;
 }
@@ -474,12 +475,22 @@ static uint64_t estimatedScratchBytes(const ScratchImageDescriptor& descriptor)
   return bytes;
 }
 
-uint64_t Z3DScratchResourcePool::minimumVulkanDualDepthPeelBytes(const glm::uvec2& size)
+uint64_t Z3DScratchResourcePool::vulkanDualDepthPeelExportBytes(const glm::uvec2& geometrySize,
+                                                                const glm::uvec2& outputSize,
+                                                                uint64_t residentGeometryBytes)
 {
-  // The depth source or resolve target and the peeling slot must coexist.
-  // Use the same descriptors as the compositor, without acquiring either.
-  const auto scene = makeTemp2DDescriptor(size, ScratchFormat::RGBA16, ScratchFormat::Depth32F);
-  return estimatedScratchBytes(scene) + estimatedScratchBytes(makeDualDepthPeelDescriptor(size));
+  const auto scene = makeTemp2DDescriptor(geometrySize, ScratchFormat::RGBA16, ScratchFormat::Depth32F);
+  const auto peelBytes =
+    estimatedScratchBytes(scene) + estimatedScratchBytes(makeDualDepthPeelDescriptor(geometrySize));
+  // Allow the scene and peeling targets to stay resident through readback.
+  // The resolve and final copy can reclaim geometry after the opaque draw.
+  auto finishBytes =
+    estimatedScratchBytes(makeTemp2DDescriptor(outputSize, ScratchFormat::RGBA8, ScratchFormat::Depth32F));
+  if (geometrySize != outputSize) {
+    finishBytes +=
+      estimatedScratchBytes(makeTemp2DDescriptor(outputSize, ScratchFormat::RGBA16, ScratchFormat::Depth32F));
+  }
+  return peelBytes + std::max(residentGeometryBytes, finishBytes);
 }
 
 class VulkanAllocationRecoveryScope final
@@ -1107,7 +1118,8 @@ std::string Z3DScratchResourcePool::describeMemoryUsage(bool detailed) const
       if (wantDetail) {
         attachmentFormats.reserve(64);
       }
-      for (int att = 0; att < 8; ++att) {
+      for (const auto& attachment : s.descriptor.attachments) {
+        const auto att = attachment.index;
         if (const Z3DTexture* tex = s.fbo->attachment(GLenum(GL_COLOR_ATTACHMENT0 + att))) {
           bytes += pixels * bytesPerPixelFromInternal(tex->internalFormat());
           if (wantDetail) {
@@ -2706,7 +2718,7 @@ Z3DScratchResourcePool::acquireDualDepthPeelRenderTarget(const glm::uvec2& size,
     acquireKind = ScratchAcquireKind::NewSlot;
   }
 
-  auto lease = makeLeaseFromSlot(*this, slot, 8, RenderBackend::OpenGL);
+  auto lease = makeLeaseFromSlot(*this, slot, colorAttachmentCount(descriptor), RenderBackend::OpenGL);
   recordScratchAcquire(RenderBackend::OpenGL, lease.descriptor, acquireKind, false);
   maybeTrimAfterAcquire();
   return lease;

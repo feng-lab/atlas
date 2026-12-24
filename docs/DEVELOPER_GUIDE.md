@@ -646,6 +646,8 @@ Lookup Tables (LUTs)
     satisfy a smaller request when the formats match. If a compatible release is pending, process frame
     completions and check again before growing the pool.
   - Vulkan scratch leases keep a stable texture identity even when the backing image is absent.
+    Check deferred image allocations against the budget when the pass needs the backing.
+    Creating a lease alone must leave resident resources undisturbed.
     Collect texture uses in submission order for both new and replayed batches. Command callbacks
     declare their scratch accesses separately. Keep the guard returned by scratch preparation alive
     through recording. Submission pins and scratch leases protect submitted work until its fence signals.
@@ -1382,6 +1384,8 @@ primaryRecorder.endRenderingSegment(backgroundSegment);
   pass. Include live allocations and missing scratch backing. For PPLL use the completed count readback
   to size fragment storage and enforce the device's storage-buffer limit. Only a capacity refusal at a safe
   boundary can request a smaller region through `renderZ3DExportTile`. Keep the original projection and border.
+  For depth peeling, allow room for the final resolve and readback. After a refusal, reuse matching
+  child targets while the larger pass would still displace resident geometry.
 
 Vulkan Entry Points (explicit)
 
@@ -2028,6 +2032,8 @@ Transparency Methods
       The selection is controlled by the `Transparency` parameter (`Dual Depth Peeling` vs `Per-Pixel Fragment List (PPLL Exact)`).
     - Dual depth peeling must continue while a depth interval still contains interior fragments, even when
       the rear layer is transparent. Test opaque depth on the geometry, never on the fullscreen back-color blend.
+      Alternate depth and front color between passes. Both backends blend the temporary back color
+      immediately, so the next peel can clear and reuse that attachment.
     - Mesh peels shade only the current interval endpoints on both APIs. Keep clipping and texture sampling
       outside this decision so every fragment retains its depth and implicit texture derivatives.
       The OpenGL normal and transparency programs share `mesh_func.frag`.

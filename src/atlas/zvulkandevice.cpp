@@ -582,6 +582,11 @@ ZVulkanDevice::createBuffer(size_t size, vk::BufferUsageFlags usage, vk::MemoryP
 
 std::unique_ptr<ZVulkanTexture> ZVulkanDevice::createTexture(const ZVulkanTexture::CreateInfo& createInfo)
 {
+  // A deferred texture creates only a sampler. Budget its image when
+  // allocateMemory() runs, after the pass has identified the live targets.
+  if (createInfo.deferAllocation) {
+    return std::make_unique<ZVulkanTexture>(*this, createInfo);
+  }
   const uint64_t requestedBytes = ZVulkanTexture::estimateImageBytes(createInfo);
   const auto requestClass = classifyTextureAllocation(createInfo);
   reclaimBeforeTextureAllocation(createInfo, false, "image_preallocate");

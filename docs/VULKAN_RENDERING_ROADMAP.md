@@ -872,11 +872,11 @@ changes.
   fragments with identical depth and different colors. Opacity stayed fixed. Each pixel's
   fragment count agreed with its number of writes.
   A diagnostic assigning the same shade only to tied fragments eliminated the variation, including
-  on return from fog. Preserve the existing [equal-depth policy](DEVELOPER_GUIDE.md#L2054) until
+  on return from fog. Preserve the existing [equal-depth policy](DEVELOPER_GUIDE.md#L2060) until
   there is a meaningful ordering rule for coincident surfaces.
 - [x] **Check peeling capacity before resizing Vulkan targets.** At 512 MiB, the six-frame
   2560 × 1280 mixed export requested 1280-pixel tiles with a 64-pixel guard and 2×2 supersampling.
-  The two required slots alone need 544.5 MiB. Rejecting all 12 parent regions before target
+  The two required slots originally needed 544.5 MiB. Rejecting all 12 parent regions before target
   replacement saved 4,776 draws and reduced mesh staging from 79.7 to 5.1 MiB. In four paired
   M5 Pro runs with verbose logging off, median export fell from 4.27 to 1.76 seconds
   with matching frames.
@@ -887,11 +887,31 @@ changes.
   tests stayed within 1% and logged no static geometry evictions in the diagnostic runs.
   All 168 timed frames matched their respective layout references. In repeated two-frame
   720-pixel checks both builds logged either 1,806 or 1,808 evictions with identical images.
-- [ ] **Investigate retries that depend on live residency.** At 2160 × 2160 with 1080-pixel
-  tiles, all 24 regions still retried at 512 MiB. The two required slots fit in isolation
-  at 400.8 MiB. The 24 retries persisted after the geometry cache lookup change.
-  Separate reclaimable allocations from pinned resources before predicting a retry. Visibility
-  and residency can change between regions.
+- [x] **Reduce depth-peeling memory on both backends.** Reusing the temporary back color saves
+  44.5 MiB per 1080-pixel tile with a 64-pixel guard and 2×2 supersampling. On the M5 Pro,
+  a 1280-pixel tile now needs 484 MiB for peeling and the scene. The resolve and readback
+  bring that to 521.8 MiB. Budgeting deferred Vulkan images at allocation fixed a premature
+  refusal during readback. Allowing room for the final copy also avoided repeatedly evicting
+  leased targets at 512 MiB.
+- [x] **Avoid repeated opaque draws before subdivision.** In the six-frame 2160 × 2160 mixed
+  export, 320 MiB of cached geometry and 356.3 MiB of scene and peeling targets exceeded
+  the 512 MiB budget. After the first refusal, checking current residency before resizing
+  preserved the smaller targets for the other 23 parent regions. The same scene fit at
+  677 MiB. The regression raises the budget within one session to check recovery.
+  Across 39 exports with mixed, translucent and stay-on-top geometry, all 423 regions
+  matched the original renderer at the same tile boundaries. At 3840 × 2160 and 512 MiB,
+  45 of 48 refusals moved ahead of the opaque draw. Mean export time in opposite orders
+  fell from 3.18 to 2.83 seconds. Automatic budgeting stayed within 1% at 1.85 and
+  1.84 seconds. All paired 4K frames matched.
+- [ ] **Check peak process memory when a larger tile first fits.** At 704 MiB the mixed
+  2160 × 2160 export stopped splitting 1080-pixel tiles. It took 1.70 seconds instead of
+  1.96, while mean peak process footprint rose from 2311 to 2808 MiB. On the same build,
+  requesting 540-pixel tiles directly used 2169 MiB and took 1.76 seconds versus 1.69 at
+  1080. Two-frame diagnostics recorded zero versus 651 static eviction events. Measure
+  host copies separately before changing policy.
+  Across both timing orders, all 120 frames matched the previous build at the same tile
+  boundaries. Two layouts changed subdivision. Across one run of each, 850 pixels changed
+  relative to the previous subdivisions, one by more than ten levels.
 - [x] **Preserve slice detail during export when the working set exceeds capacity.** On the M5 Pro
   at 4K and 1,680 MiB, preview substitution on the 30 GiB volume changed 1,896,509 Vulkan pixels
   with the default still layout. The maximum difference from automatic budgeting fell from 224

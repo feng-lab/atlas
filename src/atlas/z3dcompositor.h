@@ -315,6 +315,7 @@ private:
   Z3DScratchResourcePool::RenderTargetLease m_pickingTargetLease;
 
   Z3DScratchResourcePool::RenderTargetLease m_ddpRTLease;
+  glm::uvec2 m_refusedDDPExtent{0u};
   std::unique_ptr<Z3DShaderProgram> m_ddpBlendShader;
   std::unique_ptr<Z3DShaderProgram> m_ddpFinalShader;
 
