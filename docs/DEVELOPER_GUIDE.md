@@ -1910,6 +1910,8 @@ Notes
   - Blocking captures request one discovery sample per output pixel. Slices use the preview for individual
     pixels that cannot fit in the cache. A failed preview or block read stops capture before the affected
     frame is saved. Interactive views retain available data and send a queued status-bar warning.
+    Direct exports convert OpenGL BGRA or Vulkan RGBA into straight-alpha image planes, omitting guard
+    pixels. Keep the row order until assembly applies the frame's orientation.
     The engine isolates temporary tiles per export. During assembly, `Z3DAnimationTile` checks each
     tile's dimensions and checksum before pasting its pixels. A failed tile stops the affected frame
     from being saved and leaves any existing video in place.

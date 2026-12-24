@@ -19,7 +19,6 @@
 #include "z3danimationtile.h"
 #include "z3danimationview.h"
 #include "z3dregionannotationview.h"
-#include "zimgformat.h"
 #include "zsaturateoperation.h"
 #include "zvideoencoder.h"
 #include "z3drenderglobalstate.h"
@@ -301,26 +300,32 @@ bool shouldFlipYWhenSaving(RenderBackend backend)
   return false;
 }
 
-ZImgRegion validAttachmentRegion(const Z3DTileDescriptor& tile)
-{
-  const glm::uvec2 end = tile.validAttachmentEnd();
-  const glm::uvec2 origin = tile.validAttachmentOrigin();
-  return ZImgRegion(origin.x, end.x, origin.y, end.y);
-}
-
-ZImg vulkanColorBufferToValidRGBAImg(const Z3DLocalColorBuffer& buffer, const Z3DTileDescriptor& tile, bool flipY)
+ZImg colorBufferToValidRGBAImg(const Z3DLocalColorBuffer& buffer,
+                               const Z3DTileDescriptor& tile,
+                               RenderBackend backend,
+                               bool flipY)
 {
   const glm::uvec2 attachmentExtent = tile.attachmentExtent();
   const glm::uvec2 validOrigin = tile.validAttachmentOrigin();
   const glm::uvec2 validExtent = tile.validOutputExtent();
   CHECK_EQ(buffer.width, attachmentExtent.x);
   CHECK_EQ(buffer.height, attachmentExtent.y);
-  CHECK(buffer.external != nullptr) << "Vulkan tile conversion requires a mapped color buffer";
 
+  // OpenGL downloads BGRA into host storage. Vulkan exposes mapped RGBA.
+  // Convert only the valid pixels, dropping the guard before unpremultiplying.
   constexpr size_t kColorChannelCount = 4u;
   const size_t sourceStride = static_cast<size_t>(attachmentExtent.x) * kColorChannelCount;
-  CHECK(buffer.externalStride == 0u || buffer.externalStride == sourceStride)
-    << "Unexpected mapped Vulkan tile row stride";
+  const bool bgra = backend == RenderBackend::OpenGL;
+  const size_t redOffset = bgra ? 2u : 0u;
+  const size_t blueOffset = bgra ? 0u : 2u;
+  const uint8_t* pixels = bgra ? buffer.data.data() : buffer.external;
+  CHECK(pixels);
+  if (bgra) {
+    CHECK_GE(buffer.data.size(), sourceStride * attachmentExtent.y);
+  } else {
+    CHECK(buffer.externalStride == 0u || buffer.externalStride == sourceStride)
+      << "Unexpected mapped Vulkan tile row stride";
+  }
 
   ZImg result(ZImgInfo(validExtent.x, validExtent.y, 1, kColorChannelCount));
   result.infoRef().lastChannelIsAlphaChannel = true;
@@ -333,8 +338,7 @@ ZImg vulkanColorBufferToValidRGBAImg(const Z3DLocalColorBuffer& buffer, const Z3
   for (size_t outputY = 0u; outputY < validExtent.y; ++outputY) {
     const size_t validY = flipY ? validExtent.y - 1u - outputY : outputY;
     const size_t sourceY = static_cast<size_t>(validOrigin.y) + validY;
-    const uint8_t* source =
-      buffer.external + sourceY * sourceStride + static_cast<size_t>(validOrigin.x) * kColorChannelCount;
+    const uint8_t* source = pixels + sourceY * sourceStride + static_cast<size_t>(validOrigin.x) * kColorChannelCount;
     const size_t destinationRowOffset = outputY * validExtent.x;
     for (size_t outputX = 0u; outputX < validExtent.x; ++outputX) {
       const size_t sourceOffset = outputX * kColorChannelCount;
@@ -347,16 +351,16 @@ ZImg vulkanColorBufferToValidRGBAImg(const Z3DLocalColorBuffer& buffer, const Z3
         green[destinationOffset] = 0u;
         blue[destinationOffset] = 0u;
       } else if (sourceAlpha == kOpaqueAlpha) {
-        red[destinationOffset] = source[sourceOffset];
+        red[destinationOffset] = source[sourceOffset + redOffset];
         green[destinationOffset] = source[sourceOffset + 1u];
-        blue[destinationOffset] = source[sourceOffset + 2u];
+        blue[destinationOffset] = source[sourceOffset + blueOffset];
       } else {
         // Match ZImg::correctPreMultipliedColor(): uint8 alpha is first
         // normalized to [0, 1], then each color channel uses saturating divide.
         const double normalizedAlpha = static_cast<double>(sourceAlpha) / static_cast<double>(kOpaqueAlpha);
-        red[destinationOffset] = saturate_div(source[sourceOffset], normalizedAlpha);
+        red[destinationOffset] = saturate_div(source[sourceOffset + redOffset], normalizedAlpha);
         green[destinationOffset] = saturate_div(source[sourceOffset + 1u], normalizedAlpha);
-        blue[destinationOffset] = saturate_div(source[sourceOffset + 2u], normalizedAlpha);
+        blue[destinationOffset] = saturate_div(source[sourceOffset + blueOffset], normalizedAlpha);
       }
     }
   }
@@ -1821,14 +1825,14 @@ Z3DRenderedTile Z3DRenderingEngine::collectVulkanTile(uint64_t renderFrameToken)
     CHECK_EQ(leftBuffer->height, attachmentExtent.y);
     CHECK_EQ(rightBuffer->width, attachmentExtent.x);
     CHECK_EQ(rightBuffer->height, attachmentExtent.y);
-    result.primaryColor = vulkanColorBufferToValidRGBAImg(*leftBuffer, pendingTile->tile, flipY);
-    result.rightColor = vulkanColorBufferToValidRGBAImg(*rightBuffer, pendingTile->tile, flipY);
+    result.primaryColor = colorBufferToValidRGBAImg(*leftBuffer, pendingTile->tile, RenderBackend::Vulkan, flipY);
+    result.rightColor = colorBufferToValidRGBAImg(*rightBuffer, pendingTile->tile, RenderBackend::Vulkan, flipY);
   } else {
     const Z3DLocalColorBuffer* const monoBuffer = m_compositor->monoReadyLocalBuffer();
     CHECK(monoBuffer != nullptr);
     CHECK_EQ(monoBuffer->width, attachmentExtent.x);
     CHECK_EQ(monoBuffer->height, attachmentExtent.y);
-    result.primaryColor = vulkanColorBufferToValidRGBAImg(*monoBuffer, pendingTile->tile, flipY);
+    result.primaryColor = colorBufferToValidRGBAImg(*monoBuffer, pendingTile->tile, RenderBackend::Vulkan, flipY);
   }
 
   CHECK_EQ(result.primaryColor.width(), validOutputExtent.x);
@@ -3063,27 +3067,8 @@ ZImg Z3DRenderingEngine::localColorBufferToRGBAImg(const Z3DLocalColorBuffer& bu
 
   const auto backend = static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData());
 
-  const size_t w = buffer.width;
-  const size_t h = buffer.height;
-  const uint8_t* srcPtr = nullptr;
-  if (backend == RenderBackend::Vulkan) {
-    const size_t expectedStride = w * 4ull;
-    CHECK(buffer.external != nullptr) << "Vulkan path requires external mapped color buffer";
-    CHECK(buffer.externalStride == 0 || buffer.externalStride == expectedStride)
-      << "Unexpected external stride for LocalColorBuffer";
-    srcPtr = buffer.external;
-  } else { // OpenGL
-    CHECK(!buffer.data.empty()) << "OpenGL path requires CPU localColorBuffer data";
-    srcPtr = buffer.data.data();
-  }
-
-  ZImg bufImg;
-  bufImg.wrapData(const_cast<uint8_t*>(srcPtr), ZImgInfo(static_cast<int>(w), static_cast<int>(h), 1, 4));
-  ZImg res(bufImg.info());
-  ZImgFormat::CXYZtoXYZC(bufImg, res, backend == RenderBackend::OpenGL);
-  res.infoRef().lastChannelIsAlphaChannel = true;
-  res.correctPreMultipliedColor();
-  return res;
+  const glm::uvec2 extent(buffer.width, buffer.height);
+  return colorBufferToValidRGBAImg(buffer, Z3DTileDescriptor(extent, {}, extent, 0u), backend, /*flipY=*/false);
 }
 
 std::vector<Z3DMeshFilter*> Z3DRenderingEngine::resolveMeshBoundsForExport(folly::CancellationToken cancellationToken)
@@ -3929,8 +3914,7 @@ Z3DRenderedTile Z3DRenderingEngine::renderDirectExportTile(const Z3DTileDescript
         return localColorBufferToRGBAImg(*buffer);
       }
       // Direct still and animation assembly apply any Y flip to the final image.
-      return backend == RenderBackend::Vulkan ? vulkanColorBufferToValidRGBAImg(*buffer, region, /*flipY=*/false)
-                                              : localColorBufferToRGBAImg(*buffer).crop(validAttachmentRegion(region));
+      return colorBufferToValidRGBAImg(*buffer, region, backend, /*flipY=*/false);
     };
     Z3DRenderedTile result;
     result.primaryColor = pixels(stereo ? m_compositor->leftReadyLocalBuffer() : m_compositor->monoReadyLocalBuffer());

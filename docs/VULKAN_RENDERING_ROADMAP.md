@@ -927,6 +927,22 @@ changes.
   rendered in 1.01 s versus 2.03 s on Vulkan and 0.69 s versus 1.77 s on OpenGL. Mixed scenes
   retain tile locality even when the image layer starts hidden. Test cancellation and retry with
   the mesh LOD export smoke tests in `Z3DGeometryTest`.
+- [x] **Share export loads across mesh segments.** A six-frame 4K zoom through the 69 meshes
+  from `testsene7.scene` required 2,169 fragments. Grouping them reduced 247 separate waits
+  to 22. In one cold HTTP cache run per build on the M5 Pro, Vulkan preload time fell from
+  193 to 37 seconds. Network conditions affect that comparison. With a warm cache and both
+  execution orders, preload time fell from about 3.0 to 1.2 seconds on both APIs.
+  Direct OpenGL conversion also cut the interval from render completion through tile save
+  from 0.34 to 0.15 seconds across 48 tiles. Including assembly and PNG encoding, the warm
+  export phase averaged 5.56 to 3.45 seconds on OpenGL and 5.62 to 3.77 seconds on Vulkan.
+  All frames matched each backend's reference, including Vulkan at 1 and 2 GiB.
+- [ ] **Reduce repeated mesh uploads across tiles without increasing peak memory.**
+  In isolated Vulkan builds, copying changed geometry into reusable buffers on the first
+  tile took rendering from 1.30 to 1.09 seconds but raised peak process footprint from
+  5.78 to 6.68 GiB with automatic residency. Waiting for the second tile or releasing the
+  previous geometry earlier left the peak unchanged. Keep the existing promotion policy
+  until an alternative also works within tight budgets and avoids extra copies when
+  consecutive tiles use different geometry.
 - [x] **Use each frame's backend for tile assembly.** A legacy OpenGL → Vulkan → OpenGL
   animation applied the last frame's readback orientation to the entire range, reversing
   rows inside every Vulkan tile. All three frames now match their single-backend references.
