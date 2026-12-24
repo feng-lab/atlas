@@ -458,9 +458,46 @@ vk::DeviceSize ZVulkanDevice::maxMemoryAllocationSize() const
   return m_context.selectedDeviceSupport().maxMemoryAllocationSize;
 }
 
+void ZVulkanDevice::observeStream(const Z3DRendererVulkanBackend& consumer, uint64_t streamKey)
+{
+  if (streamKey != 0) {
+    std::scoped_lock lock(m_streamEvictionMutex);
+    m_streamConsumers[&consumer].observed.insert(streamKey);
+  }
+}
+
+void ZVulkanDevice::requestStreamEviction(uint64_t streamKey)
+{
+  // Destruction can occur outside recording. Only queue keys here. Each
+  // consumer releases its own slices at its next render-thread boundary.
+  std::scoped_lock lock(m_streamEvictionMutex);
+  for (auto& [consumer, streams] : m_streamConsumers) {
+    if (auto node = streams.observed.extract(streamKey); !node.empty()) {
+      streams.pending.insert(std::move(node));
+    }
+  }
+}
+
+std::unordered_set<uint64_t> ZVulkanDevice::takeStreamEvictions(const Z3DRendererVulkanBackend& consumer)
+{
+  std::unordered_set<uint64_t> pending;
+  std::scoped_lock lock(m_streamEvictionMutex);
+  if (auto it = m_streamConsumers.find(&consumer); it != m_streamConsumers.end()) {
+    pending.swap(it->second.pending);
+  }
+  return pending;
+}
+
+void ZVulkanDevice::removeStreamConsumer(const Z3DRendererVulkanBackend& consumer)
+{
+  std::scoped_lock lock(m_streamEvictionMutex);
+  m_streamConsumers.erase(&consumer);
+}
+
 ZVulkanDevice::~ZVulkanDevice()
 {
   checkOwnerThread("destroy Vulkan device wrapper");
+  CHECK(m_streamConsumers.empty()) << "Destroying Vulkan device with live geometry stream consumers";
   CHECK(descriptorSetWritesAllowed()) << "Destroying Vulkan device while a backend is recording commands";
   CHECK(waitForAllFramesAndDrainBindlessRetirements())
     << "Vulkan device teardown found an unsubmitted command buffer still recording";

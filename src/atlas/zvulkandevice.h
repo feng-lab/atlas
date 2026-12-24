@@ -5,14 +5,18 @@
 #include "zvulkantexture.h"
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace nim {
 
+class Z3DRendererVulkanBackend;
 class ZVulkanContext;
 class ZVulkanBuffer;
 class ZVulkanTexture;
@@ -123,12 +127,6 @@ public:
   ZVulkanFrameExecutor& frameExecutor();
   const ZVulkanFrameExecutor& frameExecutor() const;
 
-  // Optional features
-  bool supportsVertexInputDynamicState() const
-  {
-    return m_supportsVertexInputDynamicState;
-  }
-
   // Query the best-effort device-local heap budget/usage (via VMA).
   // This is intended for cache residency decisions (e.g., paging caches).
   [[nodiscard]] DeviceLocalBudget deviceLocalBudget() const;
@@ -170,6 +168,14 @@ public:
 
   [[nodiscard]] vk::DeviceSize maxMemoryAllocationSize() const;
 
+  // A filter's batches can be cached by other backends on this device.
+  // Track only streams actually recorded by each consumer. Capture-only
+  // backends and idle views never accumulate unrelated destruction notices.
+  void observeStream(const Z3DRendererVulkanBackend& consumer, uint64_t streamKey);
+  void requestStreamEviction(uint64_t streamKey);
+  [[nodiscard]] std::unordered_set<uint64_t> takeStreamEvictions(const Z3DRendererVulkanBackend& consumer);
+  void removeStreamConsumer(const Z3DRendererVulkanBackend& consumer);
+
   // Utility to query a memory type index with required flags
   uint32_t findMemoryTypeIndex(VkMemoryPropertyFlags requiredFlags, VkMemoryPropertyFlags preferredFlags = 0) const;
 
@@ -200,13 +206,19 @@ private:
   void releaseUpdateAfterBindDescriptors(uint64_t count);
 
   ZVulkanContext& m_context;
+  struct StreamConsumer
+  {
+    std::unordered_set<uint64_t> observed;
+    std::unordered_set<uint64_t> pending;
+  };
+  std::mutex m_streamEvictionMutex;
+  std::unordered_map<const Z3DRendererVulkanBackend*, StreamConsumer> m_streamConsumers;
   const std::thread::id m_ownerThreadId;
   // ZVulkanContext snapshots this before evaluating the logical device's
   // descriptor budget; sequential wrappers must retain that same topology.
   const uint32_t m_framesInFlight;
   std::unique_ptr<ZVulkanFrameExecutor> m_frameExecutor;
   std::unique_ptr<ZVulkanResidencyManager> m_residencyManager;
-  bool m_supportsVertexInputDynamicState = false; // guarded for MoltenVK
   VmaAllocator m_allocator = nullptr;
   VmaPool m_uploadTransientPool = nullptr;
   VmaPool m_uploadStagingPool = nullptr;

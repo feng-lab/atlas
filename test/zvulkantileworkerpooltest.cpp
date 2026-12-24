@@ -51,6 +51,7 @@
 #include "zvulkandevice.h"
 #include "zvulkanframeexecutor.h"
 #include "zvulkanlinearscript.h"
+#include "zvulkanmeshstreamcoordinator.h"
 #include "zvulkanpagedimageblockuploader.h"
 #include "zvulkanpipelinecontext_raii.h"
 #include "zvulkanrenderconversions.h"
@@ -99,6 +100,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -426,6 +428,57 @@ TEST(ZVulkanLinearScriptTest, CompletedUploadPagesCanFollowSynchronousWorkAcross
   });
 }
 
+TEST(ZVulkanLinearScriptTest, PersistentUniformsWaitForSlotReuse)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the uniform reuse smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_frames_in_flight", "2"));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  ZVulkanLinearScript script(renderer, *backend, "uniform_reuse");
+  LinePayload keyed{};
+  keyed.streamKey = 1;
+  const LinePayload unkeyed{};
+  struct Slot
+  {
+    vk::DeviceSize live;
+    size_t bytes;
+  };
+  std::unordered_map<void*, Slot> slotsUsed;
+  for (int pass = 0; pass < 8; ++pass) {
+    SCOPED_TRACE(pass);
+    script.commands("reuse", {}, [&](Z3DRendererVulkanBackend& active) {
+      auto* slot = active.activeFrameKey();
+      auto [it, firstVisit] = slotsUsed.try_emplace(slot);
+      auto& state = it->second;
+      if (firstVisit) {
+        state.live = active.suballocatePersistentUniformFor<MaterialUBOStd140>(keyed).offset;
+      }
+      // An eviction can occur after recording a draw, before it runs. Keep
+      // that draw, the live stream, and both unkeyed draws disjoint.
+      const auto evicted = active.suballocatePersistentUniformFor<MaterialUBOStd140>(keyed);
+      active.retirePersistentMaterial(slot, evicted.offset);
+      const auto a = active.suballocatePersistentUniformFor<MaterialUBOStd140>(unkeyed);
+      const auto b = active.suballocatePersistentUniformFor<MaterialUBOStd140>(unkeyed);
+      EXPECT_EQ((std::unordered_set<vk::DeviceSize>{state.live, evicted.offset, a.offset, b.offset}).size(), 4u);
+      if (firstVisit) {
+        state.bytes = active.activePersistentUniformHighWatermark();
+      }
+      EXPECT_EQ(active.activePersistentUniformHighWatermark(), state.bytes);
+    });
+  }
+  EXPECT_EQ(slotsUsed.size(), 2u);
+}
+
 TEST(ZVulkanLinearScriptTest, DDPDrawArgumentsKeepDistinctSlotsAcrossBufferGrowth)
 {
   if (!vulkanSmokeEnabled()) {
@@ -515,6 +568,55 @@ TEST(ZVulkanLinearScriptTest, SynchronousWaitDrainsAfterOtherCompletionFails)
   EXPECT_EQ(waitedSlotReleases, 1);
   EXPECT_FALSE(backend->hasInFlightFrames());
   EXPECT_FALSE(renderer.isVulkanFrameActive());
+}
+
+TEST(ZVulkanLinearScriptTest, MeshUploadReuseRequiresUnchangedBytes)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the mesh upload smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_frames_in_flight", "2"));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  ZVulkanLinearScript script(renderer, *backend, "mesh_upload_reuse");
+  ZVulkanMeshStreamCoordinator::CacheEntry entry;
+  entry.latestState.vertexCount = 3;
+  entry.latestState.posGen = 1;
+  const auto state = entry.latestState;
+  for (int i = 0; i < 3; ++i) {
+    SCOPED_TRACE(i);
+    script.commands("upload", {}, [&](Z3DRendererVulkanBackend& active) {
+      active.requireCompletionSafePointWaitForActiveSubmission();
+      const auto first = active.suballocateUpload(sizeof(uint32_t));
+      const auto page = active.uploadPageUseForRange(first);
+      auto* word = static_cast<uint32_t*>(first.mapped);
+      ASSERT_NE(word, nullptr);
+      EXPECT_NE(page.current, 0u);
+      EXPECT_EQ(entry.canReuseUpload(state, page, first.offset), i == 1);
+      if (i == 0) {
+        entry.uploadPageUse = page.current;
+        entry.uploadOffset = first.offset;
+        *word = 42;
+      } else if (i == 1) {
+        EXPECT_EQ(*word, 42u);
+        auto changed = state;
+        ++changed.posGen;
+        EXPECT_FALSE(entry.canReuseUpload(changed, page, first.offset));
+        EXPECT_FALSE(entry.canReuseUpload(state, page, first.offset + 4));
+        EXPECT_FALSE(entry.canReuseUpload(state, {}, first.offset));
+        // Another stream uses this exact range for one submission.
+        *word = 17;
+      }
+    });
+  }
 }
 
 TEST(ZVulkanLinearScriptTest, RequiredGeometryUploadFailureAbortsRecording)
@@ -5272,6 +5374,57 @@ TEST(Z3DGeometryTest, VulkanPeelsPastTransparentBackLayers)
   runTransparentRearPeelingSmoke(RenderBackend::Vulkan);
 }
 
+TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan peeling smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {8.f,   8.f,  29.1f},
+    {64.f,  88.f, 40.3f},
+    {120.f, 8.f,  68.5f}
+  });
+  mesh.setIndices({0, 1, 2});
+  mesh.generateNormals();
+  ZDoc doc;
+  const auto id = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("slope"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Opacity Float"] = 0.5;
+  auto& transform = state.at("Coord Transform 3DTransform").as_object();
+  transform["Translation Vec3"] = json::array{0.7, -1.3, 2.2};
+  engine.read(id, state);
+  setOrthographicTestView(engine, -134.f);
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Perspective);
+  camera.setCamera({82.3f, 67.9f, -134.7f}, {64.f, 48.f, 48.f}, {0.f, -1.f, 0.f});
+  engine.camera().set(camera);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+  const auto path = directory.filePath(QStringLiteral("slope.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  const QImage image(path);
+  ASSERT_EQ(image.size(), QSize(320, 240));
+  // The whole patch is inside one triangle. Any difference in projected
+  // depths between initialization and peeling can lose its only layer.
+  for (int y = 110; y < 130; ++y) {
+    for (int x = 150; x < 170; ++x) {
+      ASSERT_NEAR(image.pixelColor(x, y).alpha(), 127.5, 1.) << x << ", " << y;
+    }
+  }
+}
+
 void runRegionMeshPassSmoke(RenderBackend backend)
 {
   auto app = makeSmokeTestApplicationIfNeeded(backend);
@@ -5435,6 +5588,243 @@ TEST(Z3DGeometryTest, OpenGLMeshForwardsTextureCoordinates)
   check(MeshColorSource::Mesh1DTexture, {2, 1, 1});
   check(MeshColorSource::Mesh2DTexture, {2, 2, 1});
   check(MeshColorSource::Mesh3DTexture, {2, 2, 2});
+}
+
+TEST(Z3DGeometryTest, VulkanForwardedGeometrySurvivesRendererAddressReuse)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan mesh smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_frames_in_flight", "2"));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  const glm::uvec2 size(64, 64);
+  Z3DCamera camera(RenderBackend::Vulkan);
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setFrustum(glm::radians(90.f), 1.f, 1.f, 3.f);
+  renderer.viewState() = Z3DRendererBase::buildViewStateFromCamera(camera);
+  renderer.frameState().updateViewportData(size);
+  Z3DRendererBase source(renderer.parameterState(),
+                         renderer.frameState(),
+                         renderer.viewState(),
+                         renderer.sceneState(),
+                         renderer.scratchPool(),
+                         RenderBackend::Vulkan);
+  // Only observers receive a notice, and one consumer draining its queue
+  // must not clear a second consumer's copy.
+  auto& device = backend->device();
+  auto* origin = dynamic_cast<Z3DRendererVulkanBackend*>(source.backend());
+  ASSERT_NE(origin, nullptr);
+  device.observeStream(*origin, 1);
+  device.observeStream(*backend, 1);
+  device.observeStream(*origin, 2);
+  origin->requestEvictStream(1);
+  origin->requestEvictStream(2);
+  origin->requestEvictStream(3);
+  EXPECT_EQ(device.takeStreamEvictions(*origin), (std::unordered_set<uint64_t>{1, 2}));
+  EXPECT_EQ(device.takeStreamEvictions(*backend), (std::unordered_set<uint64_t>{1}));
+  origin->requestEvictStream(1);
+  EXPECT_TRUE(device.takeStreamEvictions(*backend).empty());
+
+  auto target = renderer.scratchPool().acquireTempRenderTarget2D(size,
+                                                                 ScratchFormat::RGBA8,
+                                                                 ScratchFormat::Depth32F,
+                                                                 RenderBackend::Vulkan);
+  ZVulkanLinearScript script(renderer, *backend, "forwarded_geometry");
+  std::unordered_map<void*, size_t> uniformBytes;
+  const auto check = [&](auto& primitive, float x) {
+    for (int pass = 0; pass < 2; ++pass) {
+      SCOPED_TRACE(x);
+      SCOPED_TRACE(pass);
+      {
+        auto group = script.scopedSubmissionGroup();
+        script.raster("mesh", {}, [&] {
+          renderer.setActiveSurfaceWithLoadStore(target, LoadOp::Clear, StoreOp::Store, LoadOp::Clear, StoreOp::Store);
+          source.renderVulkan(MonoEye, primitive);
+          for (auto& batch : source.cpuState().batches) {
+            renderer.appendBatch(std::move(batch));
+          }
+          source.resetCPUState();
+        });
+        script.commands("check_uniform_reuse", {}, [&](Z3DRendererVulkanBackend& active) {
+          active.requireCompletionSafePointWaitForActiveSubmission();
+          const auto bytes = active.activePersistentUniformHighWatermark();
+          EXPECT_GT(bytes, 0u);
+          // The initial mesh needs one transform and three materials. All
+          // subsequent meshes and lines must fit in those same slices.
+          const auto baseline = uniformBytes.try_emplace(active.activeFrameKey(), bytes).first;
+          EXPECT_EQ(bytes, baseline->second);
+        });
+      }
+      ASSERT_FALSE(backend->hasInFlightFrames());
+      QImage image(size.x, size.y, QImage::Format_RGBA8888);
+      target.colorAttachment(0)->downloadData(image.bits(), image.sizeInBytes());
+      EXPECT_EQ(image.pixelColor(16, 32).alpha(), x < 0 ? 255 : 0);
+      EXPECT_EQ(image.pixelColor(48, 32).alpha(), x < 0 ? 0 : 255);
+    }
+  };
+
+  // A filter owns the primitive, but the compositor consumes and caches its
+  // batches. Reconstruct each renderer in place with different geometry.
+  std::optional<Z3DMeshRenderer> mesh;
+  std::optional<Z3DLineRenderer> line;
+  for (float x : {-0.5f, 0.5f, -0.5f, 0.5f}) {
+    ZMesh triangle;
+    triangle.setVertices(std::vector<glm::vec3>{
+      {x - 0.3f, -0.5f, -2.f},
+      {x + 0.3f, -0.5f, -2.f},
+      {x,        0.5f,  -2.f}
+    });
+    triangle.setIndices({0, 1, 2});
+    triangle.generateNormals();
+    std::vector<ZMesh*> meshes(3, &triangle);
+    std::vector<glm::vec4> colors(meshes.size(), glm::vec4(1.f));
+    {
+      SCOPED_TRACE("mesh");
+      mesh.emplace(source).setData(&meshes);
+      mesh->setDataColors(&colors);
+      mesh->setColorSource(MeshColorSource::CustomColor);
+      check(*mesh, x);
+      // Force an idle static-cache eviction with the renderer still alive.
+      // Both slots must rebuild without consuming another uniform pair.
+      using Manager = ZVulkanResidencyManager;
+      const auto reclaimed = device.residencyManager().reclaimMemory({
+        .requestClass = Manager::ResourceClass::StaticGeometry,
+        .force = true,
+        .reason = "uniform_reuse_test",
+        .scope = Manager::ReclaimScope::RequestedClassOnly,
+      });
+      EXPECT_GT(reclaimed.resourcesReleased, 0u);
+      check(*mesh, x);
+      mesh.reset();
+    }
+
+    SCOPED_TRACE("line");
+    line.emplace(source).setData(std::vector<glm::vec3>{
+      {x, -0.5f, -2.f},
+      {x, 0.5f,  -2.f}
+    });
+    line->setLineWidth(std::vector<float>{4.f});
+    check(*line, x);
+    line.reset();
+  }
+  EXPECT_EQ(uniformBytes.size(), 2u);
+}
+
+TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan mesh smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  const glm::uvec2 size(64, 64);
+  Z3DCamera camera(RenderBackend::Vulkan);
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setFrustum(glm::radians(90.f), 1.f, 1.f, 3.f);
+  renderer.viewState() = Z3DRendererBase::buildViewStateFromCamera(camera);
+  renderer.viewState().tile.emplace(glm::uvec2(128, 64), glm::uvec2(0), size, 0u);
+  renderer.setCurrentRenderPassIsProgressive(false);
+  renderer.frameState().updateViewportData(size);
+  auto target = renderer.scratchPool().acquireTempRenderTarget2D(size,
+                                                                 ScratchFormat::RGBA8,
+                                                                 ScratchFormat::Depth32F,
+                                                                 RenderBackend::Vulkan);
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {-0.9f, -0.8f, -2.f},
+    {0.9f,  -0.8f, -2.f},
+    {0.f,   0.8f,  -2.f}
+  });
+  mesh.setIndices({0, 1, 2});
+  mesh.generateNormals();
+  std::vector<ZMesh*> meshes{&mesh};
+  std::vector<glm::mat4> transforms{glm::mat4(1.f)};
+  std::vector<glm::mat3> normals{glm::mat3(1.f)};
+  Z3DMeshRenderer primitive(renderer);
+  primitive.setData(&meshes);
+  primitive.setPerMeshPosTransforms(&transforms, &normals);
+  ZVulkanLinearScript script(renderer, *backend, "mesh_clip_switch");
+  size_t staged = 0;
+  const auto check = [&](uint32_t count, bool enabled, bool left, bool right) {
+    SCOPED_TRACE(count);
+    SCOPED_TRACE(enabled);
+    {
+      auto group = script.scopedSubmissionGroup();
+      script.raster("mesh", {}, [&] {
+        renderer.setActiveSurfaceWithLoadStore(target, LoadOp::Clear, StoreOp::Store, LoadOp::Clear, StoreOp::Store);
+        renderer.renderVulkan(MonoEye, primitive);
+        ASSERT_EQ(renderer.cpuState().batches.size(), 1u);
+        auto& planes = renderer.cpuState().batches.front().clipPlanes;
+        planes.enabled = enabled;
+        planes.planeCount = count;
+        planes.planes.fill(glm::vec4(0.f, 0.f, 0.f, 1.f));
+        if (count != 0) {
+          planes.planes[count - 1] = glm::vec4(count == 1 ? 1.f : -1.f, 0.f, 0.f, 0.f);
+        }
+      });
+      script.commands("check_upload", {}, [&](Z3DRendererVulkanBackend& active) {
+        active.requireCompletionSafePointWaitForActiveSubmission();
+        const auto probe = active.suballocateUpload(4);
+        staged += active.meshBytesStagedThisFrame();
+        if (!renderer.currentRenderPassIsProgressive() && active.uploadPageUseForRange(probe).deviceLocal) {
+          EXPECT_EQ(active.meshBytesStagedThisFrame(), 0u);
+        }
+      });
+    }
+    QImage image(size.x, size.y, QImage::Format_RGBA8888);
+    target.colorAttachment(0)->downloadData(image.bits(), image.sizeInBytes());
+    EXPECT_EQ(image.pixelColor(24, 32).alpha(), left ? 255 : 0);
+    EXPECT_EQ(image.pixelColor(40, 32).alpha(), right ? 255 : 0);
+  };
+  check(0, true, true, true);
+  check(1, true, false, true);
+  // The final plane is beyond the hardware clip-distance limit.
+  check(kRenderBatchMaxClipPlanes, true, true, false);
+  check(kRenderBatchMaxClipPlanes, false, true, true);
+  check(0, true, true, true);
+
+  // Keep the vertex and index counts but replace the triangle. A page hit
+  // cannot substitute old geometry, even at the very same offsets.
+  mesh.setVertices(std::vector<glm::vec3>{
+    {-0.8f, -0.8f, -2.f},
+    {0.f,   -0.8f, -2.f},
+    {-0.4f, 0.8f,  -2.f}
+  });
+  primitive.setData(&meshes);
+  primitive.setPerMeshPosTransforms(&transforms, &normals);
+  check(0, true, true, false);
+  using Manager = ZVulkanResidencyManager;
+  const auto reclaimed = backend->device().residencyManager().reclaimMemory({
+    .requestClass = Manager::ResourceClass::TransientUploadPage,
+    .force = true,
+    .reason = "mesh_upload_test",
+    .scope = Manager::ReclaimScope::RequestedClassOnly,
+  });
+  EXPECT_GT(reclaimed.resourcesReleased, 0u);
+  check(0, true, true, false);
+
+  // Progressive regions still promote stable geometry on all devices.
+  renderer.setCurrentRenderPassIsProgressive(true);
+  check(0, true, true, false);
+  check(0, true, true, false);
+  EXPECT_GT(staged, 0u);
 }
 
 TEST(Z3DGeometryTest, VulkanWideLinesDrawEachSegmentAtItsOwnWidth)

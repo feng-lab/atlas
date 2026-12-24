@@ -505,6 +505,12 @@ foreach(SRC ${ATLAS_VK_SHADER_SOURCES})
   atlas_compile_vulkan_shader(${SRC} ${SRC})
 endforeach()
 
+# Only single-pass meshes can omit the clip-distance interface. Depth-only
+# and shaded passes must agree on rasterization and depth.
+foreach(SRC mesh.vert mesh.frag wavg_init_mesh.frag wblended_init_mesh.frag)
+  atlas_compile_vulkan_shader(${SRC} unclipped_${SRC} -DATLAS_NO_CLIP_PLANES)
+endforeach()
+
 # Slice and planar inputs have one lane. The emit pass reads only a buffer.
 foreach(SRC ${ATLAS_BLOCK_ID_READERS})
   atlas_compile_vulkan_shader(${SRC} r32_${SRC} -DATLAS_SCALAR_BLOCK_ID)

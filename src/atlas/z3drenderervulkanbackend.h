@@ -25,10 +25,10 @@
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -510,6 +510,16 @@ public:
   // subsequent sequence can suballocate without mid-batch rollover. This
   // hint is optional. The sequence can still use multiple pages.
   void reserveUploadSlices(std::initializer_list<std::pair<size_t, size_t>> slices);
+
+  // A new, backend-unique ID on every activation. A linear range can retain
+  // its bytes only from the immediately preceding use of the same page.
+  struct UploadPageUse
+  {
+    uint64_t previous = 0;
+    uint64_t current = 0;
+    bool deviceLocal = false;
+  };
+  [[nodiscard]] UploadPageUse uploadPageUseForRange(const UploadSlice& first) const;
 
   // Device-local static buffer arena (lifetime: backend)
   struct StaticAllocationHandle
@@ -1311,6 +1321,7 @@ private:
         ZVulkanBuffer::ScopedMap mapped; // unmap before releasing the page buffer
         size_t capacity = 0; // bytes
         size_t cursor = 0; // linear bump pointer for this frame
+        UploadPageUse use;
       };
       std::vector<Page> pages;
       size_t activePageIndex = 0; // index into the compact [0, usedPageCount) prefix
@@ -1335,17 +1346,21 @@ private:
       size_t minCapacityHint = 0;
     } uniformArena;
 
-    // Persistent host-visible uniform arena intended for per-stream/per-draw
-    // UBO slices whose dynamic offsets must remain stable across frames (e.g.
-    // cached command buffers). This arena is NOT reset each frame; it grows as
-    // new streams are observed for this frame-slot.
+    // Live offsets stay stable for cached secondary commands. Only the prefix
+    // retired before this slot's last fence wait can be allocated again.
     struct PersistentUniformArena
     {
+      struct RecycledOffsets
+      {
+        std::deque<vk::DeviceSize> offsets;
+        size_t ready = 0;
+      };
+      RecycledOffsets transforms;
+      RecycledOffsets materials;
       std::unique_ptr<class ZVulkanBuffer> buffer; // host-visible, host-coherent
       ZVulkanBuffer::ScopedMap mapped;
       size_t capacity = 0; // bytes
-      size_t cursor = 0; // bump pointer (never reset while buffer remains valid)
-      size_t highWatermark = 0; // debug
+      size_t cursor = 0; // high-water mark, including retired slices
     } persistentUniformArena;
     // Shared per-frame dynamic offset for lighting UBO slice in the uniform arena
     vk::DeviceSize lightingDynOffset = 0;
@@ -1539,15 +1554,33 @@ public:
   // Allocate a slice from the persistent uniform arena for the given payload
   // type. Intended for per-stream/per-draw UBO data whose dynamic offsets must
   // remain stable across frames for command buffer reuse.
-  template<typename PayloadT>
-  UniformSlice suballocatePersistentUniformFor(const PayloadT& payload, size_t bytes, size_t alignment = 0)
+  template<typename UniformT, typename PayloadT>
+  UniformSlice suballocatePersistentUniformFor(const PayloadT& payload)
   {
-    (void)payload;
+    static_assert(std::is_same_v<UniformT, ObjectTransformsUBOStd140> || std::is_same_v<UniformT, MaterialUBOStd140>);
     using CleanPayloadT = std::remove_cvref_t<PayloadT>;
     static_assert(
       vulkan::kHasUniformArenaBudgetTraits<CleanPayloadT>,
       "Persistent uniform arena allocation requires vulkan::UniformArenaBudgetTraits specialization for payload");
-    return suballocatePersistentUniform(bytes, alignment);
+    return suballocatePersistentUniform(sizeof(UniformT), payload.streamKey != 0);
+  }
+
+  [[nodiscard]] size_t activePersistentUniformHighWatermark() const;
+  void retirePersistentTransform(void* frameKey, vk::DeviceSize offset);
+  void retirePersistentMaterial(void* frameKey, vk::DeviceSize offset);
+
+  // All non-mesh geometry caches own one transform and material per entry.
+  template<typename FrameCaches>
+  void evictStreamUniformPairs(FrameCaches& caches, uint64_t streamKey)
+  {
+    for (auto& [frameKey, cache] : caches) {
+      if (auto stream = cache.byStream.extract(streamKey)) {
+        for (const auto& entry : stream.mapped()) {
+          retirePersistentTransform(frameKey, entry.objectTransformsOffset);
+          retirePersistentMaterial(frameKey, entry.materialOffset);
+        }
+      }
+    }
   }
 
   class ZVulkanBuffer& uniformArenaBuffer();
@@ -1582,7 +1615,7 @@ public:
 
 private:
   UniformSlice suballocateUniform(size_t bytes, size_t alignment = 0);
-  UniformSlice suballocatePersistentUniform(size_t bytes, size_t alignment = 0);
+  UniformSlice suballocatePersistentUniform(size_t bytes, bool cached);
 
 public:
   void addLineBytesStaged(size_t bytes)
@@ -1634,6 +1667,7 @@ public:
   uint64_t m_deviceRevision = 0;
   ZVulkanDevice* m_frameDevice = nullptr; // tracked to rebuild frame resources on device changes
   std::vector<FrameResources> m_frames;
+  uint64_t m_uploadPageUseId = 0;
   std::unordered_map<void*, size_t> m_frameResourceMap;
   std::optional<ZVulkanFrameExecutor::ActiveFrame> m_activeFrameHandle;
   FrameResources* m_activeFrame = nullptr;
@@ -1690,7 +1724,6 @@ public:
 
   // Shared geometry: fullscreen quad VBO
   std::unique_ptr<ZVulkanBuffer> m_fullscreenQuadVbo;
-  std::unique_ptr<ZVulkanBuffer> m_dummyVertexBuffer; // tiny VB for unused bindings
 
   // Device-local static arenas for geometry
   struct StaticArena
@@ -1776,10 +1809,6 @@ public:
   [[nodiscard]] ZVulkanResidencyManager::ResourceReport readbackStagingMemoryReport() const;
   std::vector<ZVulkanResidencyManager::ResourceProviderId> m_memoryBrokerProviderIds;
 
-  // Pending per-stream static-geometry evictions requested from outside the
-  // render thread (e.g., primitive renderer destruction). Drained in beginRender().
-  std::mutex m_pendingEvictionsMutex;
-  std::unordered_set<uint64_t> m_pendingEvictStreamKeys;
   uint64_t m_staticCacheEpoch = 0;
   uint64_t m_staticCacheEpochFrameToken = 0;
   struct StaticEvictionTelemetry
@@ -1848,8 +1877,6 @@ public:
   void vlogFrameRecyclingStats(const FrameResources& frame) const;
 
   void ensureFullscreenQuad();
-  void ensureDummyVertexBuffer();
-  vk::Buffer dummyVertexBuffer();
 
   // DDP compute pipeline (shared across frames)
   std::optional<vk::raii::DescriptorSetLayout> m_ddpCountSetLayout;

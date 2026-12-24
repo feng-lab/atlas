@@ -96,72 +96,11 @@ void ZVulkanMeshStreamCoordinator::rememberPendingUploadBinding(const CacheKey& 
   m_streamCache.rememberPendingUploadBinding(key, binding);
 }
 
-bool ZVulkanMeshStreamCoordinator::stateMatches(const StreamState& lhs, const StreamState& rhs)
+bool ZVulkanMeshStreamCoordinator::CacheEntry::canReuseUpload(const StreamState& state,
+                                                              Z3DRendererVulkanBackend::UploadPageUse page,
+                                                              vk::DeviceSize offset) const
 {
-  return lhs.vertexCount == rhs.vertexCount && lhs.indexCount == rhs.indexCount && lhs.posGen == rhs.posGen &&
-         lhs.normGen == rhs.normGen && lhs.colorGen == rhs.colorGen && lhs.texGen == rhs.texGen &&
-         lhs.indexGen == rhs.indexGen && lhs.hasTex == rhs.hasTex;
-}
-
-ZVulkanMeshStreamCoordinator::StreamState ZVulkanMeshStreamCoordinator::activeStateForEntry(const CacheEntry& entry)
-{
-  return StreamState{entry.vertexCount,
-                     entry.indexCount,
-                     entry.posGen,
-                     entry.normGen,
-                     entry.colorGen,
-                     entry.texGen,
-                     entry.indexGen,
-                     entry.hasTex};
-}
-
-ZVulkanMeshStreamCoordinator::StreamState ZVulkanMeshStreamCoordinator::latestStateForEntry(const CacheEntry& entry)
-{
-  return StreamState{entry.latestVertexCount,
-                     entry.latestIndexCount,
-                     entry.latestPosGen,
-                     entry.latestNormGen,
-                     entry.latestColorGen,
-                     entry.latestTexGen,
-                     entry.latestIndexGen,
-                     entry.latestHasTex};
-}
-
-ZVulkanMeshStreamCoordinator::StreamState
-ZVulkanMeshStreamCoordinator::replacementStateForEntry(const CacheEntry& entry)
-{
-  return StreamState{entry.replacement.vertexCount,
-                     entry.replacement.indexCount,
-                     entry.replacement.posGen,
-                     entry.replacement.normGen,
-                     entry.replacement.colorGen,
-                     entry.replacement.texGen,
-                     entry.replacement.indexGen,
-                     entry.replacement.hasTex};
-}
-
-void ZVulkanMeshStreamCoordinator::updateActiveState(CacheEntry& entry, const StreamState& state)
-{
-  entry.vertexCount = state.vertexCount;
-  entry.indexCount = state.indexCount;
-  entry.posGen = state.posGen;
-  entry.normGen = state.normGen;
-  entry.colorGen = state.colorGen;
-  entry.texGen = state.texGen;
-  entry.indexGen = state.indexGen;
-  entry.hasTex = state.hasTex;
-}
-
-void ZVulkanMeshStreamCoordinator::updateLatestState(CacheEntry& entry, const StreamState& state)
-{
-  entry.latestVertexCount = state.vertexCount;
-  entry.latestIndexCount = state.indexCount;
-  entry.latestPosGen = state.posGen;
-  entry.latestNormGen = state.normGen;
-  entry.latestColorGen = state.colorGen;
-  entry.latestTexGen = state.texGen;
-  entry.latestIndexGen = state.indexGen;
-  entry.latestHasTex = state.hasTex;
+  return page.previous != 0 && uploadPageUse == page.previous && uploadOffset == offset && latestState == state;
 }
 
 bool ZVulkanMeshStreamCoordinator::pendingUploadMatches(const PendingUploadBinding& pending,
@@ -170,18 +109,16 @@ bool ZVulkanMeshStreamCoordinator::pendingUploadMatches(const PendingUploadBindi
   const bool texLayoutSame = (!state.hasTex && !pending.tex.buffer) || (state.hasTex && pending.tex.buffer);
   const bool buffersOk = pending.pos.buffer && pending.norm.buffer && pending.color.buffer && texLayoutSame &&
                          ((state.indexCount == 0) || pending.index.buffer);
-  return pending.vertexCount == state.vertexCount && pending.indexCount == state.indexCount &&
-         pending.posGen == state.posGen && pending.normGen == state.normGen && pending.colorGen == state.colorGen &&
-         pending.texGen == state.texGen && pending.indexGen == state.indexGen && buffersOk;
+  return pending.state == state && buffersOk;
 }
 
 bool ZVulkanMeshStreamCoordinator::activeEntryMatches(const CacheEntry& entry, const StreamState& state) const
 {
-  const bool texLayoutSame = (entry.hasTex == state.hasTex) && (!state.hasTex || static_cast<bool>(entry.vbTex));
+  const bool texLayoutSame = !state.hasTex || static_cast<bool>(entry.vbTex);
   const bool buffersOk = static_cast<bool>(entry.vbPos) && static_cast<bool>(entry.vbNorm) &&
                          static_cast<bool>(entry.vbColor) && texLayoutSame &&
                          ((state.indexCount == 0) || static_cast<bool>(entry.ib));
-  return entry.promoted && stateMatches(activeStateForEntry(entry), state) && buffersOk;
+  return entry.promoted && entry.activeState == state && buffersOk;
 }
 
 void ZVulkanMeshStreamCoordinator::releaseActiveSlices(CacheEntry& entry)
@@ -203,7 +140,6 @@ void ZVulkanMeshStreamCoordinator::clearReplacement(CacheEntry& entry)
 void ZVulkanMeshStreamCoordinator::activateReplacement(CacheEntry& entry)
 {
   CHECK(entry.replacement.readyToActivate) << "activateReplacement called before replacement copy completed";
-  const StreamState replacementState = replacementStateForEntry(entry);
   Z3DRendererVulkanBackend::StaticSlice oldVbPos = entry.vbPos;
   Z3DRendererVulkanBackend::StaticSlice oldVbNorm = entry.vbNorm;
   Z3DRendererVulkanBackend::StaticSlice oldVbColor = entry.vbColor;
@@ -214,7 +150,7 @@ void ZVulkanMeshStreamCoordinator::activateReplacement(CacheEntry& entry)
   entry.vbColor = entry.replacement.vbColor;
   entry.vbTex = entry.replacement.vbTex;
   entry.ib = entry.replacement.ib;
-  updateActiveState(entry, replacementState);
+  entry.activeState = entry.replacement.state;
   entry.promoted = true;
   entry.usedStaticOnce = false;
   entry.replacement = {};

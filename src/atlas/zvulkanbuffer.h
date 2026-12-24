@@ -79,6 +79,8 @@ public:
     return m_usage;
   }
 
+  [[nodiscard]] bool isDeviceLocal() const;
+
   ZVulkanDevice& ownerDevice() const
   {
     return m_device;

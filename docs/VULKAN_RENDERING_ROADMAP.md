@@ -828,6 +828,22 @@ changes.
   At 4K both layouts matched the untiled axis and tile-spanning geometry on both APIs. The isolated
   Vulkan SWC and puncta layers also matched. On the isolated mesh, 32 pixels differed by more than
   one level between tile sizes. Only one lay within two pixels of a tile boundary.
+- [x] **Isolate mesh differences between tile layouts.** In 18 frames of `testscene2.scene` at
+  1280 × 960, Vulkan subdivision at 512 MiB changed 58 pixels by more than ten levels. All
+  58 reproduced with just the meshes and with lighting disabled. The isolated SWCs matched.
+  Counting fragments per mesh, facing and antialiasing sample at matching region sizes
+  showed exactly one front and one back fragment gained or lost at the same sample in
+  every case. In 11 cases that mesh still covered the sample. The nearest change was
+  7.5 pixels from a split. Keep the border and depth comparisons unchanged.
+- [ ] **Test full-frame mesh projection with a shifted viewport.** Compare against the
+  untiled image at identical sample locations. Check viewport limits, stereo, clipping
+  and depth agreement with other geometry before changing how tiles are projected.
+- [ ] **Measure the cost of retrying oversized transparency passes.** At 512 MiB a six-frame
+  2160 × 2160 export of the mixed scene on the M5 Pro retried all 24 regions. Starting with
+  the same child regions took 1.65 versus 1.82 seconds and reproduced every frame in both orders.
+  At 1280 × 1280, starting tiled took 1.31 versus 3.14 seconds but also changed the assembly
+  path. Isolate the retry cost before changing scheduling. Changes in visibility or residency
+  can make a later parent region fit again.
 - [x] **Preserve slice detail during export when the working set exceeds capacity.** On the M5 Pro
   at 4K and 1,680 MiB, preview substitution on the 30 GiB volume changed 1,896,509 Vulkan pixels
   with the default still layout. The maximum difference from automatic budgeting fell from 224
@@ -936,13 +952,36 @@ changes.
   from 0.34 to 0.15 seconds across 48 tiles. Including assembly and PNG encoding, the warm
   export phase averaged 5.56 to 3.45 seconds on OpenGL and 5.62 to 3.77 seconds on Vulkan.
   All frames matched each backend's reference, including Vulkan at 1 and 2 GiB.
-- [ ] **Reduce repeated mesh uploads across tiles without increasing peak memory.**
-  In isolated Vulkan builds, copying changed geometry into reusable buffers on the first
-  tile took rendering from 1.30 to 1.09 seconds but raised peak process footprint from
-  5.78 to 6.68 GiB with automatic residency. Waiting for the second tile or releasing the
-  previous geometry earlier left the peak unchanged. Keep the existing promotion policy
-  until an alternative also works within tight budgets and avoids extra copies when
-  consecutive tiles use different geometry.
+- [x] **Reuse unchanged mesh bytes across tiles.** The first-tile static promotion experiment
+  cut rendering from 1.30 to 1.09 seconds but raised peak process footprint from 5.78 to
+  6.68 GiB. Keeping the existing promotion schedule and skipping repeated packing on the
+  same upload page avoided 2.46 GiB of CPU copies in the M5 Pro 4K mesh zoom. With automatic
+  residency, four paired runs averaged 1.32 versus 1.06 seconds of rendering and 3.71 versus
+  3.45 seconds for the export phase. Peak process footprint averaged 5.78 versus 5.80 GiB.
+  At 1, 1.5 and 2 GiB, rendering fell by 18–22% in two pairs per budget. All ten pairs
+  matched on images, page allocations, static copies and draw counts. A single-tile control
+  reused no ranges but still rendered in 0.60 versus 0.69 seconds. The timings include the
+  simpler packing loop and bulk index copies. Verify on discrete GPUs.
+- [x] **Profile the later tiles of the two most detailed mesh views.** On the M5 Pro, the
+  last seven tiles of each view were expensive even with no cuts. Omitting both hardware
+  clip distances and their fragment fallback reduced the combined GPU batch time across
+  those tiles from 259 to 118 ms in an isolated shader comparison. Drawing transformed
+  meshes directly from a device-local upload page also avoided 2.81 GiB of static copies
+  across the six-frame 4K zoom. In four pairs with warm inputs, median rendering for the
+  14 tiles fell from 362 to 131 ms (OpenGL 169 ms). The entire export phase fell from
+  3.63 to 3.18 seconds and peak process footprint from 5.79 to 4.78 GiB. The zoom also
+  matched the previous build at 1, 1.5 and 2 GiB. Check page placement on discrete GPUs.
+- [x] **Keep depth initialization and shading consistent.** Removing clip outputs from
+  the depth-only mesh vertex shader changed the result of dual depth peeling across all
+  18 mixed-scene frames. Restoring the original initialization pair alone recovered the
+  reference. The single-pass shortcut preserved all 18 frames at both automatic and
+  768 MiB budgets. The experimental pair lost the only layer in
+  `VulkanPeelsTransformedSlopingMesh`. Preserve exact depth comparisons.
+- [x] **Check mixed-scene overhead.** Six pairs of an 18-frame zoom through three meshes
+  and 201 SWCs from `testscene2.scene` averaged 2.330 versus 2.347 seconds for the export phase.
+  Repeating with the intermediate packing build in all six orders gave 2.336 seconds for the
+  baseline and 2.330 seconds for the final build. The difference did not repeat. Every run
+  matched on images, upload pages and 9,818 draws.
 - [x] **Use each frame's backend for tile assembly.** A legacy OpenGL → Vulkan → OpenGL
   animation applied the last frame's readback orientation to the entire range, reversing
   rows inside every Vulkan tile. All three frames now match their single-backend references.
@@ -950,6 +989,16 @@ changes.
   could evict its own unfinished mesh replacement. At 1.5 GiB, optional geometry could prevent
   the final copy from restoring scratch targets. All 42 frames matched across seven Vulkan
   residency budgets from 1 to 4 GiB after both fixes.
+- [x] **Retire forwarded geometry in the consuming backend.** Recreating a renderer at
+  the same address left the previous triangle or line visible in the compositor on both
+  subsequent draws. The origin alone knew about destruction. The device now routes that
+  notice to each consumer. See `VulkanForwardedGeometrySurvivesRendererAddressReuse`.
+- [x] **Recycle persistent uniforms on geometry eviction.** On the M5 Pro each replacement
+  previously stranded another 416 bytes per slot for a single transform and material.
+  With 2,048 mesh materials, forced static eviction and line replacement, both slots stayed
+  at 131,424 bytes across 792 submissions. The previous allocation pattern would have required
+  33.14 MiB per slot. The fixed arena still has to hold the peak counts of both types.
+  See `PersistentUniformsWaitForSlotReuse` and `VulkanForwardedGeometrySurvivesRendererAddressReuse`.
 - [x] **Reuse completed Vulkan upload pages.** On the M5 Pro six-frame 4K mesh zoom,
   reusing a completed pool across idle slots reduced peak process memory from 7.55 to 5.90 GB
   and page allocations from 138 to 89. Both execution orders matched the reference images.

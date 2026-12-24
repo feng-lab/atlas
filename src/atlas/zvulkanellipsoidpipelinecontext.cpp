@@ -131,10 +131,7 @@ void ZVulkanEllipsoidPipelineContext::evictStream(uint64_t streamKey)
     }
   }
 
-  for (auto& [frameKey, cache] : m_uboCacheByFrameKey) {
-    (void)frameKey;
-    cache.byStream.erase(streamKey);
-  }
+  m_backend.evictStreamUniformPairs(m_uboCacheByFrameKey, streamKey);
 
   for (auto it = m_ddpArgsByStream.begin(); it != m_ddpArgsByStream.end();) {
     if (it->first.streamKey == streamKey) {
@@ -672,11 +669,11 @@ void ZVulkanEllipsoidPipelineContext::updateTransformUBO(Z3DRendererBase& render
       return;
     }
 
-    auto transformsSlice = m_backend.suballocatePersistentUniformFor(payload, sizeof(ObjectTransformsUBOStd140));
+    auto transformsSlice = m_backend.suballocatePersistentUniformFor<ObjectTransformsUBOStd140>(payload);
     std::memcpy(transformsSlice.mapped, &transforms, sizeof(transforms));
     m_dynObjectTransformsOffset = transformsSlice.offset;
 
-    auto materialSlice = m_backend.suballocatePersistentUniformFor(payload, sizeof(MaterialUBOStd140));
+    auto materialSlice = m_backend.suballocatePersistentUniformFor<MaterialUBOStd140>(payload);
     std::memcpy(materialSlice.mapped, &material, sizeof(material));
     m_dynMaterialOffset = materialSlice.offset;
 
@@ -692,11 +689,11 @@ void ZVulkanEllipsoidPipelineContext::updateTransformUBO(Z3DRendererBase& render
   }
 
   // Fallback (should be rare): no stream key, so we cannot assign a stable slice.
-  auto transformsSlice = m_backend.suballocatePersistentUniformFor(payload, sizeof(ObjectTransformsUBOStd140));
+  auto transformsSlice = m_backend.suballocatePersistentUniformFor<ObjectTransformsUBOStd140>(payload);
   std::memcpy(transformsSlice.mapped, &transforms, sizeof(transforms));
   m_dynObjectTransformsOffset = transformsSlice.offset;
 
-  auto materialSlice = m_backend.suballocatePersistentUniformFor(payload, sizeof(MaterialUBOStd140));
+  auto materialSlice = m_backend.suballocatePersistentUniformFor<MaterialUBOStd140>(payload);
   std::memcpy(materialSlice.mapped, &material, sizeof(material));
   m_dynMaterialOffset = materialSlice.offset;
 }

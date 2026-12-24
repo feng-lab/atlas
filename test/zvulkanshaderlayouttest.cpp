@@ -694,6 +694,21 @@ TEST(ZVulkanShaderLayoutTest, CompiledUniformsAndPushConstantsMatchHost)
     runTool(ATLAS_GLSLC, {"-O", "-g", "--target-env=vulkan1.3", "-I", root + "/..", "-o", debugFile, source});
     const auto named = reflect(debugFile);
     checkModule(named, release, shader.toStdString());
+    if (shader == "mesh.vert" || shader == "mesh.frag" || shader == "wavg_init_mesh.frag" ||
+        shader == "wblended_init_mesh.frag") {
+      const auto unclipped = reflect(root + "/spv/unclipped_" + shader + ".spv");
+      checkModule(named, unclipped, shader.toStdString());
+      // Removing cuts must also remove their interpolated stage interface.
+      const auto varyings = shader.endsWith(".vert") ? "outputs" : "inputs";
+      const auto hasClipDistances = [varyings](const QJsonObject& module) {
+        const auto variables = module[varyings].toArray();
+        return std::any_of(variables.begin(), variables.end(), [](const QJsonValue& variable) {
+          return variable["location"].toInt(-1) == 9;
+        });
+      };
+      EXPECT_TRUE(hasClipDistances(release));
+      EXPECT_FALSE(hasClipDistances(unclipped));
+    }
     if (shader == "image3d_raycaster.frag" || shader == "image3d_raycaster_blockID.frag") {
       checkModule(named, reflect(root + "/spv/guarded_" + shader + ".spv"), shader.toStdString());
     }

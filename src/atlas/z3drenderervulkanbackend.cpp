@@ -315,6 +315,7 @@ Z3DRendererVulkanBackend::Z3DRendererVulkanBackend(Z3DScratchResourcePool& scrat
 
 Z3DRendererVulkanBackend::~Z3DRendererVulkanBackend()
 {
+  m_boundDevice.removeStreamConsumer(*this);
   CHECK(m_aliveFlag != nullptr);
   m_aliveFlag->store(false, std::memory_order_release);
   flushForTeardown("backend_dtor");
@@ -613,11 +614,7 @@ try {
   // render thread (e.g., primitive renderer destruction) and processed here to
   // keep all cache mutations on the rendering thread.
   if (m_sharedDevice != nullptr) {
-    std::unordered_set<uint64_t> evictKeys;
-    {
-      std::scoped_lock lock(m_pendingEvictionsMutex);
-      evictKeys.swap(m_pendingEvictStreamKeys);
-    }
+    const auto evictKeys = m_boundDevice.takeStreamEvictions(*this);
     if (!evictKeys.empty()) {
       VLOG(1) << fmt::format("VK static cache eviction: streams={}", evictKeys.size());
       for (uint64_t streamKey : evictKeys) {
@@ -720,6 +717,11 @@ try {
   // Apply the descriptor-arena reset at slot reuse, after frame acquisition
   // has observed the prior submission fence.
   applyPendingArenaReset(frameResources);
+  // Retiring a stream can happen during recording, including for an earlier
+  // draw in that same submission. Publish offsets only on slot acquisition.
+  auto& uniforms = frameResources.persistentUniformArena;
+  uniforms.transforms.ready = uniforms.transforms.offsets.size();
+  uniforms.materials.ready = uniforms.materials.offsets.size();
   // Run any fence-gated completion callbacks for frames that have already
   // finished, then opportunistically enter the frame completion safe point for
   // those slots as well. This reduces latency for safe-point-gated consumers
@@ -1674,7 +1676,7 @@ void Z3DRendererVulkanBackend::endRender(Z3DRendererBase& renderer)
 
   // Log static, upload, and uniform arena usage.
   VLOG(1) << fmt::format(
-    "VK arena: frame='{}' token={} submit#{} upload_high_watermark={}B uniform_high_watermark={}B uniform_capacity={}B static_vb_used={}B static_ib_used={}B",
+    "VK arena: frame='{}' token={} submit#{} upload_high_watermark={}B uniform_high_watermark={}B uniform_capacity={}B static_vb_used={}B static_ib_used={}B persistent_uniform_high_watermark={}B",
     frame.frameName.empty() ? std::string("<unlabeled-frame>") : frame.frameName,
     frame.realFrameToken,
     frame.submissionId,
@@ -1682,7 +1684,8 @@ void Z3DRendererVulkanBackend::endRender(Z3DRendererBase& renderer)
     frame.uniformArena.highWatermark,
     frame.uniformArena.capacity,
     m_staticArena.vbHighWatermark,
-    m_staticArena.ibHighWatermark);
+    m_staticArena.ibHighWatermark,
+    frame.persistentUniformArena.cursor);
 
   // Debug-only guardrail: if a caller supplied a "min capacity" hint for the
   // uniform arena, validate that actual usage did not exceed it. This catches
@@ -2397,6 +2400,7 @@ void Z3DRendererVulkanBackend::processBatches(Z3DRendererBase& renderer, const R
     bool handled = false;
     if (const auto* line = std::get_if<LinePayload>(&batch.geometry)) {
       CHECK(m_lineContext != nullptr) << "Line pipeline context missing";
+      m_boundDevice.observeStream(*this, line->streamKey);
       timeContext(cpuTimes.lineMs, [&]() {
         m_lineContext->record(renderer, batch, *line, vkViewport, vkScissor, cmd);
       });
@@ -2405,6 +2409,7 @@ void Z3DRendererVulkanBackend::processBatches(Z3DRendererBase& renderer, const R
     if (!handled) {
       if (const auto* mesh = std::get_if<MeshPayload>(&batch.geometry)) {
         CHECK(m_meshContext != nullptr) << "Mesh pipeline context missing";
+        m_boundDevice.observeStream(*this, mesh->streamKey);
         timeContext(cpuTimes.meshMs, [&]() {
           m_meshContext->record(renderer, batch, *mesh, vkViewport, vkScissor, cmd);
         });
@@ -2414,6 +2419,7 @@ void Z3DRendererVulkanBackend::processBatches(Z3DRendererBase& renderer, const R
     if (!handled) {
       if (const auto* sphere = std::get_if<SpherePayload>(&batch.geometry)) {
         CHECK(m_sphereContext != nullptr) << "Sphere pipeline context missing";
+        m_boundDevice.observeStream(*this, sphere->streamKey);
         timeContext(cpuTimes.sphereMs, [&]() {
           m_sphereContext->record(renderer, batch, *sphere, vkViewport, vkScissor, cmd);
         });
@@ -2447,6 +2453,7 @@ void Z3DRendererVulkanBackend::processBatches(Z3DRendererBase& renderer, const R
     if (!handled) {
       if (const auto* font = std::get_if<FontPayload>(&batch.geometry)) {
         CHECK(m_fontContext != nullptr) << "Font pipeline context missing";
+        m_boundDevice.observeStream(*this, font->streamKey);
         timeContext(cpuTimes.fontMs, [&]() {
           m_fontContext->record(renderer, batch, *font, vkViewport, vkScissor, cmd);
         });
@@ -2519,6 +2526,7 @@ void Z3DRendererVulkanBackend::processBatches(Z3DRendererBase& renderer, const R
     if (!handled) {
       if (const auto* ellipsoid = std::get_if<EllipsoidPayload>(&batch.geometry)) {
         CHECK(m_ellipsoidContext != nullptr) << "Ellipsoid pipeline context missing";
+        m_boundDevice.observeStream(*this, ellipsoid->streamKey);
         timeContext(cpuTimes.ellipsoidMs, [&]() {
           m_ellipsoidContext->record(renderer, batch, *ellipsoid, vkViewport, vkScissor, cmd);
         });
@@ -2528,6 +2536,7 @@ void Z3DRendererVulkanBackend::processBatches(Z3DRendererBase& renderer, const R
     if (!handled) {
       if (const auto* cone = std::get_if<ConePayload>(&batch.geometry)) {
         CHECK(m_coneContext != nullptr) << "Cone pipeline context missing";
+        m_boundDevice.observeStream(*this, cone->streamKey);
         timeContext(cpuTimes.coneMs, [&]() {
           m_coneContext->record(renderer, batch, *cone, vkViewport, vkScissor, cmd);
         });
@@ -3406,6 +3415,7 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
     }
   }
 
+  CHECK_LT(m_uploadPageUseId, std::numeric_limits<uint64_t>::max());
   const size_t pageCapacity = chooseUploadArenaPageCapacity(*m_sharedDevice, minCapacity);
   const size_t targetIndex = arena.usedPageCount;
   CHECK_LE(targetIndex, arena.pages.size())
@@ -3429,6 +3439,8 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
     }
     auto& page = arena.pages[targetIndex];
     CHECK(page.cursor == 0u) << "Reused upload page cursor was not reset";
+    page.use.previous = page.use.current;
+    page.use.current = ++m_uploadPageUseId;
     arena.activePageIndex = targetIndex;
     arena.usedPageCount = targetIndex + 1;
     VLOG(1) << fmt::format("Upload arena reused page: index={} size={}B request={}B spare_pages={} ({})",
@@ -3450,6 +3462,7 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
       m_sharedDevice->uploadTransientPool());
     CHECK(newPage.buffer != nullptr) << "Upload arena page allocation returned null buffer";
     newPage.capacity = pageCapacity;
+    newPage.use.deviceLocal = newPage.buffer->isDeviceLocal();
     newPage.mapped = newPage.buffer->mapRange(0, pageCapacity);
   }
   catch (const std::exception& e) {
@@ -3469,6 +3482,7 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
     std::swap(arena.pages[targetIndex], arena.pages.back());
   }
   auto& page = arena.pages[targetIndex];
+  page.use.current = ++m_uploadPageUseId;
   arena.activePageIndex = targetIndex;
   arena.usedPageCount = targetIndex + 1;
   VLOG(1) << fmt::format("Upload arena added page: index={} size={}B request={}B total_pages={} ({})",
@@ -3548,6 +3562,17 @@ Z3DRendererVulkanBackend::UploadSlice Z3DRendererVulkanBackend::suballocateUploa
           << " pageCap=" << page.capacity << " off=" << slice.offset << " size=" << slice.size
           << " used=" << arena.usedBytes;
   return slice;
+}
+
+Z3DRendererVulkanBackend::UploadPageUse Z3DRendererVulkanBackend::uploadPageUseForRange(const UploadSlice& first) const
+{
+  CHECK(m_activeFrame);
+  const auto& arena = m_activeFrame->uploadArena;
+  CHECK_LT(arena.activePageIndex, arena.usedPageCount);
+  const auto& page = arena.pages[arena.activePageIndex];
+  // Pages advance monotonically. If the first slice isn't on the last
+  // page, the group crossed a boundary and cannot be reused as a unit.
+  return first.buffer == page.buffer->buffer() ? page.use : UploadPageUse{};
 }
 
 void Z3DRendererVulkanBackend::reserveUploadSlices(std::initializer_list<std::pair<size_t, size_t>> slices)
@@ -3821,7 +3846,6 @@ void Z3DRendererVulkanBackend::ensurePersistentUniformArena(FrameResources& fram
                                                                          vk::MemoryPropertyFlagBits::eHostCoherent);
     frame.persistentUniformArena.capacity = requested;
     frame.persistentUniformArena.cursor = 0;
-    frame.persistentUniformArena.highWatermark = 0;
     frame.persistentUniformArena.mapped = frame.persistentUniformArena.buffer->mapRange(0, requested);
     return;
   }
@@ -4700,31 +4724,48 @@ Z3DRendererVulkanBackend::UniformSlice Z3DRendererVulkanBackend::suballocateUnif
   return slice;
 }
 
-Z3DRendererVulkanBackend::UniformSlice Z3DRendererVulkanBackend::suballocatePersistentUniform(size_t bytes,
-                                                                                              size_t alignment)
+size_t Z3DRendererVulkanBackend::activePersistentUniformHighWatermark() const
 {
-  UniformSlice slice{};
+  CHECK(m_activeFrame != nullptr);
+  return m_activeFrame->persistentUniformArena.cursor;
+}
+
+void Z3DRendererVulkanBackend::retirePersistentTransform(void* frameKey, vk::DeviceSize offset)
+{
+  auto& arena = m_frames.at(m_frameResourceMap.at(frameKey)).persistentUniformArena;
+  arena.transforms.offsets.push_back(offset);
+}
+
+void Z3DRendererVulkanBackend::retirePersistentMaterial(void* frameKey, vk::DeviceSize offset)
+{
+  auto& arena = m_frames.at(m_frameResourceMap.at(frameKey)).persistentUniformArena;
+  arena.materials.offsets.push_back(offset);
+}
+
+Z3DRendererVulkanBackend::UniformSlice Z3DRendererVulkanBackend::suballocatePersistentUniform(size_t bytes, bool cached)
+{
   CHECK(m_activeFrame != nullptr) << "suballocatePersistentUniform called without an active frame";
   auto& arena = m_activeFrame->persistentUniformArena;
   CHECK(arena.buffer) << "Persistent uniform arena not initialised before suballocatePersistentUniform";
-  const size_t align = std::max(uniformAlignment(), alignment ? alignment : static_cast<size_t>(1));
-  const size_t aligned = vulkan::alignUp(arena.cursor, align);
-  if (aligned + bytes > arena.capacity) {
-    CHECK(false) << fmt::format(
-      "Persistent uniform arena capacity exceeded: need={}B have={}B (cursor={}B, align={}B).",
-      aligned + bytes,
-      arena.capacity,
-      arena.cursor,
-      align);
+  static_assert(sizeof(ObjectTransformsUBOStd140) != sizeof(MaterialUBOStd140));
+  auto& pool = bytes == sizeof(ObjectTransformsUBOStd140) ? arena.transforms : arena.materials;
+  vk::DeviceSize offset;
+  if (pool.ready != 0) {
+    offset = pool.offsets.front();
+    pool.offsets.pop_front();
+    --pool.ready;
+  } else {
+    const size_t align = uniformAlignment();
+    offset = vulkan::alignUp(arena.cursor, align);
+    CHECK_LE(offset + bytes, arena.capacity)
+      << "Persistent uniform arena capacity exceeded (cursor=" << arena.cursor << "B, align=" << align << "B)";
+    arena.cursor = offset + bytes;
   }
-  const size_t off = vulkan::alignUp(arena.cursor, align);
-  slice.buffer = arena.buffer->buffer();
-  slice.offset = static_cast<vk::DeviceSize>(off);
-  slice.mapped = arena.mapped.as<char>() + off;
-  slice.size = bytes;
-  arena.cursor = off + bytes;
-  arena.highWatermark = std::max(arena.highWatermark, arena.cursor);
-  return slice;
+  if (!cached) {
+    // Unkeyed draws have no cache entry to retire at stream eviction.
+    pool.offsets.push_back(offset);
+  }
+  return {arena.buffer->buffer(), offset, arena.mapped.as<char>() + offset, bytes};
 }
 
 class ZVulkanBuffer& Z3DRendererVulkanBackend::uniformArenaBuffer()
@@ -5108,8 +5149,7 @@ void Z3DRendererVulkanBackend::requestEvictStream(uint64_t streamKey)
   if (streamKey == 0) {
     return;
   }
-  std::scoped_lock lock(m_pendingEvictionsMutex);
-  m_pendingEvictStreamKeys.insert(streamKey);
+  m_boundDevice.requestStreamEviction(streamKey);
 }
 
 void Z3DRendererVulkanBackend::noteStaticStreamPromoted(StaticCacheOwner owner,
@@ -6772,30 +6812,6 @@ void Z3DRendererVulkanBackend::ensureFullscreenQuad()
                      vk::BufferUsageFlagBits::eVertexBuffer,
                      vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
   m_fullscreenQuadVbo->copyData(vertices.data(), bytes);
-}
-
-void Z3DRendererVulkanBackend::ensureDummyVertexBuffer()
-{
-  if (m_dummyVertexBuffer) {
-    return;
-  }
-  CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in ensureDummyVertexBuffer";
-  struct Dummy
-  {
-    uint32_t x;
-  } dummy{0u};
-  const size_t bytes = sizeof(Dummy);
-  m_dummyVertexBuffer =
-    m_sharedDevice->createBuffer(bytes,
-                                 vk::BufferUsageFlagBits::eVertexBuffer,
-                                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
-  m_dummyVertexBuffer->copyData(&dummy, bytes);
-}
-
-vk::Buffer Z3DRendererVulkanBackend::dummyVertexBuffer()
-{
-  ensureDummyVertexBuffer();
-  return m_dummyVertexBuffer ? m_dummyVertexBuffer->buffer() : VK_NULL_HANDLE;
 }
 
 void Z3DRendererVulkanBackend::ensureReadbackSlots(size_t minBytes, uint32_t minSlots)

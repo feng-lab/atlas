@@ -39,6 +39,8 @@ public:
     uint32_t texGen = 0;
     uint32_t indexGen = 0;
     bool hasTex = false;
+
+    bool operator==(const StreamState&) const = default;
   };
 
   struct PendingUploadBinding
@@ -48,13 +50,7 @@ public:
     Z3DRendererVulkanBackend::UploadSlice color{};
     Z3DRendererVulkanBackend::UploadSlice tex{};
     Z3DRendererVulkanBackend::UploadSlice index{};
-    uint32_t vertexCount = 0;
-    uint32_t indexCount = 0;
-    uint32_t posGen = 0;
-    uint32_t normGen = 0;
-    uint32_t colorGen = 0;
-    uint32_t texGen = 0;
-    uint32_t indexGen = 0;
+    StreamState state;
   };
 
   struct CacheEntry
@@ -63,25 +59,17 @@ public:
     Z3DRendererVulkanBackend::StaticSlice vbNorm{};
     Z3DRendererVulkanBackend::StaticSlice vbColor{};
     Z3DRendererVulkanBackend::StaticSlice vbTex{};
-    bool hasTex = false;
     Z3DRendererVulkanBackend::StaticSlice ib{};
+    StreamState activeState;
 
-    uint32_t vertexCount = 0;
-    uint32_t indexCount = 0;
-    uint32_t posGen = 0;
-    uint32_t normGen = 0;
-    uint32_t colorGen = 0;
-    uint32_t texGen = 0;
-    uint32_t indexGen = 0;
+    // A placement hint for the latest stream, never an owning GPU binding.
+    // A replacement can differ from the active device-local geometry.
+    StreamState latestState{};
+    uint64_t uploadPageUse = 0;
+    vk::DeviceSize uploadOffset = 0;
 
-    uint32_t latestVertexCount = 0;
-    uint32_t latestIndexCount = 0;
-    uint32_t latestPosGen = 0;
-    uint32_t latestNormGen = 0;
-    uint32_t latestColorGen = 0;
-    uint32_t latestTexGen = 0;
-    uint32_t latestIndexGen = 0;
-    bool latestHasTex = false;
+    [[nodiscard]] bool
+    canReuseUpload(const StreamState& state, Z3DRendererVulkanBackend::UploadPageUse page, vk::DeviceSize offset) const;
 
     int unchangedFrames = 0;
     bool promoted = false;
@@ -93,16 +81,8 @@ public:
       Z3DRendererVulkanBackend::StaticSlice vbNorm{};
       Z3DRendererVulkanBackend::StaticSlice vbColor{};
       Z3DRendererVulkanBackend::StaticSlice vbTex{};
-      bool hasTex = false;
       Z3DRendererVulkanBackend::StaticSlice ib{};
-
-      uint32_t vertexCount = 0;
-      uint32_t indexCount = 0;
-      uint32_t posGen = 0;
-      uint32_t normGen = 0;
-      uint32_t colorGen = 0;
-      uint32_t texGen = 0;
-      uint32_t indexGen = 0;
+      StreamState state;
 
       size_t posCopiedBytes = 0;
       size_t normCopiedBytes = 0;
@@ -137,13 +117,6 @@ public:
 
   [[nodiscard]] const PendingUploadBinding* findPendingUpload(const CacheKey& key) const;
   void rememberPendingUploadBinding(const CacheKey& key, const PendingUploadBinding& binding);
-
-  static bool stateMatches(const StreamState& lhs, const StreamState& rhs);
-  static StreamState activeStateForEntry(const CacheEntry& entry);
-  static StreamState latestStateForEntry(const CacheEntry& entry);
-  static StreamState replacementStateForEntry(const CacheEntry& entry);
-  static void updateActiveState(CacheEntry& entry, const StreamState& state);
-  static void updateLatestState(CacheEntry& entry, const StreamState& state);
 
   [[nodiscard]] bool pendingUploadMatches(const PendingUploadBinding& pending, const StreamState& state) const;
   [[nodiscard]] bool activeEntryMatches(const CacheEntry& entry, const StreamState& state) const;

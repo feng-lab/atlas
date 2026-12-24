@@ -61,6 +61,7 @@ private:
     MeshPayload::ColorSource colorSource = MeshPayload::ColorSource::MeshColor;
     ZMesh::Type meshType;
     bool wireframe = false;
+    bool omitClipDistances = false;
     FogMode fogMode = FogMode::None;
     Z3DRendererBase::ShaderHookType shaderHookType = Z3DRendererBase::ShaderHookType::Normal;
     std::vector<vk::Format> colorFormats;
@@ -71,6 +72,7 @@ private:
       return std::tuple(static_cast<int>(colorSource),
                         static_cast<int>(meshType),
                         wireframe,
+                        omitClipDistances,
                         static_cast<int>(fogMode),
                         static_cast<int>(shaderHookType),
                         colorFormats,
@@ -392,7 +394,7 @@ private:
   PipelineInstance& ensurePipeline(const PipelineKey& key, const vulkan::AttachmentFormats& formats);
   vk::PipelineVertexInputStateCreateInfo makeVertexInputState() const;
 
-  void uploadGeometry(const MeshPayload& payload);
+  void uploadGeometry(const MeshPayload& payload, bool tiledExport);
 };
 
 } // namespace nim

@@ -5,6 +5,10 @@
 // - matrices_material.glslinc (xo + ATLAS_MAX_CLIP_PLANES)
 // - VkPhysicalDeviceFeatures::shaderClipDistance enabled at device creation.
 
+#ifdef ATLAS_NO_CLIP_PLANES
+void atlas_write_clip_distances(vec4 world_pos) {}
+#else
+
 out gl_PerVertex {
   vec4 gl_Position;
   float gl_ClipDistance[ATLAS_MAX_CLIP_DISTANCES];
@@ -40,3 +44,5 @@ void atlas_write_clip_distances(vec4 world_pos)
     atlas_clip_distance[i] = dot(xo.clip_planes[i], world_pos);
   }
 }
+
+#endif

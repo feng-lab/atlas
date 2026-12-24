@@ -77,6 +77,14 @@ ZVulkanBuffer::~ZVulkanBuffer()
   }
 }
 
+bool ZVulkanBuffer::isDeviceLocal() const
+{
+  // A dedicated allocation can use a different memory type from the requested pool.
+  VkMemoryPropertyFlags flags{};
+  vmaGetAllocationMemoryProperties(m_device.allocator(), m_allocation, &flags);
+  return (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+}
+
 void ZVulkanBuffer::createBuffer()
 {
   vk::BufferCreateInfo bufferInfo{.size = m_size, .usage = m_usage, .sharingMode = vk::SharingMode::eExclusive};

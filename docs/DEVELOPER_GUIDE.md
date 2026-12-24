@@ -1008,12 +1008,25 @@ Vulkan Pipeline Invariants
 - Shared geometry stream-cache policy (Vulkan): stream-cache lifetime, pending-upload reuse, in-flight static-copy tracking, and pressure-eviction epochs are centralized in `ZVulkanStreamCacheCoordinator` plus `ZVulkanStaticStreamUsageTracker`.
   - Internal submissions share a cache epoch for the whole logical frame. Under a strict budget a required scratch target can reclaim completed geometry from that epoch before recording, with no static buffers pinned by the submission and no work in flight.
   - Protect a stream while updating its cache entries. Allocating a vertex or index buffer can synchronously trigger eviction of all segments of that stream, including a replacement under construction.
+  - A filter can forward its draws to the compositor. On primitive destruction the device queues eviction for
+    every backend that recorded the stream. Each consumer drains its own queue before recording again,
+    since a new primitive can reuse both the address and the generation counters.
+  - Keep live uniform offsets stable for cached draws. Retire a stream's transform and material
+    offsets together with its cached commands. Reuse them only after the owning frame slot's
+    fence completes, including when memory pressure evicts a stream during recording.
   - Mesh builds its richer active/replacement static state on top of those shared utilities via `ZVulkanMeshStreamCoordinator`.
   - Cone, sphere, ellipsoid, and line contexts use the same shared utilities directly for their geometry/appearance cache families. Keep new Vulkan geometry upload/promotion policy in the shared coordinators instead of reintroducing per-context ad hoc maps.
   - Static cache eviction is a broker resource class. Eviction only changes cache/promote state; source geometry remains owned by documents/renderers, so rendering correctness must not depend on a stream staying promoted.
 - Mesh static promotion cache (Vulkan): promoted mesh SoA buffers are keyed by immutable stream identity (`streamKey`) plus vertex payload layout (`colorSource`).
   - Replacing a mesh invalidates its vertex colors and texture coordinates along with its positions, normals and
     indices. Single-color and picking values belong to the draw and can change without a geometry upload.
+  - Allocate transient slices normally. Skip packing only when the same stream, layout, counts and generations
+    occupy the same range on one completed upload page on consecutive uses. Never retain a transient binding
+    across submissions. Rebuild draw parameters and advance pending static copies on every reuse.
+  - For non-progressive tiled exports, transformed mesh batches that fit on one device-local upload page
+    can draw directly from that page. Keep existing static buffers and their replacements on the normal path.
+  - Omit clip distances only for single-pass meshes without active planes. Keep the original vertex
+    programs together for depth peeling and per-pixel lists. Their passes must agree on coverage and depth.
   - Only vertex-colored meshes need a color per vertex. Uniform and textured meshes use one placeholder
     for the declared color input. Keep its instance rate consistent with single-instance draws starting at zero.
   - When one pass in the current submission has already staged upload slices for a promoted mesh stream, later passes with the same immutable stream reuse those upload slices until the deferred upload->static copies flush at submission end. This avoids double-staging the same mesh stream before the static buffers become bindable on the next submission.

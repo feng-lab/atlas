@@ -11,6 +11,11 @@
 #ifndef ATLAS_CLIP_DISTANCE_EXTRA_FRAG_GLSLINC
 #define ATLAS_CLIP_DISTANCE_EXTRA_FRAG_GLSLINC
 
+#ifdef ATLAS_NO_CLIP_PLANES
+bool atlas_should_reject_extra_clip_planes() { return false; }
+void atlas_discard_extra_clip_planes() {}
+#else
+
 #include "clip_distance_config.glslinc"
 
 layout(location = ATLAS_CLIP_DISTANCE_LOCATION) in float atlas_clip_distance[ATLAS_MAX_CLIP_PLANES];
@@ -47,4 +52,5 @@ void atlas_discard_extra_clip_planes()
 #endif
 }
 
+#endif // ATLAS_NO_CLIP_PLANES
 #endif // ATLAS_CLIP_DISTANCE_EXTRA_FRAG_GLSLINC

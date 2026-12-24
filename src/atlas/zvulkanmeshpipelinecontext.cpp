@@ -265,8 +265,16 @@ void ZVulkanMeshPipelineContext::evictStream(uint64_t streamKey)
   }
 
   for (auto& [frameKey, cache] : m_uboCacheByFrameKey) {
-    (void)frameKey;
-    cache.byStream.erase(streamKey);
+    if (auto stream = cache.byStream.extract(streamKey)) {
+      for (const auto& entry : stream.mapped().objectTransforms) {
+        m_backend.retirePersistentTransform(frameKey, entry.objectTransformsOffset);
+      }
+      for (const auto& [key, entries] : stream.mapped().materials) {
+        for (const auto& entry : entries) {
+          m_backend.retirePersistentMaterial(frameKey, entry.materialOffset);
+        }
+      }
+    }
   }
 
   for (auto it = m_ddpArgsByStream.begin(); it != m_ddpArgsByStream.end();) {
@@ -332,7 +340,8 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
     }
   }
 
-  uploadGeometry(payload);
+  const bool tiledExport = renderer.viewState().tile.has_value() && !renderer.currentRenderPassIsProgressive();
+  uploadGeometry(payload, tiledExport);
   if (m_draws.empty() || m_vertexCount == 0) {
     return;
   }
@@ -561,89 +570,38 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
 
   void* frameKey = m_backend.activeFrameKey();
   CHECK(frameKey != nullptr) << "Mesh record called without an active Vulkan frame-slot key";
-  const vk::Buffer dummyVertexBuffer = m_backend.dummyVertexBuffer();
-  CHECK(static_cast<VkBuffer>(dummyVertexBuffer) != VK_NULL_HANDLE) << "Mesh pipeline missing dummy vertex buffer";
-
+  // The shader declares all three texture inputs even when specialization
+  // disables them. Each stride fits in the position stream, so every binding
+  // covers the full vertex range. Use the same bindings for cached commands.
+  std::array<vk::Buffer, 6> vertexBuffers{m_posBuffer,
+                                          m_normBuffer,
+                                          m_colorBuffer,
+                                          m_posBuffer,
+                                          m_posBuffer,
+                                          m_posBuffer};
+  std::array<vk::DeviceSize, 6> vertexOffsets{m_posOffset,
+                                              m_normOffset,
+                                              m_colorOffset,
+                                              m_posOffset,
+                                              m_posOffset,
+                                              m_posOffset};
+  if (m_texBinding != TexBinding::None) {
+    CHECK(m_texBuffer);
+    const size_t binding = m_texBinding == TexBinding::Tex1D ? 3 : m_texBinding == TexBinding::Tex2D ? 4 : 5;
+    vertexBuffers[binding] = m_texBuffer;
+    vertexOffsets[binding] = m_texOffset;
+  }
   auto bindCommonBuffers = [&](vk::raii::CommandBuffer& cb) {
-    std::array<vk::Buffer, 3> baseBufs{m_posBuffer, m_normBuffer, m_colorBuffer};
-    std::array<vk::DeviceSize, 3> baseOffs{m_posOffset, m_normOffset, m_colorOffset};
-    cb.bindVertexBuffers(0, baseBufs, baseOffs);
-
-    std::array<vk::Buffer, 3> texBufs{dummyVertexBuffer, dummyVertexBuffer, dummyVertexBuffer};
-    std::array<vk::DeviceSize, 3> texOffs{vk::DeviceSize(0), vk::DeviceSize(0), vk::DeviceSize(0)};
-    if (m_texBinding != TexBinding::None && m_texBuffer) {
-      uint32_t texBindingIndex = 3;
-      if (!m_backend.device().supportsVertexInputDynamicState()) {
-        switch (m_texBinding) {
-          case TexBinding::Tex1D:
-            texBindingIndex = 3;
-            break;
-          case TexBinding::Tex2D:
-            texBindingIndex = 4;
-            break;
-          case TexBinding::Tex3D:
-            texBindingIndex = 5;
-            break;
-          default:
-            break;
-        }
-      }
-      CHECK(texBindingIndex >= 3u && texBindingIndex <= 5u) << "Mesh tex binding index out of range";
-      texBufs[texBindingIndex - 3u] = m_texBuffer;
-      texOffs[texBindingIndex - 3u] = m_texOffset;
-    }
-    cb.bindVertexBuffers(3, texBufs, texOffs);
-
+    cb.bindVertexBuffers(0, vertexBuffers, vertexOffsets);
     if (m_indexCount > 0 && m_indexUploadBuffer) {
       cb.bindIndexBuffer(m_indexUploadBuffer, m_indexUploadOffset, vk::IndexType::eUint32);
     }
   };
 
-  // Precompute stable vertex/index binding state for secondary cache signatures.
-  std::array<vk::Buffer, 6> signatureVertexBuffers{m_posBuffer,
-                                                   m_normBuffer,
-                                                   m_colorBuffer,
-                                                   dummyVertexBuffer,
-                                                   dummyVertexBuffer,
-                                                   dummyVertexBuffer};
-  std::array<vk::DeviceSize, 6> signatureVertexOffsets{
-    m_posOffset,
-    m_normOffset,
-    m_colorOffset,
-    vk::DeviceSize(0),
-    vk::DeviceSize(0),
-    vk::DeviceSize(0),
-  };
-  if (m_texBinding != TexBinding::None && m_texBuffer) {
-    uint32_t texBindingIndex = 3;
-    if (!m_backend.device().supportsVertexInputDynamicState()) {
-      switch (m_texBinding) {
-        case TexBinding::Tex1D:
-          texBindingIndex = 3;
-          break;
-        case TexBinding::Tex2D:
-          texBindingIndex = 4;
-          break;
-        case TexBinding::Tex3D:
-          texBindingIndex = 5;
-          break;
-        default:
-          break;
-      }
-    }
-    CHECK(texBindingIndex >= 3u && texBindingIndex <= 5u) << "Mesh tex binding index out of range";
-    signatureVertexBuffers[texBindingIndex] = m_texBuffer;
-    signatureVertexOffsets[texBindingIndex] = m_texOffset;
+  std::array<uint64_t, 6> vertexSegmentIds{};
+  for (size_t i = 0; i < vertexBuffers.size(); ++i) {
+    vertexSegmentIds[i] = m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[i]);
   }
-
-  std::array<uint64_t, 6> signatureVertexSegmentIds{
-    m_backend.staticArenaSegmentIdForBuffer(signatureVertexBuffers[0]),
-    m_backend.staticArenaSegmentIdForBuffer(signatureVertexBuffers[1]),
-    m_backend.staticArenaSegmentIdForBuffer(signatureVertexBuffers[2]),
-    m_backend.staticArenaSegmentIdForBuffer(signatureVertexBuffers[3]),
-    m_backend.staticArenaSegmentIdForBuffer(signatureVertexBuffers[4]),
-    m_backend.staticArenaSegmentIdForBuffer(signatureVertexBuffers[5]),
-  };
 
   vk::Buffer signatureIndexBuffer{};
   vk::DeviceSize signatureIndexOffset = 0;
@@ -656,15 +614,11 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
     signatureIndexSegmentId = m_backend.staticArenaSegmentIdForBuffer(signatureIndexBuffer);
   }
 
-  uint64_t signatureTexSegmentId = 0;
-  if (m_texBinding != TexBinding::None && m_texBuffer) {
-    signatureTexSegmentId = m_backend.staticArenaSegmentIdForBuffer(m_texBuffer);
-  }
-
-  const bool allStaticSegments = (signatureVertexSegmentIds[0] != 0) && (signatureVertexSegmentIds[1] != 0) &&
-                                 (signatureVertexSegmentIds[2] != 0) &&
-                                 ((m_texBinding == TexBinding::None) || (signatureTexSegmentId != 0)) &&
-                                 ((m_indexCount == 0) || (signatureIndexSegmentId != 0));
+  const bool allStaticSegments = std::ranges::all_of(vertexSegmentIds,
+                                                     [](uint64_t id) {
+                                                       return id != 0;
+                                                     }) &&
+                                 (m_indexCount == 0 || signatureIndexSegmentId != 0);
 
   const uint32_t oitRingIndex = m_backend.sharedOITDescriptorSetRingIndex();
   const vk::DescriptorSet dsOit = m_backend.sharedOITDescriptorSet();
@@ -689,6 +643,13 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
     key.colorSource = payload.colorSource;
     key.meshType = kMeshTypes[meshTypeIndex];
     key.wireframe = wireframe;
+    // Keep the original vertex programs together for multi-pass transparency.
+    // Removing the last use of world position in the depth-only program can
+    // change its projected depth relative to the shading pass on Metal.
+    using Hook = Z3DRendererBase::ShaderHookType;
+    const bool singlePass =
+      shaderHook == Hook::Normal || shaderHook == Hook::WeightedAverageInit || shaderHook == Hook::WeightedBlendedInit;
+    key.omitClipDistances = singlePass && (!batch.clipPlanes.enabled || batch.clipPlanes.planeCount == 0);
     key.fogMode = fogMode;
     key.shaderHookType = shaderHook;
     key.colorFormats = formats.colorFormats;
@@ -973,9 +934,9 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
       signature.fixedDynamicOffsets = {static_cast<uint32_t>(m_dynLightingOffset),
                                        static_cast<uint32_t>(m_dynFrameTransformsOffset),
                                        static_cast<uint32_t>(m_dynObjectTransformsOffset)};
-      signature.vertexBuffers = signatureVertexBuffers;
-      signature.vertexOffsets = signatureVertexOffsets;
-      signature.vertexBufferSegmentIds = signatureVertexSegmentIds;
+      signature.vertexBuffers = vertexBuffers;
+      signature.vertexOffsets = vertexOffsets;
+      signature.vertexBufferSegmentIds = vertexSegmentIds;
       signature.indexBuffer = signatureIndexBuffer;
       signature.indexOffset = signatureIndexOffset;
       signature.indexBufferSegmentId = signatureIndexSegmentId;
@@ -1187,7 +1148,7 @@ void ZVulkanMeshPipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
       return;
     }
 
-    auto slice = m_backend.suballocatePersistentUniformFor(payload, sizeof(ObjectTransformsUBOStd140));
+    auto slice = m_backend.suballocatePersistentUniformFor<ObjectTransformsUBOStd140>(payload);
     std::memcpy(slice.mapped, &transforms, sizeof(transforms));
     m_dynObjectTransformsOffset = slice.offset;
 
@@ -1308,7 +1269,7 @@ void ZVulkanMeshPipelineContext::updateMaterialUBO(Z3DRendererBase& renderer,
       return;
     }
 
-    auto slice = m_backend.suballocatePersistentUniformFor(payload, sizeof(MaterialUBOStd140));
+    auto slice = m_backend.suballocatePersistentUniformFor<MaterialUBOStd140>(payload);
     std::memcpy(slice.mapped, &material, sizeof(material));
     m_dynMaterialOffset = slice.offset;
 
@@ -1367,15 +1328,16 @@ ZVulkanMeshPipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     }
   };
 
-  const auto fragmentShader = selectFragmentShader(key.shaderHookType);
+  const auto prefix = key.omitClipDistances ? QStringLiteral("unclipped_") : QString{};
+  const auto fragmentShader = prefix + selectFragmentShader(key.shaderHookType);
 
   const bool depthOnlyPass = (key.shaderHookType == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit ||
                               key.shaderHookType == Z3DRendererBase::ShaderHookType::PerPixelFragmentListCount);
 
-  // Use the depth-only mesh vertex shader for OIT init/count passes. The corresponding
-  // fragment shaders rely on gl_FragCoord and compile (-O) to have no stage inputs,
-  // so exporting varyings from mesh.vert would trigger Vulkan interface warnings.
-  const QString vertexShader = depthOnlyPass ? QStringLiteral("mesh_depth.vert.spv") : QStringLiteral("mesh.vert.spv");
+  // OIT init/count needs position and any active clip distances, but no
+  // color, normal or texture coordinates.
+  const QString vertexShader =
+    prefix + (depthOnlyPass ? QStringLiteral("mesh_depth.vert.spv") : QStringLiteral("mesh.vert.spv"));
 
   instance.shader = std::make_unique<ZVulkanShader>(device,
                                                     ZVulkanShader::spirvResourcePath(vertexShader),
@@ -1562,7 +1524,7 @@ ZVulkanMeshPipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
   return inserted->second;
 }
 
-void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
+void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload, bool tiledExport)
 {
   m_draws.clear();
   m_vertexCount = 0;
@@ -1608,6 +1570,9 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
     return;
   }
 
+  // Draw offsets also index the packed host arrays.
+  CHECK_LE(totalVertices, std::numeric_limits<uint32_t>::max());
+  CHECK_LE(totalIndices, std::numeric_limits<uint32_t>::max());
   // Track totals for draw and binding decisions
   m_vertexCount = totalVertices;
   m_indexCount = totalIndices;
@@ -1732,13 +1697,10 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
 
     if (CacheEntry* entry = m_streamCoordinator.findEntry(key)) {
       if ((entry->replacement.allocated || entry->replacement.readyToActivate) &&
-          !ZVulkanMeshStreamCoordinator::stateMatches(ZVulkanMeshStreamCoordinator::replacementStateForEntry(*entry),
-                                                      currentState)) {
+          entry->replacement.state != currentState) {
         m_streamCoordinator.clearReplacement(*entry);
       }
-      if (entry->replacement.readyToActivate &&
-          ZVulkanMeshStreamCoordinator::stateMatches(ZVulkanMeshStreamCoordinator::replacementStateForEntry(*entry),
-                                                     currentState)) {
+      if (entry->replacement.readyToActivate) {
         m_streamCoordinator.activateReplacement(*entry);
         m_streamCoordinator.touchStaticStream(key.streamKey);
       }
@@ -1843,112 +1805,82 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
     indexPtr = static_cast<uint32_t*>(idxSlice.mapped);
   }
 
-  auto* posOut = static_cast<glm::vec3*>(posSlice.mapped);
-  auto* normOut = static_cast<glm::vec3*>(normSlice.mapped);
-  auto* colorOut = static_cast<glm::vec4*>(colorSlice.mapped);
-  if (!perVertexColor) {
-    *colorOut = glm::vec4(1.f);
-  }
-
-  size_t vertexCursor = 0;
-  size_t indexCursor = 0;
-
-  for (size_t meshIdx = 0; meshIdx < payload.meshes.size(); ++meshIdx) {
-    ZMesh* mesh = payload.meshes[meshIdx];
-    if (!mesh || mesh->numVertices() == 0) {
-      continue;
+  // Allocation can evict a stream, so look it up again after acquiring every
+  // slice. The key fixes the attribute layout. With unchanged counts and the
+  // same first offset, the remaining offsets on a single page are identical.
+  const auto page = m_backend.uploadPageUseForRange(posSlice);
+  CacheEntry* entryPtr = cacheKey ? m_streamCoordinator.findEntry(*cacheKey) : nullptr;
+  rebuildDrawListFromPayload();
+  if (entryPtr && entryPtr->canReuseUpload(currentState, page, posSlice.offset)) {
+    VLOG(2) << "VK mesh upload reused: bytes=" << posBytes + normBytes + colorBytes + texBytes + idxSlice.size;
+  } else {
+    auto* posOut = static_cast<glm::vec3*>(posSlice.mapped);
+    auto* normOut = static_cast<glm::vec3*>(normSlice.mapped);
+    auto* colorOut = static_cast<glm::vec4*>(colorSlice.mapped);
+    if (!perVertexColor) {
+      *colorOut = glm::vec4(1.f);
     }
+    for (const auto& draw : m_draws) {
+      const auto* mesh = draw.mesh;
+      const size_t vertexCursor = draw.firstVertex;
+      const auto& positions = mesh->vertices();
+      const auto& normals = mesh->normals();
+      const auto& colors = mesh->colors();
+      const auto& tex1D = mesh->textureCoordinates1D();
+      const auto& tex2D = mesh->textureCoordinates2D();
+      const auto& tex3D = mesh->textureCoordinates3D();
 
-    MeshDraw draw{};
-    draw.mesh = mesh;
-    draw.payloadMeshIndex = meshIdx;
-    draw.firstVertex = static_cast<uint32_t>(vertexCursor);
-    draw.vertexCount = static_cast<uint32_t>(mesh->numVertices());
+      const bool hasVertexColors = perVertexColor && colors.size() >= mesh->numVertices();
+      const bool fallbackColorNeeded = perVertexColor && !hasVertexColors;
 
-    const auto& positions = mesh->vertices();
-    const auto& normals = mesh->normals();
-    const auto& colors = mesh->colors();
-    const auto& tex1D = mesh->textureCoordinates1D();
-    const auto& tex2D = mesh->textureCoordinates2D();
-    const auto& tex3D = mesh->textureCoordinates3D();
-
-    const bool hasVertexColors = perVertexColor && colors.size() >= mesh->numVertices();
-    const bool fallbackColorNeeded = perVertexColor && !hasVertexColors;
-
-    // Positions
-    std::memcpy(posOut + vertexCursor, positions.data(), positions.size() * sizeof(glm::vec3));
-    // Normals (ensure size matches)
-    if (normals.size() == positions.size()) {
-      std::memcpy(normOut + vertexCursor, normals.data(), normals.size() * sizeof(glm::vec3));
-    } else {
-      for (size_t v = 0; v < positions.size(); ++v) {
-        normOut[vertexCursor + v] = glm::vec3(0.0f, 0.0f, 1.0f);
-      }
-    }
-    // Colors
-    if (hasVertexColors) {
-      std::memcpy(colorOut + vertexCursor, colors.data(), positions.size() * sizeof(glm::vec4));
-    } else if (fallbackColorNeeded) {
-      std::fill_n(colorOut + vertexCursor, positions.size(), glm::vec4(1.f));
-    }
-    // Texture coordinates (one active binding only)
-    if (m_texBinding == TexBinding::Tex1D) {
-      auto* tOut = static_cast<float*>(texSlice.mapped);
-      for (size_t v = 0; v < positions.size(); ++v) {
-        tOut[vertexCursor + v] = tex1D.size() > v ? tex1D[v] : 0.0f;
-      }
-    } else if (m_texBinding == TexBinding::Tex2D) {
-      auto* tOut = static_cast<glm::vec2*>(texSlice.mapped);
-      if (tex2D.size() == positions.size()) {
-        std::memcpy(tOut + vertexCursor, tex2D.data(), tex2D.size() * sizeof(glm::vec2));
+      // Positions
+      std::memcpy(posOut + vertexCursor, positions.data(), positions.size() * sizeof(glm::vec3));
+      // Normals (ensure size matches)
+      if (normals.size() == positions.size()) {
+        std::memcpy(normOut + vertexCursor, normals.data(), normals.size() * sizeof(glm::vec3));
       } else {
         for (size_t v = 0; v < positions.size(); ++v) {
-          tOut[vertexCursor + v] = glm::vec2(0.0f);
+          normOut[vertexCursor + v] = glm::vec3(0.0f, 0.0f, 1.0f);
         }
       }
-    } else if (m_texBinding == TexBinding::Tex3D) {
-      auto* tOut = static_cast<glm::vec3*>(texSlice.mapped);
-      if (tex3D.size() == positions.size()) {
-        std::memcpy(tOut + vertexCursor, tex3D.data(), tex3D.size() * sizeof(glm::vec3));
-      } else {
+      // Colors
+      if (hasVertexColors) {
+        std::memcpy(colorOut + vertexCursor, colors.data(), positions.size() * sizeof(glm::vec4));
+      } else if (fallbackColorNeeded) {
+        std::fill_n(colorOut + vertexCursor, positions.size(), glm::vec4(1.f));
+      }
+      // Texture coordinates (one active binding only)
+      if (m_texBinding == TexBinding::Tex1D) {
+        auto* tOut = static_cast<float*>(texSlice.mapped);
         for (size_t v = 0; v < positions.size(); ++v) {
-          tOut[vertexCursor + v] = glm::vec3(0.0f);
+          tOut[vertexCursor + v] = tex1D.size() > v ? tex1D[v] : 0.0f;
+        }
+      } else if (m_texBinding == TexBinding::Tex2D) {
+        auto* tOut = static_cast<glm::vec2*>(texSlice.mapped);
+        if (tex2D.size() == positions.size()) {
+          std::memcpy(tOut + vertexCursor, tex2D.data(), tex2D.size() * sizeof(glm::vec2));
+        } else {
+          for (size_t v = 0; v < positions.size(); ++v) {
+            tOut[vertexCursor + v] = glm::vec2(0.0f);
+          }
+        }
+      } else if (m_texBinding == TexBinding::Tex3D) {
+        auto* tOut = static_cast<glm::vec3*>(texSlice.mapped);
+        if (tex3D.size() == positions.size()) {
+          std::memcpy(tOut + vertexCursor, tex3D.data(), tex3D.size() * sizeof(glm::vec3));
+        } else {
+          for (size_t v = 0; v < positions.size(); ++v) {
+            tOut[vertexCursor + v] = glm::vec3(0.0f);
+          }
         }
       }
-    }
 
-    vertexCursor += mesh->numVertices();
-
-    const auto& indices = mesh->indices();
-    if (!indices.empty() && indexPtr) {
-      draw.indexed = true;
-      draw.firstIndex = static_cast<uint32_t>(indexCursor);
-      draw.indexCount = static_cast<uint32_t>(indices.size());
-      for (size_t idx = 0; idx < indices.size(); ++idx) {
-        indexPtr[indexCursor + idx] = static_cast<uint32_t>(indices[idx]);
+      if (draw.indexed) {
+        const auto& indices = mesh->indices();
+        std::copy(indices.begin(), indices.end(), indexPtr + draw.firstIndex);
       }
-      indexCursor += indices.size();
     }
-
-    if (payload.pickingPass) {
-      draw.useFallbackColor = true;
-      if (meshIdx < payload.meshPickingColors.size()) {
-        draw.fallbackColor = payload.meshPickingColors[meshIdx];
-      } else {
-        draw.fallbackColor = glm::vec4(0.0f);
-      }
-    } else {
-      draw.useFallbackColor = fallbackColorNeeded;
-      draw.fallbackColor = fallbackColorNeeded ? kFallbackMeshColor : glm::vec4(1.0f);
-    }
-
-    m_draws.push_back(draw);
   }
-
-  // ScopedMap unmaps automatically on destruction.
-
-  m_vertexCount = totalVertices;
-  m_indexCount = totalIndices;
 
   auto rememberPendingUploadBinding = [&](const CacheKey& key) {
     PendingUploadBinding binding{};
@@ -1957,34 +1889,33 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
     binding.color = colorSlice;
     binding.tex = texSlice;
     binding.index = idxSlice;
-    binding.vertexCount = static_cast<uint32_t>(m_vertexCount);
-    binding.indexCount = static_cast<uint32_t>(m_indexCount);
-    binding.posGen = payload.posGen;
-    binding.normGen = payload.normGen;
-    binding.colorGen = payload.colorGen;
-    binding.texGen = payload.texGen;
-    binding.indexGen = payload.indexGen;
+    binding.state = currentState;
     m_streamCoordinator.rememberPendingUploadBinding(key, binding);
   };
 
-  // Attempt static SoA promotion based on renderer identity + gen counters.
   if (cacheKey) {
     const CacheKey& key = *cacheKey;
     const auto updateGuard = m_streamCoordinator.protectDuringUpdate(key.streamKey);
-    CacheEntry* entryPtr = m_streamCoordinator.findEntry(key);
+    const auto rememberUpload = [&](CacheEntry& entry) {
+      entry.latestState = currentState;
+      entry.uploadPageUse = page.current;
+      entry.uploadOffset = posSlice.offset;
+    };
+    // A tiled LOD export replays the same selection until the camera changes.
+    // When the complete upload is already device-local, keep its placement
+    // stable instead of duplicating each segment in a static buffer. Leave
+    // existing static entries and their pending replacements on the usual path.
+    if (tiledExport && !payload.perMeshPosTransforms.empty() && page.deviceLocal &&
+        (!entryPtr || !entryPtr->promoted)) {
+      auto& entry = m_streamCoordinator.ensureEntry(key);
+      entry.unchangedFrames = 0;
+      rememberUpload(entry);
+      rememberPendingUploadBinding(key);
+      return;
+    }
     const int kPromotionThreshold = 2; // frames unchanged before promotion
     const size_t idxBytes = totalIndices * sizeof(uint32_t);
     const auto promoteToStatics = [&](CacheEntry& dstEntry, size_t* stagedBytesOut) -> bool {
-      Z3DRendererVulkanBackend::UploadSlice idxUpload{};
-      const Z3DRendererVulkanBackend::UploadSlice* idxSrc = nullptr;
-      if (idxBytes > 0) {
-        if (!m_indexUploadBuffer) {
-          return false;
-        }
-        idxUpload = Z3DRendererVulkanBackend::UploadSlice{m_indexUploadBuffer, m_indexUploadOffset, nullptr, idxBytes};
-        idxSrc = &idxUpload;
-      }
-
       size_t stagedBytes = 0;
       if (!vulkan::allocateAndScheduleStaticCopies(
             m_backend,
@@ -1993,13 +1924,12 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
               {&dstEntry.vbNorm,  &normSlice,                         normBytes,  alignof(glm::vec3), false},
               {&dstEntry.vbColor, &colorSlice,                        colorBytes, alignof(glm::vec4), false},
               {&dstEntry.vbTex,   texBytes > 0 ? &texSlice : nullptr, texBytes,   4,                  false},
-              {&dstEntry.ib,      idxSrc,                             idxBytes,   alignof(uint32_t),  true }
+              {&dstEntry.ib,      idxBytes > 0 ? &idxSlice : nullptr, idxBytes,   alignof(uint32_t),  true }
       },
             &stagedBytes)) {
         return false;
       }
 
-      dstEntry.hasTex = texBytes > 0;
       if (stagedBytesOut != nullptr) {
         *stagedBytesOut = stagedBytes;
       }
@@ -2047,14 +1977,7 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
         m_streamCoordinator.clearReplacement(entry);
         return false;
       }
-      entry.replacement.vertexCount = currentState.vertexCount;
-      entry.replacement.indexCount = currentState.indexCount;
-      entry.replacement.posGen = currentState.posGen;
-      entry.replacement.normGen = currentState.normGen;
-      entry.replacement.colorGen = currentState.colorGen;
-      entry.replacement.texGen = currentState.texGen;
-      entry.replacement.indexGen = currentState.indexGen;
-      entry.replacement.hasTex = currentState.hasTex;
+      entry.replacement.state = currentState;
       entry.replacement.posCopiedBytes = 0;
       entry.replacement.normCopiedBytes = 0;
       entry.replacement.colorCopiedBytes = 0;
@@ -2116,8 +2039,7 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
         scheduleChunk(entry.replacement.vbTex, texSlice, texBytes, entry.replacement.texCopiedBytes, false);
       }
       if (idxBytes > 0) {
-        Z3DRendererVulkanBackend::UploadSlice idxUpload{m_indexUploadBuffer, m_indexUploadOffset, nullptr, idxBytes};
-        scheduleChunk(entry.replacement.ib, idxUpload, idxBytes, entry.replacement.indexCopiedBytes, true);
+        scheduleChunk(entry.replacement.ib, idxSlice, idxBytes, entry.replacement.indexCopiedBytes, true);
       }
 
       if (scheduledBytes > 0) {
@@ -2138,8 +2060,8 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
 
     if (entryPtr == nullptr) {
       CacheEntry& insertedEntry = m_streamCoordinator.ensureEntry(key);
-      ZVulkanMeshStreamCoordinator::updateActiveState(insertedEntry, currentState);
-      ZVulkanMeshStreamCoordinator::updateLatestState(insertedEntry, currentState);
+      insertedEntry.activeState = currentState;
+      rememberUpload(insertedEntry);
 
       // UX: stage into device-local statics on first sight so steady-state
       // frames can bind fast device-local buffers starting on the next frame.
@@ -2163,95 +2085,52 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
       }
     } else {
       CacheEntry& entry = *entryPtr;
-      const bool latestSame =
-        ZVulkanMeshStreamCoordinator::stateMatches(ZVulkanMeshStreamCoordinator::latestStateForEntry(entry),
-                                                   currentState);
-      if (latestSame) {
+      if (entry.latestState == currentState) {
         entry.unchangedFrames++;
       } else {
         entry.unchangedFrames = 0;
       }
-      ZVulkanMeshStreamCoordinator::updateLatestState(entry, currentState);
+      rememberUpload(entry);
 
-      const bool sizeUnchanged = entry.vertexCount == m_vertexCount && entry.indexCount == m_indexCount;
-      const bool posSame = entry.posGen == payload.posGen;
-      const bool normSame = entry.normGen == payload.normGen;
-      const bool texSame = entry.texGen == payload.texGen;
-      const bool idxSame = entry.indexGen == payload.indexGen;
-      const bool colorSame = entry.colorGen == payload.colorGen;
+      const bool sizeUnchanged = entry.activeState.vertexCount == currentState.vertexCount &&
+                                 entry.activeState.indexCount == currentState.indexCount;
       if (entry.promoted && !sizeUnchanged) {
         if (entry.unchangedFrames >= kPromotionThreshold) {
           progressReplacement(entry);
         }
-      } else if (entry.promoted && sizeUnchanged) {
-        const bool anyChanged = (!posSame) || (!normSame) || (!colorSame) || (!texSame) || (!idxSame);
-
-        // If this stream is still changing before we've ever bound the static
-        // buffers, drop the statics and fall back to upload-only mode to avoid
-        // paying upload->device copies every frame without a benefit.
-        if (anyChanged && !entry.usedStaticOnce) {
+      } else if (entry.promoted) {
+        // An exact match already took the static fast path above.
+        CHECK(entry.activeState != currentState);
+        if (!entry.usedStaticOnce) {
+          // Avoid paying for static copies that never get drawn.
           m_streamCoordinator.releaseActiveSlices(entry);
           entry.promoted = false;
-          entry.usedStaticOnce = false;
           entry.unchangedFrames = 0;
-          ZVulkanMeshStreamCoordinator::updateActiveState(entry, currentState);
+          entry.activeState = currentState;
         } else {
           size_t restagedBytes = 0;
-          if (!posSame) {
-            m_backend.pinStaticSliceForActiveSubmission(entry.vbPos);
-            m_backend.scheduleStaticCopy(entry.vbPos.buffer, entry.vbPos.offset, posSlice, false);
-            restagedBytes += posBytes;
+          auto restage = [&](const auto& dst, const auto& src, bool isIndex = false) {
+            m_backend.pinStaticSliceForActiveSubmission(dst);
+            m_backend.scheduleStaticCopy(dst.buffer, dst.offset, src, isIndex);
+            restagedBytes += src.size;
+          };
+          if (entry.activeState.posGen != currentState.posGen) {
+            restage(entry.vbPos, posSlice);
           }
-          if (!normSame) {
-            m_backend.pinStaticSliceForActiveSubmission(entry.vbNorm);
-            m_backend.scheduleStaticCopy(entry.vbNorm.buffer, entry.vbNorm.offset, normSlice, false);
-            restagedBytes += normBytes;
+          if (entry.activeState.normGen != currentState.normGen) {
+            restage(entry.vbNorm, normSlice);
           }
-          if (!colorSame) {
-            m_backend.pinStaticSliceForActiveSubmission(entry.vbColor);
-            m_backend.scheduleStaticCopy(entry.vbColor.buffer, entry.vbColor.offset, colorSlice, false);
-            restagedBytes += colorBytes;
+          if (entry.activeState.colorGen != currentState.colorGen) {
+            restage(entry.vbColor, colorSlice);
           }
-          if (texBytes > 0 && !texSame && entry.vbTex) {
-            m_backend.pinStaticSliceForActiveSubmission(entry.vbTex);
-            m_backend.scheduleStaticCopy(entry.vbTex.buffer, entry.vbTex.offset, texSlice, false);
-            restagedBytes += texBytes;
+          if (texBytes > 0 && entry.activeState.texGen != currentState.texGen) {
+            restage(entry.vbTex, texSlice);
           }
-          if (!idxSame && totalIndices > 0 && m_indexUploadBuffer) {
-            Z3DRendererVulkanBackend::UploadSlice idxUpload{m_indexUploadBuffer,
-                                                            m_indexUploadOffset,
-                                                            nullptr,
-                                                            totalIndices * sizeof(uint32_t)};
-            m_backend.pinStaticSliceForActiveSubmission(entry.ib);
-            m_backend.scheduleStaticCopy(entry.ib.buffer, entry.ib.offset, idxUpload, true);
-            restagedBytes += idxBytes;
+          if (idxBytes > 0 && entry.activeState.indexGen != currentState.indexGen) {
+            restage(entry.ib, idxSlice, true);
           }
-          if (restagedBytes > 0) {
-            m_backend.addMeshBytesStaged(restagedBytes);
-          }
-
-          ZVulkanMeshStreamCoordinator::updateActiveState(entry, currentState);
-
-          if (!anyChanged) {
-            // Bind static slices (per-attribute VBs)
-            m_posBuffer = entry.vbPos.buffer;
-            m_normBuffer = entry.vbNorm.buffer;
-            m_colorBuffer = entry.vbColor.buffer;
-            m_texBuffer = entry.vbTex ? entry.vbTex.buffer : vk::Buffer{};
-            m_posOffset = entry.vbPos.offset;
-            m_normOffset = entry.vbNorm.offset;
-            m_colorOffset = entry.vbColor.offset;
-            m_texOffset = entry.hasTex ? entry.vbTex.offset : 0;
-            if (entry.indexCount > 0 && entry.ib) {
-              m_indexUploadBuffer = entry.ib.buffer;
-              m_indexUploadOffset = entry.ib.offset;
-            }
-            m_streamCoordinator.pinActiveSlicesForActiveSubmission(entry);
-            entry.usedStaticOnce = true;
-            CHECK(cacheKey.has_value()) << "Mesh stable static bind requires a cache key";
-            m_streamCoordinator.touchStaticStream(cacheKey->streamKey);
-            return;
-          }
+          m_backend.addMeshBytesStaged(restagedBytes);
+          entry.activeState = currentState;
         }
       }
 
@@ -2262,7 +2141,7 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload)
       if (!entry.promoted && entry.unchangedFrames >= kPromotionThreshold) {
         size_t stagedBytes = 0;
         if (promoteToStatics(entry, &stagedBytes)) {
-          ZVulkanMeshStreamCoordinator::updateActiveState(entry, currentState);
+          entry.activeState = currentState;
           VLOG(1) << fmt::format(
             "VK mesh static promote: reason=stable streamKey={} colorSource={} verts={} idx={} unchangedFrames={} staged={}B picking={}",
             payload.streamKey,
