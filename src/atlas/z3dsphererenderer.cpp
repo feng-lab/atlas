@@ -132,7 +132,7 @@ void Z3DSphereRenderer::compile()
   }
   DCHECK(m_sphereShaderGrp != nullptr);
   m_dataChanged = true;
-  m_sphereShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_sphereShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
 }
 
 std::string Z3DSphereRenderer::generateHeader()
@@ -721,7 +721,6 @@ void Z3DSphereRenderer::createResources(RenderBackend backend)
              << "sphere_func.frag"
              << "lighting2.frag";
   m_sphereShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader());
-  m_sphereShaderGrp->addAllSupportedPostShaders();
 
   m_VAOs = std::make_unique<Z3DVertexArrayObject>(1);
   m_pickingVAOs = std::make_unique<Z3DVertexArrayObject>(1);

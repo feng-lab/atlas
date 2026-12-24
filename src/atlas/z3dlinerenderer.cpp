@@ -53,7 +53,6 @@ void Z3DLineRenderer::createResources(RenderBackend backend)
   normalShaders << "line.vert"
                 << "line.frag";
   m_lineShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader(), "", normalShaders);
-  m_lineShaderGrp->addAllSupportedPostShaders();
 
   if (m_useGeomLineShader) {
     allshaders.clear();
@@ -63,13 +62,11 @@ void Z3DLineRenderer::createResources(RenderBackend backend)
     m_smoothLineShaderGrp->init(allshaders,
                                m_rendererBase.generateHeader() + generateHeader(),
                                m_rendererBase.generateGeomHeader() + generateHeader());
-    m_smoothLineShaderGrp->addAllSupportedPostShaders();
   } else {
     allshaders.clear();
     allshaders << "wideline1.vert"
                << "wideline_func1.frag";
     m_smoothLineShaderGrp1->init(allshaders, m_rendererBase.generateHeader() + generateHeader());
-    m_smoothLineShaderGrp1->addAllSupportedPostShaders();
   }
 
   m_VAO = std::make_unique<Z3DVertexArrayObject>(1);
@@ -230,14 +227,14 @@ void Z3DLineRenderer::compile()
     return;
   }
   DCHECK(m_lineShaderGrp != nullptr);
-  m_lineShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_lineShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
   if (m_useGeomLineShader) {
     DCHECK(m_smoothLineShaderGrp != nullptr);
-    m_smoothLineShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader(),
-                                  m_rendererBase.generateGeomHeader() + generateHeader());
+    m_smoothLineShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader(),
+                                     m_rendererBase.generateGeomHeader() + generateHeader());
   } else {
     DCHECK(m_smoothLineShaderGrp1 != nullptr);
-    m_smoothLineShaderGrp1->rebuild(m_rendererBase.generateHeader() + generateHeader());
+    m_smoothLineShaderGrp1->setHeader(m_rendererBase.generateHeader() + generateHeader());
   }
 }
 

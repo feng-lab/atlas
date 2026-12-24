@@ -20,7 +20,7 @@ void Z3DTextureGlowRenderer::compile()
     return;
   }
   DCHECK(m_glowTextureShaderGrp != nullptr);
-  m_glowTextureShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_glowTextureShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
 }
 
 std::string Z3DTextureGlowRenderer::generateHeader()
@@ -149,7 +149,6 @@ void Z3DTextureGlowRenderer::createResources(RenderBackend backend)
   allshaders << "pass.vert"
              << "glow_func.frag";
   m_glowTextureShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader());
-  m_glowTextureShaderGrp->addAllSupportedPostShaders();
   CHECK_GL_ERROR
 
   m_VAO = std::make_unique<Z3DVertexArrayObject>(1);

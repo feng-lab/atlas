@@ -47,7 +47,7 @@ void Z3DBackgroundRenderer::compile()
     return;
   }
   DCHECK(m_backgroundShaderGrp != nullptr);
-  m_backgroundShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_backgroundShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
 }
 
 std::string Z3DBackgroundRenderer::generateHeader()
@@ -239,7 +239,6 @@ void Z3DBackgroundRenderer::createResources(RenderBackend backend)
   normalShaders << "pass.vert"
                 << "background.frag";
   m_backgroundShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader(), "", normalShaders);
-  m_backgroundShaderGrp->addAllSupportedPostShaders();
 
   m_VBO = std::make_unique<Z3DVertexBufferObject>(1);
 

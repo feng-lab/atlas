@@ -5395,6 +5395,43 @@ void runTranslucentSwcPeelingSmoke(RenderBackend backend)
   EXPECT_EQ(image.pixelColor(0, 0).alpha(), 0);
   EXPECT_NEAR(image.pixelColor(160, 120).alpha(), 128, 1);
   EXPECT_NEAR(image.pixelColor(160, 170).alpha(), 128, 1);
+
+  // Start with peeling, then populate the other passes. A header change
+  // must invalidate programs that are inactive at the time of the change.
+  const std::array methods{QStringLiteral("Dual Depth Peeling"),
+                           QStringLiteral("Weighted Average"),
+                           QStringLiteral("Weighted Blended"),
+                           QStringLiteral("Blend Delayed")};
+  const std::array probes{glm::ivec2(160, 120), glm::ivec2(160, 170)};
+  std::array<QImage, methods.size()> clear;
+  params.fogRange.set({1, 10});
+  params.fogTopColor.set({0.f, 1.f, 0.f});
+  params.fogBottomColor.set({0.f, 1.f, 0.f});
+  for (int pass = 0; pass < 3; ++pass) {
+    SCOPED_TRACE(pass);
+    params.fogMode.select(pass == 1 ? QStringLiteral("Linear") : QStringLiteral("None"));
+    for (size_t i = 0; i < methods.size(); ++i) {
+      SCOPED_TRACE(methods[i].toStdString());
+      params.transparencyMethod.select(methods[i]);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+      const QImage frame(path);
+      ASSERT_EQ(frame.size(), image.size());
+      if (pass == 0) {
+        clear[i] = frame;
+      } else if (pass == 2) {
+        EXPECT_EQ(frame, clear[i]);
+      }
+      for (const auto& p : probes) {
+        EXPECT_EQ(params.pickingManager.pickingObjectAtWidgetPos(p).objectId, id);
+        if (pass == 1) {
+          const auto color = frame.pixelColor(p.x, p.y);
+          EXPECT_EQ(color.alpha(), clear[i].pixelColor(p.x, p.y).alpha());
+          EXPECT_GT(color.green(), color.red() + 60);
+          EXPECT_GT(color.green(), color.blue() + 60);
+        }
+      }
+    }
+  }
 }
 
 TEST(Z3DGeometryTest, OpenGLPeelsTranslucentSwc)

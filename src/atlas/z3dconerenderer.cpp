@@ -165,7 +165,7 @@ void Z3DConeRenderer::compile()
     return;
   }
   DCHECK(m_coneShaderGrp != nullptr);
-  m_coneShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_coneShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
 }
 
 std::string Z3DConeRenderer::generateHeader()
@@ -964,7 +964,6 @@ void Z3DConeRenderer::createResources(RenderBackend backend)
                << "lighting2.frag";
   }
   m_coneShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader());
-  m_coneShaderGrp->addAllSupportedPostShaders();
 
   m_VAOs = std::make_unique<Z3DVertexArrayObject>(1);
   m_pickingVAOs = std::make_unique<Z3DVertexArrayObject>(1);

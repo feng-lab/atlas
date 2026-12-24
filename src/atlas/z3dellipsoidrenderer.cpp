@@ -156,7 +156,7 @@ void Z3DEllipsoidRenderer::compile()
   }
   DCHECK(m_ellipsoidShaderGrp != nullptr);
   m_dataChanged = true;
-  m_ellipsoidShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_ellipsoidShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
 }
 
 std::string Z3DEllipsoidRenderer::generateHeader()
@@ -836,7 +836,6 @@ void Z3DEllipsoidRenderer::createResources(RenderBackend backend)
              << "ellipsoid_func.frag"
              << "lighting2.frag";
   m_ellipsoidShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader());
-  m_ellipsoidShaderGrp->addAllSupportedPostShaders();
   CHECK_GL_ERROR
 
   m_VAOs = std::make_unique<Z3DVertexArrayObject>(1);

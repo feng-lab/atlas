@@ -19,7 +19,7 @@ void Z3DTextureCopyRenderer::compile()
     return;
   }
   DCHECK(m_copyTextureShaderGrp != nullptr);
-  m_copyTextureShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_copyTextureShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
 }
 
 std::string Z3DTextureCopyRenderer::generateHeader() const
@@ -154,7 +154,6 @@ void Z3DTextureCopyRenderer::createResources(RenderBackend backend)
   normalShaders << "pass.vert"
                 << "copyimage.frag";
   m_copyTextureShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader(), "", normalShaders);
-  m_copyTextureShaderGrp->addAllSupportedPostShaders();
 
   m_VAO = std::make_unique<Z3DVertexArrayObject>(1);
 }

@@ -89,7 +89,7 @@ void Z3DFontRenderer::compile()
     return;
   }
   DCHECK(m_fontShaderGrp != nullptr);
-  m_fontShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_fontShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
 }
 
 std::vector<glm::vec4>* Z3DFontRenderer::getColors()
@@ -425,7 +425,6 @@ void Z3DFontRenderer::createResources(RenderBackend backend)
   normalShaders << "almag.vert"
                 << "almag.frag";
   m_fontShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader(), "", normalShaders);
-  m_fontShaderGrp->addAllSupportedPostShaders();
 
   m_dataChanged = true;
   m_pickingDataChanged = true;

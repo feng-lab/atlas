@@ -860,6 +860,13 @@ changes.
   pixels of the stationary 201-SWC view on both backends. Switching fog off restores the
   opaque frame exactly. The tiled geometry tests check attenuation at the picked surface
   depth, alpha, object identity and the independent orientation arrows.
+- [x] **Link OpenGL geometry programs on demand.** In the M5 Pro export of `testscene2.scene`,
+  links fell from 25,360 to 424. Without instrumentation, mean process time in opposite orders
+  fell from 12.58 to 2.05 seconds and peak footprint fell by 560 MiB. In the 201-SWC animation
+  with four fog changes, export time fell from 21.31 to 2.13 seconds. With fog disabled the
+  first draw took 557 ms instead of 275 ms, but the time from starting the animation command
+  through that draw fell from 6.75 to 1.64 seconds. In two 90-frame runs per build the median
+  after the first frame stayed within 1% (26.33 and 26.11 ms). All paired captures matched.
 - [x] **Isolate PPLL color differences on repeated views.** Across 18 stationary 420 × 316
   frames of 201 half-transparent SWCs at 2×2 supersampling, all nine varying pixels contained
   fragments with identical depth and different colors. Opacity stayed fixed. Each pixel's

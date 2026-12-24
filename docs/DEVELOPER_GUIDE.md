@@ -2152,6 +2152,9 @@ OpenGL Context and Shaders
 
 - Context: offscreen `QOffscreenSurface` + `Z3DContext`; `glbinding` used for function resolution and optional debug callbacks.
 - Shader headers: `Z3DRendererBase::generateHeader()` injects `#version`, fog, clip planes, light count; renderers add feature defines (NUM_VOLUMES, MAX_PROJ_MERGE, ISO, etc.).
+- Each `Z3DShaderGroup` owns its linked programs. Resolve a pass on first access, including attribute
+  queries during vertex array setup. Changing either shader header invalidates every pass, even those
+  currently inactive. Keep uniforms local to the renderer when reusing compiled shader objects.
 
 Filter Wiring and Parameters
 

@@ -1,6 +1,7 @@
 #include "z3dglobalparameters.h"
 #include "z3drendererbase.h"
 #include "z3dscratchresourcepool.h"
+#include "z3dshadergroup.h"
 
 #include <gtest/gtest.h>
 #include <cstdint>
@@ -37,6 +38,23 @@ TEST(Z3DGlobalParametersTest, RendererStateAndScratchPoolAreInstanceLocal)
   first.ensureRendererState();
   EXPECT_EQ(first.rendererSceneState().sceneAmbient, updatedAmbient);
   EXPECT_EQ(second.rendererSceneState().sceneAmbient, secondCachedAmbient);
+}
+
+TEST(Z3DShaderGroupTest, SetupBeforeFirstDrawNeedsNoOpenGLContext)
+{
+  Z3DScratchResourcePool pool(RenderBackend::OpenGL);
+  RendererParameterState parameters;
+  RendererFrameState frame;
+  RendererViewState view;
+  RendererSceneState scene;
+  Z3DRendererBase renderer(parameters, frame, view, scene, pool, RenderBackend::OpenGL);
+
+  // This executable has no OpenGL context. Unused renderers must never
+  // allocate a program, even if the scene changes while they are hidden.
+  Z3DShaderGroup group(renderer);
+  group.init({"line.vert", "line_func.frag"}, "", "", {"line.vert", "line.frag"});
+  group.setHeader("#define USE_LINEAR_FOG\n");
+  group.setHeader("");
 }
 
 TEST(Z3DRendererOwnershipTest, RejectsRenderTargetLeaseFromAnotherPhysicalPipeline)

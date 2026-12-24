@@ -164,7 +164,7 @@ void Z3DMeshRenderer::compile()
   }
   DCHECK(m_meshShaderGrp != nullptr);
   m_dataChanged = true;
-  m_meshShaderGrp->rebuild(m_rendererBase.generateHeader() + generateHeader());
+  m_meshShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
 }
 
 std::string Z3DMeshRenderer::generateHeader()
@@ -1492,7 +1492,6 @@ void Z3DMeshRenderer::createResources(RenderBackend backend)
              << "lighting2.frag";
   const std::string header = m_rendererBase.generateHeader() + generateHeader();
   m_meshShaderGrp->init(allshaders, header);
-  m_meshShaderGrp->addAllSupportedPostShaders();
 
   m_VAOs = std::make_unique<Z3DVertexArrayObject>(1);
   m_pickingVAOs = std::make_unique<Z3DVertexArrayObject>(1);
