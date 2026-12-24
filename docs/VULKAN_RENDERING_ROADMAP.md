@@ -865,9 +865,15 @@ changes.
   M5 Pro runs with verbose logging off, median export fell from 4.27 to 1.76 seconds
   with matching frames.
   Skipping only the opaque draws still caused repeated evictions and was slower.
+- [x] **Limit Vulkan geometry cache lookups to the requested stream.** On the M5 Pro,
+  six-frame exports of the mixed scene at 512 MiB fell from 1.93 to 1.65 seconds at
+  640-pixel tiles, 2.11 to 1.85 at 720, and 1.78 to 1.59 at 1280. Both 1080-pixel
+  tests stayed within 1% and logged no static geometry evictions in the diagnostic runs.
+  All 168 timed frames matched their respective layout references. In repeated two-frame
+  720-pixel checks both builds logged either 1,806 or 1,808 evictions with identical images.
 - [ ] **Investigate retries that depend on live residency.** At 2160 × 2160 with 1080-pixel
   tiles, all 24 regions still retried at 512 MiB. The two required slots fit in isolation
-  and median export time was similar at 1.90 and 1.89 seconds.
+  at 400.8 MiB. The 24 retries persisted after the geometry cache lookup change.
   Separate reclaimable allocations from pinned resources before predicting a retry. Visibility
   and residency can change between regions.
 - [x] **Preserve slice detail during export when the working set exceeds capacity.** On the M5 Pro

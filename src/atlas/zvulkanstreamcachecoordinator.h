@@ -15,9 +15,32 @@ namespace nim {
 template<typename CacheKey, typename CacheEntry, typename PendingUploadBinding>
 class ZVulkanStreamCacheCoordinator
 {
+  // All geometry and appearance keys sort by stream first. Search by that
+  // prefix so we include every segment and material, even when a key's
+  // default field values would sort after some of its variants.
+  struct CacheOrder
+  {
+    using is_transparent = void;
+
+    bool operator()(const CacheKey& a, const CacheKey& b) const
+    {
+      return a < b;
+    }
+
+    bool operator()(const CacheKey& key, uint64_t stream) const
+    {
+      return key.streamKey < stream;
+    }
+
+    bool operator()(uint64_t stream, const CacheKey& key) const
+    {
+      return stream < key.streamKey;
+    }
+  };
+
 public:
-  using StaticCacheMap = std::map<CacheKey, CacheEntry>;
-  using PendingUploadMap = std::map<CacheKey, PendingUploadBinding>;
+  using StaticCacheMap = std::map<CacheKey, CacheEntry, CacheOrder>;
+  using PendingUploadMap = std::map<CacheKey, PendingUploadBinding, CacheOrder>;
 
   void resetFrame()
   {
@@ -32,27 +55,10 @@ public:
       return;
     }
 
-    for (auto it = m_pendingKeys.begin(); it != m_pendingKeys.end();) {
-      if (it->streamKey == streamKey) {
-        it = m_pendingKeys.erase(it);
-      } else {
-        ++it;
-      }
-    }
-
-    for (auto it = m_pendingUploads.begin(); it != m_pendingUploads.end();) {
-      if (it->first.streamKey == streamKey) {
-        it = m_pendingUploads.erase(it);
-      } else {
-        ++it;
-      }
-    }
-
-    for (auto it = m_staticCache.begin(); it != m_staticCache.end();) {
-      if (it->first.streamKey != streamKey) {
-        ++it;
-        continue;
-      }
+    m_pendingKeys.erase(m_pendingKeys.lower_bound(streamKey), m_pendingKeys.upper_bound(streamKey));
+    m_pendingUploads.erase(m_pendingUploads.lower_bound(streamKey), m_pendingUploads.upper_bound(streamKey));
+    for (auto it = m_staticCache.lower_bound(streamKey);
+         it != m_staticCache.end() && it->first.streamKey == streamKey;) {
       releaseEntry(it->second);
       it = m_staticCache.erase(it);
     }
@@ -108,18 +114,16 @@ public:
                                             BytesForEntryFn&& bytesForEntry) const
   {
     size_t bytes = 0;
-    for (const auto& [key, entry] : m_staticCache) {
-      if (key.streamKey != streamKey) {
-        continue;
-      }
-      bytes += bytesForEntry(entry, domain);
+    for (auto it = m_staticCache.lower_bound(streamKey); it != m_staticCache.end() && it->first.streamKey == streamKey;
+         ++it) {
+      bytes += bytesForEntry(it->second, domain);
     }
     return bytes;
   }
 
 private:
   StaticCacheMap m_staticCache;
-  std::set<CacheKey> m_pendingKeys;
+  std::set<CacheKey, CacheOrder> m_pendingKeys;
   PendingUploadMap m_pendingUploads;
 };
 

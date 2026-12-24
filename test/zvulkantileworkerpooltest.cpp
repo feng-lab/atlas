@@ -312,6 +312,58 @@ TEST(ZVulkanStaticStreamTest, ReclaimSkipsTheStreamBeingUpdatedWithoutChangingIt
   EXPECT_EQ(victim(Domain::Vertex), 2u);
 }
 
+TEST(ZVulkanStaticStreamTest, StreamLookupIncludesAllSegmentsAndMaterials)
+{
+  // Like a sphere appearance key, the default material sorts after false.
+  struct Key
+  {
+    uint64_t streamKey;
+    uint32_t segment;
+    bool dynamicMaterial = true;
+    auto operator<=>(const Key&) const = default;
+  };
+  using Domain = Z3DRendererVulkanBackend::StaticPressureDomain;
+  ZVulkanStreamCacheCoordinator<Key, size_t, size_t> cache;
+  constexpr auto last = std::numeric_limits<uint64_t>::max();
+  constexpr auto target = last - 1;
+  const std::array keys{
+    Key{1, 0},
+    Key{target, 0, false},
+    Key{target, 0},
+    Key{target, 2},
+    Key{last, 1}
+  };
+  for (size_t i = 0; i < keys.size(); ++i) {
+    cache.ensureEntry(keys[i]) = i + 1;
+    cache.markPendingCopy(keys[i]);
+    cache.rememberPendingUploadBinding(keys[i], i + 1);
+  }
+  auto bytes = [&](uint64_t stream) {
+    return cache.staticBytesForStream(stream, Domain::Vertex, [](size_t size, Domain) {
+      return size;
+    });
+  };
+  EXPECT_EQ(bytes(target - 1), 0u);
+  EXPECT_EQ(bytes(target), 9u);
+  std::vector<size_t> released;
+  auto release = [&](size_t size) {
+    released.push_back(size);
+  };
+  cache.evictStream(target, release);
+  cache.evictStream(target, release);
+  EXPECT_EQ(released, (std::vector<size_t>{2, 3, 4}));
+  for (const auto& key : keys) {
+    const bool retained = key.streamKey != target;
+    EXPECT_EQ(cache.findEntry(key) != nullptr, retained);
+    EXPECT_EQ(cache.findPendingUpload(key) != nullptr, retained);
+    EXPECT_EQ(cache.hasPendingCopy(key), retained);
+  }
+  cache.evictStream(last, release);
+  EXPECT_EQ(bytes(last), 0u);
+  EXPECT_EQ(bytes(1), 1u);
+  EXPECT_EQ(released, (std::vector<size_t>{2, 3, 4, 5}));
+}
+
 TEST(ZVulkanStaticStreamTest, StrictBudgetAllocatesOnlyTheRequestedArena)
 {
   if (!vulkanSmokeEnabled()) {
