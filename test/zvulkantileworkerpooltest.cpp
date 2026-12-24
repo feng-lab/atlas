@@ -4,7 +4,9 @@
 #include "z3dgpuinfo.h"
 #include "z3dimg.h"
 #include "z3dimgfilter.h"
+#include "z3dlinerenderer.h"
 #include "z3dperfcollector.h"
+#include "z3dregionannotationview.h"
 #include "z3drendererbackend.h"
 #include "z3drendererbase.h"
 #include "z3drenderervulkanbackend.h"
@@ -28,6 +30,7 @@
 #include "zjson.h"
 #include "zlog.h"
 #include "zmeshdoc.h"
+#include "zregionannotationdoc.h"
 #include "zneuroglancerexternalsource.h"
 #include "zneuroglancerremotecontext.h"
 #include "zparameter.h"
@@ -87,6 +90,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -98,6 +102,7 @@
 ABSL_DECLARE_FLAG(nim::RenderBackend, atlas_default_render_backend);
 ABSL_DECLARE_FLAG(int32_t, atlas_ddp_max_passes);
 ABSL_DECLARE_FLAG(int32_t, atlas_vk_ddp_cpu_chunk_passes);
+ABSL_DECLARE_FLAG(bool, atlas_vk_ddp_indirect_count);
 ABSL_DECLARE_FLAG(uint64_t, atlas_mesh_preferred_triangle_budget_per_segment);
 
 namespace nim {
@@ -416,6 +421,49 @@ TEST(ZVulkanLinearScriptTest, CompletedUploadPagesCanFollowSynchronousWorkAcross
     EXPECT_TRUE(separate.buffer != buffers[1]);
     executor.waitForCompletion(frame);
   });
+}
+
+TEST(ZVulkanLinearScriptTest, DDPDrawArgumentsKeepDistinctSlotsAcrossBufferGrowth)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the DDP argument staging smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  ZVulkanLinearScript script(renderer, *backend, "ddp_arguments_test");
+  std::map<vk::Buffer, vk::DeviceSize> pageEnds;
+  script.commands("stage_draws", {}, [&](Z3DRendererVulkanBackend& active) {
+    active.requireCompletionSafePointWaitForActiveSubmission();
+    // Stage only. This also runs on devices without indirect draw counts.
+    const auto stage = [&](const auto& command) {
+      const auto slot = active.stageDDPArgs(command);
+      ASSERT_TRUE(slot.buffer);
+      EXPECT_EQ(slot.offset % sizeof(uint32_t), 0u);
+      // Offsets can restart at zero only on a different backing buffer.
+      auto [page, inserted] = pageEnds.try_emplace(slot.buffer);
+      if (inserted) {
+        EXPECT_EQ(slot.offset, 0u);
+      }
+      EXPECT_GE(slot.offset, page->second);
+      page->second = slot.offset + sizeof(command);
+    };
+    // Overflow both the initial 64-indexed-command page and its doubled successor.
+    constexpr uint32_t drawsPerType = 128;
+    for (uint32_t i = 0; i < drawsPerType; ++i) {
+      SCOPED_TRACE(i);
+      stage(vk::DrawIndexedIndirectCommand{.indexCount = 3, .instanceCount = 1, .firstIndex = 3 * i});
+      stage(vk::DrawIndirectCommand{.vertexCount = 3, .instanceCount = 1, .firstVertex = 3 * i});
+    }
+  });
+  EXPECT_GE(pageEnds.size(), 3u);
 }
 
 TEST(ZVulkanLinearScriptTest, SynchronousWaitDrainsAfterOtherCompletionFails)
@@ -5108,6 +5156,155 @@ TEST(Z3DGeometryTest, VulkanPeelsPastTransparentBackLayers)
   runTransparentRearPeelingSmoke(RenderBackend::Vulkan);
 }
 
+void runRegionMeshPassSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+
+  // The compositor sees only the annotation filter. Its child mesh must
+  // contribute all four layers to the same pass as the parent.
+  ZDoc doc;
+  auto& pack = doc.regionAnnotationDoc().currentRegionAnnotationPack();
+  auto& annotation = pack.regionAnnotation();
+  annotation.clear();
+  RegionNode node(7, 0, 255, 0, 0, QStringLiteral("Region"), QStringLiteral("R"));
+  node.mesh = std::make_shared<ZMesh>();
+  std::vector<glm::vec3> vertices;
+  std::vector<uint32_t> indices;
+  for (float z : {24.f, 36.f, 48.f, 60.f}) {
+    const auto i = static_cast<uint32_t>(vertices.size());
+    vertices.insert(vertices.end(),
+                    {
+                      {44.f, 28.f, z},
+                      {44.f, 68.f, z},
+                      {84.f, 68.f, z},
+                      {84.f, 28.f, z}
+    });
+    indices.insert(indices.end(), {i, i + 1, i + 2, i, i + 2, i + 3});
+  }
+  node.mesh->setVertices(vertices);
+  node.mesh->setIndices(indices);
+  node.mesh->generateNormals();
+  annotation.annotationTree().appendRoot(node);
+  ZROI roi;
+  roi.newRect(16, QRectF(32, 16, 64, 64));
+  roi.newRect(72, QRectF(32, 16, 64, 64));
+  annotation.mergeROIToRegion(roi, node.id);
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  setOrthographicTestView(engine, -134.f);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+  json::object state;
+  engine.write(pack.id(), state);
+  ASSERT_TRUE(state.contains("R_7 Opacity Float"));
+  Z3DRegionAnnotationFilter* filter = nullptr;
+  for (const auto& view : engine.objViews()) {
+    if (auto* regions = dynamic_cast<Z3DRegionAnnotationView*>(view.get())) {
+      filter = regions->idToFilter().at(pack.id()).get();
+    }
+  }
+  ASSERT_NE(filter, nullptr);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  for (const double opacity : {0.5, 1.0}) {
+    SCOPED_TRACE(opacity);
+    state["R_7 Opacity Float"] = opacity;
+    engine.read(pack.id(), state);
+    const auto path = directory.filePath(QStringLiteral("region.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    const QImage image(path);
+    ASSERT_EQ(image.size(), QSize(320, 240));
+    EXPECT_NEAR(image.pixelColor(160, 120).alpha(), 255. * (1. - std::pow(1. - opacity, 4)), 2.);
+    EXPECT_EQ(image.pixelColor(10, 10).alpha(), 0);
+    EXPECT_EQ(filter->hasOpaque(MonoEye), opacity == 1.);
+    EXPECT_EQ(filter->hasTransparent(MonoEye), opacity < 1.);
+  }
+  state["Bound Box StringIntOption"] = "Bound Box";
+  engine.read(pack.id(), state);
+  filter->setVisible(false);
+  EXPECT_FALSE(filter->isReady(MonoEye));
+}
+
+TEST(Z3DGeometryTest, OpenGLRegionMeshUsesParentPass)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the OpenGL region mesh smoke";
+  }
+  runRegionMeshPassSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanRegionMeshUsesParentPass)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan region mesh smoke";
+  }
+  runRegionMeshPassSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, VulkanWideLinesDrawEachSegmentAtItsOwnWidth)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan wide-line smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+
+  // Project three vertical segments in one indexed batch to columns 32, 64 and 96.
+  const glm::uvec2 size(128, 128);
+  Z3DCamera camera(RenderBackend::Vulkan);
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setFrustum(glm::radians(90.f), 1.f, 1.f, 3.f);
+  renderer.viewState() = Z3DRendererBase::buildViewStateFromCamera(camera);
+  renderer.frameState().updateViewportData(size);
+  Z3DLineRenderer lines(renderer);
+  lines.setData(std::vector<glm::vec3>{
+    {-0.5f, -0.5f, -2.f},
+    {-0.5f, 0.5f,  -2.f},
+    {0.f,   -0.5f, -2.f},
+    {0.f,   0.5f,  -2.f},
+    {0.5f,  -0.5f, -2.f},
+    {0.5f,  0.5f,  -2.f}
+  });
+  lines.setLineWidth(std::vector<float>{4.f, 12.f, 20.f});
+  auto target = renderer.scratchPool().acquireTempRenderTarget2D(size,
+                                                                 ScratchFormat::RGBA8,
+                                                                 ScratchFormat::Depth32F,
+                                                                 RenderBackend::Vulkan);
+  ZVulkanLinearScript script(renderer, *backend, "wide_lines_test");
+  {
+    auto group = script.scopedSubmissionGroup();
+    script.raster("wide_lines", {}, [&] {
+      renderer.setActiveSurfaceWithLoadStore(target, LoadOp::Clear, StoreOp::Store, LoadOp::Clear, StoreOp::Store);
+      renderer.renderVulkan(MonoEye, lines);
+    });
+  }
+  script.flushAndWaitForCompletion("wide_lines_readback");
+
+  QImage image(size.x, size.y, QImage::Format_RGBA8888);
+  target.colorAttachment(0)->downloadData(image.bits(), image.sizeInBytes());
+  for (int i = 0; i < 3; ++i) {
+    SCOPED_TRACE(i);
+    const int x = 32 * (i + 1);
+    EXPECT_EQ(image.pixelColor(x, 64).alpha(), 255);
+    EXPECT_EQ(image.pixelColor(x + 4, 64).alpha(), i >= 1 ? 255 : 0);
+    EXPECT_EQ(image.pixelColor(x + 8, 64).alpha(), i >= 2 ? 255 : 0);
+  }
+}
+
 TEST(Z3DGeometryTest, VulkanPeelingPreservesFinishedRegions)
 {
   if (!vulkanSmokeEnabled()) {
@@ -5167,19 +5364,22 @@ TEST(Z3DGeometryTest, VulkanPeelingPreservesFinishedRegions)
   engine.globalParas().fogMode.select(QStringLiteral("None"));
   engine.globalParas().transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
 
-  // The unchunked reference draws every pass over the full frame. Exercise
-  // both final pings and partial edge cells with an odd image size.
+  // The unchunked reference draws every pass directly over the full frame.
+  // Peel five must add the next blue pair without losing the completed red
+  // stack. Peel six finishes blue and peel seven must preserve its result.
+  const bool allowIndirect = absl::GetFlag(FLAGS_atlas_vk_ddp_indirect_count);
   const auto path = directory.filePath(QStringLiteral("stacks.png"));
   const auto alpha = [](int count) {
     return 255. * (1. - std::pow(1. - opacity, count));
   };
-  for (int peels : {6, 7}) {
+  for (int peels : {5, 6, 7}) {
     SCOPED_TRACE(peels);
     absl::SetFlag(&FLAGS_atlas_ddp_max_passes, peels + 1);
     QImage reference;
-    for (int chunk : {0, 1, 4}) {
+    for (int chunk : {0, 1, 2, 4}) {
       SCOPED_TRACE(chunk);
       absl::SetFlag(&FLAGS_atlas_vk_ddp_cpu_chunk_passes, chunk);
+      absl::SetFlag(&FLAGS_atlas_vk_ddp_indirect_count, chunk != 0 && allowIndirect);
       engine.compositor().invalidateResult();
       ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 321, 241));
       const QImage image(path);
@@ -5188,7 +5388,7 @@ TEST(Z3DGeometryTest, VulkanPeelingPreservesFinishedRegions)
         reference = image;
         EXPECT_NEAR(image.pixelColor(61, 61).alpha(), alpha(8), 2.);
         EXPECT_NEAR(image.pixelColor(160, 120).alpha(), alpha(4), 2.);
-        EXPECT_NEAR(image.pixelColor(315, 230).alpha(), alpha(12), 2.);
+        EXPECT_NEAR(image.pixelColor(315, 230).alpha(), alpha(std::min(2 * peels, 12)), 2.);
       } else {
         EXPECT_EQ(image, reference);
       }

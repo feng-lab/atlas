@@ -25,27 +25,15 @@ public:
 
   void renderTransparent(Z3DEye eye) override;
 
-  [[nodiscard]] bool hasOpaque(Z3DEye) const override
-  {
-    return true;
-  }
+  [[nodiscard]] bool hasOpaque(Z3DEye eye) const override;
 
-  [[nodiscard]] bool hasTransparent(Z3DEye) const override
-  {
-    return true;
-  }
+  [[nodiscard]] bool hasTransparent(Z3DEye eye) const override;
 
   void setViewport(glm::uvec2 viewport) override;
 
   void setViewport(glm::uvec4 viewport) override;
 
-  void setShaderHookType(Z3DRendererBase::ShaderHookType t) override;
-
-  // optional: texture may be null
-  void setShaderHookParaDDPDepthBlenderTexture(/*nullable*/ const Z3DTexture* t) override;
-
-  // optional: texture may be null
-  void setShaderHookParaDDPFrontBlenderTexture(/*nullable*/ const Z3DTexture* t) override;
+  void switchRendererBackend(RenderBackend backend) override;
 
 protected:
   void visibleChanged(bool v);
@@ -66,6 +54,8 @@ protected:
   void hideAllRegions();
 
 private:
+  void renderRegions(Z3DEye eye, bool transparent);
+
   std::shared_ptr<ZWidgetsGroup> m_widgetsGroup;
   bool m_dataIsInvalid = true;
 

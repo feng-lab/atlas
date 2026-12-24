@@ -1986,71 +1986,40 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
       return;
     }
 
+    constexpr uint32_t indicesPerSegment = 6;
+    const auto widths = payload.perSegmentWidths;
+    const uint32_t segmentCount = m_wideUploadIndexCount / indicesPerSegment;
+    CHECK(m_wideUploadIndexCount % indicesPerSegment == 0);
+    CHECK(widths.empty() || widths.size() == segmentCount);
+    // Uploaded indices already address each quad within this batch. Only the first index advances.
+    auto prepareWideDdpArgs = [&](DDPArgs& args, const char* context) {
+      const bool perSegment = !widths.empty();
+      const uint32_t drawCount = perSegment ? segmentCount : 1u;
+      const uint32_t indexCount = perSegment ? indicesPerSegment : m_wideUploadIndexCount;
+      if (args.widePrepared) {
+        CHECK(args.widePerSegment == perSegment) << context << ": wide args mode mismatch for streamKey";
+        CHECK(args.wideSlots.size() == drawCount) << context << ": wide args table mismatch for streamKey";
+        CHECK(args.wideIndexCount == indexCount) << context << ": wide args index count mismatch for streamKey";
+        return;
+      }
+
+      args.widePerSegment = perSegment;
+      args.wideIndexCount = indexCount;
+      args.wideSlots.reserve(drawCount);
+      for (uint32_t i = 0; i < drawCount; ++i) {
+        args.wideSlots.push_back(
+          m_backend.stageDDPArgs(vk::DrawIndexedIndirectCommand{.indexCount = indexCount,
+                                                                .instanceCount = 1,
+                                                                .firstIndex = i * indicesPerSegment,
+                                                                .vertexOffset = 0,
+                                                                .firstInstance = 0}));
+      }
+      args.widePrepared = true;
+    };
+
     if (m_backend.ddpIndirectCountEnabled() && shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit) {
-      // Prepare device-local indirect args during init; peel passes must not
-      // schedule upload->device copies inside dynamic rendering (copies are
-      // flushed after the init pass ends).
       CHECK(payload.streamKey != 0) << "Line DDP init: missing streamKey";
       auto& ddp = m_ddpArgsByStream[DDPStreamKey{payload.streamKey, payload.streamSegmentOrdinal}];
-      auto prepareWideDdpArgs = [&](DDPArgs& args, const char* context) {
-        const auto widths = payload.perSegmentWidths;
-        const uint32_t segmentCount = m_wideUploadIndexCount / 6u;
-        const bool perSegment = !widths.empty();
-        const uint32_t drawSegments =
-          perSegment ? std::min<uint32_t>(segmentCount, static_cast<uint32_t>(widths.size())) : 0u;
-
-        if (args.widePrepared) {
-          CHECK(args.widePerSegment == perSegment) << context << ": wide args mode mismatch for streamKey";
-          if (perSegment) {
-            CHECK(args.wideOffsets.size() == static_cast<size_t>(drawSegments))
-              << context << ": wide args segment count mismatch for streamKey";
-          } else {
-            CHECK(args.wideOffsets.size() == 1u) << context << ": wide args table mismatch for streamKey";
-            CHECK(args.wideIndexCount == m_wideUploadIndexCount)
-              << context << ": wide args index count mismatch for streamKey";
-          }
-          return;
-        }
-
-        CHECK(m_backend.ddpDeviceArgsBuffer() != vk::Buffer{}) << context << ": device args buffer missing";
-        args.widePerSegment = perSegment;
-        if (perSegment) {
-          args.wideOffsets.assign(drawSegments, vk::DeviceSize(0));
-          args.wideSegments = drawSegments;
-          args.wideIndexCount = 6u;
-          for (uint32_t i = 0; i < drawSegments; ++i) {
-            struct Cmd
-            {
-              uint32_t indexCount, instanceCount, firstIndex;
-              int32_t vertexOffset;
-              uint32_t firstInstance;
-            } drawCmd{6u, 1u, i * 6u, static_cast<int32_t>(i * 4u), 0u};
-            const vk::DeviceSize off = m_backend.ddpAllocDeviceArgsSlot(sizeof(Cmd));
-            auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-            CHECK(slice.buffer && slice.mapped) << context << ": failed to allocate wide per-segment args upload slice";
-            std::memcpy(slice.mapped, &drawCmd, sizeof(Cmd));
-            m_backend.scheduleStaticCopyIndirect(m_backend.ddpDeviceArgsBuffer(), off, slice);
-            args.wideOffsets[i] = off;
-          }
-        } else {
-          args.wideOffsets.assign(1u, vk::DeviceSize(0));
-          args.wideSegments = segmentCount;
-          args.wideIndexCount = m_wideUploadIndexCount;
-          struct Cmd
-          {
-            uint32_t indexCount, instanceCount, firstIndex;
-            int32_t vertexOffset;
-            uint32_t firstInstance;
-          } drawCmd{m_wideUploadIndexCount, 1u, 0u, 0, 0u};
-          const vk::DeviceSize off = m_backend.ddpAllocDeviceArgsSlot(sizeof(Cmd));
-          auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-          CHECK(slice.buffer && slice.mapped) << context << ": failed to allocate wide args upload slice";
-          std::memcpy(slice.mapped, &drawCmd, sizeof(Cmd));
-          m_backend.scheduleStaticCopyIndirect(m_backend.ddpDeviceArgsBuffer(), off, slice);
-          args.wideOffsets[0] = off;
-        }
-        args.widePrepared = true;
-      };
       prepareWideDdpArgs(ddp, "Line DDP init");
     }
 
@@ -2104,7 +2073,6 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
       pc.ddpDepthBlender = usesDdpPeelPc ? ddpPc.ddpDepthBlender : 0;
       pc.ddpFrontBlender = usesDdpPeelPc ? ddpPc.ddpFrontBlender : 0;
 
-      const auto widths = payload.perSegmentWidths;
       const float dpr = renderer.sceneState().devicePixelRatio;
       const bool supersample2x2 =
         (renderer.sceneState().geometryAAMode == GeometryAAMode::Supersample2x2) && payload.followSupersampling;
@@ -2115,83 +2083,33 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
       if (ddpPeelIndirect) {
         CHECK(payload.streamKey != 0) << "Line DDP peel: missing streamKey";
         auto& ddp = m_ddpArgsByStream[DDPStreamKey{payload.streamKey, payload.streamSegmentOrdinal}];
-        const bool perSegment = !widths.empty();
-        const uint32_t segmentCount = m_wideUploadIndexCount / 6u;
-        const uint32_t drawSegments =
-          perSegment ? std::min<uint32_t>(segmentCount, static_cast<uint32_t>(widths.size())) : 0u;
-        if (!ddp.widePrepared) {
-          CHECK(m_backend.ddpDeviceArgsBuffer() != vk::Buffer{}) << "Line DDP peel: device args buffer missing";
-          ddp.widePerSegment = perSegment;
-          if (perSegment) {
-            ddp.wideOffsets.assign(drawSegments, vk::DeviceSize(0));
-            ddp.wideSegments = drawSegments;
-            ddp.wideIndexCount = 6u;
-            for (uint32_t i = 0; i < drawSegments; ++i) {
-              struct Cmd
-              {
-                uint32_t indexCount, instanceCount, firstIndex;
-                int32_t vertexOffset;
-                uint32_t firstInstance;
-              } drawCmd{6u, 1u, i * 6u, static_cast<int32_t>(i * 4u), 0u};
-              const vk::DeviceSize off = m_backend.ddpAllocDeviceArgsSlot(sizeof(Cmd));
-              auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-              CHECK(slice.buffer && slice.mapped) << "Line DDP peel: failed to allocate wide args upload slice";
-              std::memcpy(slice.mapped, &drawCmd, sizeof(Cmd));
-              m_backend.scheduleStaticCopyIndirect(m_backend.ddpDeviceArgsBuffer(), off, slice);
-              ddp.wideOffsets[i] = off;
-            }
-          } else {
-            ddp.wideOffsets.assign(1u, vk::DeviceSize(0));
-            ddp.wideSegments = segmentCount;
-            ddp.wideIndexCount = m_wideUploadIndexCount;
-            struct Cmd
-            {
-              uint32_t indexCount, instanceCount, firstIndex;
-              int32_t vertexOffset;
-              uint32_t firstInstance;
-            } drawCmd{m_wideUploadIndexCount, 1u, 0u, 0, 0u};
-            const vk::DeviceSize off = m_backend.ddpAllocDeviceArgsSlot(sizeof(Cmd));
-            auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-            CHECK(slice.buffer && slice.mapped) << "Line DDP peel: failed to allocate wide args upload slice";
-            std::memcpy(slice.mapped, &drawCmd, sizeof(Cmd));
-            m_backend.scheduleStaticCopyIndirect(m_backend.ddpDeviceArgsBuffer(), off, slice);
-            ddp.wideOffsets[0] = off;
-          }
-          ddp.widePrepared = true;
-        } else {
-          CHECK(ddp.widePerSegment == perSegment) << "Line DDP peel: wide args mode mismatch for streamKey";
+        // A new submission stages its first peel here. The copy completes after this raster node.
+        const bool alreadyPrepared = ddp.widePrepared;
+        prepareWideDdpArgs(ddp, "Line DDP peel");
+        if (alreadyPrepared) {
           ddpArgs = &ddp;
         }
       }
       if (!widths.empty()) {
         VLOG(1) << fmt::format(
           "VK wide line: segments={} dpr={:.3f} supersample2x2={} sizeScale={:.3f} resolvedLineWidth={:.3f}",
-          m_wideUploadIndexCount / 6u,
+          segmentCount,
           dpr,
           supersample2x2,
           sizeScale,
           payload.resolvedLineWidth);
-        const uint32_t segmentCount = m_wideUploadIndexCount / 6u;
-        const uint32_t drawSegments = std::min<uint32_t>(segmentCount, static_cast<uint32_t>(widths.size()));
-        if (ddpArgs != nullptr) {
-          CHECK(ddpArgs != nullptr);
-          CHECK(ddpArgs->wideOffsets.size() == static_cast<size_t>(drawSegments))
-            << "Line DDP peel: wide args segment table mismatch";
-        }
-        for (uint32_t i = 0; i < drawSegments; ++i) {
+        for (uint32_t i = 0; i < segmentCount; ++i) {
           pc.line_width = widths[i];
           cb.pushConstants<WideLinePushConstants>(pipelineLayout,
                                                   vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
                                                   0,
                                                   pc);
           if (ddpArgs != nullptr) {
-            CHECK(ddpArgs != nullptr);
-            const vk::Buffer argsBuf = m_backend.ddpDeviceArgsBuffer();
+            const auto& slot = ddpArgs->wideSlots[i];
             const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
-            const vk::DeviceSize off = ddpArgs->wideOffsets[i];
-            cb.drawIndexedIndirectCount(argsBuf, off, cntBuf, 0, 1, sizeof(VkDrawIndexedIndirectCommand));
+            cb.drawIndexedIndirectCount(slot.buffer, slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
           } else {
-            cb.drawIndexed(6, 1, i * 6, i * 4, 0);
+            cb.drawIndexed(indicesPerSegment, 1, i * indicesPerSegment, 0, 0);
           }
         }
       } else {
@@ -2204,16 +2122,9 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
                                                 0,
                                                 pc);
         if (ddpArgs != nullptr) {
-          CHECK(ddpArgs != nullptr);
-          CHECK(ddpArgs->wideOffsets.size() == 1u) << "Line DDP peel: wide args table mismatch";
-          const vk::Buffer argsBuf = m_backend.ddpDeviceArgsBuffer();
+          const auto& slot = ddpArgs->wideSlots[0];
           const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
-          cb.drawIndexedIndirectCount(argsBuf,
-                                      ddpArgs->wideOffsets[0],
-                                      cntBuf,
-                                      0,
-                                      1,
-                                      sizeof(VkDrawIndexedIndirectCommand));
+          cb.drawIndexedIndirectCount(slot.buffer, slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
         } else {
           cb.drawIndexed(m_wideUploadIndexCount, 1, 0, 0, 0);
         }
@@ -2275,40 +2186,21 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
       return;
     }
 
-    CHECK(m_backend.ddpDeviceArgsBuffer() != vk::Buffer{}) << context << ": device args buffer missing";
     if (indexed) {
-      struct Cmd
-      {
-        uint32_t indexCount, instanceCount, firstIndex;
-        int32_t vertexOffset;
-        uint32_t firstInstance;
-      } drawCmd{drawSpec.indexCount,
-                drawSpec.instanceCount,
-                drawSpec.firstIndex,
-                drawSpec.vertexOffset,
-                drawSpec.firstInstance};
-      const vk::DeviceSize off = m_backend.ddpAllocDeviceArgsSlot(sizeof(Cmd));
-      auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-      CHECK(slice.buffer && slice.mapped) << context << ": failed to allocate thin indexed args upload slice";
-      std::memcpy(slice.mapped, &drawCmd, sizeof(Cmd));
-      m_backend.scheduleStaticCopyIndirect(m_backend.ddpDeviceArgsBuffer(), off, slice);
-      ddp.thinOffset = off;
-      ddp.thinIndexed = true;
-      ddp.thinIndexCount = drawSpec.indexCount;
+      ddp.thinSlot = m_backend.stageDDPArgs(vk::DrawIndexedIndirectCommand{.indexCount = drawSpec.indexCount,
+                                                                           .instanceCount = drawSpec.instanceCount,
+                                                                           .firstIndex = drawSpec.firstIndex,
+                                                                           .vertexOffset = drawSpec.vertexOffset,
+                                                                           .firstInstance = drawSpec.firstInstance});
     } else {
-      struct Cmd
-      {
-        uint32_t vertexCount, instanceCount, firstVertex, firstInstance;
-      } drawCmd{drawSpec.vertexCount, drawSpec.instanceCount, drawSpec.firstVertex, drawSpec.firstInstance};
-      const vk::DeviceSize off = m_backend.ddpAllocDeviceArgsSlot(sizeof(Cmd));
-      auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-      CHECK(slice.buffer && slice.mapped) << context << ": failed to allocate thin args upload slice";
-      std::memcpy(slice.mapped, &drawCmd, sizeof(Cmd));
-      m_backend.scheduleStaticCopyIndirect(m_backend.ddpDeviceArgsBuffer(), off, slice);
-      ddp.thinOffset = off;
-      ddp.thinIndexed = false;
-      ddp.thinVertexCount = drawSpec.vertexCount;
+      ddp.thinSlot = m_backend.stageDDPArgs(vk::DrawIndirectCommand{.vertexCount = drawSpec.vertexCount,
+                                                                    .instanceCount = drawSpec.instanceCount,
+                                                                    .firstVertex = drawSpec.firstVertex,
+                                                                    .firstInstance = drawSpec.firstInstance});
     }
+    ddp.thinIndexed = indexed;
+    ddp.thinIndexCount = drawSpec.indexCount;
+    ddp.thinVertexCount = drawSpec.vertexCount;
     ddp.thinPrepared = true;
   };
 
@@ -2527,16 +2419,16 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
       return;
     }
     recorder.recordGraphicsDraw(drawSpec, [&](vk::raii::CommandBuffer& c) {
-      const vk::Buffer argsBuf = m_backend.ddpDeviceArgsBuffer();
+      const vk::Buffer argsBuf = ddp.thinSlot.buffer;
       const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
       CHECK(ddp.thinPrepared) << "Line DDP peel: thin args not prepared in init";
       CHECK(ddp.thinIndexed == indexed) << "Line DDP peel: thin args indexed mismatch for streamKey";
       if (indexed) {
         CHECK(ddp.thinIndexCount == drawSpec.indexCount) << "Line DDP peel: thin index count mismatch";
-        c.drawIndexedIndirectCount(argsBuf, ddp.thinOffset, cntBuf, 0, 1, sizeof(VkDrawIndexedIndirectCommand));
+        c.drawIndexedIndirectCount(argsBuf, ddp.thinSlot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
       } else {
         CHECK(ddp.thinVertexCount == drawSpec.vertexCount) << "Line DDP peel: thin vertex count mismatch";
-        c.drawIndirectCount(argsBuf, ddp.thinOffset, cntBuf, 0, 1, sizeof(VkDrawIndirectCommand));
+        c.drawIndirectCount(argsBuf, ddp.thinSlot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndirectCommand));
       }
     });
   } else {

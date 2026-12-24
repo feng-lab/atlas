@@ -420,13 +420,12 @@ private:
   {
     bool widePrepared = false;
     bool widePerSegment = false;
-    std::vector<vk::DeviceSize> wideOffsets;
-    uint32_t wideSegments = 0;
+    std::vector<Z3DRendererVulkanBackend::DDPArgsSlot> wideSlots;
     uint32_t wideIndexCount = 0;
 
     bool thinPrepared = false;
     bool thinIndexed = false;
-    vk::DeviceSize thinOffset = 0;
+    Z3DRendererVulkanBackend::DDPArgsSlot thinSlot;
     uint32_t thinVertexCount = 0;
     uint32_t thinIndexCount = 0;
   };

@@ -986,7 +986,7 @@ try {
 
   // Prime helper compute descriptor sets that are bound during recording. This
   // keeps vkUpdateDescriptorSets out of command buffer recording on all paths.
-  if (requiresDDPGating) {
+  if (requiresDDPGating && ddpIndirectCountEnabled()) {
     ensureDDPComputePipeline();
     CHECK(m_ddpCountSetLayout.has_value()) << "DDP count compute descriptor set layout missing";
     CHECK(m_activeFrame != nullptr) << "DDP compute priming requires an active frame";
@@ -3844,22 +3844,12 @@ void Z3DRendererVulkanBackend::ensureDDPGatingResources(FrameResources& frame)
                                      vk::BufferUsageFlagBits::eTransferDst,
                                    vk::MemoryPropertyFlagBits::eDeviceLocal);
   }
-  if (!frame.ddpIndirectCount) {
+  if (ddpIndirectCountEnabled() && !frame.ddpIndirectCount) {
     frame.ddpIndirectCount =
       m_sharedDevice->createBuffer(4,
                                    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndirectBuffer |
                                      vk::BufferUsageFlagBits::eTransferDst,
                                    vk::MemoryPropertyFlagBits::eDeviceLocal);
-  }
-  if (!frame.ddpArgsDevice.buffer) {
-    // Device-local args buffer for indirect draws; contents populated by copy from upload arena.
-    const size_t cap = 64 * sizeof(VkDrawIndexedIndirectCommand);
-    frame.ddpArgsDevice.buffer =
-      m_sharedDevice->createBuffer(cap,
-                                   vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eTransferDst,
-                                   vk::MemoryPropertyFlagBits::eDeviceLocal);
-    frame.ddpArgsDevice.capacity = cap;
-    frame.ddpArgsDevice.cursor = 0;
   }
 }
 
@@ -4422,58 +4412,66 @@ ZVulkanBuffer* Z3DRendererVulkanBackend::ddpIndirectCountBufferObj()
   return m_activeFrame->ddpIndirectCount.get();
 }
 
-vk::Buffer Z3DRendererVulkanBackend::ddpDeviceArgsBuffer()
-{
-  CHECK(m_activeFrame != nullptr) << "DDP device-args buffer requires an active submission";
-  CHECK(m_activeFrame->ddpArgsDevice.buffer != nullptr)
-    << "DDP device-args buffer was not declared in the submission requirements";
-  return m_activeFrame->ddpArgsDevice.buffer->buffer();
-}
-
-vk::DeviceSize Z3DRendererVulkanBackend::ddpAllocDeviceArgsSlot(size_t bytes)
+Z3DRendererVulkanBackend::DDPArgsSlot Z3DRendererVulkanBackend::stageDDPArgsBytes(std::span<const std::byte> command)
 {
   CHECK(m_activeFrame != nullptr) << "DDP device-args allocation requires an active submission";
-  CHECK(m_activeFrame->ddpArgsDevice.buffer != nullptr)
-    << "DDP device-args arena was not declared in the submission requirements";
   auto& arena = m_activeFrame->ddpArgsDevice;
-  // Align to 16 bytes to satisfy both VkDraw(Indexed)IndirectCommand requirements
-  const size_t align = 16;
-  const size_t off = vulkan::alignUp(arena.cursor, align);
-  if (off + bytes > arena.capacity) {
-    // Grow device-local args arena; keep old buffer alive until frame end
-    size_t newCap = arena.capacity ? arena.capacity : (64 * sizeof(VkDrawIndexedIndirectCommand));
-    while (newCap < off + bytes) {
-      newCap *= 2;
-    }
+  constexpr size_t initialCapacity = 64 * sizeof(vk::DrawIndexedIndirectCommand);
+  constexpr size_t alignment = 16;
+  size_t offset = vulkan::alignUp(arena.cursor, alignment);
+  if (offset + command.size() > arena.capacity) {
+    // A full page may already be referenced by recorded draws and pending copies.
+    const size_t capacity = arena.buffer ? arena.capacity * 2 : initialCapacity;
+    auto buffer =
+      m_sharedDevice->createBuffer(capacity,
+                                   vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eTransferDst,
+                                   vk::MemoryPropertyFlagBits::eDeviceLocal);
+    CHECK(buffer != nullptr);
     if (arena.buffer) {
       arena.retiredBuffers.push_back(std::move(arena.buffer));
     }
-    arena.buffer =
-      m_sharedDevice->createBuffer(newCap,
-                                   vk::BufferUsageFlagBits::eIndirectBuffer | vk::BufferUsageFlagBits::eTransferDst,
-                                   vk::MemoryPropertyFlagBits::eDeviceLocal);
-    arena.capacity = newCap;
-    arena.cursor = 0;
-    return ddpAllocDeviceArgsSlot(bytes);
+    arena.buffer = std::move(buffer);
+    arena.capacity = capacity;
+    offset = 0;
   }
-  m_activeFrame->ddpArgsDevice.cursor = off + bytes;
-  return static_cast<vk::DeviceSize>(off);
+  CHECK(arena.buffer != nullptr);
+  arena.cursor = offset + command.size();
+  CHECK_LE(arena.cursor, arena.capacity);
+
+  const DDPArgsSlot slot{arena.buffer->buffer(), offset};
+  const auto src = suballocateUpload(command.size(), alignof(uint32_t));
+  CHECK(src.buffer && src.mapped);
+  std::memcpy(src.mapped, command.data(), command.size());
+  FrameResources::ScheduledCopy copy{};
+  copy.dst = slot.buffer;
+  copy.dstOffset = slot.offset;
+  copy.src = src;
+  copy.usage = FrameResources::ScheduledCopy::Usage::Indirect;
+  m_activeFrame->scheduledCopies.push_back(copy);
+  return slot;
 }
 
-// Host-visible args path removed; device-local indirect args only
-
-void Z3DRendererVulkanBackend::ddpResetForPass(vk::raii::CommandBuffer& cmd, bool firstPass)
+void Z3DRendererVulkanBackend::ddpResetForPass(vk::raii::CommandBuffer& cmd, bool firstInChunk)
 {
-  CHECK(m_activeFrame != nullptr) << "DDP reset requires an active submission";
-  CHECK(m_activeFrame->ddpChangedFlag != nullptr && m_activeFrame->ddpIndirectCount != nullptr)
-    << "DDP reset resources were not declared in the submission requirements";
-  // Indirect-count gating is a "next-pass" signal: ddp_count.comp writes the
-  // count after a peel pass based on ddpChangedFlag. Do not clobber it at the
-  // start of subsequent passes; only seed the very first peel so it executes.
-  if (firstPass) {
-    cmd.fillBuffer(ddpIndirectCountBuffer(), 0, 4, 1u);
+  // A new chunk can follow another transparency layer in the same submission.
+  // Order the reset after the previous flag writes, even for the first peel.
+  const bool indirect = ddpIndirectCountEnabled();
+  vk::MemoryBarrier2 barrier{.srcStageMask =
+                               vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eTransfer,
+                             .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite,
+                             .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                             .dstAccessMask = vk::AccessFlagBits2::eTransferWrite};
+  if (indirect) {
+    barrier.srcStageMask |= vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eDrawIndirect;
+    barrier.srcAccessMask |= vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eIndirectCommandRead;
   }
-  cmd.fillBuffer(ddpChangedFlagBuffer(), 0, 4, 0u);
+  cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+
+  // Subsequent indirect draws use the count computed by the preceding peel.
+  if (indirect && firstInChunk) {
+    cmd.fillBuffer(ddpIndirectCountBuffer(), 0, sizeof(uint32_t), 1u);
+  }
+  cmd.fillBuffer(ddpChangedFlagBuffer(), 0, sizeof(uint32_t), 0u);
 }
 
 void Z3DRendererVulkanBackend::ppllResetCounts(vk::raii::CommandBuffer& cmd)
@@ -4524,20 +4522,15 @@ void Z3DRendererVulkanBackend::ppllBarrierTransferToFrag(vk::raii::CommandBuffer
 
 void Z3DRendererVulkanBackend::ddpBarrierFragToCompute(vk::raii::CommandBuffer& cmd)
 {
-  vk::MemoryBarrier2 mb{.srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+  // Read the flag (possibly still the reset value) and overwrite the count
+  // only after this peel's indirect draws have consumed it.
+  vk::MemoryBarrier2 mb{.srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader |
+                                        vk::PipelineStageFlagBits2::eTransfer |
+                                        vk::PipelineStageFlagBits2::eDrawIndirect,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
+                                         vk::AccessFlagBits2::eIndirectCommandRead,
                         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead};
-  vk::DependencyInfo dep{.memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-  cmd.pipelineBarrier2(dep);
-}
-
-void Z3DRendererVulkanBackend::ddpBarrierComputeToTransfer(vk::raii::CommandBuffer& cmd)
-{
-  vk::MemoryBarrier2 mb{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite};
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
   vk::DependencyInfo dep{.memoryBarrierCount = 1, .pMemoryBarriers = &mb};
   cmd.pipelineBarrier2(dep);
 }
@@ -4584,7 +4577,7 @@ void Z3DRendererVulkanBackend::ppllBarrierFragToFrag(vk::raii::CommandBuffer& cm
 
 void Z3DRendererVulkanBackend::ddpDispatchCountCompute(vk::raii::CommandBuffer& cmd)
 {
-  ensureDDPComputePipeline();
+  CHECK(ddpIndirectCountEnabled());
   CHECK(m_ddpCountPipeline.has_value()) << "DDP count compute pipeline missing";
   CHECK(m_ddpCountPipelineLayout.has_value()) << "DDP count compute pipeline layout missing";
   CHECK(m_activeFrame != nullptr) << "ddpDispatchCountCompute requires an active frame";
@@ -4655,22 +4648,6 @@ void Z3DRendererVulkanBackend::ppllDispatchScanAdd(vk::raii::CommandBuffer& cmd)
                          **m_ppllScanAddPipelineLayout,
                          ppll.blockCount,
                          device().context().selectedDeviceSupport().maxComputeWorkGroupCountX);
-}
-
-void Z3DRendererVulkanBackend::scheduleStaticCopyIndirect(vk::Buffer dst,
-                                                          vk::DeviceSize dstOffset,
-                                                          const UploadSlice& src)
-{
-  if (!m_activeFrame) {
-    return;
-  }
-  // Reuse scheduled copy mechanism but ensure barrier targets DrawIndirect stage
-  FrameResources::ScheduledCopy sc{};
-  sc.dst = dst;
-  sc.dstOffset = dstOffset;
-  sc.src = src;
-  sc.usage = FrameResources::ScheduledCopy::Usage::Indirect;
-  m_activeFrame->scheduledCopies.push_back(sc);
 }
 
 size_t Z3DRendererVulkanBackend::uniformAlignment() const

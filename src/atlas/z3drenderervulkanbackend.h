@@ -22,6 +22,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -1360,12 +1361,10 @@ private:
     std::array<vk::DeviceSize, 3> frameTransformsDynOffsetByEye{0, 0, 0};
     uint32_t frameTransformsDynOffsetValidMask = 0;
 
-    // DDP: per-frame resources for indirect-count early stop
+    // All peels write the convergence flag. Only indirect draws need the count and args.
     std::unique_ptr<class ZVulkanBuffer> ddpChangedFlag; // STORAGE | TRANSFER_SRC | TRANSFER_DST
     std::unique_ptr<class ZVulkanBuffer> ddpIndirectCount; // STORAGE | INDIRECT_BUFFER | TRANSFER_DST
-    // Removed host-visible args arena; device-local args only
-    // Device-local arena for DDP indirect draw command payloads (args). Contents
-    // are populated via upload arena + scheduleStaticCopy outside dynamic rendering.
+    // Device-local commands are uploaded after their preparation pass ends.
     struct IndirectDeviceArena
     {
       std::unique_ptr<class ZVulkanBuffer> buffer; // INDIRECT_BUFFER | TRANSFER_DST (device-local)
@@ -1420,7 +1419,6 @@ private:
   FrameResources::UploadArena::Page&
   activateUploadPage(FrameResources::UploadArena& arena, size_t minCapacity, std::string_view debugLabel);
   void rewindUploadArena(FrameResources::UploadArena& arena);
-  // DDP indirect-count: ensure per-frame buffers exist
   void ensureDDPGatingResources(FrameResources& frame);
   // PPLL (exact OIT): ensure per-frame buffers exist
   void ensurePPLLResources(const glm::uvec4& viewport, uint64_t requestedFragments);
@@ -1446,10 +1444,26 @@ public:
   vk::Buffer ddpIndirectCountBuffer();
   class ZVulkanBuffer* ddpChangedFlagBufferObj();
   class ZVulkanBuffer* ddpIndirectCountBufferObj();
-  // Device-local indirect args arena helpers
-  vk::Buffer ddpDeviceArgsBuffer();
-  vk::DeviceSize ddpAllocDeviceArgsSlot(size_t bytes);
+  // An arena may grow during a submission. Each command keeps its original
+  // buffer and offset until that submission completes.
+  struct DDPArgsSlot
+  {
+    vk::Buffer buffer{};
+    vk::DeviceSize offset = 0;
+  };
 
+  template<typename Command>
+  [[nodiscard]] DDPArgsSlot stageDDPArgs(const Command& command)
+  {
+    static_assert(std::is_same_v<Command, vk::DrawIndexedIndirectCommand> ||
+                  std::is_same_v<Command, vk::DrawIndirectCommand>);
+    return stageDDPArgsBytes(std::as_bytes(std::span(&command, 1)));
+  }
+
+private:
+  DDPArgsSlot stageDDPArgsBytes(std::span<const std::byte> command);
+
+public:
   // Exact OIT (per-pixel fragment list / A-buffer) support
   [[nodiscard]] bool supportsFragmentStoresAndAtomics() const
   {
@@ -1495,14 +1509,11 @@ public:
   void ppllBarrierFragToFrag(vk::raii::CommandBuffer& cmd);
   void ppllDispatchScanLocal(vk::raii::CommandBuffer& cmd);
   void ppllDispatchScanAdd(vk::raii::CommandBuffer& cmd);
-  void ddpResetForPass(vk::raii::CommandBuffer& cmd, bool firstPass);
+  void ddpResetForPass(vk::raii::CommandBuffer& cmd, bool firstInChunk);
   void ddpBarrierTransferToFrag(vk::raii::CommandBuffer& cmd);
   void ddpBarrierFragToCompute(vk::raii::CommandBuffer& cmd);
-  void ddpBarrierComputeToTransfer(vk::raii::CommandBuffer& cmd);
   void ddpBarrierComputeToIndirect(vk::raii::CommandBuffer& cmd);
   void ddpDispatchCountCompute(vk::raii::CommandBuffer& cmd);
-  // Schedule a static copy for indirect args (upload arena -> device-local args buffer)
-  void scheduleStaticCopyIndirect(vk::Buffer dst, vk::DeviceSize dstOffset, const UploadSlice& src);
   struct UniformSlice
   {
     vk::Buffer buffer{};

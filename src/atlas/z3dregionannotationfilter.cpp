@@ -1,10 +1,12 @@
 #include "z3dregionannotationfilter.h"
 
 #include "zregionannotationviewsettingtreeview.h"
+#include "zlog.h"
 #include "zmesh.h"
-#include "zrandom.h"
-#include <QFileInfo>
 #include <QPushButton>
+#include <algorithm>
+#include <folly/ScopeGuard.h>
+#include <utility>
 
 namespace nim {
 
@@ -40,7 +42,7 @@ void Z3DRegionAnnotationFilter::setData(ZRegionAnnotationPack& rap)
 
 bool Z3DRegionAnnotationFilter::isReady(Z3DEye eye) const
 {
-  return Z3DGeometryFilter::isReady(eye) && m_regionAnnotationPack;
+  return Z3DGeometryFilter::isReady(eye) && isVisible() && m_regionAnnotationPack;
 }
 
 std::shared_ptr<ZWidgetsGroup> Z3DRegionAnnotationFilter::widgetsGroup()
@@ -78,24 +80,83 @@ std::shared_ptr<ZWidgetsGroup> Z3DRegionAnnotationFilter::widgetsGroup()
   return m_widgetsGroup;
 }
 
+bool Z3DRegionAnnotationFilter::hasOpaque(Z3DEye eye) const
+{
+  return (Z3DGeometryFilter::hasOpaque(eye) && !m_boundBoxMode.isSelected("No Bound Box") &&
+          !notTransformedBoundBox().empty()) ||
+         std::ranges::any_of(m_idToMeshFilters, [eye](const auto& entry) {
+           const auto& mesh = *entry.second;
+           return mesh.isReady(eye) && mesh.hasOpaque(eye);
+         });
+}
+
+bool Z3DRegionAnnotationFilter::hasTransparent(Z3DEye eye) const
+{
+  return (Z3DGeometryFilter::hasTransparent(eye) && !m_boundBoxMode.isSelected("No Bound Box") &&
+          !notTransformedBoundBox().empty()) ||
+         std::ranges::any_of(m_idToMeshFilters, [eye](const auto& entry) {
+           const auto& mesh = *entry.second;
+           return mesh.isReady(eye) && mesh.hasTransparent(eye);
+         });
+}
+
 void Z3DRegionAnnotationFilter::renderOpaque(Z3DEye eye)
 {
-  for (const auto& idFilter : m_idToMeshFilters) {
-    if (idFilter.second->isVisible() && idFilter.second->opacity() == 1.f) {
-      idFilter.second->renderOpaque(eye);
-    }
+  renderRegions(eye, /*transparent=*/false);
+  if (Z3DGeometryFilter::hasOpaque(eye)) {
+    renderBoundBox(eye);
   }
-  renderBoundBox(eye);
 }
 
 void Z3DRegionAnnotationFilter::renderTransparent(Z3DEye eye)
 {
-  for (const auto& idFilter : m_idToMeshFilters) {
-    if (idFilter.second->isVisible() && idFilter.second->opacity() < 1.f) {
-      idFilter.second->renderTransparent(eye);
+  renderRegions(eye, /*transparent=*/true);
+  if (Z3DGeometryFilter::hasTransparent(eye)) {
+    renderBoundBox(eye);
+  }
+}
+
+void Z3DRegionAnnotationFilter::renderRegions(Z3DEye eye, bool transparent)
+{
+  const bool vulkan = m_rendererBase.activeBackend() == RenderBackend::Vulkan;
+  for (const auto& [id, mesh] : m_idToMeshFilters) {
+    if (!mesh->isReady(eye) || !(transparent ? mesh->hasTransparent(eye) : mesh->hasOpaque(eye))) {
+      continue;
+    }
+
+    // Only the annotation filter participates in the compositor pass. Each
+    // mesh keeps its own material and clip planes but draws into that pass.
+    auto& child = mesh->rendererBase();
+    CHECK(child.activeBackend() == m_rendererBase.activeBackend());
+    const auto previousHook = child.shaderHookType();
+    const auto previousPara = child.shaderHookPara();
+    const auto previousSurface = child.frameState().activeSurface;
+    auto restore = folly::makeGuard([&]() {
+      child.setShaderHookType(previousHook);
+      child.shaderHookPara() = previousPara;
+      if (vulkan) {
+        child.resetCPUState();
+        child.setActiveSurfaceWithLoadStore(previousSurface, Z3DRendererBase::Preserve);
+      }
+    });
+
+    child.setShaderHookType(m_rendererBase.shaderHookType());
+    child.shaderHookPara() = m_rendererBase.shaderHookPara();
+    if (vulkan) {
+      CHECK(child.cpuState().batches.empty());
+      child.setActiveSurfaceWithLoadStore(m_rendererBase.frameState().activeSurface, Z3DRendererBase::Preserve);
+    }
+    if (transparent) {
+      mesh->renderTransparent(eye);
+    } else {
+      mesh->renderOpaque(eye);
+    }
+    if (vulkan) {
+      for (auto& batch : child.cpuState().batches) {
+        m_rendererBase.appendBatch(std::move(batch));
+      }
     }
   }
-  renderBoundBox(eye);
 }
 
 void Z3DRegionAnnotationFilter::setViewport(glm::uvec2 viewport)
@@ -114,24 +175,11 @@ void Z3DRegionAnnotationFilter::setViewport(glm::uvec4 viewport)
   }
 }
 
-void Z3DRegionAnnotationFilter::setShaderHookType(Z3DRendererBase::ShaderHookType t)
+void Z3DRegionAnnotationFilter::switchRendererBackend(RenderBackend backend)
 {
-  for (const auto& idFilter : m_idToMeshFilters) {
-    idFilter.second->setShaderHookType(t);
-  }
-}
-
-void Z3DRegionAnnotationFilter::setShaderHookParaDDPDepthBlenderTexture(const Z3DTexture* t)
-{
-  for (const auto& idFilter : m_idToMeshFilters) {
-    idFilter.second->setShaderHookParaDDPDepthBlenderTexture(t);
-  }
-}
-
-void Z3DRegionAnnotationFilter::setShaderHookParaDDPFrontBlenderTexture(const Z3DTexture* t)
-{
-  for (const auto& idFilter : m_idToMeshFilters) {
-    idFilter.second->setShaderHookParaDDPFrontBlenderTexture(t);
+  Z3DGeometryFilter::switchRendererBackend(backend);
+  for (const auto& [id, mesh] : m_idToMeshFilters) {
+    mesh->switchRendererBackend(backend);
   }
 }
 

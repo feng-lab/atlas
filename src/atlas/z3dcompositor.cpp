@@ -4896,12 +4896,15 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     }
   };
 
-  auto drawPass = [&](uint32_t pass, ZVulkanLinearScript::SegmentHandle deps) -> ZVulkanLinearScript::SegmentHandle {
-    // Map orchestrator pass [0..N) to compositor's previous logic [1..N]
-    const size_t logicalPass = static_cast<size_t>(pass) + 1u;
-    const size_t currIdLocal = logicalPass % 2;
+  enum class PeelStep
+  {
+    Peel,
+    CopyFront
+  };
+  auto drawPass = [&](PeelStep step, ZVulkanLinearScript::SegmentHandle deps) {
+    const size_t prevId = finalPingIdx;
+    const size_t currIdLocal = 1 - prevId;
     finalPingIdx = currIdLocal;
-    const size_t prevId = 1 - currIdLocal;
     const size_t bufOffset = currIdLocal * 3;
 
     // Route locations 0/1/2 to the active ping attachments for this pass.
@@ -4925,18 +4928,18 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     peelSurface.colorAttachments[2].loadOp = LoadOp::Clear;
     peelSurface.colorAttachments[2].clearValue.color = zeroClear;
     applyDepthAttachment(peelSurface, LoadOp::Load);
-    const auto segPeel = script.raster("transparency_ddp_peel", {deps}, [&]() {
+    const bool copyOnly = step == PeelStep::CopyFront;
+    const auto peelLabel = copyOnly ? "transparency_ddp_copy_front" : "transparency_ddp_peel";
+    const auto segPeel = script.raster(peelLabel, {deps}, [&]() {
       m_rendererBase.setActiveSurfaceWithLoadStore(peelSurface, Z3DRendererBase::Preserve);
 
       // Geometry peel step must see DualDepthPeelingPeel on the compositor renderer.
       m_rendererBase.setShaderHookType(Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
 
-      // Carry the previous ping's front blender into the current ping before we
-      // emit any peel geometry. This preserves GL DDP semantics even when
-      // Vulkan uses indirect-count gating and may skip geometry draws once the
-      // peel converges (count=0). Without this, the per-pass clear would erase
-      // the accumulated front color when draws are skipped.
-      {
+      // Direct draws replay the same coverage against read-only opaque depth.
+      // atlasPeelFragment emits the previous front even outside the interval.
+      // Indirect gating can suppress all those draws, so it still needs a copy.
+      if (useIndirectCount || copyOnly) {
         TextureDualPeelPayload payload;
         payload.stage = TextureDualPeelPayload::Stage::Carry;
         payload.depthAttachment = depthPing[prevId];
@@ -4960,6 +4963,11 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
         batch.draw.indexCount = 0;
         batch.geometry = payload;
         m_rendererBase.appendBatch(std::move(batch));
+      }
+      if (copyOnly) {
+        CHECK(peelBounds.has_value());
+        applyPeelBounds();
+        return;
       }
 
       for (auto* filter : filters) {
@@ -4995,10 +5003,14 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
           m_rendererBase.renderVulkan(eye, m_textureCopyRenderer);
         }
       }
+      CHECK(!m_rendererBase.cpuState().batches.empty()) << "Nonempty DDP initialization must have a matching peel";
       applyPeelBounds();
     });
 
     resetHooks();
+    if (copyOnly) {
+      return segPeel;
+    }
 
     // Accumulate back colors for this pass immediately after peel.
     RendererFrameState::ActiveSurface blendSurface;
@@ -5040,8 +5052,8 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     });
 
     resetHooks();
-    // Carry once more over the old bounds so both front pings contain the
-    // last completed colors, regardless of which ping the final pass uses.
+    // Odd-sized groups alternate the final image. Give the other image one
+    // more pass over the previous area before reducing both scissors.
     peelBounds = nextPeelBounds;
     return segBlend;
   };
@@ -5049,35 +5061,29 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
   const uint32_t totalOrchestratedPasses = ddpPeelLimit(!filters.empty(), imageLayers.size());
   ZVulkanLinearScript::SegmentHandle segLast = segInit;
 
-  auto recordDdpPeelPass = [&](uint32_t pass,
-                               ZVulkanLinearScript::SegmentHandle dep,
-                               bool firstPassInSubmission) -> ZVulkanLinearScript::SegmentHandle {
+  auto recordDdpPeelPass = [&](ZVulkanLinearScript::SegmentHandle dep, bool firstInChunk) {
     const auto segReset = script.commandsInSubmission(
       "transparency_ddp_reset",
       {dep},
-      [firstPassInSubmission](Z3DRendererVulkanBackend& be) {
+      [firstInChunk](Z3DRendererVulkanBackend& be) {
         auto& cmd = be.commandBuffer();
-        if (!firstPassInSubmission) {
-          be.ddpBarrierComputeToTransfer(cmd);
-        }
-        be.ddpResetForPass(cmd, firstPassInSubmission);
+        be.ddpResetForPass(cmd, firstInChunk);
         be.ddpBarrierTransferToFrag(cmd);
       },
       ddpGatingRequirement);
 
-    const auto segBlend = drawPass(pass, segReset);
-
-    const bool useIndirectCountLocal = useIndirectCount;
+    const auto segBlend = drawPass(PeelStep::Peel, segReset);
+    if (!useIndirectCount) {
+      return segBlend;
+    }
     return script.commandsInSubmission(
       "transparency_ddp_count",
       {segBlend},
-      [useIndirectCountLocal](Z3DRendererVulkanBackend& be) {
+      [](Z3DRendererVulkanBackend& be) {
         auto& cmd = be.commandBuffer();
         be.ddpBarrierFragToCompute(cmd);
         be.ddpDispatchCountCompute(cmd);
-        if (useIndirectCountLocal) {
-          be.ddpBarrierComputeToIndirect(cmd);
-        }
+        be.ddpBarrierComputeToIndirect(cmd);
       },
       ddpGatingRequirement);
   };
@@ -5089,10 +5095,8 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     // reset/peel/count nodes that share DDP state.
     {
       [[maybe_unused]] auto submissionGroup = script.scopedSubmissionGroup();
-      bool firstPassInSubmission = true;
       for (uint32_t pass = 0; pass < totalOrchestratedPasses; ++pass) {
-        segLast = recordDdpPeelPass(pass, segLast, firstPassInSubmission);
-        firstPassInSubmission = false;
+        segLast = recordDdpPeelPass(segLast, pass == 0);
       }
     }
   } else {
@@ -5100,7 +5104,10 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     // flag between chunks so later chunks are not recorded after convergence.
     // When indirect count is enabled, the first peel pass in each chunk prepares
     // per-submission indirect draw args for later passes in that same chunk.
-    const uint32_t chunkPasses = static_cast<uint32_t>(std::max<int32_t>(1, ddpCpuChunkPasses));
+    const uint32_t chunkPasses = static_cast<uint32_t>(ddpCpuChunkPasses);
+    // Every complete even group finishes on front 0, so only that image
+    // needs to retain finished colors outside the new rectangle.
+    const bool evenChunks = chunkPasses % 2 == 0;
     uint32_t passBase = 0;
     while (passBase < totalOrchestratedPasses) {
       const uint32_t remaining = totalOrchestratedPasses - passBase;
@@ -5130,9 +5137,12 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
         }
 
         for (uint32_t local = 0; local < thisChunk; ++local) {
-          const uint32_t pass = passBase + local;
-          const bool firstPassInSubmission = (local == 0);
-          segChunkLast = recordDdpPeelPass(pass, segChunkLast, firstPassInSubmission);
+          segChunkLast = recordDdpPeelPass(segChunkLast, local == 0);
+        }
+        if (evenChunks && !needReadback && peelBounds && finalPingIdx == 1) {
+          // An odd last group reached the pass limit on front 1. Copy just
+          // its active rectangle back to front 0 without peeling or blending.
+          segChunkLast = drawPass(PeelStep::CopyFront, segChunkLast);
         }
       }
 
@@ -5154,6 +5164,9 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
       const auto bounds = ddpActiveBounds(changedFlag, targetSize);
       if (bounds.z != targetSize.x || bounds.w != targetSize.y) {
         nextPeelBounds = bounds;
+        if (evenChunks) {
+          peelBounds = bounds;
+        }
       }
       passBase += thisChunk;
     }

@@ -339,7 +339,7 @@ private:
 
   struct DDPMeshArgs
   {
-    vk::DeviceSize offset = 0;
+    Z3DRendererVulkanBackend::DDPArgsSlot slot;
     bool prepared = false;
     bool indexed = false;
     uint32_t vertexCount = 0;

@@ -608,36 +608,17 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
       return;
     }
 
-    const vk::Buffer argsBuffer = m_backend.ddpDeviceArgsBuffer();
-    CHECK(argsBuffer != vk::Buffer{}) << context << ": device args buffer missing";
-    ddp.offset =
-      m_backend.ddpAllocDeviceArgsSlot(indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand));
     if (indexed) {
-      struct Cmd
-      {
-        uint32_t indexCount, instanceCount, firstIndex;
-        int32_t vertexOffset;
-        uint32_t firstInstance;
-      } cmdPayload{drawSpec.indexCount,
-                   drawSpec.instanceCount,
-                   drawSpec.firstIndex,
-                   drawSpec.vertexOffset,
-                   drawSpec.firstInstance};
-      auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-      CHECK(slice.buffer != vk::Buffer{} && slice.mapped != nullptr)
-        << context << ": failed to allocate indexed args upload slice";
-      std::memcpy(slice.mapped, &cmdPayload, sizeof(Cmd));
-      m_backend.scheduleStaticCopyIndirect(argsBuffer, ddp.offset, slice);
+      ddp.slot = m_backend.stageDDPArgs(vk::DrawIndexedIndirectCommand{.indexCount = drawSpec.indexCount,
+                                                                       .instanceCount = drawSpec.instanceCount,
+                                                                       .firstIndex = drawSpec.firstIndex,
+                                                                       .vertexOffset = drawSpec.vertexOffset,
+                                                                       .firstInstance = drawSpec.firstInstance});
     } else {
-      struct Cmd
-      {
-        uint32_t vertexCount, instanceCount, firstVertex, firstInstance;
-      } cmdPayload{drawSpec.vertexCount, drawSpec.instanceCount, drawSpec.firstVertex, drawSpec.firstInstance};
-      auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-      CHECK(slice.buffer != vk::Buffer{} && slice.mapped != nullptr)
-        << context << ": failed to allocate args upload slice";
-      std::memcpy(slice.mapped, &cmdPayload, sizeof(Cmd));
-      m_backend.scheduleStaticCopyIndirect(argsBuffer, ddp.offset, slice);
+      ddp.slot = m_backend.stageDDPArgs(vk::DrawIndirectCommand{.vertexCount = drawSpec.vertexCount,
+                                                                .instanceCount = drawSpec.instanceCount,
+                                                                .firstVertex = drawSpec.firstVertex,
+                                                                .firstInstance = drawSpec.firstInstance});
     }
     ddp.prepared = true;
     ddp.indexed = indexed;
@@ -665,14 +646,14 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
     CHECK(ddp.indexCount == drawSpec.indexCount) << "Cone DDP peel: index count mismatch";
     CHECK(ddp.vertexCount == drawSpec.vertexCount) << "Cone DDP peel: vertex count mismatch";
     recorder.recordGraphicsDraw(drawSpec, [&](vk::raii::CommandBuffer& c) {
-      const vk::Buffer argsBuf = m_backend.ddpDeviceArgsBuffer();
+      const vk::Buffer argsBuf = ddp.slot.buffer;
       const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
       CHECK(argsBuf != vk::Buffer{}) << "Cone DDP peel: device args buffer missing";
       CHECK(cntBuf != vk::Buffer{}) << "Cone DDP peel: indirect count buffer missing";
       if (indexed) {
-        c.drawIndexedIndirectCount(argsBuf, ddp.offset, cntBuf, 0, 1, sizeof(VkDrawIndexedIndirectCommand));
+        c.drawIndexedIndirectCount(argsBuf, ddp.slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
       } else {
-        c.drawIndirectCount(argsBuf, ddp.offset, cntBuf, 0, 1, sizeof(VkDrawIndirectCommand));
+        c.drawIndirectCount(argsBuf, ddp.slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndirectCommand));
       }
     });
   } else {

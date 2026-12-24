@@ -954,8 +954,10 @@ changes.
   On the M5 Pro at 1280 × 960, one run of 24 warm camera moves per backend gave median input
   to paint times of 96 ms on OpenGL and 65 ms on Vulkan. Qt took about 1 ms in each.
 - [x] **Limit later Vulkan peels to unfinished pixels.** The convergence readback now gives
-  conservative screen bounds. Preserve the full viewport, carry the last front colors to both
-  alternating attachments before shrinking, and use the same area for peeling and back blending.
+  conservative screen bounds. Keep the full viewport and use the same area for peeling and back
+  blending. Even-sized chunks can shrink that area immediately because they finish on the same
+  front attachment. If a pass limit ends on the other attachment, copy back just the active area.
+  Odd-sized chunks still refresh both attachments before shrinking.
   At 1280 × 960 on the Radeon Pro 5600M, median input-to-paint time in `testscene2.scene` fell
   from 112 to 68 ms for rotation and from 102 to 60 ms for pan. OpenGL took 91 and 84 ms.
   All 51 captures matched each adapter's Vulkan reference on both Radeon and Intel UHD 630.

@@ -128,7 +128,7 @@ private:
   {
     bool prepared = false;
     bool indexed = false;
-    vk::DeviceSize offset = 0;
+    Z3DRendererVulkanBackend::DDPArgsSlot slot;
     uint32_t vertexCount = 0;
     uint32_t indexCount = 0;
   };

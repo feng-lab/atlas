@@ -2006,9 +2006,12 @@ Transparency Methods
     - Vulkan DDP reads the remaining-work flag between chunks of `--atlas_vk_ddp_cpu_chunk_passes` passes.
       With `drawIndirectCount` enabled, later passes in each chunk can skip geometry after convergence.
       A nonpositive chunk size records the full loop in one submission for diagnostics.
-    - DDP gating resources are a typed per-submission requirement. Non-DDP frames bind a valid placeholder for the shared
-      OIT DDP binding and do not allocate/prime the changed flag, indirect-count buffer, device-args arena, or DDP count
-      descriptor set.
+    - Direct peels replay the same coverage against read-only opaque depth. Every peel shader must preserve the
+      accumulated front color even when its fragment falls outside the current depth interval. Indirect draws can
+      skip that geometry, so the compositor preserves the front color independently.
+    - DDP submissions need a convergence flag. Only indirect gating needs the count pipeline and argument buffers.
+      Each indirect command keeps its original buffer and offset until submission completion, including across
+      arena growth. Other submissions bind a placeholder for the shared OIT flag.
     - PPLL fragment storage uses per-pixel atomic cursors, whose append order is unspecified. Resolve leaves the semantic
       color/depth records immutable, rejects non-finite/out-of-range and opaque-occluded depths, compacts the remaining
       record indices, and sorts those indices by numerical depth. Short lists use insertion sort; longer lists use heap

@@ -520,34 +520,18 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
       return false;
     }
 
-    const vk::Buffer argsBuffer = m_backend.ddpDeviceArgsBuffer();
-    CHECK(argsBuffer != vk::Buffer{}) << context << ": device args buffer missing";
     if (indexedDraw) {
-      struct Cmd
-      {
-        uint32_t indexCount, instanceCount, firstIndex;
-        int32_t vertexOffset;
-        uint32_t firstInstance;
-      } cmd{draw.indexCount, 1, draw.firstIndex, static_cast<int32_t>(draw.firstVertex), 0};
-      const vk::DeviceSize off = m_backend.ddpAllocDeviceArgsSlot(sizeof(Cmd));
-      auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-      CHECK(slice.buffer != vk::Buffer{} && slice.mapped != nullptr)
-        << context << ": failed to allocate indexed args upload slice";
-      std::memcpy(slice.mapped, &cmd, sizeof(Cmd));
-      m_backend.scheduleStaticCopyIndirect(argsBuffer, off, slice);
-      args.offset = off;
+      args.slot =
+        m_backend.stageDDPArgs(vk::DrawIndexedIndirectCommand{.indexCount = draw.indexCount,
+                                                              .instanceCount = 1,
+                                                              .firstIndex = draw.firstIndex,
+                                                              .vertexOffset = static_cast<int32_t>(draw.firstVertex),
+                                                              .firstInstance = 0});
     } else {
-      struct Cmd
-      {
-        uint32_t vertexCount, instanceCount, firstVertex, firstInstance;
-      } cmd{draw.vertexCount, 1, draw.firstVertex, 0};
-      const vk::DeviceSize off = m_backend.ddpAllocDeviceArgsSlot(sizeof(Cmd));
-      auto slice = m_backend.suballocateUpload(sizeof(Cmd), alignof(Cmd));
-      CHECK(slice.buffer != vk::Buffer{} && slice.mapped != nullptr)
-        << context << ": failed to allocate args upload slice";
-      std::memcpy(slice.mapped, &cmd, sizeof(Cmd));
-      m_backend.scheduleStaticCopyIndirect(argsBuffer, off, slice);
-      args.offset = off;
+      args.slot = m_backend.stageDDPArgs(vk::DrawIndirectCommand{.vertexCount = draw.vertexCount,
+                                                                 .instanceCount = 1,
+                                                                 .firstVertex = draw.firstVertex,
+                                                                 .firstInstance = 0});
     }
     args.prepared = true;
     args.indexed = indexedDraw;
@@ -557,7 +541,7 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
   };
 
   // DDP indirect-count: prepare a stable per-mesh args table during the init pass
-  // so peel passes can reference offsets by payload mesh index (order-independent).
+  // so peel passes can reference slots by payload mesh index (order-independent).
   if (m_backend.ddpIndirectCountEnabled() && shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit) {
     (void)ensureDdpArgsForStream("Mesh DDP init");
   }
@@ -811,15 +795,15 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
               CHECK(args.indexed == indexedDraw) << "Mesh DDP peel: indexed mode mismatch for mesh";
               CHECK(args.indexCount == draw.indexCount) << "Mesh DDP peel: index count mismatch";
               CHECK(args.vertexCount == draw.vertexCount) << "Mesh DDP peel: vertex count mismatch";
-              const vk::DeviceSize off = args.offset;
-              const vk::Buffer argsBuf = m_backend.ddpDeviceArgsBuffer();
+              const vk::DeviceSize off = args.slot.offset;
+              const vk::Buffer argsBuf = args.slot.buffer;
               const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
               CHECK(argsBuf != vk::Buffer{}) << "Mesh DDP peel: device args buffer missing";
               CHECK(cntBuf != vk::Buffer{}) << "Mesh DDP peel: indirect count buffer missing";
               if (indexedDraw) {
-                cb.drawIndexedIndirectCount(argsBuf, off, cntBuf, 0, 1, sizeof(VkDrawIndexedIndirectCommand));
+                cb.drawIndexedIndirectCount(argsBuf, off, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
               } else {
-                cb.drawIndirectCount(argsBuf, off, cntBuf, 0, 1, sizeof(VkDrawIndirectCommand));
+                cb.drawIndirectCount(argsBuf, off, cntBuf, 0, 1, sizeof(vk::DrawIndirectCommand));
               }
             } else {
               // Non-DDP

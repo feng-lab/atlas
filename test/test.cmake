@@ -140,23 +140,26 @@ set_property(TARGET zvulkantileworkerpooltest PROPERTY AUTORCC ON)
 target_link_libraries(zvulkantileworkerpooltest
                       PRIVATE atlas_test_main atlas_lib)
 if (APPLE)
-  set(_atlas_vulkan_tile_worker_test_spv_dir
-      "$<TARGET_FILE_DIR:zvulkantileworkerpooltest>/../Resources/shader/vulkan/spv")
+  set(_atlas_tile_test_resources "$<TARGET_FILE_DIR:zvulkantileworkerpooltest>/../Resources")
 else ()
-  set(_atlas_vulkan_tile_worker_test_spv_dir
-      "$<TARGET_FILE_DIR:zvulkantileworkerpooltest>/Resources/shader/vulkan/spv")
+  set(_atlas_tile_test_resources "$<TARGET_FILE_DIR:zvulkantileworkerpooltest>/Resources")
 endif ()
 add_custom_target(
   zvulkantileworkerpooltest_resources
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${_atlas_vulkan_tile_worker_test_spv_dir}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${_atlas_tile_test_resources}/shader/vulkan/spv"
   COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
           "${CMAKE_CURRENT_LIST_DIR}/../src/atlas/Resources/shader/vulkan/spv"
-          "${_atlas_vulkan_tile_worker_test_spv_dir}"
+          "${_atlas_tile_test_resources}/shader/vulkan/spv"
+  # The region annotation constructor loads the application ontology.
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${_atlas_tile_test_resources}/ontology"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${CMAKE_CURRENT_LIST_DIR}/../src/atlas/Resources/ontology/lemur_atlas_ontology_v5.json"
+          "${_atlas_tile_test_resources}/ontology"
   VERBATIM)
 add_dependencies(zvulkantileworkerpooltest_resources vulkan_shaders)
 add_dependencies(zvulkantileworkerpooltest
                  zvulkantileworkerpooltest_resources)
-unset(_atlas_vulkan_tile_worker_test_spv_dir)
+unset(_atlas_tile_test_resources)
 
 # Reflect exactly the shader targets built by Atlas, including the native
 # offsets of the host types. No Vulkan instance or ICD is required.
