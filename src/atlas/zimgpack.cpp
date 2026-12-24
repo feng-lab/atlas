@@ -4031,6 +4031,11 @@ std::array<uint8_t, 32> ZImgPack::datasetFingerprintForCache() const
       static constexpr char kCziMosaicVersion[] = "czi_mosaic_v2";
       updateBytesWithLen(kCziMosaicVersion, sizeof(kCziMosaicVersion) - 1);
     }
+    // Older joined images could select an overview absent from some inputs.
+    if (m_imgSource.catDim != Dimension::C && (m_imgSource.catScenes || m_imgSource.filenames.size() > 1)) {
+      static constexpr char kJoinedPyramidVersion[] = "common_pyramid_v1";
+      updateBytesWithLen(kJoinedPyramidVersion, sizeof(kJoinedPyramidVersion) - 1);
+    }
 
     if (!m_pyramidCacheTag.empty()) {
       updateBytesWithLen(m_pyramidCacheTag.data(), m_pyramidCacheTag.size());

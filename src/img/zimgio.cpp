@@ -20,6 +20,8 @@
 #include "zioutils.h"
 #include "zcancellation.h"
 #include <algorithm>
+#include <array>
+#include <set>
 #include <folly/Executor.h>
 #include <folly/executors/GlobalExecutor.h>
 #include <folly/coro/Collect.h>
@@ -219,81 +221,87 @@ void collectFileInfo(
   std::vector<std::vector<std::shared_ptr<ZImgSubBlock>>>* subBlocks,
   bool expandXY)
 {
-  if (catScenes) {
-    for (const auto& [tmpInfo, tmpSubBlocks] : infoTuple) {
-      res.insert(res.end(), tmpInfo.begin(), tmpInfo.end());
-      if (subBlocks) {
-        subBlocks->insert(subBlocks->end(), tmpSubBlocks.begin(), tmpSubBlocks.end());
-      }
+  // A joined image chooses one resolution for the entire requested region.
+  // Taking the union would leave a blank plane wherever a contributor lacks
+  // that overview. Keep the common levels and fall back to a finer one.
+  using Level = std::array<size_t, 3>;
+  const auto levelOf = [](const auto& tile) {
+    return Level{tile->xRatio, tile->yRatio, tile->zRatio};
+  };
+  const auto levelsOf = [&](const auto& tiles) {
+    std::set<Level> levels;
+    for (const auto& tile : tiles) {
+      levels.insert(levelOf(tile));
     }
+    return levels;
+  };
 
-    for (size_t s = 1; s < res.size(); ++s) {
-      if (subBlocks) {
-        for (size_t tsidx = 0; tsidx < (*subBlocks)[s].size(); ++tsidx) {
+  const bool joinTiles = subBlocks && catDim != Dimension::C;
+  const size_t outputs = catScenes ? 1 : res.size();
+  for (size_t dst = 0; dst < outputs; ++dst) {
+    auto& info = res[dst];
+    auto common = joinTiles ? levelsOf((*subBlocks)[dst]) : std::set<Level>{};
+    bool partial = false;
+    const auto append = [&](const ZImgInfo& next, const std::vector<std::shared_ptr<ZImgSubBlock>>* tiles) {
+      if (tiles) {
+        const auto levels = levelsOf(*tiles);
+        if (levels != common) {
+          partial = true;
+          std::erase_if(common, [&](const auto& level) {
+            return !levels.contains(level);
+          });
+        }
+        const auto offset = info.ssize(catDim);
+        for (const auto& tile : *tiles) {
           switch (catDim) {
             case Dimension::X:
-              (*subBlocks)[s][tsidx]->x += res[0].ssize(catDim);
+              tile->x += offset;
               break;
             case Dimension::Y:
-              (*subBlocks)[s][tsidx]->y += res[0].ssize(catDim);
+              tile->y += offset;
               break;
             case Dimension::Z:
-              (*subBlocks)[s][tsidx]->z += res[0].ssize(catDim);
+              tile->z += offset;
               break;
             case Dimension::T:
-              (*subBlocks)[s][tsidx]->t += res[0].ssize(catDim);
+              tile->t += offset;
               break;
             default:
               break;
           }
-          (*subBlocks)[0].push_back((*subBlocks)[s][tsidx]);
+          (*subBlocks)[dst].push_back(tile);
         }
       }
-      res[0].setSize(catDim, res[0].size(catDim) + res[s].size(catDim));
-
-      // get final width and height
+      info.setSize(catDim, info.size(catDim) + next.size(catDim));
       if (expandXY) {
-        res[0].width = std::max(res[0].width, res[s].width);
-        res[0].height = std::max(res[0].height, res[s].height);
+        info.width = std::max(info.width, next.width);
+        info.height = std::max(info.height, next.height);
       }
-    }
-    res.resize(1);
-    if (subBlocks) {
-      subBlocks->resize(1);
-    }
-  } else {
-    for (const auto& [tmpInfo, tmpSubBlocks] : infoTuple) {
-      for (size_t s = 0; s < res.size(); ++s) {
-        if (subBlocks) {
-          for (size_t tsidx = 0; tsidx < tmpSubBlocks[s].size(); ++tsidx) {
-            switch (catDim) {
-              case Dimension::X:
-                tmpSubBlocks[s][tsidx]->x += res[s].ssize(catDim);
-                break;
-              case Dimension::Y:
-                tmpSubBlocks[s][tsidx]->y += res[s].ssize(catDim);
-                break;
-              case Dimension::Z:
-                tmpSubBlocks[s][tsidx]->z += res[s].ssize(catDim);
-                break;
-              case Dimension::T:
-                tmpSubBlocks[s][tsidx]->t += res[s].ssize(catDim);
-                break;
-              default:
-                break;
-            }
-            (*subBlocks)[s].push_back(tmpSubBlocks[s][tsidx]);
-          }
-        }
-        res[s].setSize(catDim, res[s].size(catDim) + tmpInfo[s].size(catDim));
+    };
 
-        // get final width and height
-        if (expandXY) {
-          res[s].width = std::max(res[s].width, tmpInfo[s].width);
-          res[s].height = std::max(res[s].height, tmpInfo[s].height);
-        }
+    if (catScenes) {
+      for (size_t s = 1; s < res.size(); ++s) {
+        append(res[s], joinTiles ? &(*subBlocks)[s] : nullptr);
       }
     }
+    for (const auto& [infos, blocks] : infoTuple) {
+      if (catScenes) {
+        for (size_t s = 0; s < infos.size(); ++s) {
+          append(infos[s], joinTiles ? &blocks[s] : nullptr);
+        }
+      } else {
+        append(infos[dst], joinTiles ? &blocks[dst] : nullptr);
+      }
+    }
+    if (partial) {
+      std::erase_if((*subBlocks)[dst], [&](const auto& tile) {
+        return !common.contains(levelOf(tile));
+      });
+    }
+  }
+  res.resize(outputs);
+  if (joinTiles) {
+    subBlocks->resize(outputs);
   }
 
   // destroy all and build simple one

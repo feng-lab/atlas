@@ -424,6 +424,52 @@ TEST(ZImgCziOverlap, JoinedStackDoesNotLosePlanesAtAPartialPyramidLevel)
   EXPECT_EQ(*image.data<uint8_t>(0, 0, 2), 212);
 }
 
+TEST(ZImgCziOverlap, JoinedPlanarScenesAndFilesUseOnlyCommonPyramidLevels)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto first = dir.filePath(QStringLiteral("first.czi"));
+  const auto second = dir.filePath(QStringLiteral("second.czi"));
+  const auto joined = dir.filePath(QStringLiteral("joined.czi"));
+  // Distinct overview values distinguish use of a complete pyramid from
+  // downsampling both native planes when one contributor lacks that level.
+  writeCzi(joined,
+           {
+             {0, 0, 37},
+             {0, 0, 41, 0, 2},
+             {.x = 16, .m = 0, .value = 212, .scene = 1}
+  });
+  writeCzi(first,
+           {
+             {0, 0, 37},
+             {0, 0, 41, 0, 2}
+  });
+  writeCzi(second,
+           {
+             {0, 0, 212}
+  });
+  const auto check = [](const QStringList& files, bool joinScenes, int a, int b) {
+    SCOPED_TRACE(files.join(',').toStdString());
+    ZImgSource source(files, Dimension::Z, joinScenes, {}, 0, FileFormat::ZeissCZI);
+    source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+    ZImgPack pack(source);
+    ASSERT_TRUE(pack.isDiskCached());
+    const auto image = pack.assembleChannelTime({2, 2, 1}, 0, 0);
+    ASSERT_EQ(image.depth(), 2u);
+    EXPECT_EQ(*image.data<uint8_t>(0, 0, 0), a);
+    EXPECT_EQ(*image.data<uint8_t>(0, 0, 1), b);
+  };
+  check({joined}, true, 37, 212);
+  check({first, second}, false, 37, 212);
+  check({second, first}, false, 212, 37);
+  writeCzi(second,
+           {
+             {0, 0, 212},
+             {0, 0, 215, 0, 2}
+  });
+  check({first, second}, false, 41, 215);
+}
+
 TEST(ZImgCziOverlap, PyramidUsesDirectoryOrderAtReducedResolution)
 {
   QTemporaryDir dir;

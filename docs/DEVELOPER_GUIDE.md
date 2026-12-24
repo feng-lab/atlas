@@ -364,6 +364,9 @@ Neuroglancer Precomputed (HTTP)
   - `ZImgCache` keys decoded tiles by shared `ZImgSubBlock` identity. Aliases share a pack.
     Atlas removes its entries on save, failed open or final close. Readers retain their pixels,
     and fingerprinted regions remain reusable across opens.
+  - Joined scenes and files share one sampling resolution per output image. Index only pyramid
+    levels present in every contributor. A missing overview must fall back to a finer level
+    across the join so a missing plane cannot be mistaken for an empty one.
   - Concurrent local paging requests for the same tile share a decode. Waiters suspend so the
     worker can read other tiles. Publish the pixels or error before checking the reader's own
     cancellation. Each request checks cancellation before copying into its destination. Keep
