@@ -160,6 +160,7 @@ private:
   void publishCanvasGeometry(const QSize& logicalSize);
 
   void ensure3dSwcNodeActions();
+  void clearActive3dSwcPick();
 
   [[nodiscard]] bool isEditableSwc(const Z3DSwcNodePick& pick) const;
   [[nodiscard]] bool isSelectedSwcAnchor(const Z3DSwcNodePick& pick) const;
@@ -199,6 +200,8 @@ private:
 
   // 3D SWC-node context menu (UI thread ownership).
   Z3DSwcNodePick m_active3dSwcPick{};
+  QMetaObject::Connection m_active3dSwcRemovalConnection;
+  QMetaObject::Connection m_active3dSwcLockConnection;
 
   QAction* m_toggle3dExtendAction = nullptr;
   QAction* m_connectTo3dSwcNodeAction = nullptr;

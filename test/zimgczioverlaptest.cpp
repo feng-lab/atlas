@@ -18,8 +18,7 @@
 namespace nim {
 namespace {
 
-// Construct a small CZI in memory. Each tile covers 8 × 4
-// full-resolution pixels. Emit the on-disk DV layout independently of the reader.
+// Construct a small CZI in memory. Emit the on-disk DV layout independently of the reader.
 struct Tile
 {
   int x;
@@ -29,6 +28,12 @@ struct Tile
   int scale = 1;
   QByteArray mask = {};
   int time = 0;
+  int times = 1;
+  int z = 0;
+  int depth = 1;
+  int width = 8;
+  int height = 4;
+  int scene = 0;
 };
 
 template<typename T>
@@ -68,24 +73,28 @@ void writeCzi(const QString& filename, std::initializer_list<Tile> tiles, Encodi
   QByteArray file = segment("ZISRAWMETADATA", littleEndian<int>(xml.size()).leftJustified(256, 0) + xml);
   QByteArray directory = littleEndian<int>(tiles.size()).leftJustified(128, 0);
   for (const auto& tile : tiles) {
-    QByteArray axes = dimension('X', tile.x, 8, tile.scale) + dimension('Y', 0, 4, tile.scale);
+    QByteArray axes = dimension('X', tile.x, tile.width, tile.scale) + dimension('Y', 0, tile.height, tile.scale);
     if (tile.m) {
       axes += dimension('M', *tile.m);
     }
-    axes += dimension('Z', 0) + dimension('C', tile.channel) + dimension('T', tile.time) + dimension('S', 0);
+    axes += dimension('Z', tile.z, tile.depth) + dimension('C', tile.channel) + dimension('T', tile.time, tile.times) +
+            dimension('S', tile.scene);
     QByteArray dv = QByteArray("DV") + littleEndian(pixelType) + littleEndian<qint64>(metadataPosition + file.size()) +
                     littleEndian(0) + littleEndian(compression) + QByteArray(1, tile.scale == 1 ? 0 : 2) +
                     QByteArray(5, 0) + littleEndian<int>(axes.size() / 20) + axes;
     directory += dv;
     QByteArray metadata;
     QByteArray attachment;
+    const int width = tile.width / tile.scale;
+    const int height = tile.height / tile.scale;
     if (!tile.mask.isEmpty()) {
       metadata = "<METADATA><AttachmentSchema><DataFormat>CHUNKCONTAINER</DataFormat></AttachmentSchema></METADATA>";
-      const QByteArray payload = littleEndian(8) + littleEndian(4) + littleEndian(0) + littleEndian(1) + tile.mask;
+      const QByteArray payload =
+        littleEndian(width) + littleEndian(height) + littleEndian(0) + littleEndian((width + 7) / 8) + tile.mask;
       attachment =
         QByteArray::fromHex("67eae3cbfc5b2b49a16aece378031448") + littleEndian<int>(payload.size()) + payload;
     }
-    const auto count = 8 * 4 / (tile.scale * tile.scale);
+    const auto count = width * height * tile.depth * tile.times;
     QByteArray pixels(count, static_cast<char>(tile.value & 255));
     if (bgr) {
       pixels.clear();
@@ -316,6 +325,105 @@ TEST(ZImgCziOverlap, CoincidentTilesApplyMIndependentlyPerTimePoint)
   checkPaged(path, image);
 }
 
+TEST(ZImgCziOverlap, HigherMSpansBothPlanesOfAMixedDepthMosaic)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("mixed-depth.czi"));
+  // The left acquisition stores both Z planes together. The right one
+  // stores each plane separately and has lower priority on both.
+  writeCzi(path,
+           {
+             {.x = 0, .m = 1, .value = 212, .depth = 2},
+             {.x = 4, .m = 0, .value = 31},
+             {.x = 4, .m = 0, .value = 37, .z = 1}
+  });
+  ZImg expected(ZImgInfo(12, 4, 2));
+  for (size_t z = 0; z < expected.depth(); ++z) {
+    for (size_t y = 0; y < expected.height(); ++y) {
+      for (size_t x = 0; x < expected.width(); ++x) {
+        *expected.data<uint8_t>(x, y, z) = x < 8 ? 212 : (z == 0 ? 31 : 37);
+      }
+    }
+  }
+  EXPECT_EQ(readCzi(path), expected);
+  const ZImgRegion crop(3, 9, 0, 4, 1, 2);
+  EXPECT_EQ(readCzi(path, crop), expected.crop(crop));
+  ZImgSource source(path, ZImgRegion(), 0, FileFormat::ZeissCZI);
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgPack pack(source);
+  ASSERT_TRUE(pack.isDiskCached());
+  EXPECT_EQ(pack.slice(1, 0), expected.crop({0, 12, 0, 4, 1, 2}));
+}
+
+TEST(ZImgCziOverlap, EqualMUsesDirectoryOrderAcrossDifferentStartingTimes)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("mixed-time.czi"));
+  writeCzi(path,
+           {
+             {.x = 4, .m = 1, .value = 37,  .time = 1 },
+             {.x = 0, .m = 1, .value = 212, .times = 2}
+  });
+  const auto image = readCzi(path);
+  ASSERT_EQ(image.numTimes(), 2u);
+  EXPECT_EQ(*image.data<uint8_t>(4, 0, 0, 0, 1), 212);
+  EXPECT_EQ(*image.data<uint8_t>(8, 0, 0, 0, 1), 37);
+  checkPaged(path, image);
+}
+
+TEST(ZImgCziOverlap, MaskedStackDoesNotChangePlanarSceneExtraction)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("mixed-scenes.czi"));
+  writeCzi(path,
+           {
+             {.x = 0, .m = 0, .value = 37},
+             {.x = 4, .m = 1, .value = 212},
+             {.x = 16, .m = 1, .value = 212, .mask = QByteArray::fromHex("aa55ff00"), .depth = 2, .scene = 1},
+             {.x = 20, .m = 0, .value = 37, .scene = 1},
+             {.x = 20, .m = 0, .value = 19, .z = 1, .scene = 1}
+  });
+  EXPECT_EQ(*readCzi(path, {0, 8, 0, 4}).data<uint8_t>(4, 0), 37);
+  const auto mosaic = readCzi(path);
+  EXPECT_EQ(*mosaic.data<uint8_t>(4, 0), 212);
+  checkPaged(path, mosaic);
+
+  ZImgSource source(path, {}, 1, FileFormat::ZeissCZI);
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgPack pack(source);
+  ASSERT_TRUE(pack.isDiskCached());
+  const auto slice = pack.slice(1, 0);
+  EXPECT_EQ(*slice.data<uint8_t>(4, 0), 212);
+  EXPECT_EQ(*slice.data<uint8_t>(5, 0), 19);
+  EXPECT_EQ(*slice.data<uint8_t>(4, 1), 19);
+  EXPECT_EQ(*slice.data<uint8_t>(5, 1), 212);
+}
+
+TEST(ZImgCziOverlap, JoinedStackDoesNotLosePlanesAtAPartialPyramidLevel)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("joined.czi"));
+  writeCzi(path,
+           {
+             {.x = 0, .m = 0, .value = 37},
+             {.x = 0, .m = 0, .value = 37, .scale = 2},
+             {.x = 16, .m = 0, .value = 212, .depth = 2, .scene = 1}
+  });
+  ZImgSource source(QStringList{path}, Dimension::Z, true, {}, 0, FileFormat::ZeissCZI);
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgPack pack(source);
+  ASSERT_TRUE(pack.isDiskCached());
+  const auto image = pack.assembleChannelTime({2, 2, 1}, 0, 0);
+  ASSERT_EQ(image.depth(), 3u);
+  EXPECT_EQ(*image.data<uint8_t>(0, 0, 0), 37);
+  EXPECT_EQ(*image.data<uint8_t>(0, 0, 1), 212);
+  EXPECT_EQ(*image.data<uint8_t>(0, 0, 2), 212);
+}
+
 TEST(ZImgCziOverlap, PyramidUsesDirectoryOrderAtReducedResolution)
 {
   QTemporaryDir dir;
@@ -382,6 +490,48 @@ TEST(ZImgCziOverlap, ExactAcquisitionFootprintStillExtractsTileForRestitching)
   const auto tile = readCzi(path, {4, 12, 0, 4});
   EXPECT_EQ(*tile.data<uint8_t>(0, 0), 37);
   EXPECT_EQ(*readCzi(path).data<uint8_t>(4, 0), 212);
+}
+
+TEST(ZImgCziOverlap, DeferredOverviewComposesAnExactAcquisitionFootprint)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("deferred.czi"));
+  // At half scale the first 512-pixel overview tile needs exactly the
+  // left acquisition's footprint. Only explicit extraction returns it raw.
+  writeCzi(path,
+           {
+             {.x = 0,   .m = 0, .value = 37,  .width = 1024, .height = 1024},
+             {.x = 512, .m = 1, .value = 212, .width = 1024, .height = 1024}
+  });
+  const auto raw = readCzi(path, {0, 1024, 0, 1024});
+  EXPECT_EQ(*raw.data<uint8_t>(768, 512), 37);
+  const auto reduced = readCzi(path, {0, 1024, 0, 1024}, 2);
+  EXPECT_EQ(*reduced.data<uint8_t>(384, 256), 212);
+  const auto native = readCzi(path);
+  ASSERT_EQ(*native.data<uint8_t>(768, 512), 212);
+  const auto expected = native.blockDownsampled(2, 2, 1, ImgMergeMode::Interpolation);
+  ASSERT_EQ(*expected.data<uint8_t>(384, 256), 212);
+  checkPaged(path, expected, 2);
+}
+
+TEST(ZImgCziOverlap, SequenceTilesComposeEachAcquisitionBeforeConcatenating)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("sequence.czi"));
+  writeCzi(path,
+           {
+             {0, 0, 37 },
+             {4, 1, 212}
+  });
+  const ZImgSource source(QStringList{path, path}, Dimension::C, false, {0, 8, 0, 4});
+  const auto image = ZImgTileSubBlock(source).read();
+  ASSERT_EQ(image->numChannels(), 2u);
+  for (size_t c = 0; c < image->numChannels(); ++c) {
+    EXPECT_EQ(*image->data<uint8_t>(0, 0, 0, c), 37);
+    EXPECT_EQ(*image->data<uint8_t>(4, 0, 0, c), 212);
+  }
 }
 
 TEST(ZImgCziOverlap, InvalidPixelsRevealUnderlyingTile)

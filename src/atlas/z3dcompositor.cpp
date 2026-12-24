@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <folly/ScopeGuard.h>
@@ -67,6 +68,21 @@ uint32_t ddpPeelLimit(bool hasTransparentGeometry, size_t imageLayers)
     return configured;
   }
   return static_cast<uint32_t>(std::min<size_t>(configured, imageLayers / 2 + imageLayers % 2));
+}
+
+glm::uvec4 ddpActiveBounds(uint32_t mask, glm::uvec2 size)
+{
+  // Matches dual_peeling_peel.glslinc. The low half marks columns, the
+  // high half marks rows. Round out to include the last partial cell.
+  constexpr uint32_t bins = 16;
+  const uint32_t columns = mask & ((1u << bins) - 1u);
+  const uint32_t rows = mask >> bins;
+  CHECK(columns && rows);
+  const auto cell = (size + (bins - 1u)) / bins;
+  const auto origin = glm::uvec2(std::countr_zero(columns), std::countr_zero(rows)) * cell;
+  const auto end = glm::min(size, glm::uvec2(std::bit_width(columns), std::bit_width(rows)) * cell);
+  CHECK(end.x > origin.x && end.y > origin.y);
+  return {origin, end - origin};
 }
 
 // Only dedicated export processes have no picking consumer. Desktop screenshots
@@ -4865,6 +4881,21 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
 
   const bool useIndirectCount = vulkanBackend->ddpIndirectCountEnabled();
 
+  // The changed flag also marks the occupied rows and columns of a coarse
+  // grid. A later peel can only remove depths, so the bounds never expand.
+  std::optional<glm::uvec4> peelBounds;
+  std::optional<glm::uvec4> nextPeelBounds;
+  auto applyPeelBounds = [&] {
+    if (!peelBounds) {
+      return;
+    }
+    for (auto& batch : m_rendererBase.cpuState().batches) {
+      CHECK(!batch.pass.enableScissor);
+      batch.pass.enableScissor = true;
+      batch.pass.scissorRect = glm::vec4(*peelBounds);
+    }
+  };
+
   auto drawPass = [&](uint32_t pass, ZVulkanLinearScript::SegmentHandle deps) -> ZVulkanLinearScript::SegmentHandle {
     // Map orchestrator pass [0..N) to compositor's previous logic [1..N]
     const size_t logicalPass = static_cast<size_t>(pass) + 1u;
@@ -4888,7 +4919,8 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     }
     peelSurface.colorAttachments[0].loadOp = LoadOp::Clear;
     peelSurface.colorAttachments[0].clearValue.color = depthClear;
-    peelSurface.colorAttachments[1].loadOp = LoadOp::Clear;
+    // A partial render area preserves the completed front outside it.
+    peelSurface.colorAttachments[1].loadOp = peelBounds ? LoadOp::Load : LoadOp::Clear;
     peelSurface.colorAttachments[1].clearValue.color = zeroClear;
     peelSurface.colorAttachments[2].loadOp = LoadOp::Clear;
     peelSurface.colorAttachments[2].clearValue.color = zeroClear;
@@ -4963,6 +4995,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
           m_rendererBase.renderVulkan(eye, m_textureCopyRenderer);
         }
       }
+      applyPeelBounds();
     });
 
     resetHooks();
@@ -5003,9 +5036,13 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
       batch.draw.indexCount = 0;
       batch.geometry = payload;
       m_rendererBase.appendBatch(std::move(batch));
+      applyPeelBounds();
     });
 
     resetHooks();
+    // Carry once more over the old bounds so both front pings contain the
+    // last completed colors, regardless of which ping the final pass uses.
+    peelBounds = nextPeelBounds;
     return segBlend;
   };
 
@@ -5112,6 +5149,12 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
         break;
       }
 
+      // Keep the full viewport. The scissor also limits attachment clears
+      // and must match between peel and blend to exclude stale back pixels.
+      const auto bounds = ddpActiveBounds(changedFlag, targetSize);
+      if (bounds.z != targetSize.x || bounds.w != targetSize.y) {
+        nextPeelBounds = bounds;
+      }
       passBase += thisChunk;
     }
   }

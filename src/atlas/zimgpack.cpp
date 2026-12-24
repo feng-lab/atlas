@@ -3955,6 +3955,15 @@ std::array<uint8_t, 32> ZImgPack::datasetFingerprintForCache() const
       const std::string sourceJson = jsonToString(m_imgSource);
       updateBytesWithLen(sourceJson.data(), sourceJson.size());
     }
+    // Older CZI regions and previews can contain raw acquisition seams or
+    // incorrect stack overlaps. Keep other formats' cache entries usable.
+    if (m_imgSource.format == FileFormat::ZeissCZI ||
+        (m_imgSource.format == FileFormat::Unknown && std::ranges::any_of(m_imgSource.filenames, [](const QString& fn) {
+           return fn.endsWith(QStringLiteral(".czi"), Qt::CaseInsensitive);
+         }))) {
+      static constexpr char kCziMosaicVersion[] = "czi_mosaic_v2";
+      updateBytesWithLen(kCziMosaicVersion, sizeof(kCziMosaicVersion) - 1);
+    }
 
     // Include file mtimes/sizes for correctness.
     updateU64(static_cast<uint64_t>(m_imgSource.filenames.size()));

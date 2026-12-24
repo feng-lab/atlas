@@ -355,7 +355,6 @@ private:
   std::vector<col4> m_channelColorsFromDisplaySettings;
   std::vector<std::string> m_channelNamesFromDisplaySettings;
   bool m_shouldSeparateChannelsToDifferentScenes = false;
-  bool m_someTilesAreNot2D = false;
 
   std::vector<std::vector<CZITile>> m_sceneTiles;
   std::vector<ZVoxelCoordinate> m_sceneStart;

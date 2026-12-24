@@ -16,6 +16,7 @@
 #include <QDir>
 #include <boost/iostreams/device/array.hpp>
 #include <boost/iostreams/stream.hpp>
+#include <algorithm>
 #include <array>
 #include <span>
 #include <tuple>
@@ -370,6 +371,13 @@ void pasteCZI(ZImg& dest, const ZImg& source, const ZVoxelCoordinate& offset, co
   }
 }
 
+bool hasOnlyPlanarTiles(const std::vector<CZITile>& tiles)
+{
+  return std::ranges::all_of(tiles, [](const CZITile& tile) {
+    return tile.storedSize.z == 1 && tile.storedSize.t == 1;
+  });
+}
+
 auto planeKey(const CZITile& tile)
 {
   return std::tie(tile.ratio, tile.start.t, tile.start.z);
@@ -717,9 +725,10 @@ void ZImgZeissCZI::readInfo(const QString& filename,
 
   detectInfos(infos, inputFileStream, fh);
 
-  if (m_someTilesAreNot2D) {
-    VLOG(1) << "has 3d tiles";
-    createDefaultSubBlocks(filename, infos, subBlocks);
+  // Keep a common base level when scenes may be concatenated. The planar
+  // tile index cannot describe the other scenes' stacked sub-blocks.
+  if (subBlocks && !std::ranges::all_of(m_sceneTiles, hasOnlyPlanarTiles)) {
+    createDefaultSubBlocks(filename, infos, subBlocks, FileFormat::ZeissCZI);
   } else if (subBlocks) {
     subBlocks->resize(infos.size());
     for (size_t s = 0; s < infos.size(); ++s) {
@@ -856,7 +865,8 @@ void ZImgZeissCZI::readImg(const QString& filename,
     img = ZImg(resInfo);
     // Full-resolution extraction of a unique acquisition footprint is
     // used for restitching. Ambiguous or masked ROIs need normal composition.
-    bool extract = readRatio == 1 && !m_someTilesAreNot2D;
+    bool extract = readOptions.allowAcquisitionTile && xRatio == 1 && yRatio == 1 && zRatio == 1 &&
+                   hasOnlyPlanarTiles(m_sceneTiles[scene]);
     if (extract) {
       std::set<std::tuple<index_t, index_t, index_t>> planes;
       for (const auto& tile : m_sceneTiles[scene]) {
@@ -944,7 +954,6 @@ void ZImgZeissCZI::clearInternalState()
   m_channelColorsFromDisplaySettings.clear();
   m_channelNamesFromDisplaySettings.clear();
   m_shouldSeparateChannelsToDifferentScenes = false;
-  m_someTilesAreNot2D = false;
 
   m_sceneTiles.clear();
   m_sceneStart.clear();
@@ -1488,10 +1497,6 @@ void ZImgZeissCZI::detectInfos(std::vector<ZImgInfo>& infos, std::ifstream& inpu
     }
 
     if (tileValid) {
-      if (tile.storedSize.z != 1 || tile.storedSize.t != 1) {
-        m_someTilesAreNot2D = true;
-      }
-
       // fix dimension order
       if (!tile.dimensionOrder.contains('T')) {
         tile.dimensionOrder.push_back('T');
@@ -1726,12 +1731,18 @@ void ZImgZeissCZI::detectInfos(std::vector<ZImgInfo>& infos, std::ifstream& inpu
     }
     // Like libCZI's scaling accessor, use M only at native resolution.
     // Stable ties preserve directory order, including unindexed tiles.
-    std::stable_sort(m_sceneTiles.back().begin(), m_sceneTiles.back().end(), [](const CZITile& a, const CZITile& b) {
-      if (planeKey(a) != planeKey(b)) {
+    // Only planar tiles can be grouped by starting T and Z. Stacks can
+    // overlap on later planes and must retain priority across starts.
+    const auto compare = [groupPlanes = hasOnlyPlanarTiles(m_sceneTiles.back())](const CZITile& a, const CZITile& b) {
+      if (a.ratio != b.ratio) {
+        return a.ratio < b.ratio;
+      }
+      if (groupPlanes && planeKey(a) != planeKey(b)) {
         return planeKey(a) < planeKey(b);
       }
       return a.ratio == 1 && a.mIndex < b.mIndex;
-    });
+    };
+    std::stable_sort(m_sceneTiles.back().begin(), m_sceneTiles.back().end(), compare);
 
 #ifdef DUMP_CZI_INFO
     for (size_t j = 0; j < 20; ++j) {

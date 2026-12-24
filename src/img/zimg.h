@@ -89,6 +89,9 @@ struct ZImgReadOptions
   // metadata internally when it is required to locate, decode, or type pixels.
   bool includeMetadata = true;
   bool includeThumbnails = true;
+  // A native crop can name an acquisition for restitching. Display tiles
+  // must see the composed scene even when their bounds match that crop.
+  bool allowAcquisitionTile = true;
 
   [[nodiscard]] static constexpr ZImgReadOptions complete() noexcept
   {
@@ -98,6 +101,11 @@ struct ZImgReadOptions
   [[nodiscard]] static constexpr ZImgReadOptions pixelsOnly() noexcept
   {
     return {.includeMetadata = false, .includeThumbnails = false};
+  }
+
+  [[nodiscard]] static constexpr ZImgReadOptions mosaicPixels() noexcept
+  {
+    return {.includeMetadata = false, .includeThumbnails = false, .allowAcquisitionTile = false};
   }
 };
 

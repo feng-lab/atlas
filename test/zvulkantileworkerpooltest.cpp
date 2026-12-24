@@ -97,6 +97,7 @@
 
 ABSL_DECLARE_FLAG(nim::RenderBackend, atlas_default_render_backend);
 ABSL_DECLARE_FLAG(int32_t, atlas_ddp_max_passes);
+ABSL_DECLARE_FLAG(int32_t, atlas_vk_ddp_cpu_chunk_passes);
 ABSL_DECLARE_FLAG(uint64_t, atlas_mesh_preferred_triangle_budget_per_segment);
 
 namespace nim {
@@ -2744,6 +2745,12 @@ TEST(Z3DGeometryTest, SwcCanvasActionsTargetThePickedUnsavedNode)
   EXPECT_TRUE(pack.selectedNodes().contains(nodes[1]));
 
   canvas.setRenderingEngine(&engine);
+  // A removed connection source cannot consume the next view's context menu.
+  const auto connectView = doc.swcDoc().makeAlias(id);
+  canvas.showSwcNodeContextMenu({}, {&pack, connectView, pack.nodeRevision(), 0});
+  trigger(QStringLiteral("Connect to"));
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  doc.removeObjsNoPrompt({connectView});
   canvas.showSwcNodeContextMenu({}, pick(0));
   trigger(QStringLiteral("Connect to"));
   canvas.request3dSwcConnectToTarget(stale);
@@ -2784,6 +2791,17 @@ TEST(Z3DGeometryTest, SwcCanvasActionsTargetThePickedUnsavedNode)
   pack.setSelectedNodes({});
   extend();
   EXPECT_EQ(other.decomposedNodes().size(), 1u);
+
+  // Only locking the active tree ends the gesture. Unlocking must not resume it.
+  other.setSelectedNodes({});
+  other.setLocked(true);
+  pack.setSelectedNodes({nodes[0]});
+  extend();
+  ASSERT_EQ(nodes.size(), 4u);
+  pack.setLocked(true);
+  pack.setLocked(false);
+  extend();
+  EXPECT_EQ(nodes.size(), 4u);
 }
 
 TEST(Z3DGeometryTest, SwcMenuRejectsReusedDocumentIds)
@@ -3012,13 +3030,42 @@ void runQueuedSwcEditSmoke(RenderBackend backend)
   EXPECT_DOUBLE_EQ(pack.decomposedNodes().front()->x, otherNode.x + 12.);
   activate(id, QStringLiteral("Add neuron node"));
   activate(alias, QStringLiteral("Extend"));
-  QMetaObject::invokeMethod(
-    engine,
-    [&] {
-      EXPECT_EQ(filter->interactionMode(), Z3DSwcFilter::InteractionMode::Select);
-      EXPECT_FALSE(engine->globalParas().interactionHandler.isMovingObjects());
-    },
-    Qt::BlockingQueuedConnection);
+  using Mode = Z3DSwcFilter::InteractionMode;
+  const auto expectMode = [&](Mode mode, bool moving) {
+    QMetaObject::invokeMethod(
+      engine,
+      [&] {
+        EXPECT_EQ(filter->interactionMode(), mode);
+        EXPECT_EQ(engine->globalParas().interactionHandler.isMovingObjects(), moving);
+      },
+      Qt::BlockingQueuedConnection);
+  };
+  expectMode(Mode::Select, false);
+
+  // The popup is gone, but the active view still owns the Shift-drag gesture.
+  activate(id, move);
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  doc.removeObjsNoPrompt({alias});
+  expectMode(Mode::Select, true);
+  pack.setLocked(true);
+  expectMode(Mode::Select, false);
+  pack.setLocked(false);
+
+  activate(id, QStringLiteral("Add neuron node"));
+  expectMode(Mode::AddSwcNode, false);
+  pack.setLocked(true);
+  expectMode(Mode::Select, false);
+  pack.setLocked(false);
+
+  // Removing the active alias must release the gesture even while its tree survives.
+  const auto activeAlias = doc.swcDoc().makeAlias(id);
+  activate(activeAlias, move);
+  expectMode(Mode::Select, true);
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  doc.removeObjsNoPrompt({activeAlias});
+  expectMode(Mode::Select, false);
+  canvas.on3dObjectsMoved(8., 0., 0.);
+  EXPECT_DOUBLE_EQ(pack.decomposedNodes().front()->x, otherNode.x + 12.);
 }
 
 TEST(Z3DGeometryTest, OpenGLQueuedSwcSelectionRejectsStalePicks)
@@ -5059,6 +5106,94 @@ TEST(Z3DGeometryTest, VulkanPeelsPastTransparentBackLayers)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan peeling smoke";
   }
   runTransparentRearPeelingSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, VulkanPeelingPreservesFinishedRegions)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan peeling smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded(RenderBackend::Vulkan);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+
+  // After four peels the red stack has just contributed its last front and
+  // back colors. Only the blue corner needs more work.
+  std::vector<glm::vec3> vertices;
+  std::vector<glm::vec4> colors;
+  std::vector<uint32_t> indices;
+  auto stack = [&](float x, float y, float radius, int layers, glm::vec4 color) {
+    for (int layer = 0; layer < layers; ++layer) {
+      const float z = 7.f * (layer + 1);
+      const auto i = static_cast<uint32_t>(vertices.size());
+      vertices.insert(vertices.end(),
+                      {
+                        {x - radius, y - radius, z},
+                        {x - radius, y + radius, z},
+                        {x + radius, y + radius, z},
+                        {x + radius, y - radius, z}
+      });
+      colors.insert(colors.end(), 4, color);
+      indices.insert(indices.end(), {i, i + 1, i + 2, i, i + 2, i + 3});
+    }
+  };
+  stack(24.f, 24.f, 17.f, 8, {1.f, 0.f, 0.f, 1.f});
+  stack(64.f, 48.f, 8.f, 4, {0.f, 1.f, 0.f, 1.f});
+  stack(120.f, 89.f, 10.f, 12, {0.f, 0.f, 1.f, 1.f});
+  ZMesh mesh;
+  mesh.setVertices(vertices);
+  mesh.setColors(colors);
+  mesh.setIndices(indices);
+  mesh.generateNormals();
+  ZDoc doc;
+  const auto id = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("stacks"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  constexpr double opacity = 0.2;
+  json::object state;
+  engine.write(id, state);
+  state["Color Mode StringIntOption"] = "Mesh Color";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Opacity Float"] = opacity;
+  engine.read(id, state);
+  setOrthographicTestView(engine, -134.f);
+  engine.setOutputSize({321, 241});
+  engine.globalParas().setDevicePixelRatio(1.f);
+  engine.globalParas().fogMode.select(QStringLiteral("None"));
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+
+  // The unchunked reference draws every pass over the full frame. Exercise
+  // both final pings and partial edge cells with an odd image size.
+  const auto path = directory.filePath(QStringLiteral("stacks.png"));
+  const auto alpha = [](int count) {
+    return 255. * (1. - std::pow(1. - opacity, count));
+  };
+  for (int peels : {6, 7}) {
+    SCOPED_TRACE(peels);
+    absl::SetFlag(&FLAGS_atlas_ddp_max_passes, peels + 1);
+    QImage reference;
+    for (int chunk : {0, 1, 4}) {
+      SCOPED_TRACE(chunk);
+      absl::SetFlag(&FLAGS_atlas_vk_ddp_cpu_chunk_passes, chunk);
+      engine.compositor().invalidateResult();
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 321, 241));
+      const QImage image(path);
+      ASSERT_EQ(image.size(), QSize(321, 241));
+      if (chunk == 0) {
+        reference = image;
+        EXPECT_NEAR(image.pixelColor(61, 61).alpha(), alpha(8), 2.);
+        EXPECT_NEAR(image.pixelColor(160, 120).alpha(), alpha(4), 2.);
+        EXPECT_NEAR(image.pixelColor(315, 230).alpha(), alpha(12), 2.);
+      } else {
+        EXPECT_EQ(image, reference);
+      }
+    }
+  }
 }
 
 void runSquaredExponentialFogSmoke(RenderBackend backend)

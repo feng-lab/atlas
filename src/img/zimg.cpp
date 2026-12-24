@@ -246,7 +246,7 @@ ZImgTileSubBlock::ZImgTileSubBlock(ZImgSource source,
 std::shared_ptr<ZImg> ZImgTileSubBlock::read() const
 {
   auto res = std::make_shared<ZImg>();
-  ZImgIO::instance().readImgPixelsOnly(m_source, *res);
+  ZImgIO::instance().readImg(m_source, *res, 1, 1, 1, ZImgReadOptions::mosaicPixels());
   if (m_xRatio > 1 || m_yRatio > 1 || m_zRatio > 1) {
     res->blockDownsample(m_xRatio, m_yRatio, m_zRatio, m_downsampleCombineMode);
   }

@@ -701,7 +701,7 @@ void ZImgIO::readImg(const QStringList& fileList,
   }
 
   imgs.resize(imgSources.size());
-  const ZImgReadOptions intermediateReadOptions = ZImgReadOptions::pixelsOnly();
+  const ZImgReadOptions intermediateReadOptions = ZImgReadOptions::mosaicPixels();
   for (size_t i = 0; i < imgs.size(); ++i) {
     readImg(imgSources[i], imgs[i], 1, 1, 1, intermediateReadOptions);
     if (expandXY && (imgs[i].width() < info.width || imgs[i].height() < info.height)) {
@@ -819,7 +819,7 @@ void ZImgIO::readImg(const QStringList& fileList,
   }
   imgs.resize(imgSources.size());
 
-  const ZImgReadOptions intermediateReadOptions = ZImgReadOptions::pixelsOnly();
+  const ZImgReadOptions intermediateReadOptions = ZImgReadOptions::mosaicPixels();
   index_t sliceCatDimStart = 0;
   index_t sliceCatDimEnd = 0;
   for (size_t i = 0; i < imgs.size(); ++i) {

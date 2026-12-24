@@ -583,6 +583,22 @@ void Z3DCanvas::ensure3dSwcNodeActions()
   connect(m_toggle3dAddNeuronNodeAction, &QAction::toggled, this, &Z3DCanvas::toggle3dAddNeuronNodeMode);
 }
 
+void Z3DCanvas::clearActive3dSwcPick()
+{
+  disconnect(m_active3dSwcRemovalConnection);
+  disconnect(m_active3dSwcLockConnection);
+
+  // The toggle handlers need the old view ID to restore its filter and release Shift-drag.
+  m_toggle3dAddNeuronNodeAction->setChecked(false);
+  m_toggle3dExtendAction->setChecked(false);
+  m_toggle3dMoveSelectedAction->setChecked(false);
+  if (m_connectTo3dSwcModeActive) {
+    end3dSwcConnectToMode();
+  }
+  m_active3dSwcPick = {};
+  update3dSwcNodeActionEnabledState();
+}
+
 bool Z3DCanvas::isEditableSwc(const Z3DSwcNodePick& pick) const
 {
   // The pack can outlive a removed alias, and a document reload can reuse its ID.
@@ -992,15 +1008,20 @@ void Z3DCanvas::showSwcNodeContextMenu(QPoint globalPos, Z3DSwcNodePick pick)
   }
 
   ensure3dSwcNodeActions();
-  // Each rendered alias owns its interaction mode and world-to-local transform.
-  // Clear any persistent modes on the previous view before changing targets.
+  auto* swcPack = pick.pack.data();
+  // Editing modes outlive the popup. Removal is per view, locking applies to the shared tree.
   if (m_active3dSwcPick.pack != pick.pack || m_active3dSwcPick.objectId != pick.objectId) {
-    m_toggle3dAddNeuronNodeAction->setChecked(false);
-    m_toggle3dExtendAction->setChecked(false);
-    m_toggle3dMoveSelectedAction->setChecked(false);
+    clearActive3dSwcPick();
+    m_active3dSwcRemovalConnection =
+      connect(&m_doc->swcDoc(), &ZSwcDoc::objAboutToBeRemoved, this, [this](size_t removed) {
+        if (removed == m_active3dSwcPick.objectId) {
+          clearActive3dSwcPick();
+        }
+      });
+    m_active3dSwcLockConnection =
+      connect(swcPack, &ZSwcPack::lockedStateChanged, this, &Z3DCanvas::clearActive3dSwcPick);
   }
   m_active3dSwcPick = pick;
-  auto* swcPack = pick.pack.data();
 
   // Keep the existing multi-selection if this node is already part of it.
   const auto clicked = swcPack->decomposedNodes().at(pick.nodeIndex);

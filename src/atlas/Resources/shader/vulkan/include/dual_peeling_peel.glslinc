@@ -22,7 +22,12 @@ void atlasPeelFragment(vec4 color, float depth, uint depthBlender, uint frontBle
     // Only a surviving interior depth needs another peel. A transparent
     // back boundary says nothing about the layers still inside the interval.
     FragData0.xy = vec2(-depth, depth);
-    atomicOr(ddp_flag.changed, 1u);
+    // Encode conservative bounds in the existing convergence word.
+    // ddpActiveBounds decodes them at the next chunk boundary.
+    const int bins = 16;
+    ivec2 extent = textureSize(atlas_bindlessSampler2DNearest(depthBlender), 0);
+    ivec2 cell = p / ((extent + bins - 1) / bins);
+    atomicOr(ddp_flag.changed, (1u << cell.x) | (1u << (bins + cell.y)));
   } else if (depth == nearestDepth) {
     FragData1 = front + (1.0 - front.a) * color;
   } else {
