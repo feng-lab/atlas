@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -75,7 +76,10 @@ public:
   }
 
   [[nodiscard]] bool resolveExportMeshLodBounds(folly::CancellationToken cancellationToken);
-  void beginExportMeshLod(const glm::uvec2& fullViewport, bool stereo, folly::CancellationToken cancellationToken = {});
+  static void beginExportMeshLod(std::span<Z3DMeshFilter* const> meshes,
+                                 const glm::uvec2& fullViewport,
+                                 bool stereo,
+                                 folly::CancellationToken cancellationToken);
   void endExportMeshLod();
 
   void setSelectedMeshes(std::set<ZMesh*>* list)
@@ -225,6 +229,12 @@ private:
 
   [[nodiscard]] std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
   desiredRuntimeNeuroglancerChunks(const glm::uvec2& viewport, bool stereo, float detailCutoff) const;
+
+  [[nodiscard]] std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
+  selectExportMeshLod(const glm::uvec2& fullViewport, bool stereo);
+
+  void freezeExportMeshLod(std::span<const ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk> desiredRows,
+                           bool wantGpuTransform);
 
   void applyRuntimeNeuroglancerSelection(bool stereo);
 

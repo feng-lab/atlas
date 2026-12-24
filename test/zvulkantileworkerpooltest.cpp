@@ -4648,6 +4648,7 @@ class MeshLodTestStore final : public ZRemoteObjectStore
 {
 public:
   std::atomic<bool> fragmentAvailable = false;
+  mutable std::atomic<int> fragmentRequests = 0;
 
   folly::coro::Task<std::optional<ZHttpGetBytesResult>> getBytes(ZHttpGetRequest request) const override
   {
@@ -4674,7 +4675,11 @@ public:
           response.body.push_back(static_cast<uint8_t>(word >> shift));
         }
       }
-    } else if (request.url.ends_with("/42") && fragmentAvailable) {
+    } else if (request.url.ends_with("/42")) {
+      ++fragmentRequests;
+      if (!fragmentAvailable) {
+        co_return std::nullopt;
+      }
       response.status = 206;
       response.body.assign(triangle.begin(), triangle.end());
     } else {
@@ -4684,6 +4689,52 @@ public:
     co_return response;
   }
 };
+
+void runMeshLodBatchRetry(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  // Independent sources can have identical segment and row numbers.
+  const auto addMesh = [&](const QString& root) {
+    auto store = std::make_shared<MeshLodTestStore>();
+    auto remote = ZNeuroglancerRemoteContext::create(std::chrono::seconds(1), store);
+    const auto source = makeNeuroglancerMeshExternalSourceJson(root,
+                                                               root + "mesh/",
+                                                               42,
+                                                               std::array<double, 3>{1, 1, 1},
+                                                               std::array<int64_t, 3>{});
+    ZMesh placeholder;
+    doc.meshDoc().addMeshFromExternalSource(placeholder, root, {}, source, remote);
+    return store;
+  };
+  auto first = addMesh(QStringLiteral("https://example.invalid/first/"));
+  auto second = addMesh(QStringLiteral("https://example.invalid/second/"));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  setOrthographicTestView(engine, -134.f);
+  const QString output = directory.filePath("batch.png");
+  ASSERT_FALSE(engine.takeFixedSizeScreenShot(output, 320, 240));
+  EXPECT_FALSE(QFileInfo::exists(output));
+  EXPECT_GT(first->fragmentRequests.load(), 0);
+  EXPECT_GT(second->fragmentRequests.load(), 0);
+
+  // Keep the successful second row even when the first is still missing.
+  second->fragmentAvailable = true;
+  ASSERT_FALSE(engine.takeFixedSizeScreenShot(output, 320, 240));
+  EXPECT_FALSE(QFileInfo::exists(output));
+  const int failedRequests = first->fragmentRequests.load();
+  const int successfulRequests = second->fragmentRequests.load();
+  second->fragmentAvailable = false;
+  first->fragmentAvailable = true;
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+  EXPECT_GT(first->fragmentRequests.load(), failedRequests);
+  EXPECT_EQ(second->fragmentRequests.load(), successfulRequests);
+  EXPECT_EQ(QImage(output).size(), QSize(320, 240));
+}
 
 void runMeshLodExportSmoke(RenderBackend backend)
 {
@@ -4838,6 +4889,22 @@ void runMeshLodExportSmoke(RenderBackend backend)
       EXPECT_EQ(QImage(frames.filePath(file)), reference);
     }
   }
+}
+
+TEST(Z3DGeometryTest, VulkanMeshLodBatchRetry)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the mesh LOD export smoke";
+  }
+  runMeshLodBatchRetry(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, OpenGLMeshLodBatchRetry)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the mesh LOD export smoke";
+  }
+  runMeshLodBatchRetry(RenderBackend::OpenGL);
 }
 
 TEST(Z3DGeometryTest, VulkanMeshLodExportRequiresVisibleRows)

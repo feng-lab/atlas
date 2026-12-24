@@ -300,35 +300,6 @@ loadRuntimeNeuroglancerChunkAsync(uint64_t epoch,
   co_return out;
 }
 
-[[nodiscard]] std::vector<RuntimeNeuroglancerChunkLoadResult>
-loadRuntimeNeuroglancerRowsBlockingForExport(const std::shared_ptr<const ZNeuroglancerPrecomputedMeshSource>& source,
-                                             uint64_t segmentId,
-                                             ZNeuroglancerPrecomputedMeshSource::ChunkVertexSpace vertexSpace,
-                                             const std::vector<uint32_t>& rows,
-                                             folly::CancellationToken cancellationToken)
-{
-  CHECK(source);
-
-  std::vector<RuntimeNeuroglancerChunkLoadResult> out;
-  if (rows.empty()) {
-    return out;
-  }
-
-  maybeCancel(cancellationToken);
-
-  std::vector<folly::coro::TaskWithExecutor<RuntimeNeuroglancerChunkLoadResult>> tasks;
-  tasks.reserve(rows.size());
-  for (const uint32_t row : rows) {
-    tasks.push_back(folly::coro::co_withExecutor(
-      getAtlasBackgroundExecutor(),
-      loadRuntimeNeuroglancerChunkAsync(0U, source, segmentId, row, vertexSpace, 0U, cancellationToken)));
-  }
-  auto results =
-    folly::coro::blockingWait(folly::coro::collectAllWindowed(std::move(tasks), runtimeNgMaxTasksInFlight(false)));
-  maybeCancel(cancellationToken);
-  return results;
-}
-
 } // namespace
 
 Z3DMeshFilter::Z3DMeshFilter(Z3DGlobalParameters& globalParas,
@@ -542,12 +513,10 @@ Z3DMeshFilter::desiredRuntimeNeuroglancerChunks(const glm::uvec2& viewport, bool
                                                                    viewport.y);
 }
 
-void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport,
-                                       bool stereo,
-                                       folly::CancellationToken cancellationToken)
+std::vector<ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk>
+Z3DMeshFilter::selectExportMeshLod(const glm::uvec2& fullViewport, bool stereo)
 {
   CHECK(m_runtimeNgSourceKey && m_runtimeNgSource && m_runtimeNgManifest);
-  maybeCancel(cancellationToken);
   m_runtimeNgIdleTimer.stop();
   m_runtimeNgInteractionActive = false;
 
@@ -562,65 +531,126 @@ void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport,
   invalidateResult();
   m_runtimeNgFailedRows.clear();
 
-  const auto desiredRows = desiredRuntimeNeuroglancerChunks(fullViewport, stereo, kRuntimeNgIdleDetailCutoff);
+  return desiredRuntimeNeuroglancerChunks(fullViewport, stereo, kRuntimeNgIdleDetailCutoff);
+}
 
-  // The full viewport selects the visible parents and children. Interactive
-  // base warmup can also contain unrelated rows outside the export frustum.
-  std::vector<uint32_t> missingRows;
-  missingRows.reserve(desiredRows.size());
-  for (const auto& desired : desiredRows) {
-    if (!desired.empty && !m_runtimeNgLoadedRows.contains(desired.row)) {
-      missingRows.push_back(desired.row);
+void Z3DMeshFilter::beginExportMeshLod(std::span<Z3DMeshFilter* const> meshes,
+                                       const glm::uvec2& fullViewport,
+                                       bool stereo,
+                                       folly::CancellationToken cancellationToken)
+{
+  if (meshes.empty()) {
+    return;
+  }
+
+  using Source = ZNeuroglancerPrecomputedMeshSource;
+  const bool wantGpuTransform = absl::GetFlag(FLAGS_atlas_ng_mesh_runtime_lod_gpu_transform);
+  const auto vertexSpace =
+    wantGpuTransform ? Source::ChunkVertexSpace::Quantized : Source::ChunkVertexSpace::LocalVoxel;
+  const auto window = runtimeNgMaxTasksInFlight(false);
+  const auto byteBudget = runtimeNgMaxEncodedBytesInFlight(false);
+
+  // Share a loading window across small segments. Only immutable source data
+  // goes to workers. Results remain in task order, and row IDs are local to a mesh.
+  struct Selection
+  {
+    Z3DMeshFilter* mesh;
+    std::vector<Source::MultiLodDesiredChunk> desired;
+    size_t missing;
+  };
+  std::vector<Selection> selections;
+  std::vector<folly::coro::TaskWithExecutor<RuntimeNeuroglancerChunkLoadResult>> tasks;
+  uint64_t pendingBytes = 0;
+  auto flush = [&]() {
+    if (tasks.empty()) {
+      return;
     }
-  }
-  std::ranges::sort(missingRows);
-
-  const auto vertexSpace = absl::GetFlag(FLAGS_atlas_ng_mesh_runtime_lod_gpu_transform)
-                             ? ZNeuroglancerPrecomputedMeshSource::ChunkVertexSpace::Quantized
-                             : ZNeuroglancerPrecomputedMeshSource::ChunkVertexSpace::LocalVoxel;
-  if (!missingRows.empty()) {
-    VLOG(1) << fmt::format(
-      "Mesh export LOD preload start: segment={} mesh='{}' rows={} missingRows={} backgroundThreads={} "
-      "dispatchPolicy=windowed_rows window={}",
-      m_runtimeNgSourceKey->segmentId,
-      m_runtimeNgSourceKey->meshSourceDirUrl,
-      desiredRows.size(),
-      missingRows.size(),
-      runtimeNgWorkerThreadCount(),
-      runtimeNgMaxTasksInFlight(false));
-  }
-
-  auto preloadResults = loadRuntimeNeuroglancerRowsBlockingForExport(m_runtimeNgSource,
-                                                                     m_runtimeNgSourceKey->segmentId,
-                                                                     vertexSpace,
-                                                                     missingRows,
-                                                                     cancellationToken);
-  maybeCancel(cancellationToken);
-  // Keep every successful row for the next attempt, including those after a failure.
-  const RuntimeNeuroglancerChunkLoadResult* failure = nullptr;
-  for (auto& result : preloadResults) {
-    if (result.chunk) {
-      m_runtimeNgLoadedRows.try_emplace(result.row, std::move(result.chunk));
-    } else if (!failure) {
-      failure = &result;
+    maybeCancel(cancellationToken);
+    VLOG(1) << fmt::format("Mesh export LOD preload: segments={} rows={} bytes={} window={}",
+                           selections.size(),
+                           tasks.size(),
+                           pendingBytes,
+                           window);
+    const size_t rowCount = tasks.size();
+    auto results = folly::coro::blockingWait(folly::coro::collectAllWindowed(std::move(tasks), window));
+    CHECK_EQ(results.size(), rowCount);
+    maybeCancel(cancellationToken);
+    // Keep successful rows for a retry even if another segment failed.
+    size_t index = 0;
+    std::string failure;
+    for (const auto& [mesh, desired, missing] : selections) {
+      for (size_t i = 0; i < missing; ++i) {
+        auto& result = results[index++];
+        if (result.chunk) {
+          mesh->m_runtimeNgLoadedRows.try_emplace(result.row, std::move(result.chunk));
+        } else if (failure.empty()) {
+          failure = fmt::format("Cannot export mesh segment {} LOD row {}: {}",
+                                mesh->m_runtimeNgSourceKey->segmentId,
+                                result.row,
+                                result.error.isEmpty() ? QStringLiteral("missing fragment") : result.error);
+        }
+      }
+      mesh->m_runtimeNgBaseReady = std::ranges::all_of(mesh->m_runtimeNgBaseRows, [mesh](uint32_t row) {
+        return mesh->m_runtimeNgLoadedRows.contains(row);
+      });
     }
-  }
-  m_runtimeNgBaseReady = std::ranges::all_of(m_runtimeNgBaseRows, [this](uint32_t row) {
-    return m_runtimeNgLoadedRows.contains(row);
-  });
-  if (failure) {
-    throw ZException(fmt::format("Cannot export mesh segment {} LOD row {}: {}",
-                                 m_runtimeNgSourceKey->segmentId,
-                                 failure->row,
-                                 failure->error.isEmpty() ? QStringLiteral("missing fragment") : failure->error));
-  }
-  if (!missingRows.empty()) {
-    VLOG(1) << fmt::format("Mesh export LOD preload complete: segment={} mesh='{}' loadedRows={}",
-                           m_runtimeNgSourceKey->segmentId,
-                           m_runtimeNgSourceKey->meshSourceDirUrl,
-                           m_runtimeNgLoadedRows.size());
-  }
+    CHECK_EQ(index, results.size());
+    if (!failure.empty()) {
+      throw ZException(failure);
+    }
+    for (const auto& selection : selections) {
+      maybeCancel(cancellationToken);
+      selection.mesh->freezeExportMeshLod(selection.desired, wantGpuTransform);
+    }
+    selections.clear();
+    tasks.clear();
+    pendingBytes = 0;
+  };
 
+  for (auto* mesh : meshes) {
+    CHECK(mesh);
+    maybeCancel(cancellationToken);
+    auto desired = mesh->selectExportMeshLod(fullViewport, stereo);
+    std::vector<uint32_t> rows;
+    uint64_t bytes = 0;
+    for (const auto& chunk : desired) {
+      if (!chunk.empty && !mesh->m_runtimeNgLoadedRows.contains(chunk.row)) {
+        rows.push_back(chunk.row);
+        bytes += encodedBytesForManifestRow(*mesh->m_runtimeNgManifest, chunk.row);
+      }
+    }
+    if (rows.empty()) {
+      mesh->freezeExportMeshLod(desired, wantGpuTransform);
+      continue;
+    }
+
+    // A large segment keeps its own rolling row window as before. Group
+    // smaller ones only while both the row and encoded-byte budgets allow.
+    if (tasks.size() + rows.size() > window || pendingBytes >= byteBudget || bytes > byteBudget - pendingBytes) {
+      flush();
+    }
+    std::ranges::sort(rows);
+    for (uint32_t row : rows) {
+      tasks.push_back(
+        folly::coro::co_withExecutor(getAtlasBackgroundExecutor(),
+                                     loadRuntimeNeuroglancerChunkAsync(0U,
+                                                                       mesh->m_runtimeNgSource,
+                                                                       mesh->m_runtimeNgSourceKey->segmentId,
+                                                                       row,
+                                                                       vertexSpace,
+                                                                       0U,
+                                                                       cancellationToken)));
+    }
+    pendingBytes += bytes;
+    selections.push_back({mesh, std::move(desired), rows.size()});
+  }
+  flush();
+}
+
+void Z3DMeshFilter::freezeExportMeshLod(
+  std::span<const ZNeuroglancerPrecomputedMeshSource::MultiLodDesiredChunk> desiredRows,
+  bool wantGpuTransform)
+{
   const auto drawChunks =
     ZNeuroglancerPrecomputedMeshSource::chunksToDraw(*m_runtimeNgManifest,
                                                      desiredRows,
@@ -631,7 +661,6 @@ void Z3DMeshFilter::beginExportMeshLod(const glm::uvec2& fullViewport,
   std::vector<ZMesh*> frozenVisibleMeshes;
   std::vector<glm::mat4> frozenVisiblePosTransforms;
   std::vector<glm::mat3> frozenVisiblePosTransformNormalMatrices;
-  const bool wantGpuTransform = absl::GetFlag(FLAGS_atlas_ng_mesh_runtime_lod_gpu_transform);
   for (const auto& drawChunk : drawChunks) {
     auto it = m_runtimeNgLoadedRows.find(drawChunk.row);
     if (it == m_runtimeNgLoadedRows.end()) {

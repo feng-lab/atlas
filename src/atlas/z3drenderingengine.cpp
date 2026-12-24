@@ -3113,9 +3113,7 @@ void Z3DRenderingEngine::prepareMeshFiltersForExport(const glm::uvec2& exportSiz
   auto rollback = folly::makeGuard([this]() {
     finishMeshFiltersForExport();
   });
-  for (auto* mesh : m_exportPreparedMeshFilters) {
-    mesh->beginExportMeshLod(exportSize, stereo, cancellationToken);
-  }
+  Z3DMeshFilter::beginExportMeshLod(m_exportPreparedMeshFilters, exportSize, stereo, cancellationToken);
   rollback.dismiss();
 }
 

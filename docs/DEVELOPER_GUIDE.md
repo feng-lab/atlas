@@ -438,8 +438,11 @@ Neuroglancer Precomputed (HTTP)
     - The runtime LOD scheduler keeps the current desired row frontier separate from async dispatch. Selection updates the stored frontier, and row completion only frees capacity plus re-pumps that frontier; cancellation never chooses retry rows on its own. This prevents backend switches or rapid view changes from leaving desired rows stranded in a "not loaded, not in flight" gap once cancelled work drains.
     - Interaction is intentionally biased toward responsiveness: while the camera is moving, Atlas uses a looser detail cutoff; after a short idle debounce it requests finer visible chunks. Non-multiscale mesh sources stay on the static import path.
     - Resolve all visible mesh manifests before selecting export detail or sharing the camera with tile workers.
-      Each engine freezes its visible chunks for the full frame. Missing required data aborts the frame and releases
-      the selection. Keep the manifest and its fragment offsets alive together throughout row loading.
+      Each engine shares one loading window across visible meshes. Group small selections within the idle
+      row and byte budgets. A larger selection keeps its own rolling row window. Workers load immutable
+      fragments and the render thread applies each result to its source mesh. Keep successful rows for
+      retry, but abort the frame and release its selection if any required row is missing.
+      Keep the manifest and its fragment offsets alive together throughout row loading.
     - An unchanged ordered list of immutable submeshes can reuse geometry within the same source lifetime. Refresh
       transforms and material values independently. Imported meshes can change in place, even at the same vertex count.
     - Saving/exporting an external-source Neuroglancer mesh materializes the finest mesh into the document before writing, clears the external-source JSON, and emits `meshChanged` so 3D views drop runtime LOD and treat the mesh as an ordinary local object.
