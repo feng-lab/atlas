@@ -80,13 +80,21 @@ std::shared_ptr<ZWidgetsGroup> Z3DRegionAnnotationFilter::widgetsGroup()
   return m_widgetsGroup;
 }
 
+namespace {
+// The compositor checks opacity for top-level filters. Nested meshes need
+// the same check so invisible surfaces cannot consume depth peels.
+bool drawsRegion(const Z3DMeshFilter& mesh, Z3DEye eye, bool transparent)
+{
+  return mesh.opacity() > 0.f && mesh.isReady(eye) && (transparent ? mesh.hasTransparent(eye) : mesh.hasOpaque(eye));
+}
+} // namespace
+
 bool Z3DRegionAnnotationFilter::hasOpaque(Z3DEye eye) const
 {
   return (Z3DGeometryFilter::hasOpaque(eye) && !m_boundBoxMode.isSelected("No Bound Box") &&
           !notTransformedBoundBox().empty()) ||
          std::ranges::any_of(m_idToMeshFilters, [eye](const auto& entry) {
-           const auto& mesh = *entry.second;
-           return mesh.isReady(eye) && mesh.hasOpaque(eye);
+           return drawsRegion(*entry.second, eye, /*transparent=*/false);
          });
 }
 
@@ -95,8 +103,7 @@ bool Z3DRegionAnnotationFilter::hasTransparent(Z3DEye eye) const
   return (Z3DGeometryFilter::hasTransparent(eye) && !m_boundBoxMode.isSelected("No Bound Box") &&
           !notTransformedBoundBox().empty()) ||
          std::ranges::any_of(m_idToMeshFilters, [eye](const auto& entry) {
-           const auto& mesh = *entry.second;
-           return mesh.isReady(eye) && mesh.hasTransparent(eye);
+           return drawsRegion(*entry.second, eye, /*transparent=*/true);
          });
 }
 
@@ -120,7 +127,7 @@ void Z3DRegionAnnotationFilter::renderRegions(Z3DEye eye, bool transparent)
 {
   const bool vulkan = m_rendererBase.activeBackend() == RenderBackend::Vulkan;
   for (const auto& [id, mesh] : m_idToMeshFilters) {
-    if (!mesh->isReady(eye) || !(transparent ? mesh->hasTransparent(eye) : mesh->hasOpaque(eye))) {
+    if (!drawsRegion(*mesh, eye, transparent)) {
       continue;
     }
 

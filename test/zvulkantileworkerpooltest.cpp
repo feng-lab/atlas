@@ -5212,7 +5212,7 @@ void runRegionMeshPassSmoke(RenderBackend backend)
   }
   ASSERT_NE(filter, nullptr);
   state["Bound Box StringIntOption"] = "No Bound Box";
-  for (const double opacity : {0.5, 1.0}) {
+  for (const double opacity : {0.5, 0.0, 1.0}) {
     SCOPED_TRACE(opacity);
     state["R_7 Opacity Float"] = opacity;
     engine.read(pack.id(), state);
@@ -5223,7 +5223,7 @@ void runRegionMeshPassSmoke(RenderBackend backend)
     EXPECT_NEAR(image.pixelColor(160, 120).alpha(), 255. * (1. - std::pow(1. - opacity, 4)), 2.);
     EXPECT_EQ(image.pixelColor(10, 10).alpha(), 0);
     EXPECT_EQ(filter->hasOpaque(MonoEye), opacity == 1.);
-    EXPECT_EQ(filter->hasTransparent(MonoEye), opacity < 1.);
+    EXPECT_EQ(filter->hasTransparent(MonoEye), opacity > 0. && opacity < 1.);
   }
   state["Bound Box StringIntOption"] = "Bound Box";
   engine.read(pack.id(), state);
@@ -5376,7 +5376,7 @@ TEST(Z3DGeometryTest, VulkanPeelingPreservesFinishedRegions)
     SCOPED_TRACE(peels);
     absl::SetFlag(&FLAGS_atlas_ddp_max_passes, peels + 1);
     QImage reference;
-    for (int chunk : {0, 1, 2, 4}) {
+    for (int chunk : {0, 1, 2, 3, 4}) {
       SCOPED_TRACE(chunk);
       absl::SetFlag(&FLAGS_atlas_vk_ddp_cpu_chunk_passes, chunk);
       absl::SetFlag(&FLAGS_atlas_vk_ddp_indirect_count, chunk != 0 && allowIndirect);

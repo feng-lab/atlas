@@ -970,8 +970,14 @@ changes.
   from 112 to 68 ms for rotation and from 102 to 60 ms for pan. OpenGL took 91 and 84 ms.
   All 51 captures matched each adapter's Vulkan reference on both Radeon and Intel UHD 630.
   Full-screen stacks left little to skip and changed capture time by at most 0.6 ms at 640 × 480.
-- [ ] Repeat the sparse and full-screen geometry comparisons on Apple Silicon and a device with
-  indirect draw counts. Keep the finished-region regression in the backend decision checks.
+- [x] **Repeat the geometry comparisons on Apple Silicon.** On the M5 Pro, the combined
+  Vulkan updates cut median input-to-paint time in `testscene2.scene` from 73 to 48 ms
+  for rotation and 72 to 48 ms for pan at 1280 × 960. All 153 paired camera captures
+  matched across both run orders and the larger 1920 × 1440 check. Full-screen stacks
+  showed little benefit. With 32 layers at 1280 × 960, capture took 107 ms, up from 105 ms.
+  Region meshes with zero opacity now skip both pass selection and drawing on both APIs.
+- [ ] Compare counted and direct draws on a device that supports indirect draw counts.
+  Check buffer growth, odd pass limits and preservation of finished regions after convergence.
 - [x] **Bound image-only depth peeling.** With two translucent volumes at 1280 × 960, both
   backends needed one peel and no convergence wait. Separate M5 Pro runs cut OpenGL capture
   time by about 10% in both orders. Vulkan saved GPU work, but total times varied with run
