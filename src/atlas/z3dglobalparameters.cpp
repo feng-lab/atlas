@@ -62,6 +62,15 @@ RendererSceneState buildSceneState(const Z3DGlobalParameters& params)
   state.fog.mode = static_cast<FogMode>(params.fogMode.associatedData());
   state.fog.topColor = params.fogTopColor.get();
   state.fog.bottomColor = params.fogBottomColor.get();
+  if (params.renderingTile && state.fog.mode != FogMode::None && state.fog.topColor != state.fog.bottomColor) {
+    // Both backends interpolate fog with attachment-local fragment Y. Sample
+    // the full gradient at the expanded tile ends so guards and SSAA use the
+    // same colors as the corresponding positions in a single large render.
+    const auto bottom = state.fog.bottomColor;
+    const auto top = state.fog.topColor;
+    state.fog.bottomColor = glm::mix(bottom, top, static_cast<float>(params.renderingTile->normalizedBottom()));
+    state.fog.topColor = glm::mix(bottom, top, static_cast<float>(params.renderingTile->normalizedTop()));
+  }
   const glm::ivec2 fogRange = params.fogRange.get();
   state.fog.range = glm::vec2(fogRange);
   state.fog.density = params.fogDensity.get();
@@ -397,11 +406,12 @@ Z3DGlobalParameters::Z3DGlobalParameters(Z3DScratchResourcePool& scratchPool, Re
 
 void Z3DGlobalParameters::ensureRendererState()
 {
-  if (m_rendererSceneStateDirty) {
+  const bool tileChanged = m_rendererViewState.tile != renderingTile;
+  if (m_rendererSceneStateDirty || (tileChanged && m_rendererSceneState.fog.mode != FogMode::None)) {
     m_rendererSceneState = buildSceneState(*this);
     m_rendererSceneStateDirty = false;
   }
-  if (m_rendererViewStateDirty || m_rendererViewState.tile != renderingTile) {
+  if (m_rendererViewStateDirty || tileChanged) {
     m_rendererViewState = Z3DRendererBase::buildViewStateFromCamera(camera.get(), renderingTile);
     m_rendererViewStateDirty = false;
   }

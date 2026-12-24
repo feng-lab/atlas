@@ -1066,6 +1066,8 @@ using GeometryPayload = std::variant<std::monostate,
 struct RenderBatch
 {
   Z3DEye eye = MonoEye;
+  // Filters such as glow sample geometry in the guard outside the final image.
+  bool needsExteriorGuard = false;
   BackendPassDesc pass;
   PipelineStateDesc pipeline;
   std::vector<ResourceBinding> resources;

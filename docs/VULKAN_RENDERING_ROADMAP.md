@@ -835,15 +835,41 @@ changes.
   showed exactly one front and one back fragment gained or lost at the same sample in
   every case. In 11 cases that mesh still covered the sample. The nearest change was
   7.5 pixels from a split. Keep the border and depth comparisons unchanged.
-- [ ] **Test full-frame mesh projection with a shifted viewport.** Compare against the
-  untiled image at identical sample locations. Check viewport limits, stereo, clipping
-  and depth agreement with other geometry before changing how tiles are projected.
-- [ ] **Measure the cost of retrying oversized transparency passes.** At 512 MiB a six-frame
-  2160 × 2160 export of the mixed scene on the M5 Pro retried all 24 regions. Starting with
-  the same child regions took 1.65 versus 1.82 seconds and reproduced every frame in both orders.
-  At 1280 × 1280, starting tiled took 1.31 versus 3.14 seconds but also changed the assembly
-  path. Isolate the retry cost before changing scheduling. Changes in visibility or residency
-  can make a later parent region fit again.
+- [x] **Test full-frame mesh projection with a shifted viewport.** On the M5 Pro the mixed
+  scene above went from 58 to 6 pixels over ten levels of difference against the untiled
+  reference. At a fixed 640-pixel tile it went from 46 to 4. Across six 4K frames with
+  69 streamed meshes from `testsene7.scene`, the count fell from 841 to 305. Of these,
+  137 were new. Median export time changed by less than 1% on both tiled workloads.
+  Stereo, clipping, guard-dependent glow and fallback beyond the viewport limit have
+  separate checks. Keep the current LOD selection and border.
+- [ ] **Explain large shifted viewport errors.** With 2×2 supersampling at 16384 × 482
+  on the M5 Pro, two frames of the isolated perspective meshes produced 19,822 pixels
+  over ten levels versus 30 with the cropped projection. Opacity changed well inside
+  tiles. The device advertised a 32768-pixel viewport and validation was clean.
+  Keep the cropped projection beyond a 16384-pixel draw extent on either axis until
+  the larger range is verified. This also covers supersampling.
+- [ ] **Isolate residual mesh differences.** Of the 305 outliers, 253 had unchanged alpha
+  and only four were within two pixels of a seam. Compare depth winners and shading at
+  matching sample positions before changing rasterization or depth rules.
+- [x] **Keep the mesh fog gradient continuous across tiles.** Check linear, exponential and
+  squared exponential modes. In nine 840 × 632 supersampled frames with contrasting fog colors,
+  all Vulkan pixels and all but one OpenGL pixel were within ten levels of the untiled frame.
+  Vulkan also needs the geometry height before downsampling for untiled exports.
+- [ ] **Apply scene fog to Vulkan spheres and cones.** With strong fog on three SWC-only
+  frames, 167,179 OpenGL pixels changed and zero Vulkan pixels changed. Verify pipeline reuse
+  across fog changes. Check picking and keep the axis readable independently of scene depth.
+- [x] **Check peeling capacity before resizing Vulkan targets.** At 512 MiB, the six-frame
+  2560 × 1280 mixed export requested 1280-pixel tiles with a 64-pixel guard and 2×2 supersampling.
+  The two required slots alone need 544.5 MiB. Rejecting all 12 parent regions before target
+  replacement saved 4,776 draws and reduced mesh staging from 79.7 to 5.1 MiB. In four paired
+  M5 Pro runs with verbose logging off, median export fell from 4.27 to 1.76 seconds
+  with matching frames.
+  Skipping only the opaque draws still caused repeated evictions and was slower.
+- [ ] **Investigate retries that depend on live residency.** At 2160 × 2160 with 1080-pixel
+  tiles, all 24 regions still retried at 512 MiB. The two required slots fit in isolation
+  and median export time was similar at 1.90 and 1.89 seconds.
+  Separate reclaimable allocations from pinned resources before predicting a retry. Visibility
+  and residency can change between regions.
 - [x] **Preserve slice detail during export when the working set exceeds capacity.** On the M5 Pro
   at 4K and 1,680 MiB, preview substitution on the 30 GiB volume changed 1,896,509 Vulkan pixels
   with the default still layout. The maximum difference from automatic budgeting fell from 224

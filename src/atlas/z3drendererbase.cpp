@@ -611,6 +611,7 @@ RendererViewState Z3DRendererBase::buildViewStateFromCamera(const Z3DCamera& cam
     eyeState.viewMatrix = camera.viewMatrix(eye);
     eyeState.projectionMatrix = camera.projectionMatrix(eye);
     eyeState.projectionViewMatrix = camera.projectionViewMatrix(eye);
+    eyeState.fullProjectionViewMatrix = fullCamera.projectionViewMatrix(eye);
     eyeState.inverseViewMatrix = camera.inverseViewMatrix(eye);
     eyeState.inverseProjectionMatrix = camera.inverseProjectionMatrix(eye);
     eyeState.normalMatrix = camera.normalMatrix(eye);

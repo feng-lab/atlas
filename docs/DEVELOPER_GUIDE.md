@@ -509,8 +509,8 @@ Testing (Linking Atlas Code)
   The `*AnalyticSilhouetteKeepsDiagonalEdge` cases roll an orthographic view by 45 degrees and
   check 24 equally inset edge pixels along with their inner and outer neighbors on each backend.
   The two-volume test reverses the viewing direction while preserving object order, then changes
-  the weight scale. The fog test compares a mesh against its clear rendering at two screen heights
-  using the expected squared exponential attenuation and the configured color gradient.
+  the weight scale. The fog test checks attenuation and the color gradient on a flat mesh, then
+  compares the same rows across tile boundaries with and without supersampling.
   The executable is outside CTest and skips all cases when both variables
   are unset. The distinct-device case also skips unless the canonical engine exposes
   at least two planning-compatible physical-device UUIDs. The runtime gate does not remove Atlas's Vulkan SDK and
@@ -2082,6 +2082,9 @@ Transparency Methods
   (scene or Stay On Top), including when that group contains no transparent geometry. When both groups use PPLL,
   finish the scene submission before reusing the fragment buffers for Stay On Top. Retain each pair of merge inputs
   through the submission that samples them, including after intermediate readbacks.
+- Under a strict Vulkan export budget, the opaque depth source and peeling attachments must fit
+  together. Use their minimum combined size to skip impossible opaque draws. Check actual residency
+  again at peeling time because other resources can become reclaimable between passes.
 
 Stereo and Screenshots
 
@@ -2119,6 +2122,12 @@ Stereo and Screenshots
   Clearing the region restores the full frame. The axis square uses the shorter full output edge.
   Each intersecting tile draws its portion with a cropped copy of the axis camera at the integer guard offset.
   This also covers an axis that spans multiple tiles or interactive regions.
+- For Vulkan scene meshes, project each eye with its full camera and translate the viewport into
+  the tile. Keep attachments and scissors local. Use the cropped projection for custom views,
+  glow passes that sample beyond the image edge and layouts outside the device viewport limits.
+- Evaluate the fog gradient across the full image. Its tile endpoints can extend past the image
+  when guards are present. Keep the geometry attachment size through deferred Vulkan submission
+  so the supersample resolve cannot change the gradient.
 - Sphere and cone intersections use the full projection for each eye and the actual draw viewport.
   Keep the signed tile offset and supersampling scale in the pixel mapping, including for picking and
   axis overlays. The rasterized bounds must cover every possible hit. The intersection determines the

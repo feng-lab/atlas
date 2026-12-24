@@ -326,6 +326,7 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
                                         const MeshPayload& payload,
                                         const vk::Viewport& viewport,
                                         const vk::Rect2D& scissor,
+                                        vk::DeviceSize frameTransformsOffset,
                                         vk::raii::CommandBuffer& cmd)
 {
   // Ensure previously used UBOs survive until this submission completes.
@@ -368,11 +369,11 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
   // When per-mesh transforms are present we allocate object transforms per draw
   // from the per-frame uniform arena (no persistent offsets / secondary caching).
   const bool usePersistentTransforms = (!hasPerMeshTransforms && payload.streamKey != 0);
+  m_dynFrameTransformsOffset = frameTransformsOffset;
   if (!hasPerMeshTransforms) {
     updateTransformUBO(renderer, batch, payload);
   } else {
     CHECK(payload.paramsCaptured) << "Mesh payload missing params";
-    m_dynFrameTransformsOffset = m_backend.frameTransformsOffset(batch.eye);
     m_dynObjectTransformsOffset = 0;
   }
   // No OIT UBO; set 3 carries only the DDP flag.
@@ -1100,8 +1101,6 @@ void ZVulkanMeshPipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
   (void)renderer;
 
   CHECK(payload.paramsCaptured) << "Mesh payload missing params";
-  // Frame transforms are shared per eye and updated once per submission in beginRender().
-  m_dynFrameTransformsOffset = m_backend.frameTransformsOffset(batch.eye);
 
   ObjectTransformsUBOStd140 transforms{};
   const glm::mat4 model = payload.followCoordTransform ? payload.params.coordTransform : glm::mat4(1.0f);

@@ -7,6 +7,7 @@
 #include "z3dvolumeprojection.h"
 #include "zmesh.h"
 #include "z3drenderedframe.h"
+#include "z3drendererstates.h"
 #include "z3dexportcapacityerror.h"
 #include "zvulkanblockidplan.h"
 #include "zvulkanppllstorage.h"
@@ -250,6 +251,31 @@ TEST(Z3DTileDescriptorTest, PerspectiveStereoConvergesAtTargetAcrossClipRanges)
         EXPECT_EQ(front.z, camera.worldToScreen({2, 3, 5}, viewport).z);
       }
     }
+  }
+}
+
+TEST(Z3DTileDescriptorTest, FullViewportChecksBothEndsOfTheGuardedSupersampledLayout)
+{
+  RendererViewState view;
+  // A 100 x 80 image with a 3-pixel guard at 2x resolution. At the
+  // extremes, the first tile ends at 206 and a one-pixel tail starts at -192.
+  const glm::uvec2 maxExtent(200, 160);
+  const glm::vec2 bounds(-192.f, 206.f);
+  ViewportDesc local{.minDepth = 0.25f, .maxDepth = 0.75f};
+  EXPECT_FALSE(view.tiledFullViewport(local, maxExtent, bounds));
+  for (const auto& tile : makeZ3DTileDescriptors({100, 80}, {33, 30}, 3)) {
+    view.tile = tile;
+    local.extent = glm::vec2(tile.attachmentExtent()) * 2.f;
+    const auto full = view.tiledFullViewport(local, maxExtent, bounds);
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->origin, (glm::vec2(3.f) - glm::vec2(tile.validOutputOrigin())) * 2.f);
+    EXPECT_EQ(full->extent, glm::vec2(maxExtent));
+    EXPECT_EQ(full->minDepth, local.minDepth);
+    EXPECT_EQ(full->maxDepth, local.maxDepth);
+    EXPECT_FALSE(view.tiledFullViewport(local, {199, 160}, bounds));
+    EXPECT_FALSE(view.tiledFullViewport(local, {200, 159}, bounds));
+    EXPECT_FALSE(view.tiledFullViewport(local, maxExtent, {-191.f, 206.f}));
+    EXPECT_FALSE(view.tiledFullViewport(local, maxExtent, {-192.f, 205.f}));
   }
 }
 

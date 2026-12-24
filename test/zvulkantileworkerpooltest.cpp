@@ -2383,6 +2383,16 @@ TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)
     swc.appendRoot(SwcNode(i + 1, 3, 0., 0., 2. * i, 48., -1));
   }
   const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("transparent.swc"));
+  // The opaque depth source must coexist with the peeling attachments.
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {-32.f, 0.f,  60.f},
+    {-12.f, 0.f,  60.f},
+    {-12.f, 20.f, 60.f}
+  });
+  mesh.setIndices({0, 1, 2});
+  mesh.generateNormals();
+  const auto opaqueId = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("opaque"), {}, json::object{});
   Z3DRenderingEngine engine(doc);
   engine.init();
   engine.read(json::object{
@@ -2394,6 +2404,11 @@ TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)
   state["Bound Box StringIntOption"] = "No Bound Box";
   state["Opacity Float"] = 0.5;
   engine.read(id, state);
+  json::object opaque;
+  engine.write(opaqueId, opaque);
+  opaque["Bound Box StringIntOption"] = "No Bound Box";
+  opaque["Opacity Float"] = 1.;
+  engine.read(opaqueId, opaque);
   constexpr int size = 1024;
   constexpr int border = 16;
   engine.setOutputSize(glm::uvec2(size));
@@ -2411,8 +2426,10 @@ TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)
     const auto reference = directory.filePath(mode + QStringLiteral("-reference.png"));
     constexpr auto mono = Z3DScreenShotType::MonoView;
     const ScopedLogCapture retries("ATLAS_EXPORT_REGION_RETRY", absl::LogSeverity::kInfo);
+    const ScopedLogCapture preflight("dual depth peeling preflight", absl::LogSeverity::kInfo);
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size, mono, size, border));
     ASSERT_GT(retries.count(), 0u);
+    EXPECT_EQ(preflight.count() > 0, mode == QStringLiteral("Dual Depth Peeling"));
     const QImage image(output);
     ASSERT_EQ(image.size(), QSize(size, size));
     EXPECT_GT(image.pixelColor(size / 2, size / 2).alpha(), 0);
@@ -4877,6 +4894,7 @@ void runMeshLodExportSmoke(RenderBackend backend)
 
   state["Visible Bool"] = true;
   state["Mesh Color Vec4"] = json::array{1., 0., 0., 1.};
+  state["Material Specular Vec4"] = json::array{0., 0., 0., 1.};
   engine.read(id, state);
   auto camera = engine.camera().get();
   camera.setCamera({1064, 48, -134}, {1064, 48, 48}, {0, -1, 0});
@@ -4908,6 +4926,10 @@ void runMeshLodExportSmoke(RenderBackend backend)
     EXPECT_EQ(pair.copy(left ? 320 : 0, 0, 320, 240), QImage(hidden));
     const auto pixel = pair.pixelColor(left ? 8 : 631, 120);
     EXPECT_GT(pixel.red(), pixel.blue());
+    if (backend == RenderBackend::Vulkan) {
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, stereo));
+      EXPECT_EQ(pair, QImage(output));
+    }
   }
 
   // Switch views without moving the camera. Only the right eye needs this row.
@@ -5403,6 +5425,11 @@ TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
   engine.write(id, state);
   state["Bound Box StringIntOption"] = "No Bound Box";
   state["Opacity Float"] = 0.5;
+  // Keep the material fixed and exclude view-dependent specular highlights
+  // from the comparison of coverage across viewport translations.
+  state["Color Mode StringIntOption"] = "Single Color";
+  state["Mesh Color Vec4"] = json::array{1., 0., 0., 1.};
+  state["Material Specular Vec4"] = json::array{0., 0., 0., 1.};
   auto& transform = state.at("Coord Transform 3DTransform").as_object();
   transform["Translation Vec3"] = json::array{0.7, -1.3, 2.2};
   engine.read(id, state);
@@ -5423,6 +5450,17 @@ TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
       ASSERT_NEAR(image.pixelColor(x, y).alpha(), 127.5, 1.) << x << ", " << y;
     }
   }
+  // Cross the sampled patch, with partial tiles on both far edges.
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, Z3DScreenShotType::MonoView, 79, 7));
+  EXPECT_EQ(QImage(path), image);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("2x2"));
+  constexpr auto stereo = Z3DScreenShotType::FullSideBySideStereoView;
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, stereo));
+  const QImage pair(path);
+  ASSERT_EQ(pair.size(), QSize(640, 240));
+  EXPECT_NE(pair.copy(0, 0, 320, 240), pair.copy(320, 0, 320, 240));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, stereo, 113, 9));
+  EXPECT_EQ(QImage(path), pair);
 }
 
 void runRegionMeshPassSmoke(RenderBackend backend)
@@ -5737,9 +5775,10 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
   const glm::uvec2 size(64, 64);
   Z3DCamera camera(RenderBackend::Vulkan);
   camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
-  camera.setFrustum(glm::radians(90.f), 1.f, 1.f, 3.f);
-  renderer.viewState() = Z3DRendererBase::buildViewStateFromCamera(camera);
-  renderer.viewState().tile.emplace(glm::uvec2(128, 64), glm::uvec2(0), size, 0u);
+  const Z3DTileDescriptor tile({128, 64}, {32, 0}, size, 0u);
+  camera.setFrustum(glm::radians(90.f), 2.f, 1.f, 3.f);
+  camera.setTileFrustum(tile.normalizedLeft(), tile.normalizedRight(), tile.normalizedBottom(), tile.normalizedTop());
+  renderer.viewState() = Z3DRendererBase::buildViewStateFromCamera(camera, tile);
   renderer.setCurrentRenderPassIsProgressive(false);
   renderer.frameState().updateViewportData(size);
   auto target = renderer.scratchPool().acquireTempRenderTarget2D(size,
@@ -6030,6 +6069,15 @@ void runSquaredExponentialFogSmoke(RenderBackend backend)
     // The plane starts at y=120. Only the halo reaches just above its edge.
     EXPECT_GT(glow.pixelColor(200, 117).alpha(), 0);
     EXPECT_EQ(glow.pixelColor(200, 90).alpha(), 0);
+    // The plane extends past the bottom of the image. The glow blur must
+    // see that geometry in the tile guard, including across an inner seam.
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(glowPath, 320, 240, Z3DScreenShotType::MonoView, 100, 16));
+    const QImage tiledGlow(glowPath);
+    ASSERT_EQ(tiledGlow.size(), glow.size());
+    for (int x : {99, 100, 199, 200}) {
+      EXPECT_NEAR(tiledGlow.pixelColor(x, 239).alpha(), glow.pixelColor(x, 239).alpha(), 1);
+      EXPECT_NEAR(tiledGlow.pixelColor(x, 117).alpha(), glow.pixelColor(x, 117).alpha(), 1);
+    }
     state["Glow Bool"] = false;
     engine.read(id, state);
   }
@@ -6056,6 +6104,28 @@ void runSquaredExponentialFogSmoke(RenderBackend backend)
     EXPECT_NEAR(after.red(), before.red() * transmission, 3);
     EXPECT_NEAR(after.green(), before.green() * transmission + fog * bottom, 3);
     EXPECT_NEAR(after.blue(), before.blue() * transmission + fog * (1.f - bottom), 3);
+  }
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, Z3DScreenShotType::MonoView, 100, 16));
+  const QImage tiled(output);
+  ASSERT_EQ(tiled.size(), fogged.size());
+  for (int y : {150, 199, 200, 205, 221}) {
+    const auto actual = tiled.pixelColor(200, y);
+    const auto expected = fogged.pixelColor(200, y);
+    EXPECT_NEAR(actual.green(), expected.green(), 1) << y;
+    EXPECT_NEAR(actual.blue(), expected.blue(), 1) << y;
+  }
+  // On this flat plane the gradient must also survive a deferred SSAA resolve.
+  parameters.geometriesAAMode.select(QStringLiteral("2x2"));
+  for (int tile : {320, 100}) {
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, Z3DScreenShotType::MonoView, tile, 16));
+    const QImage supersampled(output);
+    ASSERT_EQ(supersampled.size(), fogged.size());
+    for (int y : {150, 199, 200, 205, 221}) {
+      const auto actual = supersampled.pixelColor(200, y);
+      const auto expected = fogged.pixelColor(200, y);
+      EXPECT_NEAR(actual.green(), expected.green(), 1) << y;
+      EXPECT_NEAR(actual.blue(), expected.blue(), 1) << y;
+    }
   }
 }
 

@@ -975,7 +975,7 @@ void ZVulkanLinearScript::flushNodes(std::string_view reason,
   const bool collectPerf = Z3DPerfCollector::enabled();
   const auto uniformHintStart =
     collectPerf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  size_t uniformBytesHint = m_backend.estimateFrameUniformOverheadBytes();
+  size_t uniformBytesHint = m_backend.estimateFrameUniformOverheadBytes(m_renderer.viewState().tile.has_value());
   for (const auto& node : m_nodes) {
     if (const auto* rasterNode = std::get_if<RasterNode>(&node)) {
       rasterNodeCount++;

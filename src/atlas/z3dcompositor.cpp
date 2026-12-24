@@ -386,6 +386,16 @@ static void recordFilterBatchesToSurfaceUnifiedWithViewport(Z3DRendererBase& com
   source.resetCPUState();
 }
 
+static void renderGlowGeometry(Z3DBoundedFilter& filter, Z3DEye eye)
+{
+  auto& batches = filter.rendererBase().cpuState().batches;
+  const auto first = batches.size();
+  filter.renderOpaque(eye);
+  for (auto i = first; i < batches.size(); ++i) {
+    batches[i].needsExteriorGuard = true;
+  }
+}
+
 static void recordFilterBatchesToSurfaceUnified(Z3DRendererBase& compositor,
                                                 Z3DBoundedFilter* filter,
                                                 const RendererFrameState::ActiveSurface& surface,
@@ -1918,6 +1928,46 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     }
   }
 
+  auto* vulkanBackend = dynamic_cast<Z3DRendererVulkanBackend*>(m_rendererBase.backend());
+  CHECK(vulkanBackend != nullptr) << "Compositor Vulkan path requires a Vulkan backend";
+  CHECK(!m_rendererBase.isVulkanFrameActive())
+    << "Compositor Vulkan path requires no active Vulkan frame (linear script owns submission boundaries)";
+
+  // Ensure Vulkan device feature gates are cached before deciding OIT paths.
+  // The Vulkan backend caches fragmentStoresAndAtomics/drawIndirectCount gates
+  // on first device access (ensureDevice). Some compositor decisions (PPLL/indirect
+  // count gating) happen before beginRender() opens a frame, so prime them here.
+  static_cast<void>(vulkanBackend->device());
+
+  // Decide OIT usage and collect non-opaque image layers (volumes/slices) once.
+  const auto transparencyMode = m_rendererBase.sceneState().transparency;
+  const bool useOIT = transparencyMode == TransparencyMode::DualDepthPeeling ||
+                      transparencyMode == TransparencyMode::PerPixelFragmentList ||
+                      transparencyMode == TransparencyMode::WeightedAverage ||
+                      transparencyMode == TransparencyMode::WeightedBlended;
+  std::vector<Z3DCompositorImageLayer> onTopImageLayers;
+  const auto nonOpaqueLayers = collectNonOpaqueImageLayers(eye, useOIT ? &onTopImageLayers : nullptr);
+  const bool supersample2x2 = (m_rendererBase.sceneState().geometryAAMode == GeometryAAMode::Supersample2x2);
+  const auto geometryExtent = supersample2x2 ? m_outputSize * 2_u32 : m_outputSize;
+
+  // Keep the previous child targets intact when even the minimum peeling
+  // working set exceeds the export budget. Actual residency is checked again
+  // before peeling, after the opaque draw and any intervening reclamation.
+  if (!m_progressiveRendering && transparencyMode == TransparencyMode::DualDepthPeeling &&
+      (!transparentFilters.empty() || !nonOpaqueLayers.empty())) {
+    const auto& residency = vulkanBackend->device().residencyManager();
+    if (residency.strictBudgetActive()) {
+      const auto budget = residency.effectiveBrokerBudgetBytes();
+      const auto minimum = Z3DScratchResourcePool::minimumVulkanDualDepthPeelBytes(geometryExtent);
+      if (budget > 0 && minimum > budget) {
+        throw Z3DExportCapacityError(
+          fmt::format("Vulkan dual depth peeling preflight requires at least {} bytes with a budget of {} bytes.",
+                      minimum,
+                      budget));
+      }
+    }
+  }
+
   ensureOutputTargets(m_outputSize);
 
   // Use primary output lease according to eye
@@ -1939,17 +1989,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                                           : m_rightCurrentLocalBuffer;
   CHECK(frameLocalPtr != nullptr) << "Compositor Vulkan path missing current local color buffer for eye";
 
-  auto* vulkanBackend = dynamic_cast<Z3DRendererVulkanBackend*>(m_rendererBase.backend());
-  CHECK(vulkanBackend != nullptr) << "Compositor Vulkan path requires a Vulkan backend";
-  CHECK(!m_rendererBase.isVulkanFrameActive())
-    << "Compositor Vulkan path requires no active Vulkan frame (linear script owns submission boundaries)";
-
-  // Ensure Vulkan device feature gates are cached before deciding OIT paths.
-  // The Vulkan backend caches fragmentStoresAndAtomics/drawIndirectCount gates
-  // on first device access (ensureDevice). Some compositor decisions (PPLL/indirect
-  // count gating) happen before beginRender() opens a frame, so prime them here.
-  static_cast<void>(vulkanBackend->device());
-
   // Supersample 2x2 parity (render to 2x scene lease, then downsample)
   // Note: Vulkan batches use the renderer's frame viewport to define the
   // render area. When rendering into a supersampled lease, we must temporarily
@@ -1957,7 +1996,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   // (background, geometry, OIT) covers the full attachment extent. Otherwise
   // only the lower-left quarter of the supersampled target would be written
   // and the final resolve would appear scaled down in the corner.
-  const bool supersample2x2 = (m_rendererBase.sceneState().geometryAAMode == GeometryAAMode::Supersample2x2);
   const glm::uvec4 prevViewport = m_rendererBase.frameState().viewport;
   // A capacity refusal can exit before the normal downsample pass.
   auto restoreViewport = folly::makeGuard([&]() {
@@ -1970,21 +2008,16 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
   Z3DScratchResourcePool::RenderTargetLease sceneLease;
   Z3DScratchResourcePool::RenderTargetLease* sceneOutLease = outLease;
   if (supersample2x2) {
-    const glm::uvec2 ssSize = m_outputSize * 2_u32;
-    sceneLease =
-      pool.acquireTempRenderTarget2D(ssSize, ScratchFormat::RGBA16, ScratchFormat::Depth32F, RenderBackend::Vulkan);
+    sceneLease = pool.acquireTempRenderTarget2D(geometryExtent,
+                                                ScratchFormat::RGBA16,
+                                                ScratchFormat::Depth32F,
+                                                RenderBackend::Vulkan);
     sceneOutLease = &sceneLease;
     // Temporarily render with a supersampled viewport. The viewport is
     // restored to prevViewport right before the resolve step below.
-    m_rendererBase.frameState().updateViewportData(ssSize);
+    m_rendererBase.frameState().updateViewportData(geometryExtent);
   }
 
-  // Decide OIT usage and collect non-opaque image layers (volumes/slices) once.
-  const auto transparencyMode = m_rendererBase.sceneState().transparency;
-  const bool useOIT = transparencyMode == TransparencyMode::DualDepthPeeling ||
-                      transparencyMode == TransparencyMode::PerPixelFragmentList ||
-                      transparencyMode == TransparencyMode::WeightedAverage ||
-                      transparencyMode == TransparencyMode::WeightedBlended;
   // Weighted Blended tests each fragment against opaque depth during accumulation.
   // Its clamped, aggregate weight cannot reliably order the result against opaque depth again.
   const bool weightedBlended = transparencyMode == TransparencyMode::WeightedBlended;
@@ -2010,8 +2043,6 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     oitBlendRenderer.setSourceAttachments1(second.first, second.second);
   };
 
-  std::vector<Z3DCompositorImageLayer> onTopImageLayers;
-  const auto nonOpaqueLayers = collectNonOpaqueImageLayers(eye, useOIT ? &onTopImageLayers : nullptr);
   const bool onTopHasTrans = !onTopTransparentFilters.empty() || !onTopImageLayers.empty();
   const bool haveAnyNonOpaqueLayer =
     std::any_of(nonOpaqueLayers.begin(), nonOpaqueLayers.end(), [](const Z3DCompositorImageLayer& layer) {
@@ -2053,6 +2084,11 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
 
   // Declare the script after compositor scratch targets so its destructor flush
   // (submission) runs before those move-only leases release their scratch slots.
+  auto& lightingExtent = m_rendererBase.frameState().geometryLightingExtent;
+  const auto previousExtent = std::exchange(lightingExtent, sceneOutLease->descriptor.size);
+  auto restoreLightingExtent = folly::makeGuard([&] {
+    lightingExtent = previousExtent;
+  });
   ZVulkanLinearScript script(m_rendererBase, *vulkanBackend, /*frameLabel=*/{});
 
   // Vulkan frame/submission lifetime is owned by the linear script; the
@@ -2289,7 +2325,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
           m_rendererBase.frameState().activeSurface.depthAttachment->finalUse = AttachmentFinalUse::Sampled;
         }
         recordFilterBatchesToSurface(filter, *glowGeomLease, targetSize, [&]() {
-          filter->renderOpaque(eye);
+          renderGlowGeometry(*filter, eye);
         });
       });
 
@@ -3366,7 +3402,13 @@ void Z3DCompositor::updateSize(const glm::uvec2& targetSize)
 
   advanceVulkanFinalReadbackOwnerRevision();
   m_outputSize = targetSize;
-  ensureOutputTargets(m_outputSize);
+  if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
+    // processVulkan acquires the targets after checking export capacity.
+    // Other filters still need the requested viewport during frame setup.
+    m_rendererBase.frameState().updateViewportData(targetSize);
+  } else {
+    ensureOutputTargets(m_outputSize);
+  }
   invalidate(State::AllResultInvalid);
 }
 
@@ -3529,7 +3571,7 @@ void Z3DCompositor::recordSceneSegmentsVulkan(const std::vector<Z3DBoundedFilter
                           filter,
                           glowGeomSurface,
                           [&]() {
-                            filter->renderOpaque(eye);
+                            renderGlowGeometry(*filter, eye);
                           },
                           /*propagateHookPara=*/false);
                       });

@@ -15,6 +15,9 @@ struct RendererFrameState
   glm::uvec4 viewport{0};
   glm::mat4 viewportMatrix{1.f};
   glm::mat4 inverseViewportMatrix{1.f};
+  // A deferred submission can include both supersampled scene geometry
+  // and output-sized resolve passes. Fog uses the geometry attachment.
+  std::optional<glm::uvec2> geometryLightingExtent;
 
   struct ActiveSurface
   {
@@ -79,6 +82,7 @@ struct RendererViewState
     glm::mat4 viewMatrix{1.f};
     glm::mat4 projectionMatrix{1.f};
     glm::mat4 projectionViewMatrix{1.f};
+    glm::mat4 fullProjectionViewMatrix{1.f};
     glm::mat4 inverseViewMatrix{1.f};
     glm::mat4 inverseProjectionMatrix{1.f};
     glm::mat3 normalMatrix{1.f};
@@ -109,6 +113,28 @@ struct RendererViewState
   {
     const auto full = fullViewport(origin, extent);
     return glm::vec4(full.origin + 0.5f * full.extent, 2.f / full.extent);
+  }
+
+  // Keep all tiles at the same scale on the same projection. Check both
+  // extreme translations, including the guard on the first and last tile.
+  [[nodiscard]] std::optional<ViewportDesc>
+  tiledFullViewport(const ViewportDesc& local, glm::uvec2 maxExtent, glm::vec2 bounds) const
+  {
+    if (!tile) {
+      return std::nullopt;
+    }
+    auto full = fullViewport(local.origin, local.extent);
+    const glm::vec2 scale = local.extent / glm::vec2(tile->attachmentExtent());
+    const auto first = local.origin + glm::vec2(tile->validAttachmentOrigin()) * scale;
+    const auto last = first - (glm::vec2(tile->fullOutputExtent()) - 1.f) * scale;
+    if (glm::any(glm::greaterThan(full.extent, glm::vec2(maxExtent))) ||
+        glm::any(glm::lessThan(last, glm::vec2(bounds.x))) ||
+        glm::any(glm::greaterThan(first + full.extent, glm::vec2(bounds.y)))) {
+      return std::nullopt;
+    }
+    full.minDepth = local.minDepth;
+    full.maxDepth = local.maxDepth;
+    return full;
   }
 
   float nearClip = 0.f;

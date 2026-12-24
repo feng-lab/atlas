@@ -463,6 +463,25 @@ namespace nim {
 static inline uint64_t bytesPerPixelForScratchFormat(ScratchFormat fmt);
 static std::string describeScratchDescriptor(const ScratchImageDescriptor& descriptor);
 
+static uint64_t estimatedScratchBytes(const ScratchImageDescriptor& descriptor)
+{
+  const uint64_t pixels =
+    static_cast<uint64_t>(descriptor.size.x) * descriptor.size.y * std::max<uint32_t>(1u, descriptor.layers);
+  uint64_t bytes = 0;
+  for (const auto& attachment : descriptor.attachments) {
+    bytes += pixels * bytesPerPixelForScratchFormat(attachment.format);
+  }
+  return bytes;
+}
+
+uint64_t Z3DScratchResourcePool::minimumVulkanDualDepthPeelBytes(const glm::uvec2& size)
+{
+  // The depth source or resolve target and the peeling slot must coexist.
+  // Use the same descriptors as the compositor, without acquiring either.
+  const auto scene = makeTemp2DDescriptor(size, ScratchFormat::RGBA16, ScratchFormat::Depth32F);
+  return estimatedScratchBytes(scene) + estimatedScratchBytes(makeDualDepthPeelDescriptor(size));
+}
+
 class VulkanAllocationRecoveryScope final
 {
 public:
@@ -535,13 +554,7 @@ public:
 
   uint64_t estimatedTotalBytes() const
   {
-    const uint64_t pixels =
-      static_cast<uint64_t>(m_descriptor.size.x) * m_descriptor.size.y * std::max<uint32_t>(1u, m_descriptor.layers);
-    uint64_t bytes = 0;
-    for (const auto& attachment : m_descriptor.attachments) {
-      bytes += pixels * bytesPerPixelForScratchFormat(attachment.format);
-    }
-    return bytes;
+    return estimatedScratchBytes(m_descriptor);
   }
 
   bool containsTexture(const ZVulkanTexture* texture) const
