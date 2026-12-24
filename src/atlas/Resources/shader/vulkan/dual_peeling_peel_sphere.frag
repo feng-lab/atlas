@@ -15,8 +15,7 @@ layout(push_constant) uniform DDPPeelPC {
 
 void main()
 {
-  // Avoid discard in OIT shaders that use SSBO atomics. Emit no-op outputs for
-  // miss fragments so MAX blending preserves existing values.
+  // Neutral outputs preserve the interval and colors under MAX blending.
   if (atlas_should_reject_extra_clip_planes()) {
     FragData0.xy = vec2(-1.0);
     FragData1 = vec4(0.0);

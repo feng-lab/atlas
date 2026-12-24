@@ -2008,11 +2008,16 @@ Transparency Methods
       The selection is controlled by the `Transparency` parameter (`Dual Depth Peeling` vs `Per-Pixel Fragment List (PPLL Exact)`).
     - Dual depth peeling must continue while a depth interval still contains interior fragments, even when
       the rear layer is transparent. Test opaque depth on the geometry, never on the fullscreen back-color blend.
+    - Mesh peels shade only the current interval endpoints on both APIs. Keep clipping and texture sampling
+      outside this decision so every fragment retains its depth and implicit texture derivatives.
+      The OpenGL normal and transparency programs share `mesh_func.frag`.
     - When only composited images enter a peel, each supplies at most one depth per pixel.
       One peel removes both endpoints, so round half the image count up and respect the configured
       pass limit, which includes initialization. Translucent geometry can contribute many depths.
       Skip convergence checks when no further peel can run.
     - Vulkan DDP reads the remaining-work flag between chunks of `--atlas_vk_ddp_cpu_chunk_passes` passes.
+      The back-blend shader marks pixels with a surviving depth, including a single remaining layer.
+      Direct draws need the mask only before readback. Use the same bounds for peeling and blending.
       With `drawIndirectCount` enabled, later passes in each chunk can skip geometry after convergence.
       A nonpositive chunk size records the full loop in one submission for diagnostics.
     - Direct peels replay the same coverage against read-only opaque depth. Every peel shader must preserve the

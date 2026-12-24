@@ -352,7 +352,10 @@ Block pushBlock(std::string_view block, std::string_view file)
   if (block == "DDPBlendPC" || block == "DDPCarryPC" || block == "DDPFinalPC") {
     using Host = DualPeelPushConstants;
     if (block == "DDPBlendPC") {
-      return {.bytes = offsetof(Host, tex1), .fields = {ALIAS(tex0, temp_tex)}};
+      return {
+        .bytes = sizeof(Host),
+        .fields = {ALIAS(tex0, temp_tex), ALIAS(tex1, interval_tex), ALIAS(tex2, check_bounds)}
+      };
     }
     if (block == "DDPCarryPC") {
       return {

@@ -7,8 +7,7 @@
 
 void main()
 {
-  // Avoid discard in OIT shaders that use SSBO atomics. Emit no-op outputs for
-  // transparent/empty fragments so MAX blending preserves existing values.
+  // Neutral outputs preserve the interval and colors under MAX blending.
   vec4 color;
   float fragDepth;
   if (!fragment_func(color, fragDepth)) {

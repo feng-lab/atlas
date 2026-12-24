@@ -4,7 +4,7 @@ in vec3 attr_normal;
 #if defined(USE_MESH_COLOR)
 in vec4 attr_color;
 #elif defined(USE_MESH_1DTEXTURE)
-in vec2 attr_1dTexCoord0;
+in float attr_1dTexCoord0;
 #elif defined(USE_MESH_2DTEXTURE)
 in vec2 attr_2dTexCoord0;
 #elif defined(USE_MESH_3DTEXTURE)
@@ -16,7 +16,7 @@ attribute vec3 attr_normal;
 #if defined(USE_MESH_COLOR)
 attribute vec4 attr_color;
 #elif defined(USE_MESH_1DTEXTURE)
-attribute vec2 attr_1dTexCoord0;
+attribute float attr_1dTexCoord0;
 #elif defined(USE_MESH_2DTEXTURE)
 attribute vec2 attr_2dTexCoord0;
 #elif defined(USE_MESH_3DTEXTURE)
@@ -80,6 +80,12 @@ void main()
   gl_Position = projection_view_matrix * vertex;
 #ifdef USE_MESH_COLOR
   color = attr_color;
+#elif defined(USE_MESH_1DTEXTURE)
+  texCoord0 = attr_1dTexCoord0;
+#elif defined(USE_MESH_2DTEXTURE)
+  texCoord0 = attr_2dTexCoord0;
+#elif defined(USE_MESH_3DTEXTURE)
+  texCoord0 = attr_3dTexCoord0;
 #endif
 
 #if defined(HAS_CLIP_PLANE)

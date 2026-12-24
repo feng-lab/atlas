@@ -13,8 +13,10 @@ void main()
     FragData2 = vec4(0.0);
     return;
   }
-  vec4 color; float fragDepth;
-  fragment_func(color, fragDepth);
-
-  atlasPeelFragment(color, fragDepth, mbpc.ddpDepthBlender, mbpc.ddpFrontBlender);
+  // Only the two interval endpoints contribute color. Every fragment still
+  // participates in depth peeling and carries the accumulated front.
+  vec2 interval = atlasPeelInterval(mbpc.ddpDepthBlender);
+  float depth = gl_FragCoord.z;
+  vec4 color = atlasMeshColor(depth == -interval.x || depth == interval.y);
+  atlasPeelFragment(color, depth, interval, mbpc.ddpFrontBlender);
 }

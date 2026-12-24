@@ -29,10 +29,9 @@ layout(location = 3) in vec3  v_tc3d;      // when USE_MESH_3DTEXTURE
 layout(location = 4) in vec3  v_normal;
 layout(location = 5) in vec3  v_point;
 
-void fragment_func(out vec4 fragColor, out float fragDepth)
+vec4 atlasMeshColor(bool shade)
 {
-  atlas_discard_extra_clip_planes();
-
+  // Keep implicit texture derivatives outside the per-fragment peel branch.
   vec4 color;
   if (matu.use_custom_color != 0) {
     color = matu.custom_color;
@@ -44,7 +43,14 @@ void fragment_func(out vec4 fragColor, out float fragDepth)
     else color = vec4(1.0);
   }
 
+  if (!shade) return vec4(0.0);
+  return apply_lighting_and_fog(matu.material_shininess, matu.material_ambient, matu.material_specular,
+                                v_normal, v_point, color, matu.alpha);
+}
+
+void fragment_func(out vec4 fragColor, out float fragDepth)
+{
+  atlas_discard_extra_clip_planes();
   fragDepth = gl_FragCoord.z;
-  fragColor = apply_lighting_and_fog(matu.material_shininess, matu.material_ambient, matu.material_specular,
-                                     v_normal, v_point, color, matu.alpha);
+  fragColor = atlasMeshColor(true);
 }

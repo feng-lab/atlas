@@ -72,7 +72,7 @@ uint32_t ddpPeelLimit(bool hasTransparentGeometry, size_t imageLayers)
 
 glm::uvec4 ddpActiveBounds(uint32_t mask, glm::uvec2 size)
 {
-  // Matches dual_peeling_peel.glslinc. The low half marks columns, the
+  // Matches dual_peeling_blend.frag. The low half marks columns, the
   // high half marks rows. Round out to include the last partial cell.
   constexpr uint32_t bins = 16;
   const uint32_t columns = mask & ((1u << bins) - 1u);
@@ -4899,6 +4899,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
   enum class PeelStep
   {
     Peel,
+    PeelAndCheck,
     CopyFront
   };
   auto drawPass = [&](PeelStep step, ZVulkanLinearScript::SegmentHandle deps) {
@@ -5030,6 +5031,9 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
       TextureDualPeelPayload payload;
       payload.stage = TextureDualPeelPayload::Stage::Blend;
       payload.tempAttachment = backTempPing[currIdLocal];
+      if (step == PeelStep::PeelAndCheck) {
+        payload.depthAttachment = depthPing[currIdLocal];
+      }
       payload.screenDimRcp = screenDimRcp;
 
       RenderBatch batch;
@@ -5043,6 +5047,10 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
       batch.pass.depthAttachment = std::nullopt;
       batch.pass.externalImageUses.push_back(
         {payload.tempAttachment, ExternalImageUseKind::SampledRead, ExternalImageAspectHint::Color});
+      if (payload.depthAttachment.valid()) {
+        batch.pass.externalImageUses.push_back(
+          {payload.depthAttachment, ExternalImageUseKind::SampledRead, ExternalImageAspectHint::Color});
+      }
       batch.draw.topology = PrimitiveTopology::TriangleStrip;
       batch.draw.vertexCount = 4;
       batch.draw.indexCount = 0;
@@ -5061,7 +5069,12 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
   const uint32_t totalOrchestratedPasses = ddpPeelLimit(!filters.empty(), imageLayers.size());
   ZVulkanLinearScript::SegmentHandle segLast = segInit;
 
-  auto recordDdpPeelPass = [&](ZVulkanLinearScript::SegmentHandle dep, bool firstInChunk) {
+  auto recordDdpPeelPass = [&](ZVulkanLinearScript::SegmentHandle dep, bool firstInChunk, bool readback) {
+    // Direct draws only need convergence at a CPU readback. Indirect draws
+    // also use it to gate the next geometry pass within a submission.
+    if (!useIndirectCount && !readback) {
+      return drawPass(PeelStep::Peel, dep);
+    }
     const auto segReset = script.commandsInSubmission(
       "transparency_ddp_reset",
       {dep},
@@ -5072,7 +5085,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
       },
       ddpGatingRequirement);
 
-    const auto segBlend = drawPass(PeelStep::Peel, segReset);
+    const auto segBlend = drawPass(PeelStep::PeelAndCheck, segReset);
     if (!useIndirectCount) {
       return segBlend;
     }
@@ -5096,7 +5109,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
     {
       [[maybe_unused]] auto submissionGroup = script.scopedSubmissionGroup();
       for (uint32_t pass = 0; pass < totalOrchestratedPasses; ++pass) {
-        segLast = recordDdpPeelPass(segLast, pass == 0);
+        segLast = recordDdpPeelPass(segLast, pass == 0, /*readback=*/false);
       }
     }
   } else {
@@ -5137,7 +5150,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
         }
 
         for (uint32_t local = 0; local < thisChunk; ++local) {
-          segChunkLast = recordDdpPeelPass(segChunkLast, local == 0);
+          segChunkLast = recordDdpPeelPass(segChunkLast, local == 0, needReadback && local + 1 == thisChunk);
         }
         if (evenChunks && !needReadback && peelBounds && finalPingIdx == 1) {
           // An odd last group reached the pass limit on front 1. Copy just

@@ -978,6 +978,13 @@ changes.
   Region meshes with zero opacity now skip both pass selection and drawing on both APIs.
 - [ ] Compare counted and direct draws on a device that supports indirect draw counts.
   Check buffer growth, odd pass limits and preservation of finished regions after convergence.
+- [x] **Reduce dense mesh peeling cost.** Both backends skip lighting for fragments outside
+  the two current color layers. Vulkan checks the remaining depth interval once per pixel
+  in the back blend when a later draw or CPU readback needs it. On the M5 Pro at 1280 × 960,
+  median capture time for 32 full-screen layers fell from 109 to 53 ms on Vulkan and
+  105 to 50 ms on OpenGL. In `testscene2.scene` rotation and pan took 42 and 43 ms
+  on Vulkan and 88 and 87 ms on OpenGL. All 204 paired camera images matched within
+  their respective backends. Retest the counted path and compare on discrete GPUs.
 - [x] **Bound image-only depth peeling.** With two translucent volumes at 1280 × 960, both
   backends needed one peel and no convergence wait. Separate M5 Pro runs cut OpenGL capture
   time by about 10% in both orders. Vulkan saved GPU work, but total times varied with run

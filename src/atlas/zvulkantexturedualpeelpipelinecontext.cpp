@@ -92,6 +92,12 @@ void ZVulkanTextureDualPeelPipelineContext::record(Z3DRendererBase& renderer,
     auto& tempTexture =
       vulkan::textureFromHandle(payload.tempAttachment, m_backend.device(), "dual-peel blend attachment");
     ddpPC.tex0 = m_backend.bindlessLookupSampledImageAutoOrCrash(tempTexture, "ddp_blend temp");
+    if (payload.depthAttachment.valid()) {
+      auto& interval =
+        vulkan::textureFromHandle(payload.depthAttachment, m_backend.device(), "dual-peel remaining depths");
+      ddpPC.tex1 = m_backend.bindlessLookupSampledImageAutoOrCrash(interval, "ddp_blend interval");
+      ddpPC.tex2 = 1u; // Record the remaining depth bounds.
+    }
   } else {
     auto& depthTexture =
       vulkan::textureFromHandle(payload.depthAttachment, m_backend.device(), "dual-peel depth attachment");
@@ -139,6 +145,10 @@ void ZVulkanTextureDualPeelPipelineContext::record(Z3DRendererBase& renderer,
   {
     const std::array<vk::DescriptorSet, 1> sets{m_backend.bindlessSampledImageDescriptorSet()};
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, instance.pipeline->pipelineLayout(), 0, sets, {});
+  }
+  if (stage == Stage::Blend) {
+    const std::array<vk::DescriptorSet, 1> sets{m_backend.sharedOITDescriptorSet()};
+    cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, instance.pipeline->pipelineLayout(), 3, sets, {});
   }
 
   cmd.setViewport(0, viewport);
@@ -199,7 +209,13 @@ ZVulkanTextureDualPeelPipelineContext::ensurePipeline(const PipelineKey& key, co
 
   auto vertexInput = makeVertexInputState();
   instance.pipeline = device.createPipeline(*instance.shader, vertexInput, vk::PrimitiveTopology::eTriangleStrip);
-  instance.pipeline->setDescriptorSetLayouts({m_backend.bindlessSampledImageDescriptorSetLayout()});
+  const auto bindless = m_backend.bindlessSampledImageDescriptorSetLayout();
+  if (key.stage == Stage::Blend) {
+    const auto empty = m_backend.emptyDescriptorSetLayout();
+    instance.pipeline->setDescriptorSetLayouts({bindless, empty, empty, m_backend.oitDescriptorSetLayout()});
+  } else {
+    instance.pipeline->setDescriptorSetLayouts({bindless});
+  }
   instance.pipeline->setAttachmentFormats(formats.colorFormats, formats.depthFormat);
   instance.pipeline->setCullMode(vk::CullModeFlagBits::eNone);
   instance.pipeline->setFrontFace(vk::FrontFace::eCounterClockwise);

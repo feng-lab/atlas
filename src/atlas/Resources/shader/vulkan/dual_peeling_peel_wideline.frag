@@ -14,10 +14,7 @@ void main()
     FragData2 = vec4(0.0);
     return;
   }
-  // Avoid discard in OIT shaders that use SSBO atomics (MoltenVK/driver stability).
-  // When a fragment is not covered by the wide-line expansion, emit no-op
-  // outputs so MAX blending leaves existing values unchanged and do not touch
-  // the DDP changed flag.
+  // Neutral outputs preserve the interval and colors under MAX blending.
   vec4 color;
   float fragDepth;
   if (!fragment_func(color, fragDepth)) {

@@ -5,6 +5,7 @@
 #include "z3dimg.h"
 #include "z3dimgfilter.h"
 #include "z3dlinerenderer.h"
+#include "z3dmeshrenderer.h"
 #include "z3dperfcollector.h"
 #include "z3dregionannotationview.h"
 #include "z3drendererbackend.h"
@@ -12,8 +13,10 @@
 #include "z3drenderervulkanbackend.h"
 #include "z3drenderglobalstate.h"
 #include "z3drenderingengine.h"
+#include "z3drendertarget.h"
 #include "z3dscratchresourcepool.h"
 #include "z3dswcview.h"
+#include "z3dtexture.h"
 #include "z3dtiledescriptor.h"
 #include "z3dtransferfunction.h"
 #include "z3dtransformparameter.h"
@@ -5168,6 +5171,22 @@ void runTransparentRearPeelingSmoke(RenderBackend backend)
   const auto overOpaque = image.pixelColor(200, 120);
   EXPECT_EQ(overOpaque.alpha(), 255);
   EXPECT_GT(overOpaque.green(), 40);
+
+  // A uniform material replaces the four zero-alpha vertex colors. Check
+  // both endpoints and keep the last layer above the alpha tolerance.
+  constexpr double uniformOpacity = 0.2;
+  json::object uniform;
+  engine.write(id, uniform);
+  uniform["Color Mode StringIntOption"] = "Single Color";
+  uniform["Mesh Color Vec4"] = json::array{0., 0., 1., 1.};
+  uniform["Opacity Float"] = uniformOpacity;
+  engine.read(id, uniform);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  const QImage recolored(path);
+  ASSERT_EQ(recolored.size(), image.size());
+  const auto center = recolored.pixelColor(160, 120);
+  EXPECT_NEAR(center.alpha(), 255. * (1. - std::pow(1. - uniformOpacity, visibleLayers + 4)), 2.);
+  EXPECT_GT(center.blue(), center.red() + 40);
 }
 
 TEST(Z3DGeometryTest, OpenGLPeelsPastTransparentBackLayers)
@@ -5277,6 +5296,80 @@ TEST(Z3DGeometryTest, VulkanRegionMeshUsesParentPass)
   runRegionMeshPassSmoke(RenderBackend::Vulkan);
 }
 
+TEST(Z3DGeometryTest, OpenGLMeshForwardsTextureCoordinates)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the textured mesh smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded(RenderBackend::OpenGL);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::OpenGL);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  const glm::uvec2 size(64, 64);
+  Z3DCamera camera(RenderBackend::OpenGL);
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setFrustum(glm::radians(90.f), 1.f, 1.f, 3.f);
+  renderer.viewState() = Z3DRendererBase::buildViewStateFromCamera(camera);
+  renderer.frameState().updateViewportData(size);
+  Z3DRenderTarget target(GLint(GL_RGBA8), GLint(GL_DEPTH_COMPONENT24), size);
+  ZMesh plane;
+  plane.setVertices(std::vector<glm::vec3>{
+    {-1, -1, -2},
+    {1,  -1, -2},
+    {1,  1,  -2},
+    {-1, 1,  -2}
+  });
+  plane.setIndices({0, 1, 2, 0, 2, 3});
+  plane.generateNormals();
+  plane.setTextureCoordinates(std::vector<float>{0, 1, 1, 0});
+  plane.setTextureCoordinates(std::vector<glm::vec2>{
+    {0, 0.75f},
+    {1, 0.75f},
+    {1, 0.75f},
+    {0, 0.75f}
+  });
+  plane.setTextureCoordinates(std::vector<glm::vec3>{
+    {0, 0.75f, 0.75f},
+    {1, 0.75f, 0.75f},
+    {1, 0.75f, 0.75f},
+    {0, 0.75f, 0.75f}
+  });
+  std::vector<ZMesh*> meshes{&plane};
+  // Only the last texel is green. Missing any axis reads red on the right.
+  const auto check = [&](MeshColorSource source, glm::uvec3 extent) {
+    SCOPED_TRACE(extent.x * extent.y * extent.z);
+    std::vector<glm::u8vec4> data(extent.x * extent.y * extent.z, glm::u8vec4(255, 0, 0, 255));
+    data.back() = {0, 255, 0, 255};
+    Z3DTexture
+      texture(GLint(GL_RGBA8), extent, GL_RGBA, GL_UNSIGNED_BYTE, data.data(), GLint(GL_NEAREST), GLint(GL_NEAREST));
+    Z3DMeshRenderer mesh(renderer);
+    mesh.setData(&meshes);
+    mesh.setColorSource(source);
+    mesh.setTexture(&texture);
+    mesh.setNeedLighting(false);
+    target.bind();
+    // A depth-only first draw can link without any active texture inputs.
+    // The next draw must still have the complete mesh vertex layout.
+    renderer.setShaderHookType(Z3DRendererBase::ShaderHookType::DualDepthPeelingInit);
+    target.clear();
+    renderer.render(MonoEye, mesh);
+    renderer.setShaderHookType(Z3DRendererBase::ShaderHookType::Normal);
+    target.clear();
+    renderer.render(MonoEye, mesh);
+    target.release();
+    const auto left = target.floatColorAtPos({20, 32});
+    const auto right = target.floatColorAtPos({44, 32});
+    EXPECT_GT(left.r, left.g + 0.5f);
+    EXPECT_GT(right.g, right.r + 0.5f);
+  };
+  check(MeshColorSource::Mesh1DTexture, {2, 1, 1});
+  check(MeshColorSource::Mesh2DTexture, {2, 2, 1});
+  check(MeshColorSource::Mesh3DTexture, {2, 2, 2});
+}
+
 TEST(Z3DGeometryTest, VulkanWideLinesDrawEachSegmentAtItsOwnWidth)
 {
   if (!vulkanSmokeEnabled()) {
@@ -5346,8 +5439,8 @@ TEST(Z3DGeometryTest, VulkanPeelingPreservesFinishedRegions)
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
 
-  // After four peels the red stack has just contributed its last front and
-  // back colors. Only the blue corner needs more work.
+  // After four peels red is finished, magenta has one depth left and blue
+  // still has two pairs. Both corners must contribute to the new bounds.
   std::vector<glm::vec3> vertices;
   std::vector<glm::vec4> colors;
   std::vector<uint32_t> indices;
@@ -5368,6 +5461,7 @@ TEST(Z3DGeometryTest, VulkanPeelingPreservesFinishedRegions)
   };
   stack(24.f, 24.f, 17.f, 8, {1.f, 0.f, 0.f, 1.f});
   stack(64.f, 48.f, 8.f, 4, {0.f, 1.f, 0.f, 1.f});
+  stack(120.f, 7.f, 10.f, 9, {1.f, 0.f, 1.f, 1.f});
   stack(120.f, 89.f, 10.f, 12, {0.f, 0.f, 1.f, 1.f});
   ZMesh mesh;
   mesh.setVertices(vertices);
@@ -5418,6 +5512,7 @@ TEST(Z3DGeometryTest, VulkanPeelingPreservesFinishedRegions)
         reference = image;
         EXPECT_NEAR(image.pixelColor(61, 61).alpha(), alpha(8), 2.);
         EXPECT_NEAR(image.pixelColor(160, 120).alpha(), alpha(4), 2.);
+        EXPECT_NEAR(image.pixelColor(315, 10).alpha(), alpha(9), 2.);
         EXPECT_NEAR(image.pixelColor(315, 230).alpha(), alpha(std::min(2 * peels, 12)), 2.);
       } else {
         EXPECT_EQ(image, reference);

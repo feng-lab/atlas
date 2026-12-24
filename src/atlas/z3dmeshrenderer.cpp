@@ -189,7 +189,7 @@ std::string Z3DMeshRenderer::generateHeader()
 
   // mesh_func.frag always sets fragDepth = gl_FragCoord.z; avoid redundant
   // gl_FragDepth writes so the driver can keep early depth/stencil optimizations.
-  header += "#define ATLAS_DISABLE_FRAG_DEPTH_WRITE\n";
+  header += "#define ATLAS_MESH_FRAGMENT\n#define ATLAS_DISABLE_FRAG_DEPTH_WRITE\n";
   return header;
 }
 
@@ -832,7 +832,7 @@ void Z3DMeshRenderer::render(Z3DEye eye)
 
   if (m_colorSource == MeshColorSource::Mesh2DTexture || m_colorSource == MeshColorSource::Mesh3DTexture ||
       m_colorSource == MeshColorSource::Mesh1DTexture) {
-    shader.bindTexture("texture", m_texture);
+    shader.bindTexture("mesh_texture", m_texture);
   }
 
   auto attr_vertex = shader.vertexAttributeLocation();
@@ -1490,12 +1490,8 @@ void Z3DMeshRenderer::createResources(RenderBackend backend)
   allshaders << "mesh.vert"
              << "mesh_func.frag"
              << "lighting2.frag";
-  QStringList normalShaders;
-  normalShaders << "mesh.vert"
-                << "mesh.frag"
-                << "lighting2.frag";
   const std::string header = m_rendererBase.generateHeader() + generateHeader();
-  m_meshShaderGrp->init(allshaders, header, "", normalShaders);
+  m_meshShaderGrp->init(allshaders, header);
   m_meshShaderGrp->addAllSupportedPostShaders();
 
   m_VAOs = std::make_unique<Z3DVertexArrayObject>(1);
