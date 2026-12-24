@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <span>
 
@@ -24,7 +25,7 @@ struct ZImgDiskCacheEntryHeaderForTest
   uint32_t version = 0;
   uint32_t codecType = 0;
   int32_t codecLevel = 0;
-  uint32_t reserved0 = 0;
+  uint32_t sourceMaximumCrc = 0;
   uint64_t w = 0;
   uint64_t h = 0;
   uint64_t d = 0;
@@ -210,6 +211,39 @@ TEST(ZImgDiskCacheEntry, RoundTripPreservesVoxelFormats_SignedAndFloat)
   }
 }
 
+TEST(ZImgDiskCacheEntry, OptionalSourceMaximumSurvivesRawAndCompressedStorage)
+{
+  ZImg img(ZImgInfo(16, 16, 16));
+  for (bool compressed : {false, true}) {
+    if (compressed) {
+      fillWithZeros(img);
+    } else {
+      fillWithDeterministicRandomBytes(img, 123);
+    }
+    const auto legacy = serializeZImgDiskCacheEntry(img, kTestMagic, kTestVersion);
+    const double peak = compressed ? -7. : 65535.;
+    auto bytes = serializeZImgDiskCacheEntry(img, kTestMagic, kTestVersion, peak);
+    ASSERT_FALSE(legacy.empty());
+    ASSERT_EQ(bytes.size(), legacy.size() + sizeof(double));
+    EXPECT_EQ(legacy.size() < zimgDiskCacheEntryHeaderBytes() + img.byteNumber(), compressed);
+
+    std::optional<double> maximum;
+    auto check = [&](const auto& entry, std::optional<double> expected) {
+      maximum = 123.;
+      auto parsed = parseZImgDiskCacheEntry(entry, kTestMagic, kTestVersion, &maximum);
+      ASSERT_TRUE(parsed);
+      expectSameImgBytesAndType(img, *parsed);
+      EXPECT_EQ(maximum, expected);
+    };
+    check(bytes, peak);
+    check(legacy, std::nullopt);
+    bytes.back() ^= 1;
+    check(bytes, std::nullopt);
+    bytes.pop_back();
+    check(bytes, std::nullopt);
+  }
+}
+
 TEST(ZImgDiskCacheEntry, ParseRejectsWrongMagicVersionAndTruncation)
 {
   ZImgInfo info;
@@ -253,6 +287,15 @@ TEST(ZImgDiskCacheEntry, ParseRejectsWrongMagicVersionAndTruncation)
   corrupt[0] ^= 0xFF;
   EXPECT_FALSE(
     parseZImgDiskCacheEntry(std::span<const std::uint8_t>(corrupt.data(), corrupt.size()), kTestMagic, kTestVersion));
+
+  // The declared payload can exceed the entire blob even with a complete header.
+  ZImgDiskCacheEntryHeaderForTest hdr{};
+  readStructFromCompactMemory(hdr, bytes.data(), headerBytes);
+  hdr.payloadBytes = std::numeric_limits<uint64_t>::max();
+  ASSERT_EQ(compactStructToMemory(corrupt.data(), headerBytes, hdr), headerBytes);
+  std::optional<double> maximum = 1.;
+  EXPECT_FALSE(parseZImgDiskCacheEntry(corrupt, kTestMagic, kTestVersion, &maximum));
+  EXPECT_FALSE(maximum);
 }
 
 } // namespace nim

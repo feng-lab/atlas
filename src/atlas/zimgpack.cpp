@@ -24,6 +24,7 @@
 #include <bit>
 #include <folly/OperationCancelled.h>
 #include <folly/ScopeGuard.h>
+#include <folly/coro/Baton.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
 #include <tbb/parallel_for.h>
@@ -31,6 +32,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -837,6 +839,7 @@ ZImgPack::ZImgPack(ZImgSource imgSource, ZImgInfo* pInfo, std::vector<std::share
     } else {
       VLOG(1) << "building pyramidal";
       buildPyramidal();
+      m_pyramidCacheTag = "eager_pyramid";
     }
   }
   // Derive a fast initial display window for float data when we don't have full min/max
@@ -1332,6 +1335,7 @@ void ZImgPack::save(const QString& fileName, FileFormat format, const ZImgWriteP
   m_hasUnsavedChange = false;
 
   ZImgCache::removeTiles(m_allTiles);
+  m_blockMaxima.clear();
 
   // Invalidate the dataset fingerprint so any future ZImgRegionCache keys use the new
   // (post-save) dataset identity. ZImgRegionCache is keyed by this fingerprint, so we do
@@ -1353,6 +1357,11 @@ void ZImgPack::save(const QString& fileName, FileFormat format, const ZImgWriteP
     m_imgMetaDataLoadError.clear();
   }
   buildFastReadIndex(subBlocks[0]);
+  // Save indexes only the file's native levels. A fresh open can generate
+  // additional overviews and sample them instead of the base level.
+  const bool large =
+    m_imgSource.totalFileSize > m_fastReadSizeThreshold || m_imgInfo.byteNumber() > m_fastReadSizeThreshold;
+  m_pyramidCacheTag = large && m_pyramidalRatios.size() == 1 ? "saved_base_only" : "";
 
   updateDerivedData();
 }
@@ -2561,16 +2570,11 @@ folly::Future<std::shared_ptr<ZImg>> ZImgPack::readRegionToImg(index_t xyRatio,
 #endif
 
 namespace {
-folly::coro::Task<void> readLocalTile(const std::shared_ptr<ZImgSubBlock>& tile,
-                                      ZImg* img,
-                                      ZVoxelCoordinate start,
-                                      ZImgReadStatsSink* statsSink,
-                                      ZImgReadStatsContext statsContext,
-                                      const QRegion* visible)
+// Keep the thread-local I/O counters on the worker that performs the read.
+std::shared_ptr<ZImg> loadPagingTile(const std::shared_ptr<ZImgSubBlock>& tile,
+                                     ZImgReadStatsSink* statsSink,
+                                     ZImgReadStatsContext statsContext)
 {
-  auto cancellationToken = co_await folly::coro::co_current_cancellation_token;
-  maybeCancel(cancellationToken);
-
   std::optional<ZIoReadStatsScope> ioScope;
   if (statsSink) {
     ZIoReadStatsHooks hooks;
@@ -2584,6 +2588,55 @@ folly::coro::Task<void> readLocalTile(const std::shared_ptr<ZImgSubBlock>& tile,
   auto imgPtr = ZImgCache::instance().getOrRead(tile, ZImgCache::FindStategy::UpdateLRUList, &didRead);
   if (didRead && statsSink) {
     statsSink->onSourceTileRead(statsContext, imgPtr->byteNumber());
+  }
+  return imgPtr;
+}
+
+struct PendingTileRead
+{
+  folly::coro::Baton ready;
+  std::shared_ptr<ZImg> image;
+  std::exception_ptr error;
+};
+
+folly::coro::Task<void> readLocalTile(const std::shared_ptr<ZImgSubBlock>& tile,
+                                      ZImg* img,
+                                      ZVoxelCoordinate start,
+                                      ZImgReadStatsSink* statsSink,
+                                      ZImgReadStatsContext statsContext,
+                                      const QRegion* visible)
+{
+  auto cancellationToken = co_await folly::coro::co_current_cancellation_token;
+  maybeCancel(cancellationToken);
+
+  auto imgPtr = ZImgCache::instance().get(tile);
+  if (!imgPtr) {
+    // Only paging coroutines can join a read. Never block a worker or
+    // suspend inside the synchronous tile and file readers.
+    static boost::concurrent_flat_map<const ZImgSubBlock*, std::shared_ptr<PendingTileRead>> pending;
+    auto read = std::make_shared<PendingTileRead>();
+    if (pending.try_emplace_or_cvisit(tile.get(), read, [&](const auto& entry) {
+          read = entry.second;
+        })) {
+      // The caller keeps the tile alive through the read. Recheck the LRU
+      // in case another worker finished between our miss and registration.
+      try {
+        read->image = loadPagingTile(tile, statsSink, statsContext);
+      }
+      catch (...) {
+        read->error = std::current_exception();
+      }
+      // Retire the entry before waking anyone who might retry a failed read.
+      // Each waiter holds its own reference, independent of LRU eviction.
+      CHECK_EQ(pending.erase(tile.get()), 1u);
+      read->ready.post();
+    } else {
+      co_await read->ready;
+    }
+    if (read->error) {
+      std::rethrow_exception(read->error);
+    }
+    imgPtr = read->image;
   }
   maybeCancel(cancellationToken);
   pasteTile(*img, *imgPtr, start, visible);
@@ -2639,11 +2692,15 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
   }
 
   const BlockInfoKeyType blockKey{xyRatio, zRatio, sx, sy, sz, sc, t, resInfo.width, resInfo.height, resInfo.depth};
-  bool empty = false;
-  const bool known = m_blockMaxima.cvisit(blockKey, [&](const auto& entry) {
-    empty = entry.second <= displayRangeMin;
-  });
-  if (empty) {
+  // The paging key covers a single channel and time point.
+  const bool singleBlock = resInfo.numChannels == 1 && resInfo.numTimes == 1;
+  std::optional<double> sourceMaximum;
+  if (singleBlock) {
+    m_blockMaxima.cvisit(blockKey, [&](const auto& entry) {
+      sourceMaximum = entry.second;
+    });
+  }
+  if (sourceMaximum && *sourceMaximum <= displayRangeMin) {
     if (statsSink) {
       statsSink->onImgRegionBlockResolved(statsContext, ZImgRegionBlockSource::SkippedEmpty, 0, /*empty=*/true);
     }
@@ -2652,13 +2709,15 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
 
   // Cache the maximum in source units before display conversion or resizing.
   const auto isNewEmptyBlock = [&](const ZImg& block) {
-    if (known) {
+    if (sourceMaximum) {
       return false;
     }
     maybeCancel(cancellationToken);
-    const double maximum = blockMaximum(block);
-    m_blockMaxima.emplace(blockKey, maximum);
-    if (maximum <= displayRangeMin) {
+    sourceMaximum = blockMaximum(block);
+    if (singleBlock) {
+      m_blockMaxima.emplace(blockKey, *sourceMaximum);
+    }
+    if (*sourceMaximum <= displayRangeMin) {
       if (statsSink) {
         statsSink->onImgRegionBlockResolved(statsContext,
                                             ZImgRegionBlockSource::SourceRead,
@@ -2705,14 +2764,19 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
     }();
 
     if (hit.has_value()) {
+      // Converted pixels can be clipped. Only a source measurement can
+      // establish emptiness for a different display range.
+      const auto& region = hit->value;
+      if (!sourceMaximum && singleBlock && region.sourceMaximum && *region.sourceMaximum > displayRangeMin) {
+        m_blockMaxima.emplace(blockKey, *region.sourceMaximum);
+      }
       if (statsSink) {
         const ZImgRegionBlockSource source = (hit->source == ZImgRegionCache::FindSource::Memory)
                                                ? ZImgRegionBlockSource::MemoryCache
                                                : ZImgRegionBlockSource::DiskCache;
-        const size_t bytes = hit->value ? hit->value->byteNumber() : 0;
-        statsSink->onImgRegionBlockResolved(statsContext, source, bytes, /*empty=*/false);
+        statsSink->onImgRegionBlockResolved(statsContext, source, region.image->byteNumber(), /*empty=*/false);
       }
-      co_return hit->value;
+      co_return region.image;
     }
   }
 
@@ -2849,7 +2913,7 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
                                           /*empty=*/false);
     }
     if (memKey.has_value()) {
-      co_return ZImgRegionCache::instance().insertOrGet(*memKey, std::move(res));
+      co_return ZImgRegionCache::instance().insertOrGet(*memKey, {std::move(res), std::nullopt});
     }
     co_return res;
   }
@@ -2981,7 +3045,10 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
   // All source tiles, conversion and resizing have finished. A cancelled
   // view can still share this complete region with the next camera position.
   if (memKey.has_value()) {
-    res = ZImgRegionCache::instance().insertOrGet(*memKey, std::move(res));
+    // Keep floating-point reductions (including NaN handling) local to their pack.
+    const bool shareMaximum = singleBlock && m_imgInfo.voxelFormat != VoxelFormat::Float;
+    res =
+      ZImgRegionCache::instance().insertOrGet(*memKey, {std::move(res), shareMaximum ? sourceMaximum : std::nullopt});
   }
   maybeCancel(cancellationToken);
 
@@ -3963,6 +4030,10 @@ std::array<uint8_t, 32> ZImgPack::datasetFingerprintForCache() const
          }))) {
       static constexpr char kCziMosaicVersion[] = "czi_mosaic_v2";
       updateBytesWithLen(kCziMosaicVersion, sizeof(kCziMosaicVersion) - 1);
+    }
+
+    if (!m_pyramidCacheTag.empty()) {
+      updateBytesWithLen(m_pyramidCacheTag.data(), m_pyramidCacheTag.size());
     }
 
     // Include file mtimes/sizes for correctness.

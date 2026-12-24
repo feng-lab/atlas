@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 namespace nim {
@@ -37,33 +38,26 @@ using ImageRegionCacheHashKeyType = std::tuple<std::array<uint8_t, 32>,
                                                double,
                                                double>;
 
-using ZParentImgRegionCache = ZConcurrentLRUCache<ImageRegionCacheHashKeyType, std::shared_ptr<ZImg>>;
+struct ZCachedImgRegion
+{
+  std::shared_ptr<ZImg> image;
+  std::optional<double> sourceMaximum;
+};
+
+using ZParentImgRegionCache = ZConcurrentLRUCache<ImageRegionCacheHashKeyType, ZCachedImgRegion>;
 
 class ZImgRegionCache : public ZParentImgRegionCache
 {
 public:
-  using FindStategy = ZParentImgRegionCache::FindStrategy;
-
   static ZImgRegionCache& instance();
 
   explicit ZImgRegionCache(bool canSkipDestructor = false);
 
-  [[nodiscard]] std::shared_ptr<ZImg> insertOrGet(const ImageRegionCacheHashKeyType& key, std::shared_ptr<ZImg> object)
+  [[nodiscard]] std::shared_ptr<ZImg> insertOrGet(const ImageRegionCacheHashKeyType& key, ZCachedImgRegion region)
   {
-    CHECK(object);
-    const auto bytes = object->byteNumber();
-    return ZParentImgRegionCache::insertOrGet(key, std::move(object), bytes);
-  }
-
-  std::shared_ptr<ZImg> get(const ImageRegionCacheHashKeyType& key,
-                            FindStategy findStategy = FindStategy::UpdateLRUList)
-  {
-    return find(key, findStategy).value_or(std::shared_ptr<ZImg>());
-  }
-
-  bool contains(const ImageRegionCacheHashKeyType& key, FindStategy findStategy = FindStategy::UpdateLRUList)
-  {
-    return find(key, findStategy).has_value();
+    CHECK(region.image);
+    const auto bytes = region.image->byteNumber();
+    return ZParentImgRegionCache::insertOrGet(key, std::move(region), bytes).image;
   }
 };
 

@@ -21,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 
 namespace bg = boost::geometry;
 namespace bgi = boost::geometry::index;
@@ -516,6 +517,9 @@ private:
     std::tuple<index_t, index_t, index_t, index_t, index_t, size_t, size_t, size_t, size_t, size_t>;
   mutable boost::concurrent_flat_map<BlockInfoKeyType, double> m_blockMaxima;
 
+  // Empty for the default index built on open. Alternate resampling paths
+  // must not share derived pixels or intensity bounds for the same file.
+  std::string_view m_pyramidCacheTag;
   mutable std::mutex m_datasetFingerprintMutex;
   mutable std::atomic<bool> m_datasetFingerprintValid{false};
   mutable std::array<uint8_t, 32> m_datasetFingerprint{};

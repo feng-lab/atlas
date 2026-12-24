@@ -4,12 +4,14 @@
 #include "zlog.h"
 #include "zstructutils.h"
 
+#include <boost/crc.hpp>
 #include <folly/compression/Compression.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -39,7 +41,7 @@ struct ZImgDiskCacheEntryHeader
   uint32_t version = 0;
   uint32_t codecType = 0; // folly::compression::CodecType (0 = none / raw)
   int32_t codecLevel = 0; // informational (ignored on decompress)
-  uint32_t reserved0 = 0;
+  uint32_t sourceMaximumCrc = 0; // Previously reserved. Legacy entries have no trailer.
   uint64_t w = 0;
   uint64_t h = 0;
   uint64_t d = 0;
@@ -52,10 +54,23 @@ struct ZImgDiskCacheEntryHeader
   uint64_t payloadBytes = 0; // bytes stored after the header (compressed or raw)
 };
 
-[[nodiscard]] std::shared_ptr<ZImg> parseZImgDiskCacheEntryImpl(std::span<const std::uint8_t> bytes,
-                                                                const std::array<char, 8>& expectedMagic,
-                                                                uint32_t expectedVersion)
+uint32_t maximumCrc(double maximum)
 {
+  boost::crc_32_type crc;
+  crc.process_bytes(&maximum, sizeof(maximum));
+  return crc.checksum();
+}
+
+} // namespace
+
+std::shared_ptr<ZImg> parseZImgDiskCacheEntry(std::span<const std::uint8_t> bytes,
+                                              const std::array<char, 8>& expectedMagic,
+                                              uint32_t expectedVersion,
+                                              std::optional<double>* sourceMaximum)
+{
+  if (sourceMaximum) {
+    sourceMaximum->reset();
+  }
   if (std::endian::native != std::endian::little) {
     return std::shared_ptr<ZImg>();
   }
@@ -128,7 +143,7 @@ struct ZImgDiskCacheEntryHeader
     return std::shared_ptr<ZImg>();
   }
 
-  if (headerBytes > bytes.size() - payloadBytesSz) {
+  if (payloadBytesSz > bytes.size() - headerBytes) {
     return std::shared_ptr<ZImg>();
   }
 
@@ -159,6 +174,17 @@ struct ZImgDiskCacheEntryHeader
   }
 
   const uint8_t* payload = bytes.data() + headerBytes;
+  // A damaged bound could hide visible voxels on a later display-range edit.
+  const auto readSourceMaximum = [&] {
+    const auto trailer = bytes.subspan(headerBytes + payloadBytesSz);
+    if (sourceMaximum && trailer.size() == sizeof(double)) {
+      double maximum;
+      std::memcpy(&maximum, trailer.data(), sizeof(maximum));
+      if (std::isfinite(maximum) && maximumCrc(maximum) == hdr.sourceMaximumCrc) {
+        *sourceMaximum = maximum;
+      }
+    }
+  };
 
   if (hdr.codecType != 0) {
     std::unique_ptr<folly::compression::StreamCodec> codec;
@@ -220,6 +246,7 @@ struct ZImgDiskCacheEntryHeader
       return std::shared_ptr<ZImg>();
     }
 
+    readSourceMaximum();
     return img;
   }
 
@@ -240,10 +267,9 @@ struct ZImgDiskCacheEntryHeader
   if (offset != rawBytesSz) {
     return std::shared_ptr<ZImg>();
   }
+  readSourceMaximum();
   return img;
 }
-
-} // namespace
 
 size_t zimgDiskCacheEntryHeaderBytes()
 {
@@ -252,7 +278,8 @@ size_t zimgDiskCacheEntryHeaderBytes()
 
 ZSqliteLRUCache::Blob serializeZImgDiskCacheEntry(const ZImg& img,
                                                   const std::array<char, 8>& magic,
-                                                  uint32_t version)
+                                                  uint32_t version,
+                                                  std::optional<double> sourceMaximum)
 {
   if (std::endian::native != std::endian::little) {
     return {};
@@ -278,6 +305,33 @@ ZSqliteLRUCache::Blob serializeZImgDiskCacheEntry(const ZImg& img,
   hdr.rawBytes = static_cast<uint64_t>(img.byteNumber());
 
   const size_t headerBytes = compactSize(ZImgDiskCacheEntryHeader{});
+  if (sourceMaximum && !std::isfinite(*sourceMaximum)) {
+    sourceMaximum.reset();
+  }
+  if (sourceMaximum) {
+    hdr.sourceMaximumCrc = maximumCrc(*sourceMaximum);
+  }
+  const size_t trailerBytes = sourceMaximum ? sizeof(double) : 0;
+  const auto allocateEntry = [&](const ZImgDiskCacheEntryHeader& header) {
+    ZSqliteLRUCache::Blob out;
+    if (header.payloadBytes > std::numeric_limits<size_t>::max() - headerBytes - trailerBytes) {
+      return out;
+    }
+    const auto end = headerBytes + static_cast<size_t>(header.payloadBytes);
+    try {
+      out.resize(end + trailerBytes);
+    }
+    catch (...) {
+      return out;
+    }
+    if (compactStructToMemory(out.data(), headerBytes, header) != headerBytes) {
+      return ZSqliteLRUCache::Blob{};
+    }
+    if (sourceMaximum) {
+      std::memcpy(out.data() + end, &*sourceMaximum, trailerBytes);
+    }
+    return out;
+  };
   const uint64_t rawBytes = hdr.rawBytes;
   if (rawBytes > std::numeric_limits<size_t>::max()) {
     return {};
@@ -395,13 +449,8 @@ ZSqliteLRUCache::Blob serializeZImgDiskCacheEntry(const ZImg& img,
             compressedHdr.codecLevel = static_cast<int32_t>(kImgDiskCacheCompression.codecLevel);
             compressedHdr.payloadBytes = static_cast<uint64_t>(compressed.size());
 
-            ZSqliteLRUCache::Blob out;
-            try {
-              out.resize(headerBytes + compressed.size());
-            } catch (...) {
-              out.clear();
-            }
-            if (!out.empty() && compactStructToMemory(out.data(), headerBytes, compressedHdr) == headerBytes) {
+            auto out = allocateEntry(compressedHdr);
+            if (!out.empty()) {
               std::memcpy(out.data() + headerBytes, compressed.data(), compressed.size());
               return out;
             }
@@ -416,20 +465,8 @@ ZSqliteLRUCache::Blob serializeZImgDiskCacheEntry(const ZImg& img,
   hdr.codecLevel = 0;
   hdr.payloadBytes = hdr.rawBytes;
 
-  if (headerBytes > std::numeric_limits<size_t>::max() - rawBytesSz) {
-    return {};
-  }
-
-  ZSqliteLRUCache::Blob out;
-  try {
-    out.resize(headerBytes + rawBytesSz);
-  } catch (...) {
-    return {};
-  }
+  auto out = allocateEntry(hdr);
   if (out.empty()) {
-    return {};
-  }
-  if (compactStructToMemory(out.data(), headerBytes, hdr) != headerBytes) {
     return {};
   }
 
@@ -442,18 +479,11 @@ ZSqliteLRUCache::Blob serializeZImgDiskCacheEntry(const ZImg& img,
     std::memcpy(out.data() + offset, src, timeBytes);
     offset += timeBytes;
   }
-  if (offset != out.size()) {
+  if (offset != out.size() - trailerBytes) {
     return {};
   }
 
   return out;
-}
-
-std::shared_ptr<ZImg> parseZImgDiskCacheEntry(std::span<const std::uint8_t> bytes,
-                                              const std::array<char, 8>& expectedMagic,
-                                              uint32_t expectedVersion)
-{
-  return parseZImgDiskCacheEntryImpl(bytes, expectedMagic, expectedVersion);
 }
 
 } // namespace nim

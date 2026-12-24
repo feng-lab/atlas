@@ -76,7 +76,7 @@
   <text x="80" y="452" class="label">Swap accumulators; next round if needed</text>
 
   <!-- Footer notes -->
-  <text x="40" y="570" class="label">• Early‑out on empty bricks via m_blockInfo; region and tile caches avoid redundant I/O.</text>
+  <text x="40" y="570" class="label">• Use the source maximum to skip empty bricks before reading tiles.</text>
   <text x="40" y="590" class="label">• Cancellation is honored between steps; uploads are LRU‑managed.</text>
 </svg>
 

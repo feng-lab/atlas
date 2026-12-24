@@ -1346,7 +1346,8 @@ ZVulkanResidencyManager::pagingMemoryStats(std::optional<TextureKey> channel) co
   stats.regionBlocks = regions.size();
   std::unordered_set<const ZImg*> regionImages;
   regionImages.reserve(regions.size());
-  for (const auto& image : regions) {
+  for (const auto& region : regions) {
+    const auto& image = region.image;
     CHECK(image);
     if (regionImages.insert(image.get()).second) {
       stats.regionBytes += image->byteNumber();

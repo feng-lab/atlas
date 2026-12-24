@@ -267,6 +267,14 @@ the five methods on the same attachments. Disable this check for timing runs bec
   refresh and retries with a mixed host/source batch. A local HTTP 500 on a fine chunk preserved existing volume
   and slice exports. Both succeeded after recovery. In a wider view, 28 bricks committed and the eight failed
   bricks remained unmapped. The capture still stopped before replacing the output.
+- [ ] **Evaluate starting source reads during host restores.** In an isolated M5 Pro trial
+  with a 1,680 MiB cap, 182 of 454 fills needed both a full host batch and source reads.
+  Starting the reads first saved about 0.65 s of paging per warm 50-frame 4K export.
+  Forcing the source to finish first in the cancellation test left zero batches committed
+  where the test expects one. Keeping the first upload ahead of the reader passed ten
+  forced cancellations and saved 0.33–0.44 s per export in opposite orders. All 100
+  paired frames and 908 paging records matched. Automatic residency needed no restores.
+  Check queued memory and cancellation under heavier load before changing the scheduler.
 - [x] **Reduce work per new brick.** Both backends need only the source maximum to classify a block.
   Scan integer values in the existing brick worker and keep the floating-point reduction unchanged.
   On the M5 Pro, two opposite-order pairs of 50-frame 4K Vulkan exports averaged 3.13 → 2.71 s
@@ -1024,8 +1032,31 @@ changes.
 - [ ] **Validate compute discovery on other drivers before changing the default.** Compare
   first-frame cost, refinement, exact requests and scratch usage under both budgets. Include
   simultaneous tile workers on the Intel Mac and a native discrete GPU driver.
-- [ ] Test conservative empty-space skipping at brick boundaries and after transfer-function edits.
-  Evaluate prefetch only when demand work and eviction safety are protected.
+- [x] **Measure skipping resident bricks during global MIP.** An isolated M5 Pro Vulkan build
+  measured each padded R8 brick after conversion. When the running peak exceeded that maximum
+  by more than two intensity levels, it kept the ray steps and skipped texture lookups.
+  This margin was experimental. The deep oblique view skipped 14% of lookups and reduced the
+  raycasting batch from 27.88 to 25.22 ms. The overview skipped just 7 of 15 million.
+  Two opposite-order 50-frame 4K comparisons per budget matched all 200 frames and 1,576
+  paging records. Automatic residency saved 0.22 s of raycasting per export. At 1,680 MiB
+  total rendering changed from 16.91 to 17.03 s. Keep the current sampler and page format.
+- [x] **Reuse source maxima after reopening an image.** In two opposite-order M5 Pro runs
+  per backend, a 27-frame sequence on the 30 GiB volume repeated range edits, camera returns
+  and precision changes at 896 × 504. With all ranges cached, raising the minimum to 120
+  avoided 329 source requests. That frame took 228 → 124 ms on Vulkan and 585 → 453 ms on
+  OpenGL. Across the sequence, paging read about 24 MiB from the source instead of 240 MiB.
+  Storing the maxima added 39,352 bytes across 4,919 entries. With only the initial range
+  cached, the edit still needed 1,032 blocks and total source bytes varied. All 216 paired
+  frames and their GPU upload totals matched.
+- [x] **Share simultaneous local paging reads.** On the M5 Pro, the first range edit on
+  the 30 GiB image decoded 2,181 tiles instead of 2,404–2,453. Time to full detail changed
+  little on NIM. The multipage TIFF fixture reached full detail about 14% sooner on both
+  backends. All 132 paired images matched across still views, edits, motion and interrupted
+  refinement. Cancellation latency stayed similar. A 50-frame 4K export needed 17,313
+  source tile reads, down from 19,336–19,697. File reads fell about 15%. Export time
+  varied with run order. All 250 paired images matched across OpenGL and the automatic
+  and 1,680 MiB Vulkan budgets. All 1,576 paired Vulkan paging records matched.
+- [ ] Evaluate prefetch only when demand work and eviction safety are protected.
 
 ## Backend comparisons
 

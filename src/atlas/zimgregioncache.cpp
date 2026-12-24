@@ -68,16 +68,6 @@ struct ImgRegionKeyBytes
   double displayRangeMax = 0.0;
 };
 
-[[nodiscard]] Blob serializeImgRegionEntry(const ZImg& img)
-{
-  return serializeZImgDiskCacheEntry(img, kImgRegionDiskCacheMagic, kImgRegionDiskCacheEntryVersion);
-}
-
-[[nodiscard]] std::shared_ptr<ZImg> parseImgRegionEntry(std::span<const std::uint8_t> bytes)
-{
-  return parseZImgDiskCacheEntry(bytes, kImgRegionDiskCacheMagic, kImgRegionDiskCacheEntryVersion);
-}
-
 [[nodiscard]] Blob sha256(const void* data, size_t bytes)
 {
   boost::hash2::sha2_256 hash;
@@ -213,8 +203,12 @@ public:
 
     reportUnderlyingIoBytesFromImgReadStatsScope(ZImgUnderlyingIoKind::ImgRegionDiskCache, getOpt->value.size());
 
-    auto parsed = parseImgRegionEntry(std::span<const std::uint8_t>(getOpt->value.data(), getOpt->value.size()));
-    if (!parsed) {
+    DiskLookupResult out;
+    out.value.image = parseZImgDiskCacheEntry(getOpt->value,
+                                              kImgRegionDiskCacheMagic,
+                                              kImgRegionDiskCacheEntryVersion,
+                                              &out.value.sourceMaximum);
+    if (!out.value.image) {
       // Corrupt entry; best-effort cleanup.
       m_bucket->tryEnqueueErase(std::span<const std::uint8_t>(keyHash.data(), keyHash.size()));
       return std::nullopt;
@@ -228,15 +222,13 @@ public:
                                      nowNs,
                                      atlasDiskCacheTouchMinInterval());
 
-    DiskLookupResult out;
-    out.value = std::move(parsed);
-    out.objSize = out.value->byteNumber();
+    out.objSize = out.value.image->byteNumber();
     return out;
   }
 
-  void put(const ImageRegionCacheHashKeyType& key, const std::shared_ptr<ZImg>& value, size_t objSize) override
+  void put(const ImageRegionCacheHashKeyType& key, const ZCachedImgRegion& value, size_t objSize) override
   {
-    CHECK(value);
+    CHECK(value.image);
 
     if (!isEnabled()) {
       return;
@@ -248,15 +240,18 @@ public:
       return;
     }
 
-    const uint64_t headerBytes = static_cast<uint64_t>(zimgDiskCacheEntryHeaderBytes());
-    if (static_cast<uint64_t>(objSize) > std::numeric_limits<uint64_t>::max() - headerBytes) {
+    const uint64_t overhead = zimgDiskCacheEntryHeaderBytes() + (value.sourceMaximum ? sizeof(double) : 0);
+    if (static_cast<uint64_t>(objSize) > std::numeric_limits<uint64_t>::max() - overhead) {
       return;
     }
-    const uint64_t estimatedBytes = headerBytes + static_cast<uint64_t>(objSize);
+    const uint64_t estimatedBytes = overhead + static_cast<uint64_t>(objSize);
 
-    m_bucket->tryEnqueuePutValueWithFactory(std::span<const std::uint8_t>(keyHash.data(), keyHash.size()),
-                                            estimatedBytes,
-                                            [value]() -> Blob { return serializeImgRegionEntry(*value); });
+    m_bucket->tryEnqueuePutValueWithFactory(keyHash, estimatedBytes, [value] {
+      return serializeZImgDiskCacheEntry(*value.image,
+                                         kImgRegionDiskCacheMagic,
+                                         kImgRegionDiskCacheEntryVersion,
+                                         value.sourceMaximum);
+    });
   }
 
   void erase(const ImageRegionCacheHashKeyType& key) override

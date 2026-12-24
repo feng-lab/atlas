@@ -364,6 +364,10 @@ Neuroglancer Precomputed (HTTP)
   - `ZImgCache` keys decoded tiles by shared `ZImgSubBlock` identity. Aliases share a pack.
     Atlas removes its entries on save, failed open or final close. Readers retain their pixels,
     and fingerprinted regions remain reusable across opens.
+  - Concurrent local paging requests for the same tile share a decode. Waiters suspend so the
+    worker can read other tiles. Publish the pixels or error before checking the reader's own
+    cancellation. Each request checks cancellation before copying into its destination. Keep
+    synchronous readers independent because they may hold file locks or need the same worker pool.
   - Local region, preview and tracing reads follow the reader's tile order. Parallel copies must
     write disjoint pixels. Native planar mosaics copy only visible spans where tiles overlap.
     Pyramid queries must include the decoded edges. Cache only complete regions, even when a
@@ -1048,8 +1052,9 @@ Render-frame Identity and Performance Instrumentation
   `elapsed_ms` covers the entire fill. It includes `wait_ms` and can overlap asynchronous reads.
 - With `--atlas_log_3d_paging_frame_stats`, `source_tile_reads` counts completed tile reads after
   `ZImgCache` misses, with optional per-round detail from `--atlas_log_3d_paging_round_stats`. Several
-  bricks can share a tile and concurrent misses can read a tile more than once. A materialized pyramid
-  can supply the tile from memory. Use the underlying I/O counters to distinguish file and network reads.
+  bricks sharing an in-progress read count once, in the initiating request's round. Eviction can
+  cause a later read. A materialized pyramid can supply pixels from memory. Use the underlying
+  I/O counters to distinguish file and network reads.
 - Modes (Abseil flags):
   - `--atlas_perf_mode=off|light|full` (default `light`). `off` keeps only the functional render-frame identity and skips
     collector timing, GPU timestamp queries, filter/script CPU timing, pipeline-bind accounting, and collector ingestion.
@@ -1718,8 +1723,9 @@ Notes
     - Renders a “block-id” pass (`image3d_raycaster_blockID.frag`) to discover which cache blocks are needed along the rays for the current view.
     - Downloads per-pixel block IDs to CPU, compacts/deduplicates them, and asks `Z3DImg::updateAndUploadPageDirectoryCaches()` to read/upload those blocks.
     - Then renders per channel into a layer-array target; raycaster and slice layer-array results use the shared image-array compositor algorithm and select its bindless or hybrid depth-push wrapper from the logical device's capabilities.
-  - Both backends use the source maximum to skip empty image blocks. Keep that value in source units so
-    changing the display range can reveal a previously hidden block without rebuilding the image index.
+  - Both backends use the [source maximum](Atlas_Image_Paging_and_Progressive_Rendering.md) to skip
+    empty image blocks. Reuse it across display ranges only for the same source and pyramid.
+    Clear local maxima when replacing the source.
   - Both volume collectors call `volume_refinement::prioritizeBlockIds` after comparing the sorted discovery results.
     When the request count exceeds twice the number of image slots, alternating between the two ends can leave
     a paused ray waiting forever for a middle ID. Subsequent rounds start one cache capacity farther through the

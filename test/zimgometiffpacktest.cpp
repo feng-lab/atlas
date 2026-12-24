@@ -1,5 +1,6 @@
 #include "z3dimgpagingstats.h"
 #include "zcancellation.h"
+#include "zcommandlineflags.h"
 #include "zexception.h"
 #include "zimg.h"
 #include "zimgcache.h"
@@ -7,16 +8,23 @@
 #include "ztiff.h"
 
 #include <folly/coro/BlockingWait.h>
+#include <folly/executors/ManualExecutor.h>
+#include <folly/futures/Future.h>
 #include <gtest/gtest.h>
 
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+ABSL_DECLARE_FLAG(bool, atlas_imgpack_defer_pyramidal);
 
 namespace nim {
 namespace {
@@ -194,6 +202,58 @@ TEST(ZImgOmeTiffPack, BlockMaximumUsesSourceValuesAcrossDisplayRangeChanges)
   check(VoxelFormat::Float, -0.25f);
 }
 
+TEST(ZImgOmeTiffPack, ReopeningClippedRegionRestoresItsSourceMaximum)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("clipped.tif"));
+  constexpr uint16_t peak = 4095;
+  ZImg source(ZImgInfo(32, 16, 1, 1, 1, 2, VoxelFormat::Unsigned));
+  source.fill(0);
+  *source.data<uint16_t>(7, 9) = peak;
+  source.save(path, FileFormat::Tiff);
+  const ZImgSource file(path, ZImgRegion(), 0, FileFormat::Tiff);
+  const ZImgInfo output(32, 16);
+  const auto read = [&](const ZImgPack& pack, double minimum, double maximum) {
+    return folly::coro::blockingWait(pack.readRegionToImgAsync(1, 1, 0, 0, 0, 0, 0, output, minimum, maximum));
+  };
+
+  const auto clipped = read(ZImgPack(file), 0., 100.);
+  ASSERT_TRUE(clipped);
+  EXPECT_EQ(*clipped->data<uint8_t>(7, 9), 255);
+  ZImgPack reopened(file);
+  EXPECT_FALSE(reopened.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 32, 16, 1, peak));
+  ASSERT_EQ(read(reopened, 0., 100.), clipped);
+  EXPECT_TRUE(reopened.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 32, 16, 1, peak));
+  EXPECT_FALSE(reopened.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 32, 16, 1, peak - 1.));
+  EXPECT_FALSE(reopened.isEmptyBlock(1, 1, 1, 0, 0, 0, 0, 32, 16, 1, peak));
+  EXPECT_EQ(read(reopened, peak, peak + 1.), nullptr);
+  const auto visible = read(reopened, peak - 1., peak + 1.);
+  ASSERT_TRUE(visible);
+  EXPECT_GT(*visible->data<uint8_t>(7, 9), 0);
+
+  reopened.save(directory.filePath(QStringLiteral("saved.tif")), FileFormat::Tiff, {});
+  EXPECT_FALSE(reopened.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 32, 16, 1, peak));
+}
+
+TEST(ZImgOmeTiffPack, CacheIdentityFollowsThePyramidBuiltAtOpen)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("pyramid.tif"));
+  singleChannelImage(1024, 16).save(path, FileFormat::Tiff);
+  ZImgSource file(path, ZImgRegion(), 0, FileFormat::Tiff);
+  // Exercise both large-file indexing paths with a small fixture.
+  file.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  absl::FlagSaver saver;
+  absl::SetFlag(&FLAGS_atlas_imgpack_defer_pyramidal, false);
+  ZImgPack eager(file);
+  absl::SetFlag(&FLAGS_atlas_imgpack_defer_pyramidal, true);
+  ZImgPack deferred(file);
+  EXPECT_NE(eager.datasetFingerprintForCache(), deferred.datasetFingerprintForCache());
+  EXPECT_EQ(ZImgPack(file).datasetFingerprintForCache(), deferred.datasetFingerprintForCache());
+}
+
 TEST(ZImgOmeTiffPack, OverlappingTilesFollowSourceOrderWithEitherSideCached)
 {
   // At half resolution a nominal 1000-pixel tile can decode to 501 columns.
@@ -367,6 +427,102 @@ TEST(ZImgOmeTiffPack, CancelledTileReadCannotPublishAnIncompleteRegion)
   EXPECT_EQ(sink.resolved, ZImgRegionBlockSource::SourceRead);
   EXPECT_EQ(folly::coro::blockingWait(read()), retry);
   EXPECT_EQ(sink.resolved, ZImgRegionBlockSource::MemoryCache);
+}
+
+TEST(ZImgOmeTiffPack, ConcurrentPagingReadsShareOnlyTheDecode)
+{
+  struct PausedTile final : ZImgPackSubBlock
+  {
+    using ZImgPackSubBlock::ZImgPackSubBlock;
+    mutable std::atomic<unsigned> reads{0};
+    mutable std::promise<void> entered;
+    mutable std::promise<void> release;
+    bool fail = false;
+
+    std::shared_ptr<ZImg> read() const override
+    {
+      if (++reads == 1) {
+        entered.set_value();
+        if (release.get_future().wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+          throw ZException("timed out waiting for concurrent tile requests");
+        }
+        if (fail) {
+          throw ZException("failed first decode");
+        }
+      }
+      return ZImgPackSubBlock::read();
+    }
+  };
+
+  for (bool fail : {false, true}) {
+    SCOPED_TRACE(fail);
+    ZImgSource source;
+    source.filenames = {QStringLiteral("synthetic.nim")};
+    source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+    ZImgInfo info(8, 2);
+    auto pixels = std::make_shared<ZImg>(ZImgInfo(4, 2));
+    pixels->fill(43);
+    auto tile = std::make_shared<PausedTile>(pixels, 1, 0, 0, 0, 0, 4, 2);
+    tile->fail = fail;
+    std::vector<std::shared_ptr<ZImgSubBlock>> tiles{tile,
+                                                     std::make_shared<ZImgPackSubBlock>(pixels, 1, 0, 0, 4, 0, 4, 2)};
+    ZImgPack pack(source, &info, &tiles);
+    const auto read = [&](ZImg& output, size_t index = 0) {
+      return pack.readTileToImgAsync(index, &output, 1, 1, index * 4, 0, 0, 0, {1, 1, 1});
+    };
+    ZImg untouched(pixels->info());
+    untouched.fill(0);
+    ZImg first = untouched, second = untouched, third = untouched, independent = untouched;
+    folly::CancellationSource cancellation;
+    auto owner = std::async(std::launch::async, [&] {
+      folly::coro::blockingWait(folly::coro::co_withCancellation(cancellation.getToken(), read(first)));
+    });
+    ASSERT_EQ(tile->entered.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+
+    // A single worker must be able to start duplicates and still service another tile.
+    folly::ManualExecutor worker;
+    auto follower = folly::coro::co_withExecutor(&worker, read(second)).start();
+    auto sameBatch =
+      folly::coro::co_withExecutor(&worker, folly::coro::co_withCancellation(cancellation.getToken(), read(third)))
+        .start();
+    auto other = folly::coro::co_withExecutor(&worker, read(independent, 1)).start();
+    worker.drain();
+    EXPECT_FALSE(follower.isReady());
+    EXPECT_FALSE(sameBatch.isReady());
+    EXPECT_TRUE(other.isReady());
+    if (!fail) {
+      cancellation.requestCancellation();
+    }
+    tile->release.set_value();
+    if (fail) {
+      EXPECT_THROW(owner.get(), ZException);
+      EXPECT_FALSE(ZImgCache::instance().contains(tile));
+    } else {
+      EXPECT_THROW(owner.get(), ZCancellationException);
+      // The follower still needs the completed result even if it has already left the LRU.
+      ZImgCache::instance().remove(tile);
+    }
+    worker.drain();
+    EXPECT_EQ(tile->reads.load(), 1u);
+    EXPECT_EQ(first, untouched);
+    EXPECT_EQ(third, untouched);
+    ASSERT_TRUE(other.isReady());
+    std::move(other).get();
+    EXPECT_EQ(independent, *pixels);
+    ASSERT_TRUE(follower.isReady());
+    ASSERT_TRUE(sameBatch.isReady());
+    if (fail) {
+      EXPECT_THROW(std::move(sameBatch).get(), ZException);
+      EXPECT_THROW(std::move(follower).get(), ZException);
+      EXPECT_EQ(second, untouched);
+      folly::coro::blockingWait(read(second));
+      EXPECT_EQ(tile->reads.load(), 2u);
+    } else {
+      EXPECT_THROW(std::move(sameBatch).get(), ZCancellationException);
+      std::move(follower).get();
+    }
+    EXPECT_EQ(second, *pixels);
+  }
 }
 
 TEST(ZImgOmeTiffPack, CountsSourceTileReadsSeparatelyFromAssembledRegions)

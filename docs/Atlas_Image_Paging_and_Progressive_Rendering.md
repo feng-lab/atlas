@@ -78,13 +78,12 @@ Data Organization (ZImg & ZImgPack)
     - ROI ops: src/img/zimg.cpp:765, 941
 
 - ZImgPack (pyramids, tiles, async I/O)
-  - Purpose: organize large datasets into a multi‑resolution tile hierarchy with fast sub‑region reads and per‑block min/max.
+  - Purpose: organize large datasets into a multi‑resolution tile hierarchy with fast sub‑region reads and per‑block maxima.
   - Pyramidal ratios and tiling: base tile `m_tileSize=512`; `buildPyramidal()` fills `m_pyramidalRatios` and `m_allTiles`; map `m_rtToTileIndice` indexes tiles by `(xyRatio,zRatio,t)`; an R‑tree (`m_rtToTileBoxRTree`) accelerates spatial queries.
     - Structures: src/atlas/zimgpack.h:300–366
   - Async region reads: `readRegionToImgAsync(xyRatio,zRatio,sx,sy,sz,c,t,resInfo,displayMin,displayMax)` returns a shared ZImg aligned to requested ratios; `readTileToImgAsync(...)` supports per‑tile loading.
     - APIs: src/atlas/zimgpack.h:176, 190
-  - Emptiness: `isEmptyBlock(...)` uses a concurrent map `m_blockInfo` from block key → (min,max) to quickly skip bricks whose max ≤ displayMin.
-    - Check: src/atlas/zimgpack.h:212
+  - `isEmptyBlock(...)` skips bricks whose known source maximum is at or below the display minimum.
   - Viewport helpers: `retrieveCoveredImgs`/`retrieveCoveredMIPImgs` select tiles intersecting a viewport at a scale and z/t; `needUpdate(...)` decides when to refresh.
     - APIs: src/atlas/zimgpack.h:124, 148, 170
 
@@ -92,7 +91,7 @@ readRegionToImgAsync — Semantics and Contract
 
 - Purpose
   - Assemble a rectangular sub‑region of the dataset at a requested pyramid level into a contiguous `ZImg`, normalizing or converting intensities to the requested output format, with caching and early‑out for empty blocks.
-  - Implementation: src/atlas/zimgpack.cpp:863
+  - See [ZImgPack::readRegionToImgAsync](../src/atlas/zimgpack.cpp).
 - Inputs
   - `xyRatio`, `zRatio` (≥1): requested downsample factors in XY and Z for this read, typically `m_levelScales[level].x` and `.z` from `Z3DImg`.
   - `sx`, `sy`, `sz`: region origin in the requested level’s voxel coordinates. In base (full‑res) coordinates, the read box is
@@ -102,9 +101,8 @@ readRegionToImgAsync — Semantics and Contract
   - `displayRangeMin/Max`: used to normalize/convert intensities and to short‑circuit bricks known empty by threshold.
 - Algorithm
   1) Emptiness and region cache
-     - If `m_blockInfo` has maxIntensity for the exact key `(xyRatio,zRatio,sx,sy,sz,sc,t,W,H,D)` and `maxIntensity ≤ displayRangeMin`, return `nullptr` (empty brick).
-     - If `ZImgRegionCache` has the assembled region for the exact key (including display range), return the cached `shared_ptr<ZImg>`.
-     - Files: src/atlas/zimgpack.cpp:875, 906, 994
+     - The pack tracks source maxima by level, origin, extent, channel and time. Return an empty brick when the known maximum is at or below the display minimum.
+     - Cached pixels also depend on the output format and display range. A memory or disk hit can restore the original maximum for later range edits. Older entries still supply pixels. Never estimate a missing maximum from clipped pixels.
   2) Choose available pyramid ratio
      - Compute `readRatio = readRatioOf(xyRatio, xyRatio, zRatio)` to select the finest prebuilt pyramid not exceeding the requested ratios in any axis.
      - File: src/atlas/zimgpack.cpp:1432
@@ -114,19 +112,17 @@ readRegionToImgAsync — Semantics and Contract
      - For each tile, load from `ZImgCache` and paste into the result at
        `start = round((tileCoord/ratio − s)·(xyRatio/readRatio))` per axis.
      - Files: src/atlas/zimgpack.cpp:912–934, 960–974
-  4) Update blockInfo lazily
-     - If the block key was not present, compute min/max over the assembled region and insert into `m_blockInfo`. If `max ≤ displayRangeMin`, return `nullptr`.
-     - File: src/atlas/zimgpack.cpp:976–992
+  4) Measure any unknown maximum over the assembled source region before conversion or resizing. Stop here if the brick is empty at the current threshold.
   5) Intensity mapping and resizing
      - If voxel type matches `resInfo` but display range or valid bits differ, call `normalize(displayMin,displayMax)`; otherwise convert to `resInfo` with `convertTo(...)`.
      - If assembled dimensions differ from `(W,H,D)`, resize with cubic interpolation (optional multithreaded path controlled by `--atlas_readRegionToImg_use_multithreaded_resize`).
      - Files: src/atlas/zimgpack.cpp:994–1020
-  6) Insert into `ZImgRegionCache` and return the `shared_ptr<ZImg>`.
-     - File: src/atlas/zimgpack.cpp:1026–1046
+  6) Cache the completed region and return its pixels. File-backed integer bricks for one channel and time carry their source maximum. Floating-point reductions stay local to the pack.
 - Guarantees and notes
   - Returns `nullptr` when: no tiles intersect the query box, or the block is empty under the provided threshold.
   - Honors `folly::CancellationToken` at multiple checkpoints (before/after potentially long operations).
-  - Reads run on the global CPU executor with coro `collectAll` across tiles; assembly is thread‑safe.
+  - Local paging reads run on the global CPU executor. Bricks that need the same source tile
+    at the same time share its decode. Each brick copies its own visible portion.
   - The returned image exactly matches `resInfo` dimensions and type; the pipeline passes `(W,H,D)=imageBlockExtent()` and `sx,sy,sz` offset by half padding so the atlas receives padded bricks.
   - Region and tile caches (`ZImgRegionCache`, `ZImgCache`) avoid redundant IO and assembly across frames.
 
