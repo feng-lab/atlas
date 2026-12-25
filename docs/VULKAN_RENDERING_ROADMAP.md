@@ -1256,17 +1256,24 @@ changes.
   allocation shifted the next frame's output attachments into another memory block and changed
   picking time. The final copy was negligible. Dedicated scene and animation exports now skip
   picking on both backends. Desktop screenshots and interactive tiles retain it.
-- [ ] Repeat the compact PPLL comparison on a discrete GPU. Measure transparency and picking
-  separately and warm every frame in flight before comparing timings.
-- [ ] **Evaluate PPLL sorting on representative depth distributions.** Sorting up to 32
-  fragments in private arrays reduced M5 Pro renderer time for 32 reversed layers from
-  12.0 to 6.5 ms. In the dense SWC scene the resolve itself went from 0.48 to 0.54 ms.
-  With overlapping PNG writes, an eight-fragment variant reduced warm rendering
-  time in all eight pairs of 32-frame runs at 1280 × 960. The three meshes
-  went from 9.12 to 8.14 ms and adding 201 SWCs gave 24.96 to 23.68 ms.
-  Full export improved in seven pairs, but one slower start outweighed the
-  gains on the mixed scene. Verify the crossover and long-list costs before
-  adopting it. Preserve every fragment and check exact depth ties separately.
+- [ ] Repeat the compact PPLL and local sorting comparisons on a discrete GPU.
+  Measure transparency and picking separately and warm every frame in flight.
+- [x] **Keep short PPLL sorts local.** In four alternating pairs of 36-frame
+  exports at 1280 × 960 on the M5 Pro, mean warm renderer medians fell from
+  8.94 to 8.24 ms for three meshes and from 24.52 to 24.06 ms with 201 SWCs.
+  PNG export time fell about 1% on both scenes. At 1024 × 768, reversing
+  32 layers gave the largest gain, from 41.71 to 17.75 ms. Lists of 33
+  and 96 layers still used heapsort and retained all fragments.
+  Identical input lists gave bitwise equal color and depth on 262,144 pixels.
+  Separate SWC renders still varied at exact depth ties. Ordering those ties
+  in diagnostic builds reproduced all 24 comparison frames.
+
+  Check short runs against ordinary exports. With verbose diagnostics, eight layers
+  at 1024 × 768 slowed from 3.93 to 6.30 ms. Count and store also slowed and then
+  recovered during a longer run with identical inputs. The cause remains open.
+  Without verbose diagnostics, four pairs of 72-frame exports averaged 5.60
+  versus 5.33 ms per frame with default profiling and 5.26 versus 5.12 ms with
+  profiling off. At 1920 × 1440 the eight-layer case improved in all three setups.
 - [x] **Isolate PPLL count variability.** The first count after a long break
   varied from about 6 to 15 ms. The submission's fence time tracked the change.
   Delaying frames without writing PNGs also reproduced slow counts. Overlapping

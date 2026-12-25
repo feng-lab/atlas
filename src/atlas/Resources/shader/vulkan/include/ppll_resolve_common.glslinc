@@ -8,7 +8,7 @@
 
 // Algorithm crossover only: every visible fragment is retained. Insertion sort
 // is efficient for short lists and heapsort bounds the work for long lists.
-const uint kPPLLSmallListInsertionSortThreshold = 32u;
+const uint kPPLLLocalListSize = 32u;
 
 // Invalid depths are excluded from resolve rather than entering an unordered
 // NaN comparison path.
@@ -43,23 +43,6 @@ uint ppllLoadSortIndex(uint base, uint slot)
 void ppllStoreSortIndex(uint base, uint slot, uint recordIndex)
 {
   ppll_fragments.fragments[base + slot].sortIndex = recordIndex;
-}
-
-void ppllInsertionSortRecordIndices(uint base, uint count)
-{
-  for (uint i = 1u; i < count; ++i) {
-    const uint keyRecordIndex = ppllLoadSortIndex(base, i);
-    uint j = i;
-    while (j > 0u) {
-      const uint previousRecordIndex = ppllLoadSortIndex(base, j - 1u);
-      if (ppllCompareRecordIndices(base, previousRecordIndex, keyRecordIndex) <= 0) {
-        break;
-      }
-      ppllStoreSortIndex(base, j, previousRecordIndex);
-      --j;
-    }
-    ppllStoreSortIndex(base, j, keyRecordIndex);
-  }
 }
 
 // The semantic color/depth records remain immutable. Heapsort mutates only
@@ -154,13 +137,22 @@ void main()
     opaqueDepth = 1.0;
   }
 
+  // Keep the first visible indices and depths private to this pixel. Only
+  // longer lists need to write to the fragment buffer's sorting workspace.
+  uint indices[kPPLLLocalListSize];
+  float depths[kPPLLLocalListSize];
   uint visibleCount = 0u;
-  for (uint recordIndex = 0u; recordIndex < count; ++recordIndex) {
-    const float depth = ppll_fragments.fragments[base + recordIndex].depth;
+  for (uint i = 0u; i < count; ++i) {
+    const float depth = ppll_fragments.fragments[base + i].depth;
     if (!ppllDepthIsValid(depth) || depth >= opaqueDepth) {
       continue;
     }
-    ppllStoreSortIndex(base, visibleCount, recordIndex);
+    if (visibleCount < kPPLLLocalListSize) {
+      indices[visibleCount] = i;
+      depths[visibleCount] = depth;
+    } else {
+      ppllStoreSortIndex(base, visibleCount, i);
+    }
     ++visibleCount;
   }
   if (visibleCount == 0u) {
@@ -169,24 +161,40 @@ void main()
     return;
   }
 
-  // Sort only scalar indices; color and depth stay immutable. Every valid
-  // visible fragment remains represented exactly once in the workspace.
-  if (visibleCount <= kPPLLSmallListInsertionSortThreshold) {
-    ppllInsertionSortRecordIndices(base, visibleCount);
+  const bool fitsLocally = visibleCount <= kPPLLLocalListSize;
+  if (fitsLocally) {
+    // Shift strictly greater depths to preserve the incoming order of ties.
+    for (uint i = 1u; i < visibleCount; ++i) {
+      const uint key = indices[i];
+      const float depth = depths[i];
+      uint j = i;
+      while (j > 0u && depths[j - 1u] > depth) {
+        depths[j] = depths[j - 1u];
+        indices[j] = indices[j - 1u];
+        --j;
+      }
+      depths[j] = depth;
+      indices[j] = key;
+    }
   } else {
+    // The tail is already in place. Complete the prefix in its original
+    // order so heapsort sees the entire compacted list.
+    for (uint i = 0u; i < kPPLLLocalListSize; ++i) {
+      ppllStoreSortIndex(base, i, indices[i]);
+    }
     ppllHeapSortRecordIndices(base, visibleCount);
   }
 
   vec3 accumRgb = vec3(0.0);
   float accumAlpha = 0.0;
   for (uint slot = 0u; slot < visibleCount; ++slot) {
-    const uint index = base + ppllLoadSortIndex(base, slot);
+    const uint index = base + (fitsLocally ? indices[slot] : ppllLoadSortIndex(base, slot));
     vec4 color = vec4(ppll_fragments.fragments[index].rg, ppll_fragments.fragments[index].ba);
     ppllCompositeFragment(color, accumRgb, accumAlpha);
   }
 
   FragData0 = vec4(accumRgb, accumAlpha);
-  const uint nearestRecordIndex = ppllLoadSortIndex(base, 0u);
+  const uint nearestRecordIndex = fitsLocally ? indices[0] : ppllLoadSortIndex(base, 0u);
   gl_FragDepth = ppll_fragments.fragments[base + nearestRecordIndex].depth;
 }
 

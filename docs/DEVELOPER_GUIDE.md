@@ -2070,11 +2070,11 @@ Transparency Methods
       pixel's starting offset and clears its counter for store. Each list ends at the next
       offset or, for the last pixel, the exact scan total. Spare allocation capacity never
       extends a list. Store discards excess writes and resolve skips unwritten records.
-    - PPLL atomic appends have unspecified order. Resolve leaves the semantic
-      color/depth records immutable, rejects non-finite/out-of-range and opaque-occluded depths, compacts the remaining
-      record indices, and sorts those indices by numerical depth. Short lists use insertion sort; longer lists use heap
-      sort so high depth complexity remains O(n log n). The threshold is only an algorithm crossover: every valid visible
-      fragment remains represented exactly once, with no cap, drop, or truncation.
+    - PPLL atomic appends have unspecified order. Resolve rejects invalid and opaque-occluded
+      depths and leaves the color and depth records immutable. Short lists use insertion sort
+      on private indices and depths. For longer lists, resolve copies the private prefix
+      into the index workspace before heap-sorting the complete list in O(n log n) time.
+      Both paths composite every valid visible fragment exactly once.
       Exact equal-depth fragments have no scene-order key in the PPLL record, so their compositing order is intentionally
       unspecified. Do not add depth-bit or color-bit tie-breaks solely to force identical output hashes.
       Keep the compiled fragment array stride in sync with `ZVulkanPPLLStorage` for allocation and export budgeting.

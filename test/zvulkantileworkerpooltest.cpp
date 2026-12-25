@@ -6006,6 +6006,107 @@ TEST(Z3DGeometryTest, VulkanPeelsTranslucentSwc)
   runTranslucentSwcPeelingSmoke(RenderBackend::Vulkan);
 }
 
+TEST(Z3DGeometryTest, VulkanPpllSortsTransparentStacksAcrossDepths)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test PPLL depth ordering";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+
+  // Each column has a red front half and a green back half. Submit the back
+  // first and scale opacity so even the deepest stack has a visible rear.
+  constexpr std::array counts{4, 8, 16, 31, 32, 33, 96, 64};
+  const auto centerX = [](size_t column) {
+    return 8.f + 16.f * static_cast<float>(column);
+  };
+  std::vector<glm::vec3> vertices;
+  std::vector<glm::vec4> colors;
+  std::vector<uint32_t> indices;
+  for (size_t column = 0; column < counts.size(); ++column) {
+    const float x = centerX(column);
+    const int count = counts[column];
+    const float alpha = 4.f / count;
+    for (int layer = count - 1; layer >= 0; --layer) {
+      const float z = 4.f + layer;
+      const auto first = static_cast<uint32_t>(vertices.size());
+      vertices.emplace_back(x - 7.f, 28.f, z);
+      vertices.emplace_back(x, 68.f, z);
+      vertices.emplace_back(x + 7.f, 28.f, z);
+      colors.insert(colors.end(), 3, layer < count / 2 ? glm::vec4(1, 0, 0, alpha) : glm::vec4(0, 1, 0, alpha));
+      indices.insert(indices.end(), {first, first + 1, first + 2});
+    }
+  }
+  ZMesh stacks;
+  stacks.setVertices(vertices);
+  stacks.setColors(colors);
+  stacks.setIndices(indices);
+  stacks.generateNormals();
+  // In the last stack the blue triangle hides all but the front 32 layers.
+  constexpr float opaqueZ = 4.f + counts.back() / 2 - 0.5f;
+  const float opaqueX = centerX(counts.size() - 1);
+  ZMesh opaque;
+  opaque.setVertices(std::vector<glm::vec3>{
+    {opaqueX - 7.f, 28.f, opaqueZ},
+    {opaqueX,       68.f, opaqueZ},
+    {opaqueX + 7.f, 28.f, opaqueZ}
+  });
+  opaque.setColors(std::vector<glm::vec4>(3, glm::vec4(0, 0, 1, 1)));
+  opaque.setIndices({0, 1, 2});
+  opaque.generateNormals();
+  ZDoc doc;
+  const auto id = doc.meshDoc().addMeshFromExternalSource(stacks, QStringLiteral("stacks"), {}, json::object{});
+  const auto opaqueId = doc.meshDoc().addMeshFromExternalSource(opaque, QStringLiteral("opaque"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  for (const auto meshId : {id, opaqueId}) {
+    json::object state;
+    engine.write(meshId, state);
+    state["Color Mode StringIntOption"] = "Mesh Color";
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    state["Opacity Float"] = meshId == id ? 0.5 : 1.;
+    engine.read(meshId, state);
+  }
+  setOrthographicTestView(engine, -280.f);
+  auto& params = engine.globalParas();
+  params.transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
+  params.fogMode.select(QStringLiteral("None"));
+  // Unit diffuse lighting makes each facing triangle contribute its vertex color.
+  params.lightCount.set(1);
+  params.lightPositions.front()->set(glm::vec4(0, 0, 1, 0));
+  params.lightDiffuses.front()->set(glm::vec4(1.f));
+  params.lightAmbients.front()->set(glm::vec4(0.f));
+  params.lightSpeculars.front()->set(glm::vec4(0.f));
+  params.sceneAmbient.set(glm::vec4(0.f));
+  const auto path = directory.filePath(QStringLiteral("stacks.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  const QImage image(path);
+  ASSERT_EQ(image.size(), QSize(320, 240));
+  for (size_t column = 0; column < counts.size(); ++column) {
+    SCOPED_TRACE(column);
+    const int count = counts[column];
+    const bool occluded = column + 1 == counts.size();
+    const double transmission = 1. - 2. / count;
+    const double red = 1. - std::pow(transmission, count / 2);
+    const double alpha = occluded ? 1. : 1. - std::pow(transmission, count);
+    const auto center = engine.camera().get().worldToScreen({centerX(column), 48.f, 4.f}, {0, 0, 320, 240});
+    ASSERT_GE(center.x, 0.f);
+    ASSERT_LT(center.x, image.width());
+    const QColor pixel = image.pixelColor(static_cast<int>(center.x), 120);
+    // PNG stores straight color after the premultiplied render target is quantized.
+    EXPECT_NEAR(pixel.alpha(), 255. * alpha, 2.);
+    EXPECT_NEAR(pixel.red(), 255. * red / alpha, 2.);
+    EXPECT_NEAR(pixel.green(), occluded ? 0. : 255. * (alpha - red) / alpha, 2.);
+    EXPECT_NEAR(pixel.blue(), occluded ? 255. * (1. - red) : 0., 2.);
+  }
+}
+
 void runTransparentRearPeelingSmoke(RenderBackend backend)
 {
   auto app = makeSmokeTestApplicationIfNeeded(backend);
