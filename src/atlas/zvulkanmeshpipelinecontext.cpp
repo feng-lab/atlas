@@ -186,10 +186,8 @@ bool validateTexturePrerequisites(const MeshPayload& payload, const ZMesh& mesh)
   }
 }
 const glm::vec4 kFallbackMeshColor{0.0f, 0.0f, 0.0f, 1.0f};
-// Bound the extra device-local copy work spent on mesh size-change replacement
-// per submission. Atlas still renders the full stream from upload slices while
-// a replacement is in progress, so this budget smooths promotion jank without
-// truncating geometry.
+// Pace size-changing replacements while geometry converges. The full stream
+// remains drawable from upload slices until the replacement is ready.
 constexpr size_t kMeshReplacementPromotionBudgetBytes = static_cast<size_t>(256) * 1024 * 1024;
 
 std::array<glm::vec4, 3> encodeMat3ToStd140(const glm::mat3& matrix)
@@ -1327,17 +1325,9 @@ ZVulkanMeshPipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     }
   };
 
-  bool omitClipDistances = key.omitClipDistances;
-#if defined(__APPLE__)
-  // On Intel macOS, the unclipped opaque shader can leave fully covered
-  // tiles sampling as depth zero during OIT resolve. Keep the clip-capable
-  // shader pair on that path. Query the device only on a pipeline cache miss.
-  constexpr uint32_t intelVendorId = 0x8086;
-  if (omitClipDistances && key.shaderHookType == Z3DRendererBase::ShaderHookType::Normal &&
-      device.context().physicalDevice().getProperties().vendorID == intelVendorId) {
-    omitClipDistances = false;
-  }
-#endif
+  const bool omitClipDistances =
+    key.omitClipDistances && (key.shaderHookType != Z3DRendererBase::ShaderHookType::Normal ||
+                              !vulkan::requiresClipDistanceWorkaround(device.context()));
   const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
   const auto fragmentShader = prefix + selectFragmentShader(key.shaderHookType);
 
@@ -1976,9 +1966,13 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload, cons
       entry.replacement.allocated = true;
       return true;
     };
-    const auto progressReplacement = [&](CacheEntry& entry) {
+    const auto progressReplacement = [&](CacheEntry& entry, bool reuseAcrossTiles) {
       size_t remainingBudget = 0;
-      if (m_backend.meshBytesStagedThisFrame() < kMeshReplacementPromotionBudgetBytes) {
+      if (reuseAcrossTiles && !m_backend.device().residencyManager().strictBudgetActive()) {
+        // Finish this LOD now so later tiles read device memory. Under a
+        // strict limit, keep pacing replacements to avoid evicting other LODs.
+        remainingBudget = posBytes + normBytes + colorBytes + texBytes + idxBytes;
+      } else if (m_backend.meshBytesStagedThisFrame() < kMeshReplacementPromotionBudgetBytes) {
         remainingBudget = kMeshReplacementPromotionBudgetBytes - m_backend.meshBytesStagedThisFrame();
       }
       if (remainingBudget < 4) {
@@ -2084,13 +2078,11 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload, cons
       const bool sizeUnchanged = entry.activeState.vertexCount == currentState.vertexCount &&
                                  entry.activeState.indexCount == currentState.indexCount;
       if (entry.promoted && !sizeUnchanged) {
-        // A resized LOD will be drawn again across tiles. Start the bounded
-        // replacement now so later tiles need fewer reads from host memory.
         // A split upload has no single page with known placement.
         const bool reuseAcrossTiles =
           tiledLod && tile->validOutputExtent() != tile->fullOutputExtent() && page.current != 0 && !page.deviceLocal;
         if (reuseAcrossTiles || entry.unchangedFrames >= kPromotionThreshold) {
-          progressReplacement(entry);
+          progressReplacement(entry, reuseAcrossTiles);
         }
       } else if (entry.promoted) {
         // An exact match already took the static fast path above.

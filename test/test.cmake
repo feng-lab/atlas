@@ -168,12 +168,15 @@ get_directory_property(_atlas_shader_dir DIRECTORY src/atlas DEFINITION ATLAS_VU
 get_directory_property(_atlas_glslc DIRECTORY src/atlas DEFINITION _GLSLC_EXE)
 get_filename_component(_atlas_sdk_bin "${_atlas_glslc}" DIRECTORY)
 find_program(ATLAS_SPIRV_CROSS NAMES spirv-cross HINTS "${_atlas_sdk_bin}" REQUIRED)
+get_directory_property(_atlas_unclipped DIRECTORY src/atlas DEFINITION ATLAS_VK_UNCLIPPED_SHADERS)
+list(JOIN _atlas_unclipped "," _atlas_unclipped_manifest)
 list(REMOVE_DUPLICATES _atlas_shaders)
 list(JOIN _atlas_shaders "\n" _atlas_shader_manifest)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/atlas_shaders.txt" CONTENT "${_atlas_shader_manifest}")
 add_atlas_gtest_executable(zvulkanshaderlayouttest)
 add_dependencies(zvulkanshaderlayouttest vulkan_shaders)
 target_compile_definitions(zvulkanshaderlayouttest PRIVATE
+    ATLAS_UNCLIPPED_SHADERS="${_atlas_unclipped_manifest}"
     ATLAS_SHADER_MANIFEST="${CMAKE_CURRENT_BINARY_DIR}/atlas_shaders.txt"
     ATLAS_VULKAN_SHADER_DIR="${_atlas_shader_dir}"
     ATLAS_GLSLC="${_atlas_glslc}"

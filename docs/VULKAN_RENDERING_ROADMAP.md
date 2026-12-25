@@ -1000,11 +1000,16 @@ changes.
   37.88 ms with one engine in the pool and from 29.06 to 26.07 ms with two engines sharing
   the GPU. Both execution orders improved. All 68 captures matched direct rendering. These
   timings exclude PNG encoding. The ordinary single-device path bypasses the pool.
-- [ ] **Verify worker scheduling on distinct GPUs.** Check cancellation, stereo capture and
-  regional presentation. Measure the slowest lane and state preparation on a complex scene
-  before caching snapshots or allowing independent progress. Publishing and applying the small
-  SWC scene took under 0.2 ms combined at the median on the M5 Pro. Preserve fixed gesture
-  regions, guard pixels, canonical input, picking ownership and single-device recovery.
+- [x] **Reduce state preparation on distinct GPUs.** In the 69-mesh regional probe on the
+  Radeon Pro 5600M and UHD 630, publishing and applying object values took 89% of preparation.
+  In opposite-order pairs, reusing field names within each traversal reduced median preparation
+  from 4.14 to 2.42 ms with the Radeon on the left and from 4.20 to 2.45 ms on the right.
+  Camera update through render return improved by 22% over 96 reversals in each order, even
+  though the concurrent GPU batch took about 0.22 ms longer. Keep publishing current values,
+  validating topology and waiting for both regions before reporting completion.
+- [ ] **Verify regional presentation on distinct GPUs.** The offscreen timings end at render
+  return. Measure through Qt paint during a live gesture, including cancellation and recovery.
+  Preserve fixed regions, guard pixels, canonical input and picking ownership.
 
 ## 5. Profile other workloads before specializing
 
@@ -1068,7 +1073,13 @@ changes.
   across the six-frame 4K zoom. In four pairs with warm inputs, median rendering for the
   14 tiles fell from 362 to 131 ms (OpenGL 169 ms). The entire export phase fell from
   3.63 to 3.18 seconds and peak process footprint from 5.79 to 4.78 GiB. The zoom also
-  matched the previous build at 1, 1.5 and 2 GiB. Check page placement on discrete GPUs.
+  matched the previous build at 1, 1.5 and 2 GiB.
+- [x] **Check host-only mesh uploads on a discrete GPU.** In the same 4K zoom on a
+  Radeon Pro 5600M, six later tiles still read resized LODs from host memory. Finishing
+  their static copies on the first tile reduced those six tiles from 1.15 to 0.12 s
+  in two paired trials. Total staging stayed at 3.75 GB and the export phase fell
+  from 13.30 to 12.42 s with identical pixels. Keep pacing under strict residency
+  limits. At 1.5 GiB the same experiment increased staging from 4.88 to 5.59 GB.
 - [x] **Keep depth initialization and shading consistent.** Removing clip outputs from
   the depth-only mesh vertex shader changed the result of dual depth peeling across all
   18 mixed-scene frames. Restoring the original initialization pair alone recovered the
@@ -1146,6 +1157,18 @@ changes.
   Region meshes with zero opacity now skip both pass selection and drawing on both APIs.
 - [ ] Compare counted and direct draws on a device that supports indirect draw counts.
   Check buffer growth, odd pass limits and preservation of finished regions after convergence.
+- [x] **Refresh geometry when only a global cut changes.** Repeated same-size captures
+  could retain the previous planes on both APIs. Invalidate the geometry filter so it
+  processes the new cut before recording a draw. The tiled sphere and cone tests cover
+  switching cuts on an existing transparent object and restoring the original image.
+- [x] **Omit unused sphere and cone clip distances in PPLL and dual depth peeling.**
+  On the Radeon Pro 5600M, a three-channel volume with two SWCs and puncta at 800 × 600
+  went from 13.07 to 11.16 ms per frame with PPLL and from 13.50 to 12.13 ms with a slice.
+  The earlier peeling change took the same cases from 35.03 to 23.61 ms and from 34.81 to
+  24.79 ms. Each comparison uses warm renderer medians from opposite-order pairs.
+  The 201-SWC peeling control on UHD 630 changed 40 pixels over three frames without the
+  clip outputs. Keep the clip-capable pairs on Intel GPUs under macOS. Check both methods
+  on Apple silicon for coverage and performance regressions.
 - [x] **Reduce dense mesh peeling cost.** Both backends skip lighting for fragments outside
   the two current color layers. Vulkan checks the remaining depth interval once per pixel
   in the back blend when a later draw or CPU readback needs it. On the M5 Pro at 1280 × 960,

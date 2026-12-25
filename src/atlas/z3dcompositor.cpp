@@ -2930,47 +2930,53 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
 
     ensurePickingTargetVulkan(pickSize);
 
-    if (gFilters.empty() && !showHandleFilters.empty()) {
-      vlogVulkanLease("picking_handles", m_pickingTargetLease);
-
-      script.raster("picking_handles", {}, [&]() {
-        m_rendererBase.setActiveSurfaceWithLoadStore(m_pickingTargetLease,
+    // A ready filter can emit no picking batches (e.g. a region annotation).
+    // LoadOp::Clear then never executes. Initialize both direct targets and
+    // intermediate layers before a query or the first-on-top composite.
+    const auto recordPicking = [&](std::string_view label, const auto& target, const auto& record) {
+      vlogVulkanLease(label, target);
+      bool hasDraws = false;
+      const auto segment = script.raster(label, {}, [&]() {
+        m_rendererBase.setActiveSurfaceWithLoadStore(target,
                                                      LoadOp::Clear,
                                                      StoreOp::Store,
                                                      LoadOp::Clear,
                                                      StoreOp::Store);
-        const auto surfaceCopy = m_rendererBase.frameState().activeSurface;
-        for (auto* f : showHandleFilters) {
-          recordHandlePickingFilterBatchesToSurfaceUnifiedWithViewport(m_rendererBase,
-                                                                       f,
-                                                                       surfaceCopy,
-                                                                       pickViewport,
-                                                                       eye);
-        }
+        const auto surface = m_rendererBase.frameState().activeSurface;
+        record(surface);
+        hasDraws = !m_rendererBase.cpuState().batches.empty();
       });
-
-    } else if (showHandleFilters.empty() && !gFilters.empty()) {
-      vlogVulkanLease("picking_geometry", m_pickingTargetLease);
-
-      script.raster("picking_geometry", {}, [&]() {
-        m_rendererBase.setActiveSurfaceWithLoadStore(m_pickingTargetLease,
-                                                     LoadOp::Clear,
-                                                     StoreOp::Store,
-                                                     LoadOp::Clear,
-                                                     StoreOp::Store);
-        const auto surfaceCopy = m_rendererBase.frameState().activeSurface;
-        for (auto* gf : gFilters) {
-          if (gf && gf->isReady(eye)) {
-            recordGeometryPickingFilterBatchesToSurfaceUnifiedWithViewport(m_rendererBase,
-                                                                           gf,
-                                                                           surfaceCopy,
-                                                                           pickViewport,
-                                                                           eye);
-          }
+      return hasDraws ? segment : clearEmptySceneVulkan(target, script);
+    };
+    const auto pickHandles = [&](const auto& surface) {
+      for (auto* filter : showHandleFilters) {
+        recordHandlePickingFilterBatchesToSurfaceUnifiedWithViewport(m_rendererBase,
+                                                                     filter,
+                                                                     surface,
+                                                                     pickViewport,
+                                                                     eye);
+      }
+    };
+    const auto pickGeometry = [&](const auto& surface) {
+      for (auto* filter : gFilters) {
+        if (filter && filter->isReady(eye)) {
+          recordGeometryPickingFilterBatchesToSurfaceUnifiedWithViewport(m_rendererBase,
+                                                                         filter,
+                                                                         surface,
+                                                                         pickViewport,
+                                                                         eye);
         }
-      });
+      }
+    };
 
-    } else if (!gFilters.empty() && !showHandleFilters.empty()) {
+    if (gFilters.empty() && !haveHandles) {
+      // Removing the last geometry must also remove its previous picks.
+      clearEmptySceneVulkan(m_pickingTargetLease, script);
+    } else if (gFilters.empty()) {
+      recordPicking("picking_handles", m_pickingTargetLease, pickHandles);
+    } else if (!haveHandles) {
+      recordPicking("picking_geometry", m_pickingTargetLease, pickGeometry);
+    } else {
       auto leaseHandles = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(
         pool.acquireTempRenderTarget2D(pickSize,
                                        ScratchFormat::RGBA16,
@@ -2984,46 +2990,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       script.keepAlive(leaseHandles);
       script.keepAlive(leaseGeoms);
 
-      // Record handle picking
-
-      vlogVulkanLease("picking_handles_temp", *leaseHandles);
-
-      const auto segHandles = script.raster("picking_handles_temp", {}, [&]() {
-        m_rendererBase.setActiveSurfaceWithLoadStore(*leaseHandles,
-                                                     LoadOp::Clear,
-                                                     StoreOp::Store,
-                                                     LoadOp::Clear,
-                                                     StoreOp::Store);
-        const auto surfaceCopy = m_rendererBase.frameState().activeSurface;
-        for (auto* f : showHandleFilters) {
-          recordHandlePickingFilterBatchesToSurfaceUnifiedWithViewport(m_rendererBase,
-                                                                       f,
-                                                                       surfaceCopy,
-                                                                       pickViewport,
-                                                                       eye);
-        }
-      });
-
-      // Record geometry picking
-      vlogVulkanLease("picking_geometry_temp", *leaseGeoms);
-
-      const auto segGeoms = script.raster("picking_geometry_temp", {}, [&]() {
-        m_rendererBase.setActiveSurfaceWithLoadStore(*leaseGeoms,
-                                                     LoadOp::Clear,
-                                                     StoreOp::Store,
-                                                     LoadOp::Clear,
-                                                     StoreOp::Store);
-        const auto surfaceCopy = m_rendererBase.frameState().activeSurface;
-        for (auto* gf : gFilters) {
-          if (gf && gf->isReady(eye)) {
-            recordGeometryPickingFilterBatchesToSurfaceUnifiedWithViewport(m_rendererBase,
-                                                                           gf,
-                                                                           surfaceCopy,
-                                                                           pickViewport,
-                                                                           eye);
-          }
-        }
-      });
+      const auto segHandles = recordPicking("picking_handles_temp", *leaseHandles, pickHandles);
+      const auto segGeoms = recordPicking("picking_geometry_temp", *leaseGeoms, pickGeometry);
 
       // Composite into picking target using first-on-top blend
       AttachmentHandle handlesColor{};

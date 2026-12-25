@@ -34,6 +34,7 @@
 #include "z3dfilter.h"
 #include "z3dimgfilter.h"
 #include "z3dmeshfilter.h"
+#include "zparameter.h"
 #include "zcancellation.h"
 #include "zcpuinfo.h"
 #include "zexception.h"
@@ -525,10 +526,73 @@ struct Z3DRenderingEngine::PendingVulkanTile
 
 struct Z3DRenderingEngine::VulkanTileRenderState
 {
+  // Adjacent objects often have the same filter layout. Reuse only the key
+  // strings within one publish or apply traversal. Values always come from the
+  // current object and the worker still resolves each parameter by name.
+  class ParameterKeys
+  {
+  public:
+    json::object capture(const Z3DFilter& filter)
+    {
+      const auto& parameters = filter.parameters();
+      json::object values;
+      values.reserve(parameters.size());
+      for (size_t i = 0; i < parameters.size(); ++i) {
+        CHECK(parameters[i]);
+        const auto& parameter = *parameters[i];
+        values[key(i, parameter)] = parameter.jsonValue();
+      }
+      return values;
+    }
+
+    void apply(Z3DFilter& filter, const json::object& values)
+    {
+      const auto& parameters = filter.parameters();
+      for (size_t i = 0; i < parameters.size(); ++i) {
+        CHECK(parameters[i]);
+        auto& parameter = *parameters[i];
+        const auto it = values.find(key(i, parameter));
+        if (it != values.end()) {
+          parameter.readValue(it->value());
+        } else {
+          // Keep legacy aliases and missing-key diagnostics in ZParameter.
+          parameter.read(values);
+        }
+      }
+    }
+
+  private:
+    struct Entry
+    {
+      const QMetaObject* type = nullptr;
+      QString name;
+      std::string key;
+    };
+
+    const std::string& key(size_t index, const ZParameter& parameter)
+    {
+      if (index == m_entries.size()) {
+        m_entries.emplace_back();
+      }
+      auto& entry = m_entries[index];
+      const auto* type = parameter.metaObject();
+      const auto name = parameter.name();
+      if (entry.type != type || entry.name != name) {
+        // A QString can borrow storage. Keep the comparison name independent
+        // of any parameter mutations triggered during application.
+        entry = Entry{type, QString(name.constData(), name.size()), parameter.jsonKey().toStdString()};
+      }
+      return entry.key;
+    }
+
+    std::vector<Entry> m_entries;
+  };
+
   struct ObjectState
   {
     size_t objectId;
-    json::object state;
+    QString viewType;
+    json::object parameters;
     bool selected;
   };
 
@@ -1152,14 +1216,14 @@ Z3DRenderingEngine::publishVulkanTileRenderState() const
   CHECK(state->generalState.contains("Compositor"));
   CHECK(state->generalState.contains("Global"));
 
+  VulkanTileRenderState::ParameterKeys keys;
   for (const auto& objectView : m_3dObjViews) {
     CHECK(objectView);
     for (const size_t objectId : objectView->objectIds()) {
-      json::object objectState;
-      write(objectId, objectState);
-      CHECK(objectState.contains("ViewObjType"));
-      state->objectStates.push_back(
-        VulkanTileRenderState::ObjectState{objectId, std::move(objectState), objectView->isObjSelected(objectId)});
+      state->objectStates.push_back({objectId,
+                                     objectView->doc().typeName(),
+                                     keys.capture(objectView->filterForObject(objectId)),
+                                     objectView->isObjSelected(objectId)});
     }
   }
 
@@ -1185,7 +1249,7 @@ std::vector<Z3DObjView*> Z3DRenderingEngine::validateVulkanObjectStateTopology(c
   owningViews.reserve(state.objectStates.size());
   std::unordered_set<size_t> validatedObjectIds;
   for (const auto& object : state.objectStates) {
-    CHECK(object.state.contains("ViewObjType"));
+    CHECK(!object.viewType.isEmpty());
     CHECK(validatedObjectIds.insert(object.objectId).second)
       << "A Vulkan state publication contains a duplicate object ID";
 
@@ -1202,7 +1266,7 @@ std::vector<Z3DObjView*> Z3DRenderingEngine::validateVulkanObjectStateTopology(c
       throw ZCancellationException(topologyChangedMessage);
     }
 
-    if (asQString(object.state.at("ViewObjType")) != owningView->doc().typeName()) {
+    if (object.viewType != owningView->doc().typeName()) {
       throw ZCancellationException(topologyChangedMessage);
     }
     owningViews.push_back(owningView);
@@ -1224,9 +1288,10 @@ void Z3DRenderingEngine::applyVulkanTileRenderState(const VulkanTileRenderState&
     validateVulkanObjectStateTopology(state,
                                       "Vulkan tile-worker object topology changed before batch state application");
 
+  VulkanTileRenderState::ParameterKeys keys;
   for (size_t objectIndex = 0u; objectIndex < state.objectStates.size(); ++objectIndex) {
     const auto& object = state.objectStates[objectIndex];
-    read(object.objectId, object.state);
+    keys.apply(owningViews[objectIndex]->filterForObject(object.objectId), object.parameters);
     owningViews[objectIndex]->setObjSelected(object.objectId, object.selected);
   }
 

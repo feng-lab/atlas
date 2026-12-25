@@ -656,7 +656,7 @@ Lookup Tables (LUTs)
     depth clear and the completion boundary after geometry. Keep independent working sets separate
     so each can fit within the budget.
   - Cold scratch eviction is content-preserving when the slot is still logically leased: after the previous submission fence completes, the pool copies resident attachment contents to host memory, releases the `VkImage` backing, and restores the image from that host backup when a later pass declares that contents are required. A clear/dont-care write may restore only backing memory when the pass overwrites every texture subresource whose contents remain semantically required; a view- or render-area-scoped clear does not make untouched pixels or array layers disposable. If a later pass requires contents and no host/source backup exists, Atlas fails loudly instead of drawing stale data.
-  - Linear-script attachment use must describe the first semantic use, not just eventual reads. A target that will be loaded or sampled later in a submission needs either valid preserved contents or an earlier declared writer. In particular, when an empty scene has no visible background and no renderable geometry, the Vulkan compositor records a real color/depth clear command with `contentsRequired=false`; an empty `script.raster(...)` callback is not sufficient because raster nodes without batches are skipped. This applies only to the geometry-capable base-scene call. Background-only OIT staging does not pay for the extra clear because its resolve pass owns target initialization.
+  - Linear-script attachment use must describe the first semantic use. A target that will be loaded or sampled needs preserved contents or an earlier declared writer. Raster nodes without batches are skipped, including their load operations. The Vulkan compositor explicitly clears empty base scenes and empty picking layers before use. For background-only OIT staging, the resolve pass owns target initialization.
   - Non-progressive capture/export does not wait between Vulkan filters just to trim scratch. Persistent filter outputs remain leased for the compositor, and reusable scratch texture objects are preserved. If memory pressure or a strict budget requires it, residency recovery evicts cold leased backing memory only at submission safe points while preserving scratch slot and `ZVulkanTexture` identity.
   - When persistent Vulkan compositor targets are resized (output targets, picking target, DDP/WA/WB transparency targets), the compositor waits for the released old target to reach the completion safe point before acquiring the replacement. This prevents old and new large render targets from coexisting during tiled export edge/full-tile size changes.
   - Tiled export also calls the Vulkan scratch reclaim path at tile boundaries. This waits for in-flight tile work to reach completion safe points so released scratch slots can be reused across tiles; active/current-tile resources remain protected.
@@ -1029,12 +1029,15 @@ Vulkan Pipeline Invariants
     across submissions. Rebuild draw parameters and advance pending static copies on every reuse.
   - For non-progressive tiled exports, transformed mesh batches that fit on one device-local upload page
     can draw directly from that page. Keep existing static buffers and their replacements on the normal path.
-  - Omit clip distances only for single-pass meshes without active planes. Keep the original vertex
-    programs together for depth peeling and per-pixel lists. Their passes must agree on coverage and depth.
+  - Select matching vertex and fragment interfaces from the captured cut planes. Multipass geometry
+    must agree on coverage and depth across passes. Keep the original mesh vertex programs together
+    for peeling and per-pixel lists. Sphere and cone proxies use the same vertex program for
+    both peels and for PPLL count and store. When cuts are inactive, omit clip distances only
+    if the entire pass pair can use the shortened interface.
   - Only vertex-colored meshes need a color per vertex. Uniform and textured meshes use one placeholder
     for the declared color input. Keep its instance rate consistent with single-instance draws starting at zero.
   - When one pass in the current submission has already staged upload slices for a promoted mesh stream, later passes with the same immutable stream reuse those upload slices until the deferred upload->static copies flush at submission end. This avoids double-staging the same mesh stream before the static buffers become bindable on the next submission.
-  - Size-changing mesh streams keep their old static buffers alive instead of tearing them down immediately. Atlas renders the latest geometry from upload slices while a replacement static version is copied in under a bounded per-submission budget, then swaps to that replacement only after the deferred copy completes. This avoids repeated whole-stream rebuild spikes while progressive mesh content is still converging.
+  - When a mesh changes size, keep the old static buffers alive and draw the latest geometry from upload slices until the replacement copy completes. Pace copies across submissions for progressive updates and strict residency limits. With automatic residency, tiled exports can finish a replacement on the first tile when the same LOD would otherwise be read repeatedly from host memory.
 - Line/cone/sphere/ellipsoid static promotion caches (Vulkan): these SoA pipelines split promoted state into a geometry cache and an appearance cache.
   - Keep the stream ID first in every static cache key, including mesh keys. Memory accounting and
     eviction rely on all segments and material variants of a stream being contiguous.
@@ -2249,8 +2252,10 @@ Vulkan device selection
   full-canvas picking render.
   Worker-local invalidation schedules the existing canonical update path and invalidates regional queries; worker error
   signals are forwarded for diagnostics. Every external regional render entry republishes canonical engine-local state
-  before participant preparation. The fast preview is one entry, and its queued full render is another entry whose
-  progressive loop completes synchronously.
+  before participant preparation. Worker snapshots separate object and view identity from named filter values.
+  Workers validate the complete topology before applying those values by name. Parameter order is local to each
+  filter. The fast preview is one entry, and its queued full render is another entry whose progressive loop completes
+  synchronously.
 - For multi-tile fixed-size capture, all lanes claim tile indices from one atomic cursor, keep at most one submitted tile
   outstanding, and claim another only after collecting final readback pixels. Completed valid rectangles are pasted
   immediately into one checked, save-oriented CPU frame. The result is all-or-nothing: the first failure stops new claims,

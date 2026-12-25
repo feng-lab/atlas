@@ -326,6 +326,8 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
 
   m_backend.validateFormatsOrCrash(formats, "cone");
 
+  const bool ddpHook = (shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit ||
+                        shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
   PipelineKey key;
   key.dynamicMaterial = !pickingPass;
   key.useConeShader2 = payload.useConeShader2;
@@ -334,6 +336,7 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
                                         shaderHook,
                                         !pickingPass && payload.wantsLighting && payload.useSceneFog);
   key.shaderHookType = shaderHook;
+  key.omitClipDistances = vulkan::canOmitSphereAndConeClipDistances(shaderHook, batch.clipPlanes);
   key.formats = FormatsKey::from(formats);
 
   PipelineInstance& pipeline = ensurePipeline(key, formats);
@@ -421,8 +424,6 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
                                  (vertexBufferSegmentIds[4] != 0) &&
                                  ((drawSpec.indexCount == 0) || (indexBufferSegmentId != 0));
 
-  const bool ddpHook = (shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit ||
-                        shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
   if (absl::GetFlag(FLAGS_atlas_vk_cache_draw_secondaries) &&
       m_backend.device().context().supportsInlineAndSecondaryDynamicRendering() && payload.streamKey != 0 &&
       m_usedStaticVBThisFrame && allStaticSegments && !ddpHook) {
@@ -827,15 +828,18 @@ ZVulkanConePipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     }
   };
 
-  const QString vertName = key.useConeShader2 ? QStringLiteral("cone_2.vert.spv") : QStringLiteral("cone.vert.spv");
+  const bool omitClipDistances = key.omitClipDistances && !vulkan::requiresClipDistanceWorkaround(device.context());
+  const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
+  const auto vertName =
+    prefix + (key.useConeShader2 ? QStringLiteral("cone_2.vert.spv") : QStringLiteral("cone.vert.spv"));
+  const auto fragName = prefix + selectFragmentShader(key.shaderHookType);
   VLOG(1) << "selecting shaders vert='" << ZVulkanShader::spirvResourcePath(vertName) << "' frag='"
-          << ZVulkanShader::spirvResourcePath(selectFragmentShader(key.shaderHookType)) << "' capsMode=" << key.capsMode
+          << ZVulkanShader::spirvResourcePath(fragName) << "' capsMode=" << key.capsMode
           << " dynamicMaterial=" << key.dynamicMaterial << " shaderHook=" << static_cast<int>(key.shaderHookType);
-  instance.shader =
-    std::make_unique<ZVulkanShader>(device,
-                                    ZVulkanShader::spirvResourcePath(vertName),
-                                    ZVulkanShader::spirvResourcePath(selectFragmentShader(key.shaderHookType)),
-                                    std::nullopt);
+  instance.shader = std::make_unique<ZVulkanShader>(device,
+                                                    ZVulkanShader::spirvResourcePath(vertName),
+                                                    ZVulkanShader::spirvResourcePath(fragName),
+                                                    std::nullopt);
 
   // Only the legacy vertex shader constructs different proxies for each cap style.
   vulkan::specializeGeometry(*instance.shader,

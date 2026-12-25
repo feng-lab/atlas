@@ -2513,14 +2513,16 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
   ASSERT_TRUE(directory.isValid());
 
   // Large world coordinates expose errors from projecting the proxy corners.
-  // Keep an isolated node so a missing sphere cannot be hidden by the cone.
+  // Keep isolated nodes on both sides of the cut, away from the cone.
   const glm::vec3 center(35000.f);
   const glm::vec3 sphere = center + glm::vec3(24.f, -16.f, 11.f);
+  const glm::vec3 retained = center + glm::vec3(-24.f, 16.f, 11.f);
   ZDoc doc;
   ZSwc swc;
   auto root = swc.appendRoot(SwcNode(1, 3, center.x - 36., center.y - 22., center.z - 7., 3., -1));
   swc.appendChild(root, SwcNode(2, 3, center.x + 36., center.y + 22., center.z + 7., 7., 1));
   swc.appendRoot(SwcNode(3, 3, sphere.x, sphere.y, sphere.z, 9., -1));
+  swc.appendRoot(SwcNode(4, 3, retained.x, retained.y, retained.z, 9., -1));
   const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("taper.swc"));
   Z3DRenderingEngine engine(doc);
   engine.init();
@@ -2642,6 +2644,44 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
   check(QStringLiteral("supersampled"), Projection::Perspective, false, QStringLiteral("2x2"));
   check(QStringLiteral("orthographic"), Projection::Orthographic, false, QStringLiteral("None"));
   check(QStringLiteral("stereo"), Projection::Perspective, true, QStringLiteral("2x2"));
+
+  // Both DDP passes and both PPLL passes must agree on the cut. Compare
+  // each method to its own uncut image after restoring the same streams.
+  state["Opacity Float"] = 0.5;
+  engine.read(id, state);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  std::vector<QString> methods{QStringLiteral("Dual Depth Peeling")};
+  if (backend == RenderBackend::Vulkan) {
+    methods.push_back(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
+  }
+  for (const auto& method : methods) {
+    SCOPED_TRACE(method.toStdString());
+    auto& transparency = engine.globalParas().transparencyMethod;
+    transparency.select(method);
+    ASSERT_TRUE(transparency.isSelected(method));
+    const auto output = directory.filePath(method + QStringLiteral(".png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+    const QImage uncut(output);
+    ASSERT_EQ(uncut.size(), QSize(width, height));
+    auto& cut = engine.globalParas().globalXCut;
+    cut.setMode(ZCutSpanParameter::Mode::Normalized);
+    cut.setNormalized({0., 0.35});
+    ASSERT_GT(cut.upperValue(), retained.x);
+    ASSERT_LT(cut.upperValue(), center.x);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+    const QImage clipped(output);
+    ASSERT_EQ(clipped.size(), uncut.size());
+    // SWC cuts evaluate spheres at their centers and cones at their midpoints.
+    for (const auto& point : {retained, center, sphere}) {
+      const auto p = engine.camera().get().worldToScreen(point, {0, 0, width, height});
+      const QPoint pixel(static_cast<int>(p.x), height - 1 - static_cast<int>(p.y));
+      EXPECT_GT(qAlpha(uncut.pixel(pixel)), 0);
+      EXPECT_EQ(qAlpha(clipped.pixel(pixel)), point.x < cut.upperValue() ? qAlpha(uncut.pixel(pixel)) : 0);
+    }
+    cut.setNormalized({0., 1.});
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+    EXPECT_EQ(QImage(output), uncut);
+  }
 
   // Only the orientation arrows remain. Their own camera should never
   // place them behind scene fog, even when the overlay crosses tiles.
@@ -5848,17 +5888,10 @@ TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
   EXPECT_EQ(QImage(path), pair);
 }
 
-void runRegionMeshPassSmoke(RenderBackend backend)
+ZRegionAnnotationPack& addRegionMeshForTest(ZDoc& doc)
 {
-  auto app = makeSmokeTestApplicationIfNeeded(backend);
-  absl::FlagSaver flags;
-  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
-  QTemporaryDir directory;
-  ASSERT_TRUE(directory.isValid());
-
   // The compositor sees only the annotation filter. Its child mesh must
   // contribute all four layers to the same pass as the parent.
-  ZDoc doc;
   auto& pack = doc.regionAnnotationDoc().currentRegionAnnotationPack();
   auto& annotation = pack.regionAnnotation();
   annotation.clear();
@@ -5885,7 +5918,18 @@ void runRegionMeshPassSmoke(RenderBackend backend)
   roi.newRect(16, QRectF(32, 16, 64, 64));
   roi.newRect(72, QRectF(32, 16, 64, 64));
   annotation.mergeROIToRegion(roi, node.id);
+  return pack;
+}
 
+void runRegionMeshPassSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  auto& pack = addRegionMeshForTest(doc);
   Z3DRenderingEngine engine(doc);
   engine.init();
   engine.read(json::object{
@@ -5937,6 +5981,41 @@ TEST(Z3DGeometryTest, VulkanRegionMeshUsesParentPass)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the Vulkan region mesh smoke";
   }
   runRegionMeshPassSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, VulkanRegionSelectionClearsEmptyPickingLayers)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the region picking smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded(RenderBackend::Vulkan);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  const auto id = addRegionMeshForTest(doc).id();
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  setOrthographicTestView(engine, -134.f);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
+  auto& picking = engine.globalParas().pickingManager;
+  const auto path = directory.filePath(QStringLiteral("region.png"));
+
+  // The annotation emits no geometry picks. Its transform handle is the
+  // only pickable object, composited over an empty geometry layer.
+  doc.setObjSelected(id, true);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  ASSERT_TRUE(picking.hasVulkanTarget());
+  EXPECT_NE(picking.objectAtWidgetPos({160, 120}), nullptr);
+  EXPECT_LT(picking.depthAtWidgetPos({160, 120}), 1.f);
+  EXPECT_EQ(picking.objectAtWidgetPos({10, 10}), nullptr);
+
+  // Without handles, the empty geometry pass writes the target directly.
+  doc.setObjSelected(id, false);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  EXPECT_EQ(picking.objectAtWidgetPos({160, 120}), nullptr);
+  EXPECT_EQ(picking.depthAtWidgetPos({160, 120}), 1.f);
 }
 
 TEST(Z3DGeometryTest, OpenGLMeshForwardsTextureCoordinates)
@@ -6202,11 +6281,16 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
   ZVulkanLinearScript script(renderer, *backend, "mesh_clip_switch");
   size_t staged = 0;
   bool deviceLocalUpload = false;
-  const auto check = [&](uint32_t count, bool enabled, bool left, bool right) {
+  const auto check = [&](uint32_t count, bool enabled, bool left, bool right, size_t priorMeshBytes = 0) {
     SCOPED_TRACE(count);
     SCOPED_TRACE(enabled);
     {
       auto group = script.scopedSubmissionGroup();
+      if (priorMeshBytes > 0) {
+        script.commandsInSubmission("prior_uploads", {}, [&](Z3DRendererVulkanBackend& active) {
+          active.addMeshBytesStaged(priorMeshBytes);
+        });
+      }
       script.raster("mesh", {}, [&] {
         renderer.setActiveSurfaceWithLoadStore(target, LoadOp::Clear, StoreOp::Store, LoadOp::Clear, StoreOp::Store);
         renderer.renderVulkan(MonoEye, primitive);
@@ -6222,10 +6306,12 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
       script.commands("check_upload", {}, [&](Z3DRendererVulkanBackend& active) {
         active.requireCompletionSafePointWaitForActiveSubmission();
         const auto probe = active.suballocateUpload(4);
-        staged += active.meshBytesStagedThisFrame();
+        ASSERT_GE(active.meshBytesStagedThisFrame(), priorMeshBytes);
+        const auto meshBytes = active.meshBytesStagedThisFrame() - priorMeshBytes;
+        staged += meshBytes;
         deviceLocalUpload = active.uploadPageUseForRange(probe).deviceLocal;
         if (!renderer.currentRenderPassIsProgressive() && deviceLocalUpload) {
-          EXPECT_EQ(active.meshBytesStagedThisFrame(), 0u);
+          EXPECT_EQ(meshBytes, 0u);
         }
       });
     }
@@ -6261,8 +6347,10 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
   EXPECT_GT(reclaimed.resourcesReleased, 0u);
   check(0, true, true, false);
 
-  // A different-sized LOD on a host-only page should begin its replacement
-  // on the first tile. Both the upload and the subsequent draw must show it.
+  // Simulate earlier meshes exhausting the interactive copy budget without
+  // allocating their buffers. With automatic residency, a resized host-only
+  // LOD must still finish on the first tile. Strict budgets defer the copy.
+  constexpr size_t priorUploads = size_t{512} * 1024 * 1024;
   mesh.setVertices(std::vector<glm::vec3>{
     {0.1f, -0.8f, -2.f},
     {0.8f, -0.8f, -2.f},
@@ -6274,7 +6362,11 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
   primitive.setData(&meshes);
   primitive.setPerMeshPosTransforms(&transforms, &normals);
   const auto beforeResize = staged;
-  check(0, true, false, true);
+  check(0, true, false, true, priorUploads);
+  if (backend->device().residencyManager().strictBudgetActive()) {
+    EXPECT_EQ(staged, beforeResize);
+    check(0, true, false, true);
+  }
   if (!deviceLocalUpload) {
     EXPECT_GT(staged, beforeResize);
   }

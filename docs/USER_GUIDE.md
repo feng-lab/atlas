@@ -1245,8 +1245,12 @@ In general:
 
 #### Transparency, lighting, and fog
 
-- **Transparency**: choose a transparency method (Blend No Depth Mask, Blend Delayed, Dual Depth Peeling, Weighted Average, Weighted Blended).
-  - On Vulkan, **Per-Pixel Fragment List (PPLL Exact)** is also available for exact OIT (heavier than Dual Depth Peeling).
+- **Transparency** controls how overlapping translucent objects combine.
+  - On Vulkan, try **Per-Pixel Fragment List (PPLL Exact)** for complex translucent geometry.
+    It can be faster than repeated peeling, but its GPU memory use grows with resolution and the number of overlapping fragments.
+  - **Dual Depth Peeling** works on both backends. Try it for a few translucent layers or when fragment storage strains GPU memory.
+  - **Weighted Average** and **Weighted Blended** approximate transparency for fast previews.
+    **Blend No Depth Mask** and **Blend Delayed** are also available.
 - **Lighting**: adjust scene ambient and per-light parameters (positions/colors/attenuation).
 - **Fog** fades distant lit objects toward the fog colors. Adjust the range for linear fog or the density
   for exponential fog. The orientation axis stays clear.
@@ -1799,7 +1803,7 @@ Smaller caches can make revisiting the same areas slower.
 
 ### 11.3 Rendering Quality Tips
 
-1. Use Dual Depth Peeling for complex translucent scenes; on Vulkan, Per-Pixel Fragment List (PPLL Exact) gives exact results. Switch to Weighted Blended for faster previews.
+1. Choose a [transparency method](#transparency-lighting-and-fog) suited to the geometry and available GPU memory.
 2. Increase sampling rate for smoother DVR at the expense of performance.
 3. For EM datasets with dark zero-value background, use **Apply EM Preset** in **Object View Setting** so empty areas become transparent in both slice and volume rendering, and the 3D image object switches to **Direct Volume Rendering**.
 4. Use tiled exports for extremely high resolutions to avoid GPU texture limits.

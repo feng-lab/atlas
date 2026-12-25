@@ -282,11 +282,14 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
 
   m_backend.validateFormatsOrCrash(formats, "sphere");
 
+  const bool ddpHook = (shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit ||
+                        shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
   PipelineKey key;
   key.dynamicMaterial = payload.useDynamicMaterial && !pickingPass;
   key.fogMode =
     vulkan::geometryFogMode(renderer.sceneState().fog.mode, shaderHook, !pickingPass && payload.wantsLighting);
   key.shaderHookType = shaderHook;
+  key.omitClipDistances = vulkan::canOmitSphereAndConeClipDistances(shaderHook, batch.clipPlanes);
   key.colorFormats = formats.colorFormats;
   key.depthFormat = formats.depthFormat;
 
@@ -367,8 +370,6 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
     drawSpec.requirePushConstants = true;
   }
 
-  const bool ddpHook = (shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit ||
-                        shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
   if (absl::GetFlag(FLAGS_atlas_vk_cache_draw_secondaries) &&
       m_backend.device().context().supportsInlineAndSecondaryDynamicRendering() && payload.streamKey != 0 &&
       m_usedStaticVBThisFrame && allStaticSegments && !ddpHook) {
@@ -762,10 +763,12 @@ ZVulkanSpherePipelineContext::PipelineInstance& ZVulkanSpherePipelineContext::en
   };
 
   auto& device = m_backend.device();
+  const bool omitClipDistances = key.omitClipDistances && !vulkan::requiresClipDistanceWorkaround(device.context());
+  const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
   auto shader =
     std::make_unique<ZVulkanShader>(device,
-                                    ZVulkanShader::spirvResourcePath(QStringLiteral("sphere.vert.spv")),
-                                    ZVulkanShader::spirvResourcePath(selectFragmentShader(key.shaderHookType)),
+                                    ZVulkanShader::spirvResourcePath(prefix + QStringLiteral("sphere.vert.spv")),
+                                    ZVulkanShader::spirvResourcePath(prefix + selectFragmentShader(key.shaderHookType)),
                                     std::nullopt);
 
   vulkan::specializeGeometry(*shader,

@@ -680,6 +680,10 @@ TEST(ZVulkanShaderLayoutTest, CompiledUniformsAndPushConstantsMatchHost)
   ASSERT_TRUE(manifest.open(QIODevice::ReadOnly | QIODevice::Text));
   const auto shaders = QString::fromUtf8(manifest.readAll()).split('\n', Qt::SkipEmptyParts);
   ASSERT_FALSE(shaders.empty());
+  const auto unclippedShaders = QStringLiteral(ATLAS_UNCLIPPED_SHADERS).split(',');
+  for (const auto& shader : unclippedShaders) {
+    ASSERT_TRUE(shaders.contains(shader)) << shader.toStdString();
+  }
   QTemporaryDir temporary;
   ASSERT_TRUE(temporary.isValid());
   const auto debugFile = temporary.filePath(QStringLiteral("named.spv"));
@@ -694,8 +698,7 @@ TEST(ZVulkanShaderLayoutTest, CompiledUniformsAndPushConstantsMatchHost)
     runTool(ATLAS_GLSLC, {"-O", "-g", "--target-env=vulkan1.3", "-I", root + "/..", "-o", debugFile, source});
     const auto named = reflect(debugFile);
     checkModule(named, release, shader.toStdString());
-    if (shader == "mesh.vert" || shader == "mesh.frag" || shader == "wavg_init_mesh.frag" ||
-        shader == "wblended_init_mesh.frag") {
+    if (unclippedShaders.contains(shader)) {
       const auto unclipped = reflect(root + "/spv/unclipped_" + shader + ".spv");
       checkModule(named, unclipped, shader.toStdString());
       // Removing cuts must also remove their interpolated stage interface.
