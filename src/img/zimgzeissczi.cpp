@@ -18,6 +18,8 @@
 #include <boost/iostreams/stream.hpp>
 #include <algorithm>
 #include <array>
+#include <map>
+#include <set>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -381,6 +383,36 @@ bool hasOnlyPlanarTiles(const std::vector<CZITile>& tiles)
 auto planeKey(const CZITile& tile)
 {
   return std::tie(tile.ratio, tile.start.t, tile.start.z);
+}
+
+void removeIncompleteOverviews(std::vector<CZITile>& tiles)
+{
+  if (std::ranges::none_of(tiles, [](const CZITile& tile) {
+        return tile.ratio > 1;
+      })) {
+    return;
+  }
+  // A read selects one ratio for the entire scene. Compare actual native
+  // planes, including sparse acquisitions, independent of XY tiling and M.
+  // Keep stacks as ranges so indexing never expands a directory entry into
+  // a volume. Different stack partitions conservatively use a finer level.
+  using PlaneRange = std::array<index_t, 6>;
+  std::map<size_t, std::set<PlaneRange>> byRatio;
+  for (const auto& tile : tiles) {
+    byRatio[tile.ratio].insert({tile.start.t, tile.start.z, tile.start.c, tile.size.t, tile.size.z, tile.size.c});
+  }
+  const auto& native = byRatio[1];
+  std::set<size_t> incomplete;
+  for (const auto& [ratio, planes] : byRatio) {
+    if (ratio > 1 && !std::ranges::includes(planes, native)) {
+      incomplete.insert(ratio);
+    }
+  }
+  if (!incomplete.empty()) {
+    std::erase_if(tiles, [&](const CZITile& tile) {
+      return incomplete.contains(tile.ratio);
+    });
+  }
 }
 
 auto footprintKey(const CZITile& tile)
@@ -1729,6 +1761,7 @@ void ZImgZeissCZI::detectInfos(std::vector<ZImgInfo>& infos, std::ifstream& inpu
       }
       m_sceneTiles.back().push_back(std::move(tile));
     }
+    removeIncompleteOverviews(m_sceneTiles.back());
     // Like libCZI's scaling accessor, use M only at native resolution.
     // Stable ties preserve directory order, including unindexed tiles.
     // Only planar tiles can be grouped by starting T and Z. Stacks can

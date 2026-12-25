@@ -470,6 +470,183 @@ TEST(ZImgCziOverlap, JoinedPlanarScenesAndFilesUseOnlyCommonPyramidLevels)
   check({first, second}, false, 41, 215);
 }
 
+TEST(ZImgCziOverlap, OverviewMustCoverAcquiredPlanesBeforeJoining)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto peer = dir.filePath(QStringLiteral("peer.czi"));
+  writeCzi(peer,
+           {
+             {0, 0, 212},
+             {0, 0, 215, 0, 2}
+  });
+  const auto check = [&](const QString& path, int channel, int time, int z) {
+    const auto direct = readCzi(path, {}, 2);
+    EXPECT_EQ(*direct.data<uint8_t>(0, 0, z, channel, time), 52);
+    // A missing plane invalidates this ratio even for the planes it does contain.
+    EXPECT_EQ(*direct.data<uint8_t>(0, 0), 37);
+    QStringList files{path};
+    if (z > 0) {
+      files.push_back(peer);
+    }
+    ZImgSource source(files, Dimension::Z, false, {}, 0, FileFormat::ZeissCZI);
+    source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+    ZImgPack pack(source);
+    ASSERT_TRUE(pack.isDiskCached());
+    const auto image = pack.assembleChannelTime({2, 2, 1}, channel, time);
+    EXPECT_EQ(*image.data<uint8_t>(0, 0, z), 52);
+    if (z > 0) {
+      ASSERT_EQ(image.depth(), 3u);
+      EXPECT_EQ(*image.data<uint8_t>(0, 0, 2), 212);
+    }
+  };
+  const auto slice = dir.filePath(QStringLiteral("slice.czi"));
+  writeCzi(slice,
+           {
+             {0, 0, 37},
+             {.x = 0, .m = 0, .value = 52, .z = 1},
+             {0, 0, 41, 0, 2}
+  });
+  check(slice, 0, 0, 1);
+  const auto channel = dir.filePath(QStringLiteral("channel.czi"));
+  writeCzi(channel,
+           {
+             {0, 0, 37},
+             {0, 0, 52, 1},
+             {0, 0, 41, 0, 2}
+  });
+  check(channel, 1, 0, 0);
+  const auto time = dir.filePath(QStringLiteral("time.czi"));
+  writeCzi(time,
+           {
+             {0, 0, 37},
+             {.x = 0, .m = 0, .value = 52, .time = 1},
+             {0, 0, 41, 0, 2}
+  });
+  check(time, 0, 1, 0);
+}
+
+TEST(ZImgCziOverlap, DiscardedStackDoesNotSeparateNativeChannels)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("stack.czi"));
+  // The stacked overview lacks C1. After dropping it, the two Z0 tiles
+  // must be grouped together so the later channel can retain the first.
+  writeCzi(path,
+           {
+             {0, 0, 37},
+             {.x = 0, .m = 0, .value = 140, .z = 1},
+             {0, 1, 52, 1},
+             {.x = 0, .m = 0, .value = 41, .scale = 2, .depth = 2}
+  });
+  ZImgSource source(path, ZImgRegion(), 0, FileFormat::ZeissCZI);
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgPack pack(source);
+  ASSERT_TRUE(pack.isDiskCached());
+  const auto channel = pack.assembleChannelTime({1, 1, 1}, 0, 0);
+  EXPECT_EQ(*channel.data<uint8_t>(0, 0, 0), 37);
+  EXPECT_EQ(*channel.data<uint8_t>(0, 0, 1), 140);
+  EXPECT_EQ(*pack.assembleChannelTime({2, 2, 1}, 1, 0).data<uint8_t>(0, 0), 52);
+}
+
+TEST(ZImgCziOverlap, SparseAcquisitionKeepsCompleteOverview)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("sparse.czi"));
+  writeCzi(path,
+           {
+             {0, 0, 37},
+             {.x = 0, .m = 0, .value = 52, .z = 2},
+             {0, 0, 41, 0, 2},
+             {.x = 0, .m = 0, .value = 57, .scale = 2, .z = 2}
+  });
+  const auto image = readCzi(path, {}, 2);
+  ASSERT_EQ(image.depth(), 3u);
+  EXPECT_EQ(*image.data<uint8_t>(0, 0, 0), 41);
+  EXPECT_EQ(*image.data<uint8_t>(0, 0, 1), 0);
+  EXPECT_EQ(*image.data<uint8_t>(0, 0, 2), 57);
+  ZImgSource source(path, ZImgRegion(), 0, FileFormat::ZeissCZI);
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgPack pack(source);
+  ASSERT_TRUE(pack.isDiskCached());
+  EXPECT_EQ(pack.assembleChannelTime({2, 2, 1}, 0, 0), image);
+}
+
+TEST(ZImgCziOverlap, JoinedOverviewCropsUseTheGlobalPixelGrid)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto second = dir.filePath(QStringLiteral("second.czi"));
+  writeCzi(second,
+           {
+             {0, 0, 212},
+             {0, 0, 215, 0, 2},
+             {0, 0, 219, 0, 4}
+  });
+  for (const auto axis : {Dimension::X, Dimension::Y}) {
+    const bool horizontal = axis == Dimension::X;
+    const auto first = dir.filePath(horizontal ? QStringLiteral("wide.czi") : QStringLiteral("tall.czi"));
+    const int dx = horizontal ? 1 : 0;
+    const int dy = horizontal ? 0 : 1;
+    writeCzi(first,
+             {
+               {.x = 0, .m = 0, .value = 37, .width = 8 + dx, .height = 4 + dy},
+               {.x = 0, .m = 0, .value = 41, .scale = 2, .width = 8 + 2 * dx, .height = 4 + 2 * dy},
+               {.x = 0, .m = 0, .value = 45, .scale = 4, .width = 8 + 4 * dx, .height = 4 + 4 * dy}
+    });
+    ZImgSource source(QStringList{first, second}, axis, false, {}, 0, FileFormat::ZeissCZI, /*expandXY=*/false);
+    source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+    ZImgPack pack(source);
+    ASSERT_TRUE(pack.isDiskCached());
+    for (const auto scale : {2_uz, 4_uz}) {
+      const auto x = horizontal ? (pack.imgInfo().width - 1) / scale : 0;
+      const auto y = horizontal ? 0 : (pack.imgInfo().height - 1) / scale;
+      auto pixel = pack.imgInfo();
+      pixel.width = pixel.height = 1;
+      constexpr auto bypass = ZImgPack::ReadRegionCachePolicy::Bypass;
+      const auto crop = folly::coro::blockingWait(
+        pack.readRegionToImgAsync(scale, 1, x, y, 0, 0, 0, pixel, 0., 255., nullptr, {}, bypass));
+      ASSERT_TRUE(crop);
+      const auto full = pack.assembleChannelTime({scale, scale, 1}, 0, 0);
+      ASSERT_LT(x, full.width());
+      ASSERT_LT(y, full.height());
+      EXPECT_EQ(*full.data<uint8_t>(x, y), scale == 2 ? 215 : 219);
+      EXPECT_EQ(*crop->data<uint8_t>(0, 0), *full.data<uint8_t>(x, y));
+    }
+  }
+}
+
+TEST(ZImgCziOverlap, ShortOverviewCannotLeaveAGapAtTheJoin)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto first = dir.filePath(QStringLiteral("first.czi"));
+  const auto second = dir.filePath(QStringLiteral("second.czi"));
+  // At 4x the first file stops at column 8. The next file starts at
+  // column 9, so neither overview supplies the sample at 8.
+  writeCzi(first,
+           {
+             {.x = 0, .m = 0, .value = 37, .width = 9},
+             {.x = 0, .m = 0, .value = 41, .scale = 4, .width = 8}
+  });
+  writeCzi(second,
+           {
+             {.x = 0, .m = 0, .value = 37, .width = 11},
+             {.x = 0, .m = 0, .value = 215, .scale = 4, .width = 12}
+  });
+  ZImgSource source(QStringList{first, second}, Dimension::X, false, {}, 0, FileFormat::ZeissCZI, /*expandXY=*/false);
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgPack pack(source);
+  ASSERT_TRUE(pack.isDiskCached());
+  const auto image = pack.assembleChannelTime({4, 4, 1}, 0, 0);
+  ASSERT_EQ(image.width(), 5u);
+  for (size_t x = 0; x < image.width(); ++x) {
+    EXPECT_EQ(*image.data<uint8_t>(x, 0), 37);
+  }
+}
+
 TEST(ZImgCziOverlap, PyramidUsesDirectoryOrderAtReducedResolution)
 {
   QTemporaryDir dir;

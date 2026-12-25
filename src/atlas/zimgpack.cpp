@@ -4022,18 +4022,18 @@ std::array<uint8_t, 32> ZImgPack::datasetFingerprintForCache() const
       const std::string sourceJson = jsonToString(m_imgSource);
       updateBytesWithLen(sourceJson.data(), sourceJson.size());
     }
-    // Older CZI regions and previews can contain raw acquisition seams or
-    // incorrect stack overlaps. Keep other formats' cache entries usable.
+    // Older CZI regions and previews can contain acquisition seams, incorrect
+    // stack overlaps or blank planes from a partial overview.
     if (m_imgSource.format == FileFormat::ZeissCZI ||
         (m_imgSource.format == FileFormat::Unknown && std::ranges::any_of(m_imgSource.filenames, [](const QString& fn) {
            return fn.endsWith(QStringLiteral(".czi"), Qt::CaseInsensitive);
          }))) {
-      static constexpr char kCziMosaicVersion[] = "czi_mosaic_v2";
+      static constexpr char kCziMosaicVersion[] = "czi_mosaic_v3";
       updateBytesWithLen(kCziMosaicVersion, sizeof(kCziMosaicVersion) - 1);
     }
-    // Older joined images could select an overview absent from some inputs.
+    // Older joins could select an absent overview or misalign a cropped tile.
     if (m_imgSource.catDim != Dimension::C && (m_imgSource.catScenes || m_imgSource.filenames.size() > 1)) {
-      static constexpr char kJoinedPyramidVersion[] = "common_pyramid_v1";
+      static constexpr char kJoinedPyramidVersion[] = "common_pyramid_v2";
       updateBytesWithLen(kJoinedPyramidVersion, sizeof(kJoinedPyramidVersion) - 1);
     }
 

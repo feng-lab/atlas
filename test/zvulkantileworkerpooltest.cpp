@@ -6116,6 +6116,21 @@ TEST(Z3DGeometryTest, VulkanForwardedGeometrySurvivesRendererAddressReuse)
       mesh->setDataColors(&colors);
       mesh->setColorSource(MeshColorSource::CustomColor);
       check(*mesh, x);
+      {
+        // Leave exactly one new vertex segment free under a strict cap.
+        // Heap usage outside the cap must not displace this idle mesh.
+        absl::FlagSaver budgetFlags;
+        constexpr uint64_t segment = 32u * 1024 * 1024;
+        auto& residency = device.residencyManager();
+        ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(8 * segment)));
+        const auto used = residency.allocationPressureFor(0).usageBytes;
+        ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(used + segment)));
+        ASSERT_FALSE(residency.allocationPressureFor(segment).needsReclaim());
+        auto vertices = backend->allocateStaticVB(segment);
+        ASSERT_TRUE(vertices);
+        EXPECT_EQ(residency.allocationPressureFor(0).usageBytes, used + segment);
+        backend->releaseStaticSlice(vertices);
+      }
       // Force an idle static-cache eviction with the renderer still alive.
       // Both slots must rebuild without consuming another uniform pair.
       using Manager = ZVulkanResidencyManager;
@@ -6186,6 +6201,7 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
   primitive.setPerMeshPosTransforms(&transforms, &normals);
   ZVulkanLinearScript script(renderer, *backend, "mesh_clip_switch");
   size_t staged = 0;
+  bool deviceLocalUpload = false;
   const auto check = [&](uint32_t count, bool enabled, bool left, bool right) {
     SCOPED_TRACE(count);
     SCOPED_TRACE(enabled);
@@ -6207,7 +6223,8 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
         active.requireCompletionSafePointWaitForActiveSubmission();
         const auto probe = active.suballocateUpload(4);
         staged += active.meshBytesStagedThisFrame();
-        if (!renderer.currentRenderPassIsProgressive() && active.uploadPageUseForRange(probe).deviceLocal) {
+        deviceLocalUpload = active.uploadPageUseForRange(probe).deviceLocal;
+        if (!renderer.currentRenderPassIsProgressive() && deviceLocalUpload) {
           EXPECT_EQ(active.meshBytesStagedThisFrame(), 0u);
         }
       });
@@ -6244,10 +6261,31 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
   EXPECT_GT(reclaimed.resourcesReleased, 0u);
   check(0, true, true, false);
 
+  // A different-sized LOD on a host-only page should begin its replacement
+  // on the first tile. Both the upload and the subsequent draw must show it.
+  mesh.setVertices(std::vector<glm::vec3>{
+    {0.1f, -0.8f, -2.f},
+    {0.8f, -0.8f, -2.f},
+    {0.8f, 0.8f,  -2.f},
+    {0.1f, 0.8f,  -2.f}
+  });
+  mesh.setIndices({0, 1, 2, 0, 2, 3});
+  mesh.generateNormals();
+  primitive.setData(&meshes);
+  primitive.setPerMeshPosTransforms(&transforms, &normals);
+  const auto beforeResize = staged;
+  check(0, true, false, true);
+  if (!deviceLocalUpload) {
+    EXPECT_GT(staged, beforeResize);
+  }
+  const auto afterResize = staged;
+  check(0, true, false, true);
+  EXPECT_EQ(staged, afterResize);
+
   // Progressive regions still promote stable geometry on all devices.
   renderer.setCurrentRenderPassIsProgressive(true);
-  check(0, true, true, false);
-  check(0, true, true, false);
+  check(0, true, false, true);
+  check(0, true, false, true);
   EXPECT_GT(staged, 0u);
 }
 

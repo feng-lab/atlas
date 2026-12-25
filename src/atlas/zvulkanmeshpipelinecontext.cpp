@@ -341,8 +341,7 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
     }
   }
 
-  const bool tiledExport = renderer.viewState().tile.has_value() && !renderer.currentRenderPassIsProgressive();
-  uploadGeometry(payload, tiledExport);
+  uploadGeometry(payload, renderer);
   if (m_draws.empty() || m_vertexCount == 0) {
     return;
   }
@@ -1328,7 +1327,18 @@ ZVulkanMeshPipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     }
   };
 
-  const auto prefix = key.omitClipDistances ? QStringLiteral("unclipped_") : QString{};
+  bool omitClipDistances = key.omitClipDistances;
+#if defined(__APPLE__)
+  // On Intel macOS, the unclipped opaque shader can leave fully covered
+  // tiles sampling as depth zero during OIT resolve. Keep the clip-capable
+  // shader pair on that path. Query the device only on a pipeline cache miss.
+  constexpr uint32_t intelVendorId = 0x8086;
+  if (omitClipDistances && key.shaderHookType == Z3DRendererBase::ShaderHookType::Normal &&
+      device.context().physicalDevice().getProperties().vendorID == intelVendorId) {
+    omitClipDistances = false;
+  }
+#endif
+  const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
   const auto fragmentShader = prefix + selectFragmentShader(key.shaderHookType);
 
   const bool depthOnlyPass = (key.shaderHookType == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit ||
@@ -1502,7 +1512,7 @@ ZVulkanMeshPipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
   return inserted->second;
 }
 
-void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload, bool tiledExport)
+void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload, const Z3DRendererBase& renderer)
 {
   m_draws.clear();
   m_vertexCount = 0;
@@ -1883,8 +1893,9 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload, bool
     // When the complete upload is already device-local, keep its placement
     // stable instead of duplicating each segment in a static buffer. Leave
     // existing static entries and their pending replacements on the usual path.
-    if (tiledExport && !payload.perMeshPosTransforms.empty() && page.deviceLocal &&
-        (!entryPtr || !entryPtr->promoted)) {
+    const auto& tile = renderer.viewState().tile;
+    const bool tiledLod = tile && !renderer.currentRenderPassIsProgressive() && !payload.perMeshPosTransforms.empty();
+    if (tiledLod && page.deviceLocal && (!entryPtr || !entryPtr->promoted)) {
       auto& entry = m_streamCoordinator.ensureEntry(key);
       entry.unchangedFrames = 0;
       rememberUpload(entry);
@@ -2073,7 +2084,12 @@ void ZVulkanMeshPipelineContext::uploadGeometry(const MeshPayload& payload, bool
       const bool sizeUnchanged = entry.activeState.vertexCount == currentState.vertexCount &&
                                  entry.activeState.indexCount == currentState.indexCount;
       if (entry.promoted && !sizeUnchanged) {
-        if (entry.unchangedFrames >= kPromotionThreshold) {
+        // A resized LOD will be drawn again across tiles. Start the bounded
+        // replacement now so later tiles need fewer reads from host memory.
+        // A split upload has no single page with known placement.
+        const bool reuseAcrossTiles =
+          tiledLod && tile->validOutputExtent() != tile->fullOutputExtent() && page.current != 0 && !page.deviceLocal;
+        if (reuseAcrossTiles || entry.unchangedFrames >= kPromotionThreshold) {
           progressReplacement(entry);
         }
       } else if (entry.promoted) {

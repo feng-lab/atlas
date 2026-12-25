@@ -395,7 +395,7 @@ private:
   PipelineInstance& ensurePipeline(const PipelineKey& key, const vulkan::AttachmentFormats& formats);
   vk::PipelineVertexInputStateCreateInfo makeVertexInputState() const;
 
-  void uploadGeometry(const MeshPayload& payload, bool tiledExport);
+  void uploadGeometry(const MeshPayload& payload, const Z3DRendererBase& renderer);
 };
 
 } // namespace nim

@@ -1075,6 +1075,11 @@ changes.
   reference. The single-pass shortcut preserved all 18 frames at both automatic and
   768 MiB budgets. The experimental pair lost the only layer in
   `VulkanPeelsTransformedSlopingMesh`. Preserve exact depth comparisons.
+- [x] **Preserve opaque mesh depth on Intel macOS.** With the unclipped shader pair,
+  the UHD 630 passed the hardware depth tests but sampled zero depth at 18,752 of
+  20,716 opaque pixels during composition. Keeping the clip-capable pair for normal
+  mesh draws restored every covered depth. Retest `VulkanPeelsPastTransparentBackLayers`
+  before enabling the shortcut again. The Radeon retains the unclipped path.
 - [x] **Check mixed-scene overhead.** Six pairs of an 18-frame zoom through three meshes
   and 201 SWCs from `testscene2.scene` averaged 2.330 versus 2.347 seconds for the export phase.
   Repeating with the intermediate packing build in all six orders gave 2.336 seconds for the

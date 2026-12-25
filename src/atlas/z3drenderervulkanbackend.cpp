@@ -5276,14 +5276,16 @@ size_t Z3DRendererVulkanBackend::evictColdStaticCacheForPressure(StaticPressureD
     return 0;
   }
 
-  const auto budget = m_sharedDevice->deviceLocalBudget();
+  // Explicit limits charge managed resources. Driver heap usage also
+  // includes staging and allocator reserves that cannot evict geometry.
+  const auto budget = m_sharedDevice->residencyManager().allocationPressureFor(0u);
   const uint64_t cappedGrowthBytes = growthBytes > std::numeric_limits<uint64_t>::max()
                                        ? std::numeric_limits<uint64_t>::max()
                                        : static_cast<uint64_t>(growthBytes);
   const uint64_t projectedUsage = budget.usageBytes > std::numeric_limits<uint64_t>::max() - cappedGrowthBytes
                                     ? std::numeric_limits<uint64_t>::max()
                                     : budget.usageBytes + cappedGrowthBytes;
-  const uint64_t budgetBytes = m_sharedDevice->residencyManager().effectiveBrokerBudgetBytes();
+  const uint64_t budgetBytes = budget.budgetBytes;
   if (!force) {
     if (budgetBytes == 0 || projectedUsage <= budgetBytes) {
       return 0;

@@ -228,40 +228,52 @@ void collectFileInfo(
   const auto levelOf = [](const auto& tile) {
     return Level{tile->xRatio, tile->yRatio, tile->zRatio};
   };
-  const auto levelsOf = [&](const auto& tiles) {
+  const auto levelsOf = [&](const auto& tiles, const ZImgInfo& info) {
     std::set<Level> levels;
     for (const auto& tile : tiles) {
+      // A floor-sized overview can end before the next contributor's
+      // first sample. Require a tile reaching the end along the join axis.
+      if ((catDim == Dimension::X && tile->xRatio > 1 && tile->x + tile->width < info.sWidth()) ||
+          (catDim == Dimension::Y && tile->yRatio > 1 && tile->y + tile->height < info.sHeight()) ||
+          (catDim == Dimension::Z && tile->zRatio > 1 && tile->z + tile->depth < info.sDepth())) {
+        continue;
+      }
       levels.insert(levelOf(tile));
     }
     return levels;
   };
 
-  const bool joinTiles = subBlocks && catDim != Dimension::C;
+  const bool joinTiles = subBlocks && catDim != Dimension::C && (!infoTuple.empty() || (catScenes && res.size() > 1));
   const size_t outputs = catScenes ? 1 : res.size();
   for (size_t dst = 0; dst < outputs; ++dst) {
     auto& info = res[dst];
-    auto common = joinTiles ? levelsOf((*subBlocks)[dst]) : std::set<Level>{};
-    bool partial = false;
+    auto common = joinTiles ? levelsOf((*subBlocks)[dst], info) : std::set<Level>{};
     const auto append = [&](const ZImgInfo& next, const std::vector<std::shared_ptr<ZImgSubBlock>>* tiles) {
       if (tiles) {
-        const auto levels = levelsOf(*tiles);
-        if (levels != common) {
-          partial = true;
-          std::erase_if(common, [&](const auto& level) {
-            return !levels.contains(level);
-          });
-        }
+        const auto levels = levelsOf(*tiles, next);
+        std::erase_if(common, [&](const auto& level) {
+          return !levels.contains(level);
+        });
         const auto offset = info.ssize(catDim);
+        // Place the contributor at the first sample on the global grid at
+        // or beyond its native start. Rounding after subtracting a crop
+        // origin can move the same tile by one pixel at a half-step join.
+        const auto levelOffset = [offset](size_t ratio) {
+          const auto step = static_cast<index_t>(ratio);
+          CHECK(step > 0);
+          const auto remainder = offset % step;
+          return remainder == 0 ? offset : offset + (step - remainder);
+        };
         for (const auto& tile : *tiles) {
           switch (catDim) {
             case Dimension::X:
-              tile->x += offset;
+              tile->x += levelOffset(tile->xRatio);
               break;
             case Dimension::Y:
-              tile->y += offset;
+              tile->y += levelOffset(tile->yRatio);
               break;
             case Dimension::Z:
-              tile->z += offset;
+              tile->z += levelOffset(tile->zRatio);
               break;
             case Dimension::T:
               tile->t += offset;
@@ -293,7 +305,7 @@ void collectFileInfo(
         append(infos[dst], joinTiles ? &blocks[dst] : nullptr);
       }
     }
-    if (partial) {
+    if (joinTiles) {
       std::erase_if((*subBlocks)[dst], [&](const auto& tile) {
         return !common.contains(levelOf(tile));
       });
