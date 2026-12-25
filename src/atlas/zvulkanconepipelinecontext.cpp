@@ -828,7 +828,9 @@ ZVulkanConePipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     }
   };
 
-  const bool omitClipDistances = key.omitClipDistances && !vulkan::requiresClipDistanceWorkaround(device.context());
+  const bool omitClipDistances =
+    key.omitClipDistances &&
+    !vulkan::requiresClipDistanceWorkaround(device.context(), vulkan::ClipGeometry::SphereOrCone);
   const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
   const auto vertName =
     prefix + (key.useConeShader2 ? QStringLiteral("cone_2.vert.spv") : QStringLiteral("cone.vert.spv"));

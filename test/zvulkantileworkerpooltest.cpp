@@ -2650,6 +2650,10 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
   state["Opacity Float"] = 0.5;
   engine.read(id, state);
   engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  // An oblique view exposes changes in the eye-space proxy calculations.
+  auto oblique = engine.camera().get();
+  oblique.setCamera(center + glm::vec3(42.f, -13.f, 128.f), center, {0.f, 1.f, 0.f});
+  engine.camera().set(oblique);
   std::vector<QString> methods{QStringLiteral("Dual Depth Peeling")};
   if (backend == RenderBackend::Vulkan) {
     methods.push_back(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
@@ -2665,6 +2669,13 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
     ASSERT_EQ(uncut.size(), QSize(width, height));
     auto& cut = engine.globalParas().globalXCut;
     cut.setMode(ZCutSpanParameter::Mode::Normalized);
+    // Activate clipping without rejecting any node center or segment midpoint.
+    cut.setNormalized({0., 0.99});
+    ASSERT_GT(cut.upperValue(), center.x + 36.f);
+    ASSERT_LT(cut.upperValue(), cut.maximum());
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+    EXPECT_EQ(QImage(output), uncut);
+
     cut.setNormalized({0., 0.35});
     ASSERT_GT(cut.upperValue(), retained.x);
     ASSERT_LT(cut.upperValue(), center.x);

@@ -870,7 +870,9 @@ changes.
 - [x] **Isolate PPLL color differences on repeated views.** Across 18 stationary 420 × 316
   frames of 201 half-transparent SWCs at 2×2 supersampling, all nine varying pixels contained
   fragments with identical depth and different colors. Opacity stayed fixed. Each pixel's
-  fragment count agreed with its number of writes.
+  fragment count agreed with its number of writes. On the M5 Pro, all 694 changed
+  pixel observations across three settled Qt views also had exact depth ties. The
+  production sort and the private short-list experiment marked the same pixels.
   A diagnostic assigning the same shade only to tied fragments eliminated the variation, including
   on return from fog. Preserve the existing [equal-depth policy](DEVELOPER_GUIDE.md#L2067) until
   there is a meaningful ordering rule for coincident surfaces.
@@ -936,11 +938,17 @@ changes.
   budgeting, 4K took 1.742 and 1.716 seconds respectively. Across 14 automatic-budget
   pairs at 2160 × 2160, export time rose 0.9% while summed GPU time fell 0.15%.
   All 216 paired timing frames matched. These measurements exclude video compression.
-- [ ] **Check remaining geometry pressure before changing eviction order.** The mixed
-  677 MiB case barely fits on the first tile. Preserving the previous output on later
-  tiles leaves too little room for all cached geometry. Also check Stay On Top layers and
-  peel groups that finish without a convergence readback. Preserve tile boundaries and
-  compare total export time before adding another recovery path.
+- [ ] **Prioritize PPLL and shared geometry work.** Use PPLL for the primary Vulkan
+  measurement and keep DDP for OpenGL comparisons and scenes limited by fragment storage.
+  With 201 half-transparent SWCs and three meshes at 840 × 632 on the M5 Pro, Qt painted
+  54 rotation and 38 pan updates during two drags per gesture. Vulkan DDP first updated
+  after release. Compare how many views reach the screen during motion as well as how
+  soon the final view appears.
+
+  A Vulkan DDP experiment saved 31–41% on six-frame 4K Stay On Top exports at 744 MiB.
+  It needed separate rules for overlay depth, glow and previous outputs. Defer those
+  changes. Check repeatability when memory pressure changes the subdivision of a
+  stationary view before adding more eviction rules.
 - [x] **Preserve slice detail during export when the working set exceeds capacity.** On the M5 Pro
   at 4K and 1,680 MiB, preview substitution on the 30 GiB volume changed 1,896,509 Vulkan pixels
   with the default still layout. The maximum difference from automatic budgeting fell from 224
@@ -1167,8 +1175,11 @@ changes.
   The earlier peeling change took the same cases from 35.03 to 23.61 ms and from 34.81 to
   24.79 ms. Each comparison uses warm renderer medians from opposite-order pairs.
   The 201-SWC peeling control on UHD 630 changed 40 pixels over three frames without the
-  clip outputs. Keep the clip-capable pairs on Intel GPUs under macOS. Check both methods
-  on Apple silicon for coverage and performance regressions.
+  clip outputs. On the M5 Pro, enabling a cut that rejected no nodes changed up to
+  187 PPLL pixels and 2,369 DDP pixels in an oblique view. Keep the clip-capable sphere
+  and cone programs on Apple and Intel GPUs under macOS. This cost about 1.7 ms per
+  frame with PPLL and a slice on the M5 Pro. Test both methods with a cut
+  that retains every primitive as well as one that removes geometry.
 - [x] **Reduce dense mesh peeling cost.** Both backends skip lighting for fragments outside
   the two current color layers. Vulkan checks the remaining depth interval once per pixel
   in the back blend when a later draw or CPU readback needs it. On the M5 Pro at 1280 × 960,
@@ -1194,6 +1205,12 @@ changes.
   picking on both backends. Desktop screenshots and interactive tiles retain it.
 - [ ] Repeat the compact PPLL comparison on a discrete GPU. Measure transparency and picking
   separately and warm every frame in flight before comparing timings.
+- [ ] **Evaluate PPLL sorting on representative depth distributions.** Sorting up to 32
+  fragments in private arrays reduced M5 Pro renderer time for 32 reversed layers from
+  12.0 to 6.5 ms. In the dense SWC scene the resolve itself went from 0.48 to 0.54 ms.
+  Keep the current sort pending a repeatable benefit on ordinary scenes. Preserve all
+  fragments above the crossover and separate equal-depth color variation from coverage
+  changes.
 - [x] **Add opt-in compute discovery for paged volumes.** Use
   `--atlas_vk_compute_blockid_discovery=true` with GPU-unique compaction. Both paths share
   traversal and visit each output pixel. Compute marks the bitset directly and reuses list

@@ -763,7 +763,9 @@ ZVulkanSpherePipelineContext::PipelineInstance& ZVulkanSpherePipelineContext::en
   };
 
   auto& device = m_backend.device();
-  const bool omitClipDistances = key.omitClipDistances && !vulkan::requiresClipDistanceWorkaround(device.context());
+  const bool omitClipDistances =
+    key.omitClipDistances &&
+    !vulkan::requiresClipDistanceWorkaround(device.context(), vulkan::ClipGeometry::SphereOrCone);
   const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
   auto shader =
     std::make_unique<ZVulkanShader>(device,

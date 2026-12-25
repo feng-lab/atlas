@@ -1327,7 +1327,7 @@ ZVulkanMeshPipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
 
   const bool omitClipDistances =
     key.omitClipDistances && (key.shaderHookType != Z3DRendererBase::ShaderHookType::Normal ||
-                              !vulkan::requiresClipDistanceWorkaround(device.context()));
+                              !vulkan::requiresClipDistanceWorkaround(device.context(), vulkan::ClipGeometry::Mesh));
   const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
   const auto fragmentShader = prefix + selectFragmentShader(key.shaderHookType);
 
