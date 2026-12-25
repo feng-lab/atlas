@@ -39,51 +39,36 @@ layout(set = 1, binding = 3, std430) buffer BlockSums
   uint sums[];
 } outSums;
 
-shared uint shData[256];
+shared uint shData[gl_WorkGroupSize.x];
 
 void main()
 {
   const uint block = pc.baseBlock + gl_WorkGroupID.x;
   const uint lane = gl_LocalInvocationID.x;
-  const uint idx = block * 256u + lane;
+  const uint idx = block * gl_WorkGroupSize.x + lane;
 
-  shData[lane] = (idx < params.pixelCount) ? inOutCounts.counts[idx] : 0u;
+  const uint count = idx < params.pixelCount ? inOutCounts.counts[idx] : 0u;
+  uint sum = count;
+  shData[lane] = count;
 
-  // Blelloch scan (exclusive) in shared memory.
-  uint offset = 1u;
-  for (uint d = 256u >> 1; d > 0u; d >>= 1u) {
+  // Sklansky inclusive scan. Only the right half of each group writes,
+  // so the left half's final sum is stable for the entire stage.
+  for (uint stride = 1u; stride < gl_WorkGroupSize.x; stride <<= 1u) {
     barrier();
-    if (lane < d) {
-      const uint ai = offset * (2u * lane + 1u) - 1u;
-      const uint bi = offset * (2u * lane + 2u) - 1u;
-      shData[bi] += shData[ai];
-    }
-    offset <<= 1u;
-  }
-
-  barrier();
-  if (lane == 0u) {
-    outSums.sums[block] = shData[255u];
-    shData[255u] = 0u;
-  }
-
-  for (uint d = 1u; d < 256u; d <<= 1u) {
-    offset >>= 1u;
-    barrier();
-    if (lane < d) {
-      const uint ai = offset * (2u * lane + 1u) - 1u;
-      const uint bi = offset * (2u * lane + 2u) - 1u;
-      const uint t = shData[ai];
-      shData[ai] = shData[bi];
-      shData[bi] += t;
+    if ((lane & stride) != 0u) {
+      const uint leftLast = (lane & ~(stride - 1u)) - 1u;
+      sum += shData[leftLast];
+      shData[lane] = sum;
     }
   }
 
-  barrier();
-
+  // Zero-filled lanes carry the total through a partial block. Each lane
+  // already has its own inclusive sum, so no final barrier is needed.
+  if (lane == gl_WorkGroupSize.x - 1u) {
+    outSums.sums[block] = sum;
+  }
   if (idx < params.pixelCount) {
-    outOffsets.offsets[idx] = shData[lane];
-    // This lane owns the counter. Store will count actual writes from zero.
+    outOffsets.offsets[idx] = sum - count;
     inOutCounts.counts[idx] = 0u;
   }
 }

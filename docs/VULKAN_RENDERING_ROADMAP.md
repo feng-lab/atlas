@@ -1258,6 +1258,34 @@ changes.
   picking on both backends. Desktop screenshots and interactive tiles retain it.
 - [ ] Repeat the compact PPLL and local sorting comparisons on a discrete GPU.
   Measure transparency and picking separately and warm every frame in flight.
+- [x] **Write complete PPLL records and reduce local scan barriers.** Initializing
+  the existing sort field completed each 24-byte write. Writing that field separately
+  gave a similar speedup on the M5 Pro. The Sklansky scan uses eight barriers instead
+  of eighteen with the same shared storage. In the mixed scene, the two local scans
+  together fell from 0.54 to 0.38 ms per frame. A GPU check of 469 scan cases matched
+  CPU offsets, block sums and cleared counters, including split dispatches.
+
+  In four pairs of 36-frame runs at 1280 × 960, mean warm renderer medians fell
+  from 8.31 to 7.19 ms for three meshes and from 24.17 to 22.57 ms with 201 SWCs.
+  With profiling off, mean time for an eight-frame 4K mesh export fell from
+  1.206 to 1.061 seconds across the two execution orders.
+  The 22 camera views agreed on per-pixel counts and writes. With diagnostic
+  ordering of equal depths all 22 images matched.
+
+  The eight-layer case at 1024 × 768 remains variable. With default profiling,
+  eight pairs of 96-frame exports averaged 5.13 and 5.30 ms per frame before
+  and after the change. With profiling off, four pairs went from 4.89 to
+  4.51 ms. At 1920 × 1440 both configurations improved. Retest the complete
+  write and scan on discrete GPUs before generalizing the M5 Pro timings.
+- [ ] **Verify tighter sphere and cone bounds on both APIs.** Across three
+  M5 Pro views, the SWC sphere quads covered 3.6–4.0 samples per accepted hit
+  and the cone quads covered 5.8–6.4. In private Vulkan builds, rounding to
+  pixel edges with a 1/16-pixel margin around sample centers reduced warm
+  rendering from 22.60 to 18.04 ms on the mixed scene and from 19.64 to
+  15.31 ms for SWCs alone. All 22 views matched with controlled depth ties
+  and nine geometry tests passed. Check near-eye, off-axis, tiled and extreme
+  coordinate cases before changing the shared bounds. Keep the hit calculations
+  intact. Removing lighting alone changed one view's total by three fragments.
 - [x] **Keep short PPLL sorts local.** In four alternating pairs of 36-frame
   exports at 1280 × 960 on the M5 Pro, mean warm renderer medians fell from
   8.94 to 8.24 ms for three meshes and from 24.52 to 24.06 ms with 201 SWCs.

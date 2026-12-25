@@ -6084,10 +6084,15 @@ TEST(Z3DGeometryTest, VulkanPpllSortsTransparentStacksAcrossDepths)
   params.lightAmbients.front()->set(glm::vec4(0.f));
   params.lightSpeculars.front()->set(glm::vec4(0.f));
   params.sceneAmbient.set(glm::vec4(0.f));
+  // Shift the nonuniform stacks across scan lanes on each row and leave a
+  // partial final block. One sample per pixel keeps the scan width explicit.
+  params.geometriesAAMode.select(QStringLiteral("None"));
+  constexpr int width = 321;
+  constexpr int height = 241;
   const auto path = directory.filePath(QStringLiteral("stacks.png"));
-  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, width, height));
   const QImage image(path);
-  ASSERT_EQ(image.size(), QSize(320, 240));
+  ASSERT_EQ(image.size(), QSize(width, height));
   for (size_t column = 0; column < counts.size(); ++column) {
     SCOPED_TRACE(column);
     const int count = counts[column];
@@ -6095,15 +6100,18 @@ TEST(Z3DGeometryTest, VulkanPpllSortsTransparentStacksAcrossDepths)
     const double transmission = 1. - 2. / count;
     const double red = 1. - std::pow(transmission, count / 2);
     const double alpha = occluded ? 1. : 1. - std::pow(transmission, count);
-    const auto center = engine.camera().get().worldToScreen({centerX(column), 48.f, 4.f}, {0, 0, 320, 240});
+    const auto center = engine.camera().get().worldToScreen({centerX(column), 48.f, 4.f}, {0, 0, width, height});
     ASSERT_GE(center.x, 0.f);
     ASSERT_LT(center.x, image.width());
-    const QColor pixel = image.pixelColor(static_cast<int>(center.x), 120);
-    // PNG stores straight color after the premultiplied render target is quantized.
-    EXPECT_NEAR(pixel.alpha(), 255. * alpha, 2.);
-    EXPECT_NEAR(pixel.red(), 255. * red / alpha, 2.);
-    EXPECT_NEAR(pixel.green(), occluded ? 0. : 255. * (alpha - red) / alpha, 2.);
-    EXPECT_NEAR(pixel.blue(), occluded ? 255. * (1. - red) : 0., 2.);
+    for (int y = height / 2 - 8; y <= height / 2 + 8; ++y) {
+      SCOPED_TRACE(y);
+      const QColor pixel = image.pixelColor(static_cast<int>(center.x), y);
+      // PNG stores straight color after the premultiplied render target is quantized.
+      EXPECT_NEAR(pixel.alpha(), 255. * alpha, 2.);
+      EXPECT_NEAR(pixel.red(), 255. * red / alpha, 2.);
+      EXPECT_NEAR(pixel.green(), occluded ? 0. : 255. * (alpha - red) / alpha, 2.);
+      EXPECT_NEAR(pixel.blue(), occluded ? 255. * (1. - red) : 0., 2.);
+    }
   }
 }
 

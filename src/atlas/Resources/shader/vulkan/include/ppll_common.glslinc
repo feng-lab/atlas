@@ -95,10 +95,8 @@ void ppllStoreFragment(vec4 fragColor, float fragDepth)
   if (slot >= ppllReservedCount(pixelIndex, base)) {
     return;
   }
-  const uint writeIndex = base + slot;
-  ppll_fragments.fragments[writeIndex].rg = fragColor.rg;
-  ppll_fragments.fragments[writeIndex].ba = fragColor.ba;
-  ppll_fragments.fragments[writeIndex].depth = fragDepth;
+  // Include the sort workspace so the GPU can write the entire 24-byte record.
+  ppll_fragments.fragments[base + slot] = PPLLFragment(fragColor.rg, fragColor.ba, fragDepth, 0u);
 }
 
 #endif // ATLAS_PPLL_COMMON_GLSLINC
