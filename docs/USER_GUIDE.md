@@ -1248,6 +1248,7 @@ In general:
 - **Transparency** controls how overlapping translucent objects combine.
   - On Vulkan, try **Per-Pixel Fragment List (PPLL Exact)** for complex translucent geometry.
     It can be faster than repeated peeling, but its GPU memory use grows with resolution and the number of overlapping fragments.
+    OpenGL uses **Dual Depth Peeling** when you open a scene or play an animation saved with PPLL.
   - **Dual Depth Peeling** works on both backends. Try it for a few translucent layers or when fragment storage strains GPU memory.
   - **Weighted Average** and **Weighted Blended** approximate transparency for fast previews.
     **Blend No Depth Mask** and **Blend Delayed** are also available.

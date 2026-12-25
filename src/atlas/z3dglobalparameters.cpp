@@ -13,6 +13,9 @@ namespace nim {
 
 namespace {
 
+const QString ddpLabel = QStringLiteral("Dual Depth Peeling");
+const QString ppllLabel = QStringLiteral("Per-Pixel Fragment List (PPLL Exact)");
+
 RendererSceneState::LightingState buildLightingState(const Z3DGlobalParameters& params)
 {
   RendererSceneState::LightingState lighting;
@@ -80,6 +83,22 @@ RendererSceneState buildSceneState(const Z3DGlobalParameters& params)
 
 } // namespace
 
+void Z3DGlobalParameters::TransparencyParameter::readValue(const json::value& value)
+{
+  // Only the backend can register methods and assign their renderer enums.
+  // The generic option reader would add an unavailable method with enum zero.
+  select(json::value_to<QString>(value));
+}
+
+void Z3DGlobalParameters::TransparencyParameter::makeValid(QString& value) const
+{
+  // Both scene loading and animation playback should match a live backend switch.
+  if (value == ppllLabel && !hasOption(ppllLabel)) {
+    value = ddpLabel;
+  }
+  ZStringIntOptionParameter::makeValid(value);
+}
+
 Z3DGlobalParameters::Z3DGlobalParameters(Z3DScratchResourcePool& scratchPool, RenderBackend backend)
   : m_scratchPool(scratchPool)
   , renderBackend("Render Backend")
@@ -129,7 +148,7 @@ Z3DGlobalParameters::Z3DGlobalParameters(Z3DScratchResourcePool& scratchPool, Re
     std::make_pair(QStringLiteral("Blend No Depth Mask"), static_cast<int>(TransparencyMode::BlendNoDepthMask)),
     std::make_pair(QStringLiteral("Weighted Average"), static_cast<int>(TransparencyMode::WeightedAverage)),
     std::make_pair(QStringLiteral("Weighted Blended"), static_cast<int>(TransparencyMode::WeightedBlended)),
-    std::make_pair(QStringLiteral("Dual Depth Peeling"), static_cast<int>(TransparencyMode::DualDepthPeeling)));
+    std::make_pair(ddpLabel, static_cast<int>(TransparencyMode::DualDepthPeeling)));
   transparencyMethod.select(QStringLiteral("Weighted Average"));
   transparencyMethod.setDescription(
     QStringLiteral("Transparency compositing method. Weighted Average (default) is fast and stable;"
@@ -422,8 +441,6 @@ void Z3DGlobalParameters::updateTransparencyOptionsForBackend(RenderBackend back
 {
   CHECK(backend == RenderBackend::OpenGL || backend == RenderBackend::Vulkan)
     << "Cannot update transparency options for an invalid render backend";
-  const QString ddpLabel = QStringLiteral("Dual Depth Peeling");
-  const QString ppllLabel = QStringLiteral("Per-Pixel Fragment List (PPLL Exact)");
   const bool hasPPLL = transparencyMethod.hasOption(ppllLabel);
 
   if (backend == RenderBackend::Vulkan) {

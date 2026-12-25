@@ -2,6 +2,7 @@
 #include "z3drendererbase.h"
 #include "z3dscratchresourcepool.h"
 #include "z3dshadergroup.h"
+#include "zparameteranimation.h"
 
 #include <gtest/gtest.h>
 #include <cstdint>
@@ -116,6 +117,57 @@ TEST(Z3DRendererOwnershipTest, ScratchPoolRejectsDirectVulkanDeviceRetargeting)
   pool.setVulkanDevice(firstDevice);
   EXPECT_DEATH(pool.setVulkanDevice(secondDevice), "explicitly unbound");
   pool.setVulkanDevice(nullptr);
+}
+
+TEST(Z3DGlobalParametersTest, SavedPPLLUsesPeelingOnOpenGLAndCanReturnToVulkan)
+{
+  const QString ppll = QStringLiteral("Per-Pixel Fragment List (PPLL Exact)");
+  const QString ddp = QStringLiteral("Dual Depth Peeling");
+  Z3DScratchResourcePool sourcePool(RenderBackend::Vulkan);
+  Z3DGlobalParameters source(sourcePool, RenderBackend::Vulkan);
+  source.transparencyMethod.select(ppll);
+  json::object saved;
+  source.write(saved);
+  ASSERT_TRUE(saved.contains("Transparency StringIntOption"));
+
+  Z3DScratchResourcePool pool(RenderBackend::OpenGL);
+  Z3DGlobalParameters parameters(pool, RenderBackend::OpenGL);
+  parameters.read(saved);
+  parameters.ensureRendererState();
+  EXPECT_FALSE(parameters.transparencyMethod.hasOption(ppll));
+  EXPECT_EQ(parameters.transparencyMethod.get(), ddp);
+  EXPECT_EQ(parameters.rendererSceneState().transparency, TransparencyMode::DualDepthPeeling);
+
+  parameters.renderBackend.select(enumToQString(RenderBackend::Vulkan));
+  parameters.ensureRendererState();
+  EXPECT_EQ(parameters.transparencyMethod.get(), ppll);
+  EXPECT_EQ(parameters.rendererSceneState().transparency, TransparencyMode::PerPixelFragmentList);
+
+  // Loading a deliberate DDP selection on Vulkan must still honor it.
+  source.transparencyMethod.select(ddp);
+  source.transparencyMethod.write(saved);
+  parameters.read(saved);
+  parameters.ensureRendererState();
+  EXPECT_EQ(parameters.rendererSceneState().transparency, TransparencyMode::DualDepthPeeling);
+}
+
+TEST(Z3DGlobalParametersTest, PPLLAnimationKeyUsesPeelingOnOpenGL)
+{
+  Z3DScratchResourcePool pool(RenderBackend::OpenGL);
+  Z3DGlobalParameters parameters(pool, RenderBackend::OpenGL);
+  json::object key;
+  key["time"] = 0.;
+  key["type"] = "Switch";
+  key["value"] = "Per-Pixel Fragment List (PPLL Exact)";
+  json::object track;
+  track["keys"] = json::array{key};
+  std::unique_ptr<ZParameterAnimation> animation(ZParameterAnimation::create("Transparency StringIntOption", track));
+  ASSERT_TRUE(animation);
+  animation->bindParameter(parameters.transparencyMethod);
+  animation->setCurrentTime(0.);
+  parameters.ensureRendererState();
+  EXPECT_EQ(parameters.rendererSceneState().transparency, TransparencyMode::DualDepthPeeling);
+  EXPECT_FALSE(parameters.transparencyMethod.hasOption(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")));
 }
 
 TEST(Z3DGlobalParametersTest, FailedVulkanInitializationRestoresOpenGLAndCanRetry)

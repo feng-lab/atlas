@@ -110,6 +110,17 @@ public:
   void restoreOpenGLAfterFailedVulkanInitialization();
 
 private:
+  // Keep the StringIntOption type used in scene files and animation tracks.
+  class TransparencyParameter final : public ZStringIntOptionParameter
+  {
+  public:
+    using ZStringIntOptionParameter::ZStringIntOptionParameter;
+    void readValue(const json::value& value) override;
+
+  private:
+    void makeValid(QString& value) const override;
+  };
+
   void updateLightsArray();
 
   void updateTransparencyOptionsForBackend(RenderBackend backend);
@@ -132,7 +143,7 @@ private:
 public:
   ZStringIntOptionParameter renderBackend;
   ZStringIntOptionParameter geometriesAAMode;
-  ZStringIntOptionParameter transparencyMethod;
+  TransparencyParameter transparencyMethod;
   ZFloatParameter weightedBlendedDepthScale;
   ZIntParameter lightCount;
   std::vector<std::unique_ptr<ZVec4Parameter>> lightPositions;
