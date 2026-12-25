@@ -401,6 +401,49 @@ TEST(ZVulkanScratchTest, DeferredTargetChecksBudgetOnlyWhenBackingIsNeeded)
   EXPECT_EQ(residency.allocationPressureFor(0).usageBytes, initial);
 }
 
+TEST(ZVulkanScratchTest, PeelingRetainsFinalInputsUntilTheNextInitialization)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the peel lifetime smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  Z3DScratchResourcePool pool(RenderBackend::Vulkan);
+  pool.setVulkanDevice(device.get());
+  const glm::uvec2 size{53u, 37u};
+  auto lease = pool.acquireDualDepthPeelRenderTarget(size, RenderBackend::Vulkan);
+  using Use = Z3DScratchResourcePool::VulkanScratchTextureUse;
+  const std::array init{
+    Use{lease.colorAttachment(0), false}
+  };
+  const auto full = lease.estimatedBytes();
+  const uint64_t finalBytes = size.x * size.y * (8u + 8u + 4u);
+  for (auto front : {1u, 4u}) {
+    {
+      auto guard = pool.prepareVulkanScratchTexturesForPass(init, "peel initialization");
+      EXPECT_EQ(pool.vulkanScratchBackingReport().residentBytes, full);
+    }
+    const std::array keep{lease.colorAttachment(front), lease.colorAttachment(5), lease.colorAttachment(6)};
+    lease.discardVulkanBacking(keep);
+    const std::array inputs{Use{keep[0]}, Use{keep[1]}, Use{keep[2]}};
+    const auto final = pool.estimateVulkanScratchTexturesForPass(inputs);
+    EXPECT_EQ(final.hotTotalBytes, finalBytes);
+    EXPECT_EQ(final.missingBytes, 0u);
+    auto guard = pool.prepareVulkanScratchTexturesForPass(inputs, "peel final");
+    EXPECT_EQ(pool.vulkanScratchBackingReport().residentBytes, finalBytes);
+    EXPECT_EQ(pool.vulkanScratchBackingReport().protectedSlots, 1u);
+    EXPECT_FALSE(lease.colorAttachment(0)->resident());
+    for (auto* input : keep) {
+      EXPECT_TRUE(input->resident());
+    }
+    const auto next = pool.estimateVulkanScratchTexturesForPass(init);
+    EXPECT_EQ(next.hotTotalBytes, full);
+    EXPECT_EQ(next.missingBytes, full - finalBytes);
+  }
+}
+
 TEST(ZVulkanStaticStreamTest, StrictBudgetAllocatesOnlyTheRequestedArena)
 {
   if (!vulkanSmokeEnabled()) {
@@ -459,6 +502,110 @@ TEST(ZVulkanStaticStreamTest, StrictBudgetAllocatesOnlyTheRequestedArena)
   backend->releaseStaticSlice(moreVertices);
   backend->releaseStaticSlice(indices);
   backend->releaseStaticSlice(vertices);
+}
+
+TEST(ZVulkanLinearScriptTest, StrictUploadsPackLaterGroupsTogether)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the upload packing smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(256u * 1024 * 1024)));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(false);
+  ZVulkanLinearScript script(renderer, *backend, "upload_packing");
+  script.commands("upload", {}, [](Z3DRendererVulkanBackend& active) {
+    active.requireCompletionSafePointWaitForActiveSubmission();
+    // Each group leaves too little space in the initial page for a second one.
+    constexpr size_t bytes = 768u * 1024;
+    std::array<Z3DRendererVulkanBackend::UploadSlice, 16> slices{};
+    size_t pages = 0;
+    for (size_t i = 0; i < slices.size(); ++i) {
+      auto& slice = slices[i];
+      slice = active.suballocateUpload(bytes, 16);
+      ASSERT_NE(slice.mapped, nullptr);
+      if (i == 0 || slice.buffer != slices[i - 1].buffer) {
+        ++pages;
+      } else {
+        EXPECT_GE(slice.offset, slices[i - 1].offset + bytes);
+      }
+      static_cast<uint8_t*>(slice.mapped)[0] = static_cast<uint8_t>(i);
+    }
+    EXPECT_GT(pages, 1u);
+    EXPECT_LT(pages, slices.size());
+    for (size_t i = 0; i < slices.size(); ++i) {
+      EXPECT_EQ(static_cast<uint8_t*>(slices[i].mapped)[0], i);
+    }
+  });
+}
+
+TEST(ZVulkanLinearScriptTest, ReadbackBackingFollowsConcurrentConsumers)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the readback allocation smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  auto& device = backend->device();
+  constexpr size_t bytes = 4096;
+  const std::array<uint8_t, bytes> contents{};
+  auto source =
+    device.createBuffer(bytes,
+                        vk::BufferUsageFlagBits::eTransferSrc,
+                        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+  source->copyData(contents.data(), bytes);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(false);
+  ZVulkanLinearScript script(renderer, *backend, "readback_growth");
+  std::vector<Z3DRendererVulkanBackend::EndOfFrameBufferReadbackTicket> tickets;
+  const auto read = [&](size_t size) {
+    script.commands("readback", {}, [&](Z3DRendererVulkanBackend& active) {
+      active.requireCompletionSafePointWaitForActiveSubmission();
+      tickets.push_back(active.requestEndOfFrameBufferReadbackTicket(*source, 0, size, "readback_growth"));
+    });
+  };
+  const auto check = [&](uint32_t buffers, uint64_t capacity) {
+    for (const auto& report : device.residencyManager().memoryReports()) {
+      if (report.resourceClass == ZVulkanResidencyManager::ResourceClass::ReadbackStaging) {
+        EXPECT_EQ(report.residentObjects, buffers);
+        EXPECT_EQ(report.residentBytes, capacity);
+        EXPECT_EQ(report.pinnedObjects, tickets.size());
+        return;
+      }
+    }
+    FAIL() << "Missing readback provider";
+  };
+  read(bytes);
+  check(1, bytes);
+  // The first producer has finished, but its consumer still holds the slot.
+  read(4);
+  check(2, bytes + 4);
+  tickets.clear();
+  // Reversing the order must not grow either slot.
+  read(4);
+  read(bytes);
+  check(2, bytes + 4);
+  tickets.clear();
+  read(bytes);
+  check(2, bytes + 4);
+  // Grow the small slot only when both larger reads overlap.
+  read(bytes);
+  check(2, 2 * bytes);
+  tickets.clear();
+  check(2, 2 * bytes);
 }
 
 TEST(ZVulkanLinearScriptTest, CompletedUploadPagesCanFollowSynchronousWorkAcrossSlots)
@@ -2618,9 +2765,26 @@ TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)
   ASSERT_TRUE(capture(QStringLiteral("children.png"), tile / 2));
   EXPECT_EQ(QImage(directory.filePath(QStringLiteral("retry.png"))),
             QImage(directory.filePath(QStringLiteral("children.png"))));
+  // The full tile now fits with the opaque mesh and the previous output,
+  // but retaining every peel attachment through resolve would evict geometry.
+  ASSERT_TRUE(setCommandLineOption("run_export_3d_scene", "true"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(288u * 1024 * 1024)));
+  ASSERT_TRUE(capture(QStringLiteral("tight.png"), tile));
+  EXPECT_EQ(retries.count(), 2u);
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(engine.compositor().rendererBase().backend());
+  ASSERT_NE(backend, nullptr);
+  uint64_t retained = 0;
+  for (const auto& report : backend->device().residencyManager().memoryReports()) {
+    if (report.resourceClass == ZVulkanResidencyManager::ResourceClass::StaticGeometry) {
+      retained += report.residentBytes;
+    }
+  }
+  EXPECT_GT(retained, 0u);
   ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(512u * 1024 * 1024)));
   ASSERT_TRUE(capture(QStringLiteral("larger-budget.png"), tile));
   EXPECT_EQ(retries.count(), 2u);
+  EXPECT_EQ(QImage(directory.filePath(QStringLiteral("tight.png"))),
+            QImage(directory.filePath(QStringLiteral("larger-budget.png"))));
 }
 
 TEST(Z3DGeometryTest, OpenGLTiledSphereAndConeShading)

@@ -872,7 +872,7 @@ changes.
   fragments with identical depth and different colors. Opacity stayed fixed. Each pixel's
   fragment count agreed with its number of writes.
   A diagnostic assigning the same shade only to tied fragments eliminated the variation, including
-  on return from fog. Preserve the existing [equal-depth policy](DEVELOPER_GUIDE.md#L2060) until
+  on return from fog. Preserve the existing [equal-depth policy](DEVELOPER_GUIDE.md#L2067) until
   there is a meaningful ordering rule for coincident surfaces.
 - [x] **Check peeling capacity before resizing Vulkan targets.** At 512 MiB, the six-frame
   2560 × 1280 mixed export requested 1280-pixel tiles with a 64-pixel guard and 2×2 supersampling.
@@ -903,15 +903,44 @@ changes.
   45 of 48 refusals moved ahead of the opaque draw. Mean export time in opposite orders
   fell from 3.18 to 2.83 seconds. Automatic budgeting stayed within 1% at 1.85 and
   1.84 seconds. All paired 4K frames matched.
-- [ ] **Check peak process memory when a larger tile first fits.** At 704 MiB the mixed
-  2160 × 2160 export stopped splitting 1080-pixel tiles. It took 1.70 seconds instead of
-  1.96, while mean peak process footprint rose from 2311 to 2808 MiB. On the same build,
-  requesting 540-pixel tiles directly used 2169 MiB and took 1.76 seconds versus 1.69 at
-  1080. Two-frame diagnostics recorded zero versus 651 static eviction events. Measure
-  host copies separately before changing policy.
   Across both timing orders, all 120 frames matched the previous build at the same tile
   boundaries. Two layouts changed subdivision. Across one run of each, 850 pixels changed
   relative to the previous subdivisions, one by more than ten levels.
+- [x] **Check peak memory when a larger tile first fits.** With the previous change,
+  the 704 MiB mixed 2160 × 2160 export stopped splitting 1080-pixel tiles. It took
+  1.70 seconds instead of 1.96, while peak process footprint rose from 2311 to 2808 MiB.
+  In two-frame M5 Pro traces, neither 1080 nor 540 backed up or restored any scratch
+  images. Peak live Vulkan allocations sampled at submission boundaries were 1185 and
+  884 MiB respectively, including staging outside the residency budget. Changing allocator
+  block sizes did not reliably lower peak process memory.
+- [x] **Pack Vulkan geometry uploads under strict budgets.** In the same two-frame
+  1080-pixel test, the first 284 MiB of geometry occupied 303 MiB of upload pages
+  instead of 383. Page allocations fell from 1746 to 235 across the export.
+  With on-demand readback, opposite-order six-frame runs at 704 MiB averaged
+  1.535 seconds and 2632 MiB peak process footprint, down from 1.595 seconds
+  and 2752 MiB. At 4K the peak fell by 68 MiB with similar timing. Automatic
+  4K exports took 1.797 seconds on both builds. All 180 paired timing frames
+  and 26 validation frames matched at identical tile boundaries.
+- [x] **Keep geometry resident through the final transparency passes.** A mixed scene
+  at 744 MiB could finish peeling but needed another target to combine opaque and
+  transparent layers. Evicting individual streams rarely freed a shared buffer immediately.
+  After convergence the final pass needs just three of the seven peeling attachments.
+  Discarding the other four under pressure freed 178 MiB at 1080 with a 64-pixel border
+  and 2×2 supersampling. Keep room for the previously published image on the next tile.
+  In two-frame M5 Pro tests, geometry staged at 704 and 744 MiB fell from 616 and
+  1721 MiB respectively to 291 MiB each. At 4K and 744 MiB it fell from 2468 to 291 MiB.
+  Of 53 cases, 30 eliminated broker geometry evictions and 23 retained their previous
+  upload volume. All 106 frames and 52 subdivision requests matched the staging baseline.
+  In opposite-order six-frame exports at 744 MiB, mean export time fell from 2.154 to
+  1.297 seconds at 2160 × 2160 and from 3.189 to 1.919 seconds at 4K. With automatic
+  budgeting, 4K took 1.742 and 1.716 seconds respectively. Across 14 automatic-budget
+  pairs at 2160 × 2160, export time rose 0.9% while summed GPU time fell 0.15%.
+  All 216 paired timing frames matched. These measurements exclude video compression.
+- [ ] **Check remaining geometry pressure before changing eviction order.** The mixed
+  677 MiB case barely fits on the first tile. Preserving the previous output on later
+  tiles leaves too little room for all cached geometry. Also check Stay On Top layers and
+  peel groups that finish without a convergence readback. Preserve tile boundaries and
+  compare total export time before adding another recovery path.
 - [x] **Preserve slice detail during export when the working set exceeds capacity.** On the M5 Pro
   at 4K and 1,680 MiB, preview substitution on the 30 GiB volume changed 1,896,509 Vulkan pixels
   with the default still layout. The maximum difference from automatic budgeting fell from 224
@@ -951,9 +980,10 @@ changes.
   the untiled references unchanged. It also restored red at (1925, 1099) from 128 to 129 in the
   4K OpenGL SWC export from `testscene3.scene` with weighted average and 2×2 supersampling.
   See `Z3DGeometryTest.*TiledGradientBackground`.
-- [ ] Revisit readback allocation and ownership if traces show a bottleneck. In the M5 runs, Qt conversion
-  typically took about half a millisecond and lock waits were small. If needed, grow only the selected idle
-  readback slot and test an immutable canvas lease. Preserve both GPU and consumer retirement.
+- [x] **Allocate Vulkan readback buffers on demand.** A single 1208 × 1208 color readback
+  now needs 5.6 MiB of mapped buffers instead of 16.7 MiB in the M5 Pro diagnostic.
+  The allocator still reserved the same backing block. Qt conversion typically took about
+  half a millisecond and lock waits were small. Defer canvas ownership changes.
 - [x] **Remove the wait between a background and geometry on the same target.** In the six-frame
   4K zoom through 69 meshes on the M5 Pro, Atlas issued 102 submissions and waits under strict
   budgets, down from 150. Automatic mode already submitted once per tile (48 total). All six frames matched at

@@ -120,6 +120,7 @@ ABSL_FLAG(int32_t,
 static constexpr int kUniformArenaBaseKiB = 256;
 static constexpr size_t kUploadArenaMinPageBytes = 1ull << 20;
 static constexpr size_t kUploadArenaPreferredPageBytes = 32ull * 1024ull * 1024ull;
+static constexpr size_t kUploadArenaStrictGrowthLimit = 8ull * 1024ull * 1024ull;
 static constexpr size_t kUploadArenaStrictPageGranularityBytes = 1ull << 20;
 
 namespace nim {
@@ -138,7 +139,7 @@ size_t uploadArenaMaxPageBytes(ZVulkanDevice& device)
   return static_cast<size_t>(limit);
 }
 
-size_t chooseUploadArenaPageCapacity(ZVulkanDevice& device, size_t minCapacity)
+size_t chooseUploadArenaPageCapacity(ZVulkanDevice& device, size_t minCapacity, size_t usedBytes)
 {
   const size_t limit = uploadArenaMaxPageBytes(device);
   if (minCapacity > limit) {
@@ -149,7 +150,10 @@ size_t chooseUploadArenaPageCapacity(ZVulkanDevice& device, size_t minCapacity)
   }
 
   if (device.residencyManager().strictBudgetActive()) {
-    const size_t capacity = std::max(minCapacity, kUploadArenaMinPageBytes);
+    // Start small. Once a submission has filled several pages, pack more
+    // groups together instead of leaving a large unused tail on each page.
+    const size_t growth = std::clamp(usedBytes, kUploadArenaMinPageBytes, kUploadArenaStrictGrowthLimit);
+    const size_t capacity = std::max(minCapacity, growth);
     const size_t rounded = vulkan::alignUp(capacity, kUploadArenaStrictPageGranularityBytes);
     return rounded >= capacity && rounded <= limit ? rounded : minCapacity;
   }
@@ -1402,7 +1406,7 @@ void Z3DRendererVulkanBackend::endRender(Z3DRendererBase& renderer)
         region.imageExtent = vk::Extent3D{pr.size.x, pr.size.y, 1u};
         const auto& slot = m_readbackSlots[pr.slotIndex];
         CHECK(slot.buffer != nullptr) << "Readback slot missing staging buffer";
-        CHECK(slot.mapped != nullptr) << "Readback slot missing mapped pointer";
+        CHECK(slot.mapped) << "Readback slot missing mapped pointer";
         cmd.copyImageToBuffer(pr.src->image(), vk::ImageLayout::eTransferSrcOptimal, slot.buffer->buffer(), region);
         const vk::ImageLayout restore =
           (originalLayout == vk::ImageLayout::eUndefined) ? vk::ImageLayout::eGeneral : originalLayout;
@@ -1451,7 +1455,7 @@ void Z3DRendererVulkanBackend::endRender(Z3DRendererBase& renderer)
         region.size = pr.bytes;
         const auto& slot = m_readbackSlots[pr.slotIndex];
         CHECK(slot.buffer != nullptr) << "Buffer readback slot missing staging buffer";
-        CHECK(slot.mapped != nullptr) << "Buffer readback slot missing mapped pointer";
+        CHECK(slot.mapped) << "Buffer readback slot missing mapped pointer";
         cmd.copyBuffer(pr.src->buffer(), slot.buffer->buffer(), region);
         frame.readbackBytesCopied += pr.bytes;
         frame.readbackSlotsInFlight++;
@@ -3434,7 +3438,7 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
   }
 
   CHECK_LT(m_uploadPageUseId, std::numeric_limits<uint64_t>::max());
-  const size_t pageCapacity = chooseUploadArenaPageCapacity(*m_sharedDevice, minCapacity);
+  size_t pageCapacity = chooseUploadArenaPageCapacity(*m_sharedDevice, minCapacity, arena.usedBytes);
   const size_t targetIndex = arena.usedPageCount;
   CHECK_LE(targetIndex, arena.pages.size())
     << fmt::format("Upload arena usedPageCount exceeds page count: used={} pages={} ({})",
@@ -3471,23 +3475,29 @@ Z3DRendererVulkanBackend::activateUploadPage(FrameResources::UploadArena& arena,
   }
 
   FrameResources::UploadArena::Page newPage{};
-  try {
-    newPage.buffer = m_sharedDevice->createBufferInPool(
-      pageCapacity,
-      vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer |
-        vk::BufferUsageFlagBits::eTransferSrc,
-      vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-      m_sharedDevice->uploadTransientPool());
-    CHECK(newPage.buffer != nullptr) << "Upload arena page allocation returned null buffer";
-    newPage.capacity = pageCapacity;
-    newPage.use.deviceLocal = newPage.buffer->isDeviceLocal();
-    newPage.mapped = newPage.buffer->mapRange(0, pageCapacity);
-  }
-  catch (const std::exception& e) {
-    throw ZException(fmt::format("Vulkan geometry upload failed for {} bytes ({} byte page): {}",
-                                 minCapacity,
-                                 pageCapacity,
-                                 e.what()));
+  for (;;) {
+    try {
+      newPage.buffer = m_sharedDevice->createBufferInPool(
+        pageCapacity,
+        vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer |
+          vk::BufferUsageFlagBits::eTransferSrc,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+        m_sharedDevice->uploadTransientPool());
+      CHECK(newPage.buffer != nullptr) << "Upload arena page allocation returned null buffer";
+      newPage.capacity = pageCapacity;
+      newPage.use.deviceLocal = newPage.buffer->isDeviceLocal();
+      newPage.mapped = newPage.buffer->mapRange(0, pageCapacity);
+      break;
+    }
+    catch (const ZException& e) {
+      if (pageCapacity == minCapacity) {
+        throw ZException(fmt::format("Vulkan geometry upload failed for {} bytes: {}", minCapacity, e.what()));
+      }
+      // Extra room is optional. Release any unmapped allocation before
+      // retrying once with just the required bytes.
+      newPage.buffer.reset();
+      pageCapacity = minCapacity;
+    }
   }
 
   // A retry may have reclaimed unused pages in this arena. The active
@@ -5813,10 +5823,7 @@ Z3DRendererVulkanBackend::reclaimReadbackStagingForMemoryPressure(std::string_vi
     }
     stats.bytesReleased += slot.capacity;
     stats.resourcesReleased++;
-    if (slot.mapped != nullptr) {
-      slot.buffer->unmap();
-      slot.mapped = nullptr;
-    }
+    slot.mapped = {};
     slot.buffer.reset();
     slot.capacity = 0;
   }
@@ -6840,79 +6847,51 @@ void Z3DRendererVulkanBackend::ensureFullscreenQuad()
   m_fullscreenQuadVbo->copyData(vertices.data(), bytes);
 }
 
-void Z3DRendererVulkanBackend::ensureReadbackSlots(size_t minBytes, uint32_t minSlots)
-{
-  CHECK_GT(minBytes, 0u) << "Vulkan readback slots require a non-zero capacity";
-  const uint32_t desired = std::max<uint32_t>(minSlots, std::max<uint32_t>(m_maxFramesInFlight, 2));
-  if (m_readbackSlots.size() < desired) {
-    m_readbackSlots.resize(desired);
-  }
-  for (auto& slot : m_readbackSlots) {
-    CHECK(slot.retirement != nullptr) << "Vulkan readback slot has no retirement state";
-    // Never replace a buffer that is currently in use. Callers may legally
-    // retain the mapped pointer (zero-copy display path) across multiple frames.
-    if (slot.retirement->occupied()) {
-      continue;
-    }
-    if (!slot.buffer || slot.capacity < minBytes) {
-      auto newBuffer = device().createBufferInPool(minBytes,
-                                                   vk::BufferUsageFlagBits::eTransferDst,
-                                                   vk::MemoryPropertyFlagBits::eHostVisible |
-                                                     vk::MemoryPropertyFlagBits::eHostCoherent |
-                                                     vk::MemoryPropertyFlagBits::eHostCached,
-                                                   device().readbackStagingPool());
-      CHECK(newBuffer != nullptr) << "Failed to allocate Vulkan readback staging buffer";
-      void* newMapped = newBuffer->map(0, minBytes);
-      CHECK(newMapped != nullptr) << "Failed to map Vulkan readback staging buffer";
-      if (slot.buffer && slot.mapped != nullptr) {
-        slot.buffer->unmap();
-      }
-      slot.buffer = std::move(newBuffer);
-      slot.capacity = minBytes;
-      slot.mapped = newMapped;
-      slot.tag = "color";
-    }
-  }
-}
-
 Z3DRendererVulkanBackend::ReadbackSlotAcquisition Z3DRendererVulkanBackend::acquireReadbackSlot(size_t requiredBytes)
 {
   CHECK_GT(requiredBytes, 0u) << "Cannot acquire a zero-byte Vulkan readback slot";
-  // Ensure baseline capacity: at least 3 slots (previous pinned + current color + picking)
-  if (m_readbackSlots.empty()) {
-    ensureReadbackSlots(requiredBytes,
-                        std::max<uint32_t>(3u, std::max<uint32_t>(m_maxFramesInFlight + 1u, static_cast<uint32_t>(2))));
-  } else {
-    ensureReadbackSlots(requiredBytes, static_cast<uint32_t>(m_readbackSlots.size()));
-  }
-  auto tryAcquire = [&](size_t n) -> std::optional<ReadbackSlotAcquisition> {
-    CHECK_GT(n, 0u);
-    for (size_t i = 0; i < n; ++i) {
-      const size_t idx = (m_readbackCursor + i) % n;
-      auto& slot = m_readbackSlots[idx];
-      CHECK(slot.retirement != nullptr) << "Vulkan readback slot has no retirement state";
-      if (slot.capacity < requiredBytes) {
-        continue;
-      }
-      if (slot.retirement->tryAcquire()) {
-        m_readbackCursor = (idx + 1u) % n;
-        return ReadbackSlotAcquisition{idx, slot.retirement};
-      }
+  // Only the render thread acquires slots. A consumer can still own a mapped
+  // pointer after its producer completes, so skip every occupied slot.
+  const size_t end = m_readbackSlots.size();
+  size_t fit = end;
+  size_t grow = end;
+  for (size_t i = 0; i < end; ++i) {
+    const auto& slot = m_readbackSlots[i];
+    CHECK(slot.retirement != nullptr) << "Vulkan readback slot has no retirement state";
+    if (slot.retirement->occupied()) {
+      continue;
     }
-    return std::nullopt;
-  };
-
-  size_t n = m_readbackSlots.size();
-  if (auto acquisition = tryAcquire(n)) {
-    return std::move(*acquisition);
+    if (slot.capacity >= requiredBytes) {
+      // Leave larger buffers available for overlapping readbacks.
+      if (fit == end || slot.capacity < m_readbackSlots[fit].capacity) {
+        fit = i;
+      }
+    } else if (grow == end || slot.capacity > m_readbackSlots[grow].capacity) {
+      // If none fits, replace the largest free buffer to minimize growth.
+      grow = i;
+    }
   }
-  // All slots busy; grow by one and retry.
-  CHECK_LT(n, std::numeric_limits<uint32_t>::max()) << "Vulkan readback slot count overflow";
-  ensureReadbackSlots(requiredBytes, static_cast<uint32_t>(n + 1));
-  n = m_readbackSlots.size();
-  auto acquisition = tryAcquire(n);
-  CHECK(acquisition.has_value()) << "Fresh Vulkan readback slot was not acquirable";
-  return std::move(*acquisition);
+
+  const size_t index = fit != end ? fit : grow;
+  if (index == m_readbackSlots.size()) {
+    m_readbackSlots.emplace_back();
+  }
+  auto& slot = m_readbackSlots[index];
+  if (slot.capacity < requiredBytes) {
+    auto buffer =
+      device().createBufferInPool(requiredBytes,
+                                  vk::BufferUsageFlagBits::eTransferDst,
+                                  vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent |
+                                    vk::MemoryPropertyFlagBits::eHostCached,
+                                  device().readbackStagingPool());
+    CHECK(buffer != nullptr) << "Failed to allocate Vulkan readback staging buffer";
+    // Map the replacement first, then unmap the old buffer before destroying it.
+    slot.mapped = buffer->mapRange(0, requiredBytes);
+    slot.buffer = std::move(buffer);
+    slot.capacity = requiredBytes;
+  }
+  CHECK(slot.retirement->tryAcquire()) << "Free Vulkan readback slot acquired concurrently";
+  return {index, slot.retirement};
 }
 
 namespace {
@@ -7027,7 +7006,7 @@ Z3DRendererVulkanBackend::requestEndOfFrameImageReadbackTicket(ZVulkanTexture& s
   auto& slot = m_readbackSlots[acquisition.slotIndex];
   CHECK(slot.retirement == acquisition.retirement) << "Vulkan readback slot retirement changed during acquisition";
   slot.tag = "image";
-  const void* mapped = slot.mapped;
+  const void* mapped = slot.mapped.data();
   CHECK(mapped != nullptr) << "VK readback mapped pointer is null";
 
   // Resolve array layer. For 3D images, Vulkan expects baseArrayLayer=0.
@@ -7155,7 +7134,7 @@ Z3DRendererVulkanBackend::requestEndOfFrameBufferReadbackTicket(ZVulkanBuffer& s
   auto& slot = m_readbackSlots[acquisition.slotIndex];
   CHECK(slot.retirement == acquisition.retirement) << "Vulkan readback slot retirement changed during acquisition";
   slot.tag = "buffer";
-  const void* mapped = slot.mapped;
+  const void* mapped = slot.mapped.data();
   CHECK(mapped != nullptr) << "VK buffer readback mapped pointer is null";
 
   VLOG(2) << fmt::format("VK buffer readback enqueue src=0x{:x} offset={} bytes={} slot={}",

@@ -2187,15 +2187,29 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                            AttachmentHandle depthHandle,
                            bool clearResolve) {
       switch (transparencyMode) {
-        case TransparencyMode::DualDepthPeeling:
+        case TransparencyMode::DualDepthPeeling: {
+          // The output of each of these passes is overwritten completely.
+          // Preserve an existing background and the previously published eye.
+          std::vector<Z3DScratchResourcePool::RenderTargetLease*> pending;
+          if (!m_progressiveRendering && depthHandle.valid() && !onTopHasTrans && nonOpaqueLayers.empty() &&
+              eye == MonoEye && vulkanBackend->device().residencyManager().strictBudgetActive()) {
+            pending.push_back(&lease);
+            if (!m_showBackground.get()) {
+              pending.push_back(sceneOutLease);
+            }
+            if (supersample2x2) {
+              pending.push_back(outLease);
+            }
+          }
           renderTransparentDDPVulkan(transparentFilters,
                                      lease,
                                      eye,
                                      depthHandle,
                                      nonOpaqueLayers,
                                      clearResolve,
-                                     script);
-          break;
+                                     script,
+                                     pending);
+        } break;
         case TransparencyMode::PerPixelFragmentList:
           renderTransparentPPLLVulkan(transparentFilters,
                                       lease,
@@ -4739,13 +4753,15 @@ Z3DScratchResourcePool::RenderTargetLease& Z3DCompositor::ensureWBRenderTarget(c
   return m_wbRTLease;
 }
 
-void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilter*>& filters,
-                                               Z3DScratchResourcePool::RenderTargetLease& targetLease,
-                                               Z3DEye eye,
-                                               AttachmentHandle depthAttachmentHandle,
-                                               const std::vector<Z3DCompositorImageLayer>& imageLayers,
-                                               bool clearResolveTarget,
-                                               ZVulkanLinearScript& script)
+void Z3DCompositor::renderTransparentDDPVulkan(
+  const std::vector<Z3DBoundedFilter*>& filters,
+  Z3DScratchResourcePool::RenderTargetLease& targetLease,
+  Z3DEye eye,
+  AttachmentHandle depthAttachmentHandle,
+  const std::vector<Z3DCompositorImageLayer>& imageLayers,
+  bool clearResolveTarget,
+  ZVulkanLinearScript& script,
+  std::span<Z3DScratchResourcePool::RenderTargetLease* const> pendingOutputs)
 {
   const glm::uvec2 targetSize = targetLease.descriptor.size;
   auto& ddpLease = ensureDDPRenderTarget(targetSize);
@@ -4753,6 +4769,27 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
 
   auto* vulkanBackend = dynamic_cast<Z3DRendererVulkanBackend*>(m_rendererBase.backend());
   CHECK(vulkanBackend != nullptr) << "renderTransparentDDPVulkan requires Vulkan backend";
+  auto& pool = m_rendererBase.scratchPool();
+  const auto& residency = vulkanBackend->device().residencyManager();
+  bool recycle = !pendingOutputs.empty() && !vulkanBackend->hasInFlightFrames();
+  if (recycle) {
+    // Keep enough room for the next tile while its predecessor is still
+    // published. A prior eviction can make current geometry residency too small.
+    const uint64_t minimum = ddpLease.estimatedBytes() + targetLease.estimatedBytes() +
+                             m_monoReadyTarget->estimatedBytes() + vulkanBackend->peakStaticArenaBytes() +
+                             (m_showBackground.get() ? targetLease.estimatedBytes() : 0u);
+    recycle = minimum <= residency.effectiveBrokerBudgetBytes();
+  }
+  if (recycle) {
+    const Z3DScratchResourcePool::VulkanScratchTextureUse peel{ddpLease.colorAttachment(0)};
+    const auto missing = pool.estimateVulkanScratchTexturesForPass({&peel, 1}).missingBytes;
+    for (auto* output : pendingOutputs) {
+      if (!residency.allocationPressureFor(missing).needsReclaim()) {
+        break;
+      }
+      output->discardVulkanBacking();
+    }
+  }
   if (!m_progressiveRendering) {
     // The depth source (or the resolve target without opaque geometry)
     // and the peeling attachments must be resident together.
@@ -5223,6 +5260,21 @@ void Z3DCompositor::renderTransparentDDPVulkan(const std::vector<Z3DBoundedFilte
       const uint32_t changedFlag =
         script.readbackU32("vk_ddp_changedflag_readback", {segChunkLast}, ddpChangedFlagSlot, /*srcOffset=*/0);
       if (changedFlag == 0u) {
+        // Only the synchronous convergence readback proves that the last
+        // group finished. At the pass limit it can still be queued with final.
+        if (recycle && !vulkanBackend->hasInFlightFrames()) {
+          std::vector<Z3DScratchResourcePool::VulkanScratchTextureUse> outputs;
+          for (auto* output : pendingOutputs) {
+            outputs.push_back({output->colorAttachment(0)});
+          }
+          const auto missing = pool.estimateVulkanScratchTexturesForPass(outputs).missingBytes;
+          if (residency.allocationPressureFor(missing).needsReclaim()) {
+            const std::array keep{ddpLease.colorAttachment(finalPingIdx == 0 ? 1 : 4),
+                                  ddpLease.colorAttachment(5),
+                                  ddpLease.colorAttachment(6)};
+            ddpLease.discardVulkanBacking(keep);
+          }
+        }
         VLOG(1) << fmt::format("DDP Vulkan chunk: converged at pass {}", passBase + thisChunk - 1);
         break;
       }

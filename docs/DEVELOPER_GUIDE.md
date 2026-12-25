@@ -987,6 +987,8 @@ Vulkan Pipeline Invariants
   submission completes. An empty slot can take a completed pool on its first upload when no submissions
   are in flight. Never wait for this reuse. Allocation retries may reclaim spare pages. Release mappings
   before replacing or destroying their buffers, including uniform buffers.
+  - Under a strict budget, start with small pages and grow with bytes already uploaded in the submission.
+    Extra space for later groups is optional. Retry with just the required size if allocation or mapping fails.
   - Segmentation and upload pages share the device's buffer and allocation limits. A reservation is a hint.
     A group that cannot fit on one page can still upload its individual streams across several pages.
   - A required nonempty upload must succeed during recording. Propagate failure through the unsubmitted-frame
@@ -1386,6 +1388,11 @@ primaryRecorder.endRenderingSegment(backgroundSegment);
   boundary can request a smaller region through `renderZ3DExportTile`. Keep the original projection and border.
   For depth peeling, allow room for the final resolve and readback. After a refusal, reuse matching
   child targets while the larger pass would still displace resident geometry.
+- A completed convergence readback lets the Vulkan compositor discard temporary peel attachments
+  under memory pressure. Keep the final front color, accumulated back color and nearest depth
+  resident through resolve. Count these inputs in the pass budget and restore the full slot on the
+  next initialization. A queued peel group still owns all its attachments. Discard an output only
+  before a complete overwrite and preserve any published image and background needed for blending.
 
 Vulkan Entry Points (explicit)
 
@@ -2350,6 +2357,9 @@ Compositor Pass Graph (Vulkan)
 Vulkan async readback (offscreen only)
 
 - The compositor requests an end-of-frame GPU copy of the final color attachment into a host-visible staging buffer. The CPU reads the mapped memory after the frame fence signals (default 1-frame latency) and updates the BGRA8 local buffer for UI consumption.
+- Use the smallest idle staging buffer that fits. Grow only one idle slot when necessary and add a slot
+  only when all existing slots are occupied. Keep mappings valid across slot allocation and release them
+  before destroying the buffers.
 - Completion callbacks capture an immutable owner revision, render-frame token, output extent, eye, and destination identity.
   Resize, backend switch, destruction, and explicit abandonment of a submitted tile invalidate the owner revision. A
   destroyed/stale/wrong-extent/wrong-backend completion signals consumer completion without publishing; an accepted

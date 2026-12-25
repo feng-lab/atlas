@@ -208,7 +208,8 @@ private:
                                   AttachmentHandle depthAttachmentHandle,
                                   const std::vector<Z3DCompositorImageLayer>& imageLayers,
                                   bool clearResolveTarget,
-                                  ZVulkanLinearScript& script);
+                                  ZVulkanLinearScript& script,
+                                  std::span<Z3DScratchResourcePool::RenderTargetLease* const> pendingOutputs = {});
 
   void renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilter*>& filters,
                                    Z3DScratchResourcePool::RenderTargetLease& targetLease,

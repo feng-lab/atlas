@@ -908,6 +908,13 @@ public:
   void reclaimTransientResourcesForMemoryPressure(Z3DScratchResourcePool::VulkanScratchReclaimMode mode,
                                                   std::string_view reason = {}) override;
   [[nodiscard]] bool hasInFlightFrames() const override;
+
+  // Conservative size of the geometry cache before pressure demoted individual
+  // streams. Use for reuse decisions only, never for admission or accounting.
+  [[nodiscard]] uint64_t peakStaticArenaBytes() const
+  {
+    return m_staticArena.vbHighWatermark + m_staticArena.ibHighWatermark;
+  }
   [[nodiscard]] uint32_t inFlightCount() const override;
   [[nodiscard]] uint32_t maxFramesInFlight() const override;
   [[nodiscard]] size_t maxMonolithicGeometryStreamBytes() const override;
@@ -1904,11 +1911,11 @@ public:
   bool m_supportsDrawIndirectCount = false;
   bool m_supportsFragStoresAndAtomics = false;
 
-  // Readback ring buffers.
+  // Readback staging buffers.
   struct ReadbackSlot
   {
     std::unique_ptr<class ZVulkanBuffer> buffer;
-    void* mapped = nullptr; // persistent mapping
+    ZVulkanBuffer::ScopedMap mapped; // release before destroying the buffer
     size_t capacity = 0; // bytes
     // Stable across vector growth. Producer/consumer notifications may arrive
     // from arbitrary completion/consumer threads.
@@ -1917,19 +1924,16 @@ public:
     const char* tag = "color";
   };
   std::vector<ReadbackSlot> m_readbackSlots; // shared across frames
-  size_t m_readbackCursor = 0u;
   // Guards detached readback release callbacks that may outlive the backend
   // instance (backend switches destroy and recreate the Vulkan backend).
   std::shared_ptr<std::atomic_bool> m_aliveFlag = std::make_shared<std::atomic_bool>(true);
 
-  // Ensure at least N slots exist and each has capacity >= minBytes
-  void ensureReadbackSlots(size_t minBytes, uint32_t minSlots);
   struct ReadbackSlotAcquisition
   {
     size_t slotIndex;
     std::shared_ptr<ZVulkanReadbackRetirement> retirement;
   };
-  // Acquire a free slot, growing the ring when every existing slot is owned.
+  // Allocate backing only for the requested readback.
   [[nodiscard]] ReadbackSlotAcquisition acquireReadbackSlot(size_t requiredBytes);
 
   // TLS current backend pointer

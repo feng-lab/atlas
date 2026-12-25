@@ -270,6 +270,11 @@ public:
 
     [[nodiscard]] ZVulkanTexture* depthAttachmentTexture() const;
 
+    // After a completion boundary, discard only contents that will be
+    // overwritten before their next read. The lease and texture identities survive.
+    void discardVulkanBacking(std::span<ZVulkanTexture* const> keep = {});
+    [[nodiscard]] uint64_t estimatedBytes() const;
+
     [[nodiscard]] const Z3DScratchResourcePool* ownerPool() const
     {
       return m_ownerPool;

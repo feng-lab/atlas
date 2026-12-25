@@ -549,6 +549,13 @@ public:
     return sawAttachment;
   }
 
+  size_t residentAttachmentCount() const
+  {
+    return std::count_if(m_descriptor.attachments.begin(), m_descriptor.attachments.end(), [&](const auto& attachment) {
+      return attachmentTexture(attachment)->resident();
+    });
+  }
+
   uint64_t estimatedResidentBytes() const
   {
     const uint64_t pixels =
@@ -598,6 +605,52 @@ public:
     for (const auto& attachment : m_descriptor.attachments) {
       attachmentTexture(attachment)->releaseDeviceResources();
     }
+  }
+
+  // A completed peel may retain only the inputs of its final pass. The
+  // next initialization needs the discarded depth interval, which brings
+  // the entire slot back. Other scratch targets are always restored together.
+  bool needsRestore(std::span<const Z3DScratchResourcePool::VulkanScratchTextureUse> uses) const
+  {
+    if (resident()) {
+      return false;
+    }
+    if (m_descriptor.usage != ScratchImageUsage::DualDepthPeel) {
+      return true;
+    }
+    return std::any_of(uses.begin(), uses.end(), [&](const auto& use) {
+      return containsTexture(use.texture) && !use.texture->resident();
+    });
+  }
+
+  void addPassEstimate(std::span<const Z3DScratchResourcePool::VulkanScratchTextureUse> uses,
+                       Z3DScratchResourcePool::VulkanScratchPassEstimate& estimate) const
+  {
+    const uint64_t resident = estimatedResidentBytes();
+    const uint64_t total = estimatedTotalBytes();
+    const uint64_t missing = resident < total && (resident == 0 || needsRestore(uses)) ? total - resident : 0;
+    estimate.hotTotalBytes += resident + missing;
+    estimate.missingBytes += missing;
+  }
+
+  bool discardBacking(std::span<ZVulkanTexture* const> keep)
+  {
+    CHECK(keep.empty() || m_descriptor.usage == ScratchImageUsage::DualDepthPeel);
+    bool changed = false;
+    for (const auto& attachment : m_descriptor.attachments) {
+      auto* texture = attachmentTexture(attachment);
+      if (std::find(keep.begin(), keep.end(), texture) != keep.end()) {
+        continue;
+      }
+      if (texture->resident()) {
+        texture->releaseDeviceResources();
+        changed = true;
+      }
+      if (backupForTexture(texture)) {
+        attachmentBackup(attachment) = {};
+      }
+    }
+    return changed;
   }
 
   uint64_t releaseDeviceResourcesToHost()
@@ -843,6 +896,23 @@ private:
   std::vector<AttachmentBackup> m_colorBackups;
   AttachmentBackup m_depthBackup;
 };
+
+uint64_t Z3DScratchResourcePool::RenderTargetLease::estimatedBytes() const
+{
+  return estimatedScratchBytes(descriptor);
+}
+
+void Z3DScratchResourcePool::RenderTargetLease::discardVulkanBacking(std::span<ZVulkanTexture* const> keep)
+{
+  CHECK(vulkanImage && m_ownerPool && releaser);
+  CHECK_EQ(m_ownerPool->ensureVulkanDevice().frameExecutor().inFlightCount(), 0u);
+  for (auto* texture : m_ownerPool->m_vulkanResidencyProtectedTextures) {
+    CHECK(!vulkanImage->containsTexture(texture));
+  }
+  if (vulkanImage->discardBacking(keep)) {
+    ++m_ownerPool->m_changeCounter;
+  }
+}
 
 ZVulkanTexture* Z3DScratchResourcePool::RenderTargetLease::colorAttachment(uint32_t index) const
 {
@@ -1278,7 +1348,7 @@ std::string Z3DScratchResourcePool::describeMemoryUsage(bool detailed) const
           slot.inUse ? 1 : 0,
           slot.releasePending ? 1 : 0,
           protectedSlot ? 1 : 0,
-          (slot.image && slot.image->resident()) ? 1 : 0,
+          slotBytes > 0 ? 1 : 0,
           slotBytes,
           attachmentFormats));
       }
@@ -1396,12 +1466,12 @@ Z3DScratchResourcePool::ScratchUsageLiveCounts Z3DScratchResourcePool::scratchLi
   for (const auto& slotPtr : m_vulkanSlots[index]) {
     const auto& slot = *slotPtr;
     const uint64_t textures = slot.descriptor.attachments.size();
-    const bool resident = slot.image && slot.image->resident();
+    const size_t resident = slot.image ? slot.image->residentAttachmentCount() : 0u;
     counts.slots++;
     counts.textures += textures;
-    if (resident) {
+    if (resident > 0u) {
       counts.residentSlots++;
-      counts.residentTextures += textures;
+      counts.residentTextures += resident;
     }
     if (slot.inUse) {
       counts.inUseSlots++;
@@ -2200,12 +2270,7 @@ Z3DScratchResourcePool::estimateVulkanScratchTexturesForPass(std::span<const Vul
   estimate.hotImageCount = static_cast<uint32_t>(hotImages.size());
   for (const auto* image : hotImages) {
     CHECK(image != nullptr);
-    const uint64_t total = image->estimatedTotalBytes();
-    const uint64_t resident = image->estimatedResidentBytes();
-    estimate.hotTotalBytes += total;
-    if (total > resident) {
-      estimate.missingBytes += total - resident;
-    }
+    image->addPassEstimate(uses, estimate);
   }
   return estimate;
 }
@@ -2269,17 +2334,13 @@ Z3DScratchResourcePool::prepareVulkanScratchTexturesForPass(std::span<const Vulk
     return {};
   }
 
-  uint64_t hotTotalBytes = 0u;
-  uint64_t missingBytes = 0u;
-  for (auto* image : hotImages) {
+  VulkanScratchPassEstimate estimate{};
+  for (const auto* image : hotImages) {
     CHECK(image != nullptr);
-    const uint64_t total = image->estimatedTotalBytes();
-    const uint64_t resident = image->estimatedResidentBytes();
-    hotTotalBytes += total;
-    if (total > resident) {
-      missingBytes += total - resident;
-    }
+    image->addPassEstimate(dedupedUses, estimate);
   }
+  const auto hotTotalBytes = estimate.hotTotalBytes;
+  const auto missingBytes = estimate.missingBytes;
 
   const uint64_t strictBudget = dev.residencyManager().effectiveBrokerBudgetBytes();
   if (dev.residencyManager().strictBudgetActive() && strictBudget > 0u && hotTotalBytes > strictBudget) {
@@ -2328,7 +2389,7 @@ Z3DScratchResourcePool::prepareVulkanScratchTexturesForPass(std::span<const Vulk
 
   for (auto* image : hotImages) {
     CHECK(image != nullptr);
-    if (image->resident()) {
+    if (!image->needsRestore(dedupedUses)) {
       continue;
     }
     try {
