@@ -332,11 +332,14 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
   key.dynamicMaterial = !pickingPass;
   key.useConeShader2 = payload.useConeShader2;
   key.capsMode = toCapsMode(payload.capStyle);
+  // Separate count and store pipelines can round a grazing cone hit differently.
+  // Share the store pipeline, including its fog specialization, across both passes.
+  key.shaderHookType = key.useConeShader2 && shaderHook == Z3DRendererBase::ShaderHookType::PerPixelFragmentListCount
+                         ? Z3DRendererBase::ShaderHookType::PerPixelFragmentListStore
+                         : shaderHook;
   key.fogMode = vulkan::geometryFogMode(renderer.sceneState().fog.mode,
-                                        shaderHook,
+                                        key.shaderHookType,
                                         !pickingPass && payload.wantsLighting && payload.useSceneFog);
-  key.shaderHookType = shaderHook;
-  key.omitClipDistances = vulkan::canOmitSphereAndConeClipDistances(shaderHook, batch.clipPlanes);
   key.formats = FormatsKey::from(formats);
 
   PipelineInstance& pipeline = ensurePipeline(key, formats);
@@ -815,9 +818,10 @@ ZVulkanConePipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
       case Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel:
         return QStringLiteral("dual_peeling_peel_cone") + suffix + QStringLiteral(".frag.spv");
       case Z3DRendererBase::ShaderHookType::PerPixelFragmentListCount:
-        return QStringLiteral("ppll_count_cone") + suffix + QStringLiteral(".frag.spv");
+        CHECK(!key.useConeShader2);
+        return QStringLiteral("ppll_count_cone.frag.spv");
       case Z3DRendererBase::ShaderHookType::PerPixelFragmentListStore:
-        return QStringLiteral("ppll_store_cone") + suffix + QStringLiteral(".frag.spv");
+        return key.useConeShader2 ? QStringLiteral("ppll_cone_2.frag.spv") : QStringLiteral("ppll_store_cone.frag.spv");
       case Z3DRendererBase::ShaderHookType::WeightedAverageInit:
         return QStringLiteral("wavg_init_cone") + suffix + QStringLiteral(".frag.spv");
       case Z3DRendererBase::ShaderHookType::WeightedBlendedInit:
@@ -828,13 +832,8 @@ ZVulkanConePipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     }
   };
 
-  const bool omitClipDistances =
-    key.omitClipDistances &&
-    !vulkan::requiresClipDistanceWorkaround(device.context(), vulkan::ClipGeometry::SphereOrCone);
-  const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
-  const auto vertName =
-    prefix + (key.useConeShader2 ? QStringLiteral("cone_2.vert.spv") : QStringLiteral("cone.vert.spv"));
-  const auto fragName = prefix + selectFragmentShader(key.shaderHookType);
+  const auto vertName = key.useConeShader2 ? QStringLiteral("cone_2.vert.spv") : QStringLiteral("cone.vert.spv");
+  const auto fragName = selectFragmentShader(key.shaderHookType);
   VLOG(1) << "selecting shaders vert='" << ZVulkanShader::spirvResourcePath(vertName) << "' frag='"
           << ZVulkanShader::spirvResourcePath(fragName) << "' capsMode=" << key.capsMode
           << " dynamicMaterial=" << key.dynamicMaterial << " shaderHook=" << static_cast<int>(key.shaderHookType);

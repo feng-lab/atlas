@@ -8,33 +8,13 @@
 namespace nim {
 namespace vulkan {
 
-// Sphere and cone proxies share one vertex program across DDP init/peel
-// and PPLL count/store. Both stages of each pass must agree on the interface.
-inline bool canOmitSphereAndConeClipDistances(ShaderHookType hook, const ClipPlanesState& planes)
-{
-  const bool peeling = hook == ShaderHookType::DualDepthPeelingInit || hook == ShaderHookType::DualDepthPeelingPeel;
-  const bool ppll =
-    hook == ShaderHookType::PerPixelFragmentListCount || hook == ShaderHookType::PerPixelFragmentListStore;
-  return (peeling || ppll) && (!planes.enabled || planes.planeCount == 0);
-}
-
-enum class ClipGeometry
-{
-  Mesh,
-  SphereOrCone
-};
-
-// Switching the proxy interface can change coverage and depth even when
-// the new cut rejects nothing. Intel macOS also needs the original opaque
-// mesh depth program. Query the device only on a pipeline cache miss.
-inline bool requiresClipDistanceWorkaround([[maybe_unused]] ZVulkanContext& context,
-                                           [[maybe_unused]] ClipGeometry geometry)
+// Omitting the clip outputs can lose opaque mesh depth on Intel macOS.
+// Query the device only on a pipeline cache miss.
+inline bool requiresMeshClipDistances([[maybe_unused]] ZVulkanContext& context)
 {
 #if defined(__APPLE__)
   constexpr uint32_t intelVendorId = 0x8086;
-  constexpr uint32_t appleVendorId = 0x106b;
-  const auto vendor = context.physicalDevice().getProperties().vendorID;
-  return vendor == intelVendorId || (geometry == ClipGeometry::SphereOrCone && vendor == appleVendorId);
+  return context.physicalDevice().getProperties().vendorID == intelVendorId;
 #else
   return false;
 #endif

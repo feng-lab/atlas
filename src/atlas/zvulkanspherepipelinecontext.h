@@ -59,7 +59,6 @@ private:
   struct PipelineKey
   {
     bool dynamicMaterial = true;
-    bool omitClipDistances = false;
     FogMode fogMode = FogMode::None;
     Z3DRendererBase::ShaderHookType shaderHookType = Z3DRendererBase::ShaderHookType::Normal;
     std::vector<vk::Format> colorFormats;
@@ -67,7 +66,7 @@ private:
 
     auto tie() const
     {
-      return std::tie(dynamicMaterial, omitClipDistances, fogMode, shaderHookType, colorFormats, depthFormat);
+      return std::tie(dynamicMaterial, fogMode, shaderHookType, colorFormats, depthFormat);
     }
 
     bool operator<(const PipelineKey& rhs) const

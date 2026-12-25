@@ -147,6 +147,8 @@ void main()
     opaqueDepth = 1.0;
   }
 
+  // A shorter store must not expose stale records from a previous frame.
+  count = min(count, ppll_cursors.cursors[pixelIndex]);
   // Guard against out-of-bounds reads if offsets/counts are corrupted.
   const uint capacity = ppll_params.fragmentCapacity;
   if (base >= capacity) {

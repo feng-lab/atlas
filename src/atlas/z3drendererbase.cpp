@@ -799,11 +799,8 @@ void Z3DRendererBase::setClipPlanes(std::vector<glm::vec4>* clipPlanes)
 
     if (nNewClipPlanes > clipDistanceBudget) {
       if (!m_lastLoggedClipPlaneOverflowCount.has_value() || *m_lastLoggedClipPlaneOverflowCount != nNewClipPlanes) {
-        LOG(WARNING) << "Clip planes (" << nNewClipPlanes << ") exceed device clip-distance budget ("
-                     << clipDistanceBudget << "). Atlas will export the first " << clipDistanceBudget
-                     << " planes via gl_ClipDistance for early clipping and apply the remaining "
-                     << (nNewClipPlanes - clipDistanceBudget)
-                     << " plane(s) in the fragment shader (correct but slower).";
+        LOG(INFO) << "Clip planes (" << nNewClipPlanes << ") exceed device clip-distance budget (" << clipDistanceBudget
+                  << "). Atlas uses shader tests to apply all active planes.";
         m_lastLoggedClipPlaneOverflowCount = nNewClipPlanes;
       }
     } else {

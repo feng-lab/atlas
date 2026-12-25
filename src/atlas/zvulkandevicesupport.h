@@ -180,8 +180,8 @@ struct ZVulkanDeviceSupport
     // Block-ID compaction is the largest compute layout that also exposes the
     // bindless compute sampled-image table: one SSBO plus one storage image.
     static constexpr uint32_t kComputeFixedResources = 2u;
-    // ppll_resolve.frag statically uses four SSBOs and one color output.
-    static constexpr uint32_t kPPLLFragmentCombinedOutputResources = 5u;
+    // ppll_resolve.frag statically uses five SSBOs and one color output.
+    static constexpr uint32_t kPPLLFragmentCombinedOutputResources = 6u;
     // Block-ID raycasting writes the maximum eight color outputs. This is
     // larger than PPLL's combined SSBO/output footprint.
     static constexpr uint32_t kRequiredFragmentCombinedOutputResources =

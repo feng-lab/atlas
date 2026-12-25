@@ -1169,17 +1169,33 @@ changes.
   could retain the previous planes on both APIs. Invalidate the geometry filter so it
   processes the new cut before recording a draw. The tiled sphere and cone tests cover
   switching cuts on an existing transparent object and restoring the original image.
-- [x] **Omit unused sphere and cone clip distances in PPLL and dual depth peeling.**
+- [x] **Measure separate clipped and unclipped sphere and cone programs.**
   On the Radeon Pro 5600M, a three-channel volume with two SWCs and puncta at 800 × 600
   went from 13.07 to 11.16 ms per frame with PPLL and from 13.50 to 12.13 ms with a slice.
   The earlier peeling change took the same cases from 35.03 to 23.61 ms and from 34.81 to
   24.79 ms. Each comparison uses warm renderer medians from opposite-order pairs.
   The 201-SWC peeling control on UHD 630 changed 40 pixels over three frames without the
   clip outputs. On the M5 Pro, enabling a cut that rejected no nodes changed up to
-  187 PPLL pixels and 2,369 DDP pixels in an oblique view. Keep the clip-capable sphere
-  and cone programs on Apple and Intel GPUs under macOS. This cost about 1.7 ms per
-  frame with PPLL and a slice on the M5 Pro. Test both methods with a cut
-  that retains every primitive as well as one that removes geometry.
+  187 PPLL pixels and 2,369 DDP pixels in an oblique view. Keeping the clip outputs
+  cost about 1.7 ms per frame with PPLL and a slice on the M5 Pro.
+- [x] **Test sphere centers and cone midpoints before projection.** All four vertices
+  can reject the same quad without sending clip distances to the rasterizer. On the
+  M5 Pro an alternate check after projection changed PPLL counts in 11 of 18 frames
+  against the clip-distance reference. The early check preserved all 18 counts and
+  all 18 peeling images. Tests include oblique views and a twelfth cut plane.
+- [x] **Protect neighboring PPLL lists.** In the original M5 Pro build, separately
+  compiled cone passes sometimes disagreed on coverage. A per-pixel comparison
+  of reserved and written counts marked 39 pixels across 68 frames with SWCs, cuts,
+  meshes and volume slices. A shared cone pipeline removed all 39 discrepancies.
+  Count and store must still be checked independently of equal-depth color ordering.
+  With the quad and list changes together, warm PPLL renderer medians fell from
+  20.25 to 19.24 ms for 201 translucent SWCs and three meshes, and from 15.87
+  to 14.85 ms for the 800 × 600 volume with SWCs, puncta and a slice. Both
+  execution orders improved. These measurements include the per-pixel bounds checks.
+  In four Qt drag replays per build at 840 × 632, median input-to-paint time fell
+  from 49.6 to 42.4 ms for rotation and 69.9 to 64.5 ms for pan.
+- [ ] Repeat the quad cut and PPLL coverage checks on Radeon and Intel. Compare each
+  pixel's count with its final cursor before considering any reuse of offset storage.
 - [x] **Reduce dense mesh peeling cost.** Both backends skip lighting for fragments outside
   the two current color layers. Vulkan checks the remaining depth interval once per pixel
   in the back blend when a later draw or CPU readback needs it. On the M5 Pro at 1280 × 960,

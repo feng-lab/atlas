@@ -289,7 +289,6 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
   key.fogMode =
     vulkan::geometryFogMode(renderer.sceneState().fog.mode, shaderHook, !pickingPass && payload.wantsLighting);
   key.shaderHookType = shaderHook;
-  key.omitClipDistances = vulkan::canOmitSphereAndConeClipDistances(shaderHook, batch.clipPlanes);
   key.colorFormats = formats.colorFormats;
   key.depthFormat = formats.depthFormat;
 
@@ -763,14 +762,10 @@ ZVulkanSpherePipelineContext::PipelineInstance& ZVulkanSpherePipelineContext::en
   };
 
   auto& device = m_backend.device();
-  const bool omitClipDistances =
-    key.omitClipDistances &&
-    !vulkan::requiresClipDistanceWorkaround(device.context(), vulkan::ClipGeometry::SphereOrCone);
-  const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
   auto shader =
     std::make_unique<ZVulkanShader>(device,
-                                    ZVulkanShader::spirvResourcePath(prefix + QStringLiteral("sphere.vert.spv")),
-                                    ZVulkanShader::spirvResourcePath(prefix + selectFragmentShader(key.shaderHookType)),
+                                    ZVulkanShader::spirvResourcePath(QStringLiteral("sphere.vert.spv")),
+                                    ZVulkanShader::spirvResourcePath(selectFragmentShader(key.shaderHookType)),
                                     std::nullopt);
 
   vulkan::specializeGeometry(*shader,

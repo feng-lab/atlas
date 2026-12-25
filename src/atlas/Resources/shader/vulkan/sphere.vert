@@ -13,7 +13,7 @@ layout(location = 2) flat out float v_radius2;
 layout(location = 4) flat out vec4 v_material_specular; // .w packs shininess when dynamic
 
 #include "include/matrices_material.glslinc"
-#include "include/clip_distance.glslinc"
+#include "include/quad_clip.glslinc"
 #include "geometry_ray.glslinc"
 
 
@@ -26,7 +26,10 @@ void main()
   vec2 flags = mod(floor(vec2(attr_flags / 16.0, attr_flags)), 16.0);
 
   vec4 centerVertex = xo.pos_transform * vec4(attr_vertex.xyz, 1.0);
-  atlas_write_clip_distances(centerVertex);
+  if (atlasQuadOutsideCuts(centerVertex)) {
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    return;
+  }
   v_color = attr_color;
   v_radius2 = radius * radius;
   if (USE_DYNAMIC_MATERIAL) {

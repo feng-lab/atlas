@@ -5486,7 +5486,7 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
         script.preRecord("transparency_ppll_prime_count",
                          {},
                          [ppllViewport, sumsBufSlot](Z3DRendererVulkanBackend& be, Z3DRendererBase& /*renderer*/) {
-                           be.primePPLLForCountPass(ppllViewport);
+                           be.primePPLL(ppllViewport, std::nullopt);
                            sumsBufSlot.set(be.ppllBlockSumsBufferObj());
                          });
 
@@ -5580,7 +5580,7 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
     script.preRecord("transparency_ppll_prime_store",
                      {},
                      [ppllViewport, totalFragments64](Z3DRendererVulkanBackend& be, Z3DRendererBase& /*renderer*/) {
-                       be.primePPLLForStorePass(ppllViewport, totalFragments64);
+                       be.primePPLL(ppllViewport, totalFragments64);
                      });
 
   // Store pass should load the opaque depth buffer (if present). When we capture

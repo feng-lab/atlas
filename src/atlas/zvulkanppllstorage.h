@@ -1,9 +1,21 @@
 #pragma once
 
+#include "zglmutils.h"
+
 #include <algorithm>
 #include <cstdint>
 
 namespace nim {
+
+struct PPLLParamsStd430
+{
+  glm::uvec4 viewport{0u}; // x,y,w,h
+  uint32_t pixelCount = 0;
+  uint32_t blockCount = 0;
+  uint32_t storePass = 0;
+  uint32_t fragmentCapacity = 0;
+};
+static_assert(sizeof(PPLLParamsStd430) == 32);
 
 // PPLL uses three uint arrays per pixel and one device-local sum per scan
 // block. The mapped parameters and block prefixes are host allocations.

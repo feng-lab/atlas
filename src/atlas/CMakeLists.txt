@@ -436,8 +436,7 @@ set(ATLAS_VK_SHADER_SOURCES
     ppll_store_sphere.frag
     ppll_count_cone.frag
     ppll_store_cone.frag
-    ppll_count_cone_2.frag
-    ppll_store_cone_2.frag
+    ppll_cone_2.frag
     ppll_count_ellipsoid.frag
     ppll_store_ellipsoid.frag
     ppll_count_wideline.frag
@@ -506,16 +505,9 @@ foreach(SRC ${ATLAS_VK_SHADER_SOURCES})
 endforeach()
 
 # Mesh depth and shading use different vertex programs, so only specialize
-# single-pass meshes. Sphere and cone proxies share one vertex program
-# across DDP init/peel and PPLL count/store.
+# single-pass meshes. Quad proxies test cuts in their shared vertex shader.
 set(ATLAS_VK_UNCLIPPED_SHADERS
     mesh.vert mesh.frag wavg_init_mesh.frag wblended_init_mesh.frag)
-foreach(PROXY sphere cone cone_2)
-  list(APPEND ATLAS_VK_UNCLIPPED_SHADERS
-      ${PROXY}.vert
-      dual_peeling_init_${PROXY}.frag dual_peeling_peel_${PROXY}.frag
-      ppll_count_${PROXY}.frag ppll_store_${PROXY}.frag)
-endforeach()
 foreach(SRC ${ATLAS_VK_UNCLIPPED_SHADERS})
   atlas_compile_vulkan_shader(${SRC} unclipped_${SRC} -DATLAS_NO_CLIP_PLANES)
 endforeach()

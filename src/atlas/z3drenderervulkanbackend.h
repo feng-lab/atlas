@@ -1444,7 +1444,7 @@ private:
   void rewindUploadArena(FrameResources::UploadArena& arena);
   void ensureDDPGatingResources(FrameResources& frame);
   // PPLL (exact OIT): ensure per-frame buffers exist
-  void ensurePPLLResources(const glm::uvec4& viewport, uint64_t requestedFragments);
+  void ensurePPLLResources(const glm::uvec4& viewport, std::optional<uint64_t> storeFragmentCount);
   // DDP indirect-count: ensure shared compute pipeline exists
   void ensureDDPComputePipeline();
   void ensurePPLLComputePipelines();
@@ -1497,8 +1497,8 @@ public:
   // Explicit PPLL priming for a submission. Intended to be called from a
   // beginRender pre-record action so the required buffers (and ring slot) are
   // established before descriptor sets are primed and before recording begins.
-  void primePPLLForCountPass(const glm::uvec4& viewport);
-  void primePPLLForStorePass(const glm::uvec4& viewport, uint64_t requestedFragments);
+  // Only the count pass has no total yet. A store pass may have zero fragments.
+  void primePPLL(const glm::uvec4& viewport, std::optional<uint64_t> storeFragmentCount);
   [[nodiscard]] uint32_t ppllPixelCount() const;
   [[nodiscard]] uint32_t ppllBlockCount() const;
   class ZVulkanBuffer* ppllParamsBufferObj();

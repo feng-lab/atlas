@@ -20,8 +20,8 @@ layout(set = 1, binding = 0, std430) readonly buffer PPLLParams
   uvec4 viewport;
   uint pixelCount;
   uint blockCount;
-  uint blockSize;
-  uint reserved;
+  uint storePass;
+  uint fragmentCapacity;
 } params;
 
 layout(set = 1, binding = 1, std430) readonly buffer Counts

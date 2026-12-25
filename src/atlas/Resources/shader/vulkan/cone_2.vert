@@ -19,7 +19,7 @@ layout(location = 7) flat out vec3 v_V;
 layout(location = 8) flat out vec3 v_shape; // bradius, tradius, height
 
 #include "include/matrices_material.glslinc"
-#include "include/clip_distance.glslinc"
+#include "include/quad_clip.glslinc"
 #include "geometry_ray.glslinc"
 
 
@@ -39,7 +39,10 @@ void main()
   vec3 scaledOrigin = (xo.pos_transform * vec4(attr_origin.xyz, 1.0)).xyz;
   vec3 scaledTopPos = (xo.pos_transform * vec4(attr_origin.xyz + attr_axis.xyz, 1.0)).xyz;
   vec3 scaledAxis   = scaledTopPos - scaledOrigin;
-  atlas_write_clip_distances(vec4(scaledOrigin + scaledAxis * 0.5, 1.0));
+  if (atlasQuadOutsideCuts(vec4(scaledOrigin + scaledAxis * 0.5, 1.0))) {
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    return;
+  }
 
   float height = length(scaledAxis);
 

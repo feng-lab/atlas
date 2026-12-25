@@ -17,10 +17,9 @@ layout(set = 3, binding = 0, std430) readonly buffer PPLLParams
   uvec4 viewport;
   uint pixelCount;
   uint blockCount;
-  uint blockSize;
-  // Total number of valid elements in ppll_fragments.fragments[].
-  // This is expected to equal the total fragment count computed from the count pass
-  // (and the size used to allocate the fragments SSBO for the store/resolve pass).
+  uint storePass;
+  // Capacity includes a one-record placeholder during count and for empty stores.
+  // The pass flag and per-pixel counts determine which records may be written.
   uint fragmentCapacity;
 } ppll_params;
 
@@ -85,12 +84,14 @@ void ppllStoreFragment(vec4 fragColor, float fragDepth)
     return;
   }
 
-  const uint writeIndex = ppll_offsets.offsets[pixelIndex] + atomicAdd(ppll_cursors.cursors[pixelIndex], 1u);
-  // Guard against out-of-bounds writes if count/store disagree or offsets are corrupted.
-  // An OOB SSBO write in Vulkan can lead to device loss, so prefer a hard skip here.
-  if (writeIndex >= ppll_params.fragmentCapacity) {
+  // A coverage disagreement must never spill into the next pixel's records.
+  const uint slot = atomicAdd(ppll_cursors.cursors[pixelIndex], 1u);
+  const uint base = ppll_offsets.offsets[pixelIndex];
+  const uint capacity = ppll_params.fragmentCapacity;
+  if (slot >= ppll_counts.counts[pixelIndex] || base >= capacity || slot >= capacity - base) {
     return;
   }
+  const uint writeIndex = base + slot;
   ppll_fragments.fragments[writeIndex].rg = fragColor.rg;
   ppll_fragments.fragments[writeIndex].ba = fragColor.ba;
   ppll_fragments.fragments[writeIndex].depth = fragDepth;

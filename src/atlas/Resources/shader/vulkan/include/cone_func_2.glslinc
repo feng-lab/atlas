@@ -1,5 +1,4 @@
 #include "lighting.glslinc"
-#include "clip_distance_extra_frag.glslinc"
 #include "geometry_ray.glslinc"
 #include "cone_hit.glslinc"
 
@@ -35,13 +34,15 @@ bool cone2_fragment_hit(out vec4 baseColor,
   return fragDepth > 0.0 && fragDepth < 1.0;
 }
 
-bool cone2_fragment_depth_only(out float fragDepth)
+vec4 cone2_shade(vec4 baseColor, vec3 ipoint, vec3 normalDirection, float alphaScale)
 {
-  vec4 baseColor;
-  vec3 ipoint;
-  vec3 normalDirection;
-  float alphaScale;
-  return cone2_fragment_hit(baseColor, ipoint, normalDirection, fragDepth, alphaScale);
+  return apply_lighting_and_fog(matu.material_shininess,
+                                matu.material_ambient,
+                                matu.material_specular,
+                                normalDirection,
+                                ipoint,
+                                baseColor,
+                                matu.alpha * alphaScale);
 }
 
 bool cone2_fragment_color_impl(out vec4 fragColor, out float fragDepth)
@@ -53,26 +54,18 @@ bool cone2_fragment_color_impl(out vec4 fragColor, out float fragDepth)
   if (!cone2_fragment_hit(baseColor, ipoint, normalDirection, fragDepth, alphaScale)) {
     return false;
   }
-  fragColor = apply_lighting_and_fog(matu.material_shininess,
-                                     matu.material_ambient,
-                                     matu.material_specular,
-                                     normalDirection,
-                                     ipoint,
-                                     baseColor,
-                                     matu.alpha * alphaScale);
+  fragColor = cone2_shade(baseColor, ipoint, normalDirection, alphaScale);
   return true;
 }
 
 #ifdef ATLAS_PPLL
 bool fragment_func(out vec4 fragColor, out float fragDepth)
 {
-  atlas_discard_extra_clip_planes();
   return cone2_fragment_color_impl(fragColor, fragDepth);
 }
 #else
 void fragment_func(out vec4 fragColor, out float fragDepth)
 {
-  atlas_discard_extra_clip_planes();
   if (!cone2_fragment_color_impl(fragColor, fragDepth)) {
     discard;
   }

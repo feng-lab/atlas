@@ -3907,17 +3907,6 @@ void Z3DRendererVulkanBackend::ensureDDPGatingResources(FrameResources& frame)
 
 namespace {
 
-struct PPLLParamsStd430
-{
-  glm::uvec4 viewport{0u}; // x,y,w,h
-  uint32_t pixelCount = 0;
-  uint32_t blockCount = 0;
-  uint32_t blockSize = 0;
-  uint32_t fragmentCapacity = 0;
-};
-
-static_assert(sizeof(PPLLParamsStd430) == 32, "PPLL params must match std430 layout (32B)");
-
 void dispatchPPLLScanChunks(vk::raii::CommandBuffer& cmd,
                             vk::PipelineLayout layout,
                             uint32_t blockCount,
@@ -3940,7 +3929,8 @@ void dispatchPPLLScanChunks(vk::raii::CommandBuffer& cmd,
 
 } // namespace
 
-void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport, uint64_t requestedFragments)
+void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
+                                                   std::optional<uint64_t> storeFragmentCount)
 {
   CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in ensurePPLLResources";
   CHECK(m_activePPLLIndex.has_value()) << "ensurePPLLResources called without an active PPLL ring slot";
@@ -3954,6 +3944,7 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport, u
     << fmt::format("PPLL viewport pixel count overflow: {}x{} = {}", viewport.z, viewport.w, pixelCount64);
 
   ppll.pixelCount = static_cast<uint32_t>(pixelCount64);
+  const uint64_t requestedFragments = storeFragmentCount.value_or(0);
   const ZVulkanPPLLStorage storage{pixelCount64, requestedFragments};
   ppll.blockCount = static_cast<uint32_t>(storage.blocks());
   ppll.requestedFragmentCount = requestedFragments;
@@ -3981,7 +3972,7 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport, u
     params.viewport = viewport;
     params.pixelCount = ppll.pixelCount;
     params.blockCount = ppll.blockCount;
-    params.blockSize = ZVulkanPPLLStorage::kBlockSize;
+    params.storePass = storeFragmentCount.has_value() ? 1u : 0u;
     params.fragmentCapacity = static_cast<uint32_t>(fragCount);
     auto mapped = ppll.params->mapRange(0, paramsBytes);
     std::memcpy(mapped.data(), &params, sizeof(params));
@@ -4217,16 +4208,11 @@ void Z3DRendererVulkanBackend::releaseCompletedStrictPPLLStorage()
   ++m_oitResourcesRevision;
 }
 
-void Z3DRendererVulkanBackend::primePPLLForCountPass(const glm::uvec4& viewport)
+void Z3DRendererVulkanBackend::primePPLL(const glm::uvec4& viewport, std::optional<uint64_t> storeFragmentCount)
 {
-  primePPLLForStorePass(viewport, 0);
-}
-
-void Z3DRendererVulkanBackend::primePPLLForStorePass(const glm::uvec4& viewport, uint64_t requestedFragments)
-{
-  CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in primePPLLForStorePass";
-  CHECK(!isRecording()) << "primePPLLForStorePass must run before command recording begins";
-  CHECK(m_activeFrame != nullptr) << "primePPLLForStorePass requires an active frame-slot";
+  CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in primePPLL";
+  CHECK(!isRecording()) << "primePPLL must run before command recording begins";
+  CHECK(m_activeFrame != nullptr) << "primePPLL requires an active frame-slot";
   CHECK(m_supportsFragStoresAndAtomics) << "PPLL requires fragment storage buffer atomics (fragmentStoresAndAtomics)";
 
   const size_t desiredRing = std::max<size_t>(1, static_cast<size_t>(m_maxFramesInFlight));
@@ -4252,7 +4238,7 @@ void Z3DRendererVulkanBackend::primePPLLForStorePass(const glm::uvec4& viewport,
   CHECK_LT(*m_ppllRingIndex, ringSize);
   m_activePPLLIndex = *m_ppllRingIndex;
 
-  ensurePPLLResources(viewport, requestedFragments);
+  ensurePPLLResources(viewport, storeFragmentCount);
 
   // Prime compute helper descriptor sets (scan_local/scan_add) now that the
   // per-frame-ring PPLL buffers are sized. These are bound during recording.

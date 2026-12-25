@@ -539,6 +539,16 @@ Block pushBlock(std::string_view block, std::string_view file)
   }
   throw std::runtime_error("Unregistered push-constant block " + std::string(block));
 }
+
+Block ppllParamsBlock()
+{
+  using Host = PPLLParamsStd430;
+  return {
+    .bytes = sizeof(Host),
+    .fields = {FIELD(viewport), FIELD(pixelCount), FIELD(blockCount), FIELD(storePass), FIELD(fragmentCapacity)}
+  };
+}
+
 #undef FIELD
 #undef ALIAS
 
@@ -631,6 +641,20 @@ void checkMembers(const QJsonObject& module, const QJsonObject& type, const Bloc
 
 void checkModule(const QJsonObject& named, const QJsonObject& release, std::string_view file)
 {
+  if (file.starts_with("ppll_")) {
+    const auto params = ppllParamsBlock();
+    for (const auto* module : {&named, &release}) {
+      const auto buffers = (*module)["ssbos"].toArray();
+      const auto found = std::find_if(buffers.begin(), buffers.end(), [](const QJsonValue& entry) {
+        return entry["binding"].toInteger(-1) == vkbind::kBindingOITParams;
+      });
+      ASSERT_NE(found, buffers.end());
+      const QJsonValue buffer = *found;
+      EXPECT_EQ(buffer["set"].toInteger(-1), file.ends_with(".comp") ? 1 : vkbind::kSetOIT);
+      EXPECT_EQ(buffer["block_size"].toInteger(-1), params.bytes);
+      checkMembers(*module, (*module)["types"][buffer["type"].toString()].toObject(), params, module == &named);
+    }
+  }
   for (const auto& kind : {QStringLiteral("ubos"), QStringLiteral("push_constants")}) {
     const bool push = kind == QStringLiteral("push_constants");
     const auto debugBlocks = named[kind].toArray();
@@ -750,10 +774,17 @@ TEST(ZVulkanShaderLayoutTest, CompiledUniformsAndPushConstantsMatchHost)
 TEST(ZVulkanShaderLayoutTest, PPLLFragmentStrideMatchesAllocation)
 {
   const QString root = QStringLiteral(ATLAS_VULKAN_SHADER_DIR);
-  for (const auto* shader : {"ppll_store_mesh.frag", "ppll_resolve.frag", "ppll_resolve_push.frag"}) {
+  for (const auto* shader :
+       {"ppll_store_mesh.frag", "ppll_cone_2.frag", "ppll_resolve.frag", "ppll_resolve_push.frag"}) {
     SCOPED_TRACE(shader);
     const auto module = reflect(root + "/spv/" + shader + ".spv");
     const auto buffers = module["ssbos"].toArray();
+    // Store must see each pixel's reservation, and resolve needs the actual number written.
+    for (const auto binding : {vkbind::kBindingOITPPLLCounts, vkbind::kBindingOITPPLLCursors}) {
+      EXPECT_TRUE(std::any_of(buffers.begin(), buffers.end(), [binding](const QJsonValue& entry) {
+        return entry["set"].toInteger(-1) == vkbind::kSetOIT && entry["binding"].toInteger(-1) == binding;
+      }));
+    }
     const auto found = std::find_if(buffers.begin(), buffers.end(), [](const QJsonValue& entry) {
       return entry["set"].toInteger(-1) == vkbind::kSetOIT &&
              entry["binding"].toInteger(-1) == vkbind::kBindingOITPPLLFragments;

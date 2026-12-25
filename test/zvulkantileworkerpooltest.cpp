@@ -2676,22 +2676,55 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
     EXPECT_EQ(QImage(output), uncut);
 
+    // SWC cuts evaluate spheres at their centers and cones at their midpoints.
+    auto checkUpperCut = [&](int axis, float upper) {
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+      const QImage clipped(output);
+      ASSERT_EQ(clipped.size(), uncut.size());
+      for (const auto& point : {retained, center, sphere}) {
+        const auto p = engine.camera().get().worldToScreen(point, {0, 0, width, height});
+        const QPoint pixel(static_cast<int>(p.x), height - 1 - static_cast<int>(p.y));
+        EXPECT_GT(qAlpha(uncut.pixel(pixel)), 0);
+        EXPECT_EQ(qAlpha(clipped.pixel(pixel)), point[axis] <= upper ? qAlpha(uncut.pixel(pixel)) : 0);
+      }
+    };
     cut.setNormalized({0., 0.35});
     ASSERT_GT(cut.upperValue(), retained.x);
     ASSERT_LT(cut.upperValue(), center.x);
-    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
-    const QImage clipped(output);
-    ASSERT_EQ(clipped.size(), uncut.size());
-    // SWC cuts evaluate spheres at their centers and cones at their midpoints.
-    for (const auto& point : {retained, center, sphere}) {
-      const auto p = engine.camera().get().worldToScreen(point, {0, 0, width, height});
-      const QPoint pixel(static_cast<int>(p.x), height - 1 - static_cast<int>(p.y));
-      EXPECT_GT(qAlpha(uncut.pixel(pixel)), 0);
-      EXPECT_EQ(qAlpha(clipped.pixel(pixel)), point.x < cut.upperValue() ? qAlpha(uncut.pixel(pixel)) : 0);
-    }
+    checkUpperCut(0, cut.upperValue());
     cut.setNormalized({0., 1.});
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
     EXPECT_EQ(QImage(output), uncut);
+
+    // With six local and six global planes the upper global Z cut is
+    // plane twelve. Use it alone to reject the isolated nodes, then the cone.
+    json::object original;
+    engine.write(id, original);
+    auto inner = original;
+    for (const auto* key : {"X Cut FloatSpan", "Y Cut FloatSpan", "Z Cut FloatSpan"}) {
+      const auto& span = original.at(key).as_array();
+      inner[key] = json::array{span[0].to_number<double>() + 1., span[1].to_number<double>() - 1.};
+    }
+    engine.read(id, inner);
+    auto& yCut = engine.globalParas().globalYCut;
+    auto& zCut = engine.globalParas().globalZCut;
+    for (auto* axis : {&cut, &yCut, &zCut}) {
+      axis->setMode(ZCutSpanParameter::Mode::Normalized);
+      axis->setNormalized({0.01, 0.99});
+    }
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, width, height));
+    EXPECT_EQ(QImage(output), uncut);
+    zCut.setNormalized({0.01, 0.5});
+    ASSERT_GT(zCut.upperValue(), center.z);
+    ASSERT_LT(zCut.upperValue(), sphere.z);
+    checkUpperCut(2, zCut.upperValue());
+    zCut.setNormalized({0.01, 0.25});
+    ASSERT_LT(zCut.upperValue(), center.z);
+    checkUpperCut(2, zCut.upperValue());
+    engine.read(id, original);
+    for (auto* axis : {&cut, &yCut, &zCut}) {
+      axis->setNormalized({0., 1.});
+    }
   }
 
   // Only the orientation arrows remain. Their own camera should never

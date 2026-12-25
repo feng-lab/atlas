@@ -88,7 +88,6 @@ private:
   struct PipelineKey
   {
     bool dynamicMaterial = true;
-    bool omitClipDistances = false;
     FogMode fogMode = FogMode::None;
     bool useConeShader2 = false;
     int capsMode = 1;
@@ -97,7 +96,7 @@ private:
 
     auto tie() const
     {
-      return std::tie(dynamicMaterial, omitClipDistances, fogMode, useConeShader2, capsMode, shaderHookType, formats);
+      return std::tie(dynamicMaterial, fogMode, useConeShader2, capsMode, shaderHookType, formats);
     }
 
     bool operator<(const PipelineKey& rhs) const

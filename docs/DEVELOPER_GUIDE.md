@@ -914,7 +914,10 @@ Vulkan Notes
   fails, finish the awaited submission's hooks before propagating the error or cancellation.
   A lane must collect the expected frame token for every requested eye before it changes regions,
   accepts a new tile or stops for cancellation.
-- Geometry cut planes: Vulkan geometry draw shaders export active local/global clip distances through both `gl_ClipDistance` (up to the fixed-function budget) and an ordinary fragment-stage varying; fragment shaders must apply the clip helper so drivers cannot silently ignore the fixed-function path.
+- Vulkan geometry cuts use the captured local and global planes. Each corner of a sphere quad
+  tests the same center, and each corner of a screen-aligned cone tests the same midpoint.
+  Reject the entire quad before projection. For geometry with distinct cut points per vertex,
+  including the box-based cone, keep both `gl_ClipDistance` and the fragment-stage fallback.
 - Attachment end-of-pass usage must be explicit for Vulkan:
   - `AttachmentDesc::finalUse` is the backend-neutral signal describing how a produced attachment will be used after the pass (`RenderTarget`, `Sampled`, `TransferSrc`, `General`). `Unspecified` is a hard `CHECK` in Vulkan to avoid implicit layout assumptions.
   - The Vulkan backend derives `ZVulkanRenderingSegmentSpec` final layouts directly from `finalUse` to avoid label/shader-hook heuristics, which were a common source of state leakage (wrong params / flicker).
@@ -1029,11 +1032,10 @@ Vulkan Pipeline Invariants
     across submissions. Rebuild draw parameters and advance pending static copies on every reuse.
   - For non-progressive tiled exports, transformed mesh batches that fit on one device-local upload page
     can draw directly from that page. Keep existing static buffers and their replacements on the normal path.
-  - Select matching vertex and fragment interfaces from the captured cut planes. Multipass geometry
-    must agree on coverage and depth across passes. Keep the original mesh vertex programs together
-    for peeling and per-pixel lists. Sphere and cone proxies use the same vertex program for
-    both peels and for PPLL count and store. When cuts are inactive, omit clip distances only
-    if the entire pass pair can use the shortened interface.
+  - Multipass geometry must agree on coverage and depth across passes. Keep the original mesh
+    vertex programs together for peeling and per-pixel lists. Use one vertex program per proxy
+    shape across all passes and cut states. A cut that retains all primitives must preserve
+    coverage and depth.
   - Only vertex-colored meshes need a color per vertex. Uniform and textured meshes use one placeholder
     for the declared color input. Keep its instance rate consistent with single-instance draws starting at zero.
   - When one pass in the current submission has already staged upload slices for a promoted mesh stream, later passes with the same immutable stream reuse those upload slices until the deferred upload->static copies flush at submission end. This avoids double-staging the same mesh stream before the static buffers become bindable on the next submission.
@@ -2062,6 +2064,10 @@ Transparency Methods
     - DDP submissions need a convergence flag. Only indirect gating needs the count pipeline and argument buffers.
       Each indirect command keeps its original buffer and offset until submission completion, including across
       arena growth. Other submissions bind a placeholder for the shared OIT flag.
+    - PPLL count and store must agree on coverage. Screen-aligned cones share a single pipeline
+      so the compiler sees the same intersection calculation in both passes. The pass flag
+      distinguishes counting from storing even when the result is empty. Keep each write within
+      that pixel's reserved range and resolve only records actually written.
     - PPLL fragment storage uses per-pixel atomic cursors, whose append order is unspecified. Resolve leaves the semantic
       color/depth records immutable, rejects non-finite/out-of-range and opaque-occluded depths, compacts the remaining
       record indices, and sorts those indices by numerical depth. Short lists use insertion sort; longer lists use heap
