@@ -2756,6 +2756,142 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
   EXPECT_EQ(captureAxis(), axis);
 }
 
+void runPpllScanSmoke(bool strictExport)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the PPLL scan smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  if (strictExport) {
+    ASSERT_TRUE(setCommandLineOption("run_export_3d_animation", "true"));
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(256u * 1024 * 1024)));
+  }
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+
+  // Three half-opaque triangles cover every pixel, including the very last list
+  // whose upper bound comes from the scan total rather than the next offset.
+  ZDoc doc;
+  ZMesh mesh;
+  std::vector<glm::vec3> vertices;
+  for (float z : {0.f, 1.f, 2.f}) {
+    vertices.insert(vertices.end(),
+                    {
+                      {-100.f, -100.f, z},
+                      {100.f,  -100.f, z},
+                      {0.f,    100.f,  z}
+    });
+  }
+  mesh.setVertices(std::move(vertices));
+  mesh.setIndices({0, 1, 2, 3, 4, 5, 6, 7, 8});
+  mesh.generateNormals();
+  const auto id = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("layers"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Opacity Float"] = 0.5;
+  engine.read(id, state);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
+  auto camera = engine.camera().get();
+  camera.setFieldOfView(glm::radians(15.f));
+  camera.setCamera({0.f, 0.f, 130.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+  engine.camera().set(camera);
+
+  const auto path = directory.filePath(QStringLiteral("layers.png"));
+  if (strictExport) {
+    using Manager = ZVulkanResidencyManager;
+    auto& residency = engine.globalParas().scratchPool().ensureVulkanDevice().residencyManager();
+    auto idleBytes = [&]() {
+      uint64_t bytes = 0;
+      for (const auto& report : residency.memoryReports()) {
+        if (report.label == "renderer_ppll_idle") {
+          EXPECT_EQ(report.resourceClass, Manager::ResourceClass::ScratchBacking);
+          EXPECT_EQ(report.pinnedObjects, 0u);
+          bytes += report.residentBytes;
+        }
+      }
+      return bytes;
+    };
+    // One 112.5 MiB list fits, but charging a second copy plus the scan
+    // buffers and render target would force unnecessary subdivision.
+    constexpr int edge = 640;
+    engine.globalParas().geometriesAAMode.select(QStringLiteral("2x2"));
+    const ScopedLogCapture retries("ATLAS_EXPORT_REGION_RETRY", absl::LogSeverity::kInfo);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, edge, edge));
+    const QImage original(path);
+    ASSERT_EQ(original.size(), QSize(edge, edge));
+    EXPECT_NEAR(qAlpha(original.pixel(0, 0)), 223, 1);
+    const auto capacity = idleBytes();
+    ASSERT_GT(capacity, 0u);
+    auto& cut = engine.globalParas().globalZCut;
+    cut.setMode(ZCutSpanParameter::Mode::Normalized);
+    cut.setNormalized({0., 0.25});
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, edge, edge));
+    EXPECT_NEAR(qAlpha(QImage(path).pixel(0, 0)), 128, 1);
+    EXPECT_EQ(idleBytes(), capacity);
+    cut.setNormalized({0., 1.});
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, edge, edge));
+    EXPECT_EQ(QImage(path), original);
+    EXPECT_EQ(retries.count(), 0u);
+
+    (void)residency.reclaimMemory({.requestClass = Manager::ResourceClass::ScratchBacking,
+                                   .requestedBytes = capacity,
+                                   .reason = "ppll_idle_reclaim",
+                                   .scope = Manager::ReclaimScope::RequestedClassOnly});
+    EXPECT_EQ(idleBytes(), 0u);
+    // Change the cut so the engine must render again after reclamation.
+    cut.setNormalized({0., 0.25});
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, edge, edge));
+    EXPECT_NEAR(qAlpha(QImage(path).pixel(0, 0)), 128, 1);
+    EXPECT_LT(idleBytes(), capacity);
+    cut.setNormalized({0., 1.});
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, edge, edge));
+    EXPECT_EQ(idleBytes(), capacity);
+    EXPECT_EQ(QImage(path), original);
+    EXPECT_EQ(retries.count(), 0u);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 864, 864));
+    const auto subdivisions = retries.count();
+    EXPECT_GT(subdivisions, 0u);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, edge, edge));
+    EXPECT_EQ(retries.count(), subdivisions);
+    EXPECT_EQ(QImage(path), original);
+    return;
+  }
+
+  // 255 and 256 pixels straddle a workgroup boundary. 257² leaves one active
+  // lane in the final block. Shrinking again exercises reuse of larger buffers.
+  for (const auto size : {QSize(15, 17), QSize(16, 16), QSize(257, 257), QSize(1, 1)}) {
+    SCOPED_TRACE(size.width());
+    engine.setOutputSize(glm::uvec2(size.width(), size.height()));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, size.width(), size.height()));
+    const QImage image(path);
+    ASSERT_EQ(image.size(), size);
+    for (int y = 0; y < size.height(); ++y) {
+      for (int x = 0; x < size.width(); ++x) {
+        ASSERT_NEAR(qAlpha(image.pixel(x, y)), 223, 1) << x << ", " << y;
+      }
+    }
+  }
+}
+
+TEST(Z3DGeometryTest, VulkanPpllCoversLastPixelOfScanBlocks)
+{
+  runPpllScanSmoke(false);
+}
+
+TEST(Z3DGeometryTest, VulkanPpllReusesAndReclaimsCompletedFragments)
+{
+  runPpllScanSmoke(true);
+}
+
 TEST(Z3DGeometryTest, VulkanSubdividesTransparencyBeforeSubmission)
 {
   if (!vulkanSmokeEnabled()) {
@@ -5487,6 +5623,7 @@ void runExportPickingSmoke(RenderBackend backend)
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
   QImage reference;
+  QImage stereoReference;
   for (const auto* option : {"", "run_export_3d_scene", "run_export_3d_animation"}) {
     SCOPED_TRACE(option);
     absl::FlagSaver exportFlags;
@@ -5523,6 +5660,26 @@ void runExportPickingSmoke(RenderBackend backend)
     } else {
       EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).objectId, id);
       reference = image;
+    }
+    if (backend == RenderBackend::Vulkan) {
+      // The next export may reuse the same GPU target. Read back a changed
+      // scene and both eyes, then verify the original mono frame again.
+      state["Opacity Float"] = 0.25;
+      engine.read(id, state);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+      ASSERT_NE(QImage(path), image);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, Z3DScreenShotType::FullSideBySideStereoView));
+      const QImage stereo(path);
+      ASSERT_EQ(stereo.size(), QSize(640, 240));
+      if (exporting) {
+        EXPECT_EQ(stereo, stereoReference);
+      } else {
+        stereoReference = stereo;
+      }
+      state["Opacity Float"] = 0.5;
+      engine.read(id, state);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+      EXPECT_EQ(QImage(path), image);
     }
   }
 }

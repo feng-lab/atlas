@@ -218,7 +218,8 @@ private:
                                    const std::vector<Z3DCompositorImageLayer>& imageLayers,
                                    bool clearResolveTarget,
                                    bool waitForReuse,
-                                   ZVulkanLinearScript& script);
+                                   ZVulkanLinearScript& script,
+                                   Z3DScratchResourcePool::RenderTargetLease* pendingOutput = nullptr);
 
   void renderTransparentWAVulkan(const std::vector<Z3DBoundedFilter*>& filters,
                                  Z3DScratchResourcePool::RenderTargetLease& targetLease,

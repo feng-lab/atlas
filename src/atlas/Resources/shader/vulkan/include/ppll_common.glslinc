@@ -18,8 +18,7 @@ layout(set = 3, binding = 0, std430) readonly buffer PPLLParams
   uint pixelCount;
   uint blockCount;
   uint storePass;
-  // Capacity includes a one-record placeholder during count and for empty stores.
-  // The pass flag and per-pixel counts determine which records may be written.
+  // Exact reservation total, excluding any placeholder or spare buffer capacity.
   uint fragmentCapacity;
 } ppll_params;
 
@@ -28,15 +27,10 @@ layout(set = 3, binding = 2, std430) buffer PPLLCounts
   uint counts[];
 } ppll_counts;
 
-layout(set = 3, binding = 3, std430) buffer PPLLOffsets
+layout(set = 3, binding = 3, std430) readonly buffer PPLLOffsets
 {
   uint offsets[];
 } ppll_offsets;
-
-layout(set = 3, binding = 4, std430) buffer PPLLCursors
-{
-  uint cursors[];
-} ppll_cursors;
 
 struct PPLLFragment
 {
@@ -49,7 +43,7 @@ struct PPLLFragment
   uint sortIndex;
 };
 
-layout(set = 3, binding = 5, std430) buffer PPLLFragments
+layout(set = 3, binding = 4, std430) buffer PPLLFragments
 {
   PPLLFragment fragments[];
 } ppll_fragments;
@@ -77,6 +71,17 @@ void ppllCountFragment()
   atomicAdd(ppll_counts.counts[pixelIndex], 1u);
 }
 
+// Exclusive offsets remain immutable during store and resolve. End the final
+// list at the exact scan total, even when its reservation is empty.
+uint ppllReservedCount(uint pixelIndex, uint base)
+{
+  uint end = ppll_params.fragmentCapacity;
+  if (pixelIndex + 1u < ppll_params.pixelCount) {
+    end = min(end, ppll_offsets.offsets[pixelIndex + 1u]);
+  }
+  return end > base ? end - base : 0u;
+}
+
 void ppllStoreFragment(vec4 fragColor, float fragDepth)
 {
   const uint pixelIndex = ppllPixelIndexFromFragCoord(gl_FragCoord.xy);
@@ -85,10 +90,9 @@ void ppllStoreFragment(vec4 fragColor, float fragDepth)
   }
 
   // A coverage disagreement must never spill into the next pixel's records.
-  const uint slot = atomicAdd(ppll_cursors.cursors[pixelIndex], 1u);
+  const uint slot = atomicAdd(ppll_counts.counts[pixelIndex], 1u);
   const uint base = ppll_offsets.offsets[pixelIndex];
-  const uint capacity = ppll_params.fragmentCapacity;
-  if (slot >= ppll_counts.counts[pixelIndex] || base >= capacity || slot >= capacity - base) {
+  if (slot >= ppllReservedCount(pixelIndex, base)) {
     return;
   }
   const uint writeIndex = base + slot;

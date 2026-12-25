@@ -779,8 +779,9 @@ TEST(ZVulkanShaderLayoutTest, PPLLFragmentStrideMatchesAllocation)
     SCOPED_TRACE(shader);
     const auto module = reflect(root + "/spv/" + shader + ".spv");
     const auto buffers = module["ssbos"].toArray();
-    // Store must see each pixel's reservation, and resolve needs the actual number written.
-    for (const auto binding : {vkbind::kBindingOITPPLLCounts, vkbind::kBindingOITPPLLCursors}) {
+    // Both stages need immutable offsets and the actual write counts.
+    EXPECT_EQ(buffers.size(), 4);
+    for (const auto binding : {vkbind::kBindingOITPPLLCounts, vkbind::kBindingOITPPLLOffsets}) {
       EXPECT_TRUE(std::any_of(buffers.begin(), buffers.end(), [binding](const QJsonValue& entry) {
         return entry["set"].toInteger(-1) == vkbind::kSetOIT && entry["binding"].toInteger(-1) == binding;
       }));

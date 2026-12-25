@@ -45,8 +45,7 @@ inline constexpr uint32_t kBindingOITParams = 0; // OIT params SSBO (viewport/pi
 inline constexpr uint32_t kBindingOITDDPFlag = 1;
 inline constexpr uint32_t kBindingOITPPLLCounts = 2; // uint counts[pixel]
 inline constexpr uint32_t kBindingOITPPLLOffsets = 3; // uint offsets[pixel]
-inline constexpr uint32_t kBindingOITPPLLCursors = 4; // uint cursors[pixel]
-inline constexpr uint32_t kBindingOITPPLLFragments = 5; // Fragment fragments[total]
+inline constexpr uint32_t kBindingOITPPLLFragments = 4; // Fragment fragments[total]
 inline constexpr uint32_t kOITStorageBufferBindingCount = kBindingOITPPLLFragments + 1u;
 
 } // namespace nim::vkbind

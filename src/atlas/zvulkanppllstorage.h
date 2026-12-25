@@ -17,8 +17,8 @@ struct PPLLParamsStd430
 };
 static_assert(sizeof(PPLLParamsStd430) == 32);
 
-// PPLL uses three uint arrays per pixel and one device-local sum per scan
-// block. The mapped parameters and block prefixes are host allocations.
+// The scan converts reservations to offsets and clears counts for reuse by store.
+// The mapped parameters and block prefixes are host allocations.
 struct ZVulkanPPLLStorage
 {
   static constexpr uint32_t kBlockSize = 256u;
@@ -46,7 +46,7 @@ struct ZVulkanPPLLStorage
 
   [[nodiscard]] uint64_t deviceBytes() const
   {
-    return 3u * pixelBufferBytes() + blocks() * sizeof(uint32_t) + fragmentBytes();
+    return 2u * pixelBufferBytes() + blocks() * sizeof(uint32_t) + fragmentBytes();
   }
 };
 

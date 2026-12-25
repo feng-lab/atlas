@@ -87,9 +87,9 @@ glm::uvec4 ddpActiveBounds(uint32_t mask, glm::uvec2 size)
 
 // Only dedicated export processes have no picking consumer. Desktop screenshots
 // and interactive tiles can still be queried for the object under the cursor.
-bool needsPicking()
+bool isDedicatedExport()
 {
-  return !absl::GetFlag(FLAGS_run_export_3d_scene) && !absl::GetFlag(FLAGS_run_export_3d_animation);
+  return absl::GetFlag(FLAGS_run_export_3d_scene) || absl::GetFlag(FLAGS_run_export_3d_animation);
 }
 
 // Called only between submissions. A refusal here can safely subdivide the
@@ -99,7 +99,8 @@ void checkTransparencyExportBudget(Z3DRendererVulkanBackend& backend,
                                    const Z3DScratchResourcePool::RenderTargetLease& target,
                                    AttachmentHandle depth,
                                    const std::vector<Z3DCompositorImageLayer>& layers,
-                                   uint64_t additionalBytes)
+                                   uint64_t additionalBytes,
+                                   Z3DScratchResourcePool::RenderTargetLease* pendingOutput = nullptr)
 {
   const auto& residency = backend.device().residencyManager();
   if (!residency.strictBudgetActive()) {
@@ -126,6 +127,17 @@ void checkTransparencyExportBudget(Z3DRendererVulkanBackend& backend,
   auto pressure = residency.allocationPressureFor(incoming);
   if (pressure.needsReclaim()) {
     (void)backend.scratchPool().reclaimFreeVulkanScratchBacking(stage, pressure.reclaimBytes);
+    pressure = residency.allocationPressureFor(incoming);
+  }
+  // A supersampled export overwrites the previous output only at downsample.
+  // Its CPU copy is complete. Drop the old backing only to avoid a subdivision.
+  if (pressure.needsReclaim() && pendingOutput && !backend.hasInFlightFrames() &&
+      pressure.reclaimBytes <= pendingOutput->estimatedBytes()) {
+    CHECK(pendingOutput->vulkanImage != target.vulkanImage);
+    pendingOutput->discardVulkanBacking();
+    pressure = residency.allocationPressureFor(incoming);
+  }
+  if (pressure.needsReclaim() && backend.discardIdlePPLLFragments() > 0) {
     pressure = residency.allocationPressureFor(incoming);
   }
   VLOG(1) << fmt::format("VK export budget: pass={} resident={}B missing={}B additional={}B budget={}B",
@@ -687,10 +699,10 @@ Z3DCompositor::Z3DCompositor(Z3DGlobalParameters& globalParas, QObject* parent)
     m_ddpFinalShader = std::make_unique<Z3DShaderProgram>();
     m_ddpFinalShader->loadFromSourceFile("pass.vert", "dual_peeling_final.frag", m_rendererBase.generateHeader());
 
-    if (needsPicking()) {
+    if (!isDedicatedExport()) {
       ensurePickingTarget(glm::uvec2(32u, 32u));
     }
-  } else if (needsPicking()) {
+  } else if (!isDedicatedExport()) {
     ensurePickingTargetVulkan(glm::uvec2(32u, 32u));
   }
   addInteractionHandler(globalParas.interactionHandler);
@@ -1738,7 +1750,7 @@ double Z3DCompositor::processGL(Z3DEye eye)
     CHECK_GL_ERROR
   }
 
-  if (needsPicking()) {
+  if (!isDedicatedExport()) {
     ensurePickingTarget(m_monoCurrentTarget->renderTarget->size());
     if (filters.empty() && !showHandleFilters.empty()) {
       pickingManager().bindTarget();
@@ -1987,9 +1999,16 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
 
   ensureOutputTargets(m_outputSize);
 
-  // Use primary output lease according to eye
+  // Blocking exports consume the previous frame from CPU memory. Reuse its
+  // GPU target so it need not stay resident beside the next frame. Async tile
+  // workers can still have a readback in flight even at final quality.
+  const bool exporting = isDedicatedExport();
+  const bool blockingExport = exporting && !m_progressiveRendering &&
+                              readbackCompletionRequiresWait(readbackCompletionPolicy(), m_progressiveRendering);
   Z3DScratchResourcePool::RenderTargetLease* outLease = nullptr;
-  if (eye == MonoEye) {
+  if (blockingExport) {
+    outLease = (eye == LeftEye) ? &m_leftEyeOutRenderTarget1 : &m_outRenderTarget1;
+  } else if (eye == MonoEye) {
     outLease = m_monoCurrentTarget;
   } else if (eye == LeftEye) {
     outLease = m_leftCurrentTarget;
@@ -2218,7 +2237,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                       nonOpaqueLayers,
                                       clearResolve,
                                       onTopHasTrans || eye == LeftEye,
-                                      script);
+                                      script,
+                                      blockingExport && supersample2x2 ? outLease : nullptr);
           break;
         case TransparencyMode::WeightedAverage:
           renderTransparentWAVulkan(transparentFilters, lease, eye, depthHandle, nonOpaqueLayers, clearResolve, script);
@@ -2918,7 +2938,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     renderAxisVulkan(eye, *outLease, script);
   }
 
-  if (needsPicking()) {
+  if (!exporting) {
     // Match GL behavior: picking targets are always output-sized and must not
     // depend on the supersampling mode. When supersampling is enabled, the
     // compositor viewport is temporarily set to the supersampled size; Vulkan
@@ -5327,7 +5347,8 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
                                                 const std::vector<Z3DCompositorImageLayer>& imageLayers,
                                                 bool clearResolveTarget,
                                                 bool waitForReuse,
-                                                ZVulkanLinearScript& script)
+                                                ZVulkanLinearScript& script,
+                                                Z3DScratchResourcePool::RenderTargetLease* pendingOutput)
 {
   auto* vulkanBackend = dynamic_cast<Z3DRendererVulkanBackend*>(m_rendererBase.backend());
   CHECK(vulkanBackend != nullptr) << "renderTransparentPPLLVulkan requires Vulkan backend";
@@ -5339,6 +5360,8 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   const glm::uvec4 ppllViewport(0u, 0u, targetSize.x, targetSize.y);
   const ZVulkanPPLLStorage countStorage{uint64_t{targetSize.x} * targetSize.y, 0};
   const bool strict = vulkanBackend->device().residencyManager().strictBudgetActive();
+  const bool reuseFragments = strict && !m_progressiveRendering && isDedicatedExport() &&
+                              readbackCompletionRequiresWait(readbackCompletionPolicy(), m_progressiveRendering);
   const auto& limits = vulkanBackend->device().context().selectedDeviceSupport();
   const auto maxBuffer =
     std::min<uint64_t>({limits.maxStorageBufferRange, limits.maxBufferSize, limits.maxMemoryAllocationSize});
@@ -5351,7 +5374,8 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
                                   targetLease,
                                   depthAttachmentHandle,
                                   imageLayers,
-                                  countStorage.deviceBytes());
+                                  countStorage.deviceBytes(),
+                                  pendingOutput);
   }
   CHECK(m_rendererBase.frameState().viewport.z == targetSize.x &&
         m_rendererBase.frameState().viewport.w == targetSize.y)
@@ -5462,9 +5486,10 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
     }
   }
 
+  bool keepFragments = false;
   auto retireStrictStorage = folly::makeGuard([&]() {
     if (strict) {
-      vulkanBackend->releaseCompletedStrictPPLLStorage();
+      vulkanBackend->releaseCompletedStrictPPLLStorage(keepFragments);
     }
   });
 
@@ -5547,15 +5572,17 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
     }
   }
   if (!m_progressiveRendering) {
-    // Readback fenced the count pass. Its allocations are now reported by
-    // the broker, so only charge the growth of the placeholder fragment buffer.
+    // Readback fenced the count pass. Charge only the growth beyond the
+    // placeholder when the broker does not already account for the records.
     const ZVulkanPPLLStorage storage{countStorage.pixels, totalFragments64};
+    const bool reused = reuseFragments && vulkanBackend->reuseStrictPPLLFragments(storage.fragmentBytes());
     checkTransparencyExportBudget(*vulkanBackend,
                                   "PPLL store",
                                   targetLease,
                                   depthAttachmentHandle,
                                   imageLayers,
-                                  storage.fragmentBytes() - countStorage.fragmentBytes());
+                                  reused ? 0u : storage.fragmentBytes() - countStorage.fragmentBytes(),
+                                  pendingOutput);
   }
   CHECK(totalFragments64 <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
     << fmt::format("PPLL fragment count overflow: totalFragments={}", totalFragments64);
@@ -5619,9 +5646,6 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
 
                                                           be.ppllDispatchScanAdd(cmd);
                                                           be.ppllBarrierComputeToFrag(cmd);
-
-                                                          be.ppllResetCursors(cmd);
-                                                          be.ppllBarrierTransferToFrag(cmd);
                                                         });
 
     // Store geometry fragments (replay transparent draw list).
@@ -5679,6 +5703,7 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   // same slot. Under a strict budget retire it before the next blend or tile.
   if (strict || waitForReuse) {
     script.flushAndWaitForCompletion("transparency_ppll_resource_reuse");
+    keepFragments = reuseFragments;
   }
 }
 

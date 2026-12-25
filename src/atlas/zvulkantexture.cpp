@@ -6,6 +6,7 @@
 #include "zvulkanbuffer.h"
 #include "zvulkancontext.h"
 #include "zvulkanframeexecutor.h"
+#include "zvulkanmemoryutils.h"
 #include "zvulkanresidencymanager.h"
 #include "zimg.h"
 #include "zimgformat.h"
@@ -631,6 +632,7 @@ void ZVulkanTexture::downloadData(void* data, size_t size)
                                         m_createInfo.imageType == vk::ImageType::e3D ? m_extent.depth : 1u};
 
       cmdBuffer.copyImageToBuffer(m_image, vk::ImageLayout::eTransferSrcOptimal, stagingBuffer->buffer(), region);
+      vulkanMakeReadbackCopiesHostVisible(cmdBuffer);
       // Do not transition back to an undefined layout; if unknown, return to descriptor layout.
       const vk::ImageLayout restoreLayout =
         (originalLayout == vk::ImageLayout::eUndefined) ? m_descriptorLayout : originalLayout;
@@ -684,6 +686,7 @@ void ZVulkanTexture::downloadSubImage(void* data,
       region.imageExtent = extent;
 
       cmdBuffer.copyImageToBuffer(m_image, vk::ImageLayout::eTransferSrcOptimal, stagingBuffer->buffer(), region);
+      vulkanMakeReadbackCopiesHostVisible(cmdBuffer);
       const vk::ImageLayout restoreLayout =
         (originalLayout == vk::ImageLayout::eUndefined) ? m_descriptorLayout : originalLayout;
       transitionLayout(cmdBuffer, vk::ImageLayout::eTransferSrcOptimal, restoreLayout, aspect);
@@ -734,6 +737,7 @@ void ZVulkanTexture::downloadArrayLayer(void* data, size_t size, uint32_t arrayL
       region.imageExtent = vk::Extent3D{m_extent.width, m_extent.height, 1u};
 
       cmdBuffer.copyImageToBuffer(m_image, vk::ImageLayout::eTransferSrcOptimal, stagingBuffer->buffer(), region);
+      vulkanMakeReadbackCopiesHostVisible(cmdBuffer);
       const vk::ImageLayout restoreLayout =
         (originalLayout == vk::ImageLayout::eUndefined) ? m_descriptorLayout : originalLayout;
       transitionLayout(cmdBuffer, vk::ImageLayout::eTransferSrcOptimal, restoreLayout, aspect);

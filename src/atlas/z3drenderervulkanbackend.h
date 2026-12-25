@@ -1493,7 +1493,9 @@ public:
     return m_supportsFragStoresAndAtomics;
   }
   // Strict PPLL has synchronous count and store boundaries, including cancellation.
-  void releaseCompletedStrictPPLLStorage();
+  void releaseCompletedStrictPPLLStorage(bool keepFragments);
+  [[nodiscard]] bool reuseStrictPPLLFragments(uint64_t fragmentBytes);
+  uint64_t discardIdlePPLLFragments();
   // Explicit PPLL priming for a submission. Intended to be called from a
   // beginRender pre-record action so the required buffers (and ring slot) are
   // established before descriptor sets are primed and before recording begins.
@@ -1504,7 +1506,6 @@ public:
   class ZVulkanBuffer* ppllParamsBufferObj();
   class ZVulkanBuffer* ppllCountsBufferObj();
   class ZVulkanBuffer* ppllOffsetsBufferObj();
-  class ZVulkanBuffer* ppllCursorsBufferObj();
   class ZVulkanBuffer* ppllFragmentsBufferObj();
   class ZVulkanBuffer* ppllBlockSumsBufferObj();
   class ZVulkanBuffer* ppllBlockPrefixesBufferObj();
@@ -1525,7 +1526,6 @@ public:
 
   // PPLL command recording helpers (must be called within an active frame)
   void ppllResetCounts(vk::raii::CommandBuffer& cmd);
-  void ppllResetCursors(vk::raii::CommandBuffer& cmd);
   void ppllBarrierTransferToFrag(vk::raii::CommandBuffer& cmd);
   void ppllBarrierFragToCompute(vk::raii::CommandBuffer& cmd);
   void ppllBarrierComputeToFrag(vk::raii::CommandBuffer& cmd);
@@ -1853,8 +1853,6 @@ public:
     size_t countsCapacityBytes = 0;
     std::unique_ptr<class ZVulkanBuffer> offsets;
     size_t offsetsCapacityBytes = 0;
-    std::unique_ptr<class ZVulkanBuffer> cursors;
-    size_t cursorsCapacityBytes = 0;
 
     // SSBO: fragment storage (device-local, grown to total fragments)
     std::unique_ptr<class ZVulkanBuffer> fragments;
@@ -1867,6 +1865,8 @@ public:
     size_t blockPrefixesCapacityBytes = 0;
   };
   std::vector<PPLLResources> m_ppllFrameRing;
+  // Completed strict exports can lend one unpinned allocation to the next store.
+  std::unique_ptr<ZVulkanBuffer> m_idlePPLLFragments;
   std::optional<size_t> m_ppllRingIndex;
   std::optional<size_t> m_activePPLLIndex;
   uint64_t m_ppllRingFrameToken = 0u;

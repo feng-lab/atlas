@@ -3,6 +3,7 @@
 #include "zvulkantexture.h"
 #include "zvulkanbuffer.h"
 #include "zvulkancontext.h"
+#include "zvulkanmemoryutils.h"
 #include "zexception.h"
 #include "zlog.h"
 
@@ -244,6 +245,7 @@ void ZVulkanSwapChain::copyToMemory(void* data, size_t size)
                             vk::ImageLayout::eTransferSrcOptimal,
                             stagingBuffer->buffer(),
                             region);
+      vulkanMakeReadbackCopiesHostVisible(cmd);
 
       m_colorAttachment->transitionLayout(cmd,
                                           vk::ImageLayout::eTransferSrcOptimal,

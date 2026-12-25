@@ -24,10 +24,10 @@ layout(set = 1, binding = 0, std430) readonly buffer PPLLParams
   uint fragmentCapacity;
 } params;
 
-layout(set = 1, binding = 1, std430) readonly buffer Counts
+layout(set = 1, binding = 1, std430) buffer Counts
 {
   uint counts[];
-} inCounts;
+} inOutCounts;
 
 layout(set = 1, binding = 2, std430) buffer Offsets
 {
@@ -47,10 +47,7 @@ void main()
   const uint lane = gl_LocalInvocationID.x;
   const uint idx = block * 256u + lane;
 
-  const uint v = (idx < params.pixelCount) ? inCounts.counts[idx] : 0u;
-  shData[lane] = v;
-
-  barrier();
+  shData[lane] = (idx < params.pixelCount) ? inOutCounts.counts[idx] : 0u;
 
   // Blelloch scan (exclusive) in shared memory.
   uint offset = 1u;
@@ -86,5 +83,7 @@ void main()
 
   if (idx < params.pixelCount) {
     outOffsets.offsets[idx] = shData[lane];
+    // This lane owns the counter. Store will count actual writes from zero.
+    inOutCounts.counts[idx] = 0u;
   }
 }

@@ -947,8 +947,8 @@ changes.
 
   A Vulkan DDP experiment saved 31–41% on six-frame 4K Stay On Top exports at 744 MiB.
   It needed separate rules for overlay depth, glow and previous outputs. Defer those
-  changes. Check repeatability when memory pressure changes the subdivision of a
-  stationary view before adding more eviction rules.
+  changes. The stationary PPLL test below isolates the effect of a previous output
+  on subdivision without changing overlay or glow rules.
 - [x] **Preserve slice detail during export when the working set exceeds capacity.** On the M5 Pro
   at 4K and 1,680 MiB, preview substitution on the 30 GiB volume changed 1,896,509 Vulkan pixels
   with the default still layout. The maximum difference from automatic budgeting fell from 224
@@ -958,8 +958,8 @@ changes.
   interactive fallback and failure without overwriting an existing image.
 - [x] **Check transparency memory before submitting a Vulkan export pass.** Subdivide a region when
   depth peeling or the PPLL count or store pass cannot fit. The count readback gives the storage
-  requirement for that view. Track all device-local PPLL buffers and retire them after completion
-  under a strict budget. Descriptor caches must distinguish buffers even when Vulkan reuses a handle.
+  requirement for that view. Account for all device-local PPLL buffers and retire the active slot
+  after completion under a strict budget. Descriptor caches must distinguish buffers even when Vulkan reuses a handle.
   On the M5 Pro at 1,680 MiB, both modes completed 4K and 8K exports with the original border.
   Replaying the same subdivisions with automatic budgeting matched exactly for depth peeling and
   within one level for PPLL. Different region boundaries still produce small rasterization differences.
@@ -1194,8 +1194,37 @@ changes.
   execution orders improved. These measurements include the per-pixel bounds checks.
   In four Qt drag replays per build at 840 × 632, median input-to-paint time fell
   from 49.6 to 42.4 ms for rotation and 69.9 to 64.5 ms for pan.
-- [ ] Repeat the quad cut and PPLL coverage checks on Radeon and Intel. Compare each
-  pixel's count with its final cursor before considering any reuse of offset storage.
+- [x] **Reuse PPLL counters after the scan.** Keeping offsets fixed saves the separate
+  cursor buffer and clear. In the M5 Pro mesh scene at 1280 × 960 with 2×2 antialiasing,
+  the estimated requirement fell from 401.13 to 382.38 MiB. A 392 MiB budget allowed one
+  region instead of four. Both versions matched at the same subdivision. Changing
+  subdivision alone shifted 14 pixels by one RGB level with unchanged alpha.
+- [x] **Reuse completed Vulkan export targets.** At 1024 × 768 the previous frame's
+  color and depth target kept another 9 MiB resident. With 32 layers and a 502 MiB
+  test budget, each 12-frame run split all frames before counter reuse, six after
+  counter reuse and none with both changes. Across both run orders, median warm
+  rendering time summed over completed regions fell from 33.21 to 25.46 ms per
+  frame. With automatic residency it was 14.34 and 14.16 ms. All 216 frames at
+  automatic, 502 and 511 MiB budgets matched the reference. These are deliberately
+  chosen subdivision thresholds. Retest on a discrete GPU before generalizing.
+- [x] **Keep stationary mesh exports stable near the budget limit.** With 2×2
+  antialiasing the output target is needed only after the larger image has been
+  rendered. At 405 MiB the original six-frame animation alternated between one and
+  four regions, changing 15 pixels by one level on every transition. With counter
+  reuse alone the same alternation occurred at 392 MiB. Reclaiming the previous
+  output under pressure kept all six frames identical at each of six budgets.
+  The 383 MiB case stayed whole and 380 MiB still subdivided every frame.
+- [x] **Reuse completed PPLL fragment storage under a strict budget.** Allocating
+  the 446 MiB fragment buffer took about 11 ms per frame on the M5 Pro. Keeping
+  one reclaimable buffer reduced warm rendering time for 32 layers from 25.67
+  to 14.15 ms at 502 MiB and from 32.57 to 21.77 ms at 256 MiB with the same
+  four regions per frame. At 1280 × 960 with 2×2 antialiasing the three-mesh
+  scene went from 24.02 to 17.95 ms at 392 MiB and from 23.83 to 16.46 ms
+  with camera changes at 512 MiB. Times average the two run medians in opposite
+  orders, excluding the first two of 18 frames. All 252 paired outputs,
+  fragment counts and retry counts matched, including automatic residency.
+- [ ] Repeat the quad cut and PPLL coverage checks on Radeon and Intel. Compare the number
+  of store attempts at each pixel with its reservation from adjacent offsets and the scan total.
 - [x] **Reduce dense mesh peeling cost.** Both backends skip lighting for fragments outside
   the two current color layers. Vulkan checks the remaining depth interval once per pixel
   in the back blend when a later draw or CPU readback needs it. On the M5 Pro at 1280 × 960,
@@ -1224,9 +1253,12 @@ changes.
 - [ ] **Evaluate PPLL sorting on representative depth distributions.** Sorting up to 32
   fragments in private arrays reduced M5 Pro renderer time for 32 reversed layers from
   12.0 to 6.5 ms. In the dense SWC scene the resolve itself went from 0.48 to 0.54 ms.
-  Keep the current sort pending a repeatable benefit on ordinary scenes. Preserve all
-  fragments above the crossover and separate equal-depth color variation from coverage
-  changes.
+  A separate eight-fragment variant helped the three-mesh scene. With 201 SWCs
+  added at 1280 × 960 it saved about 0.9 ms in the resolve batch, but full
+  rendering improved in only three of six pairs. The unchanged count pass
+  varied from 6.4 to 14.8 ms across baseline runs. Investigate that variation
+  before changing the sort. Preserve all fragments above the crossover and
+  separate equal-depth color variation from coverage changes.
 - [x] **Add opt-in compute discovery for paged volumes.** Use
   `--atlas_vk_compute_blockid_discovery=true` with GPU-unique compaction. Both paths share
   traversal and visit each output pixel. Compute marks the bitset directly and reuses list

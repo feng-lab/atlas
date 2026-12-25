@@ -1383,7 +1383,8 @@ primaryRecorder.endRenderingSegment(backgroundSegment);
   consumed by other rendering lanes do not select that backend's ring slot. PPLL parameters and buffers are reused within
   one render-frame token, so a second invocation must not prime them while the previous store/resolve is pending. The
   compositor waits before reuse by another layer or eye. Under a strict limit it also waits before releasing
-  the current slot. The residency manager accounts for live device-local buffers across every slot.
+  the current slot. A blocking export may keep one completed fragment buffer per backend as reclaimable
+  scratch. Charge its full capacity once, even while idle. The current scan total always bounds the lists.
   Scan dispatches whose block count exceeds `maxComputeWorkGroupCount[0]` remain inside those submissions and are split
   into complete ordered chunks. A push-constant base block makes each shader chunk address its original global range, so
   large outputs are neither capped nor truncated.
@@ -1473,10 +1474,9 @@ Vulkan Descriptor Set/Binding Map
   - Set 3 — OIT buffers (storage; exact PPLL + DDP flag):
     - binding 0: PPLL params SSBO
     - binding 1: DDP "changed" flag SSBO
-    - binding 2: PPLL counts SSBO
+    - binding 2: PPLL counts SSBO, reused for store attempts after the scan
     - binding 3: PPLL offsets SSBO
-    - binding 4: PPLL cursors SSBO
-    - binding 5: PPLL fragments SSBO
+    - binding 4: PPLL fragments SSBO
 
 - Passing sampled inputs:
   - Shaders normally receive bindless indices via push constants or small UBOs; sampling uses `nonuniformEXT(index)`.
@@ -2066,9 +2066,11 @@ Transparency Methods
       arena growth. Other submissions bind a placeholder for the shared OIT flag.
     - PPLL count and store must agree on coverage. Screen-aligned cones share a single pipeline
       so the compiler sees the same intersection calculation in both passes. The pass flag
-      distinguishes counting from storing even when the result is empty. Keep each write within
-      that pixel's reserved range and resolve only records actually written.
-    - PPLL fragment storage uses per-pixel atomic cursors, whose append order is unspecified. Resolve leaves the semantic
+      distinguishes counting from storing even when the result is empty. The scan saves each
+      pixel's starting offset and clears its counter for store. Each list ends at the next
+      offset or, for the last pixel, the exact scan total. Spare allocation capacity never
+      extends a list. Store discards excess writes and resolve skips unwritten records.
+    - PPLL atomic appends have unspecified order. Resolve leaves the semantic
       color/depth records immutable, rejects non-finite/out-of-range and opaque-occluded depths, compacts the remaining
       record indices, and sorts those indices by numerical depth. Short lists use insertion sort; longer lists use heap
       sort so high depth complexity remains O(n log n). The threshold is only an algorithm crossover: every valid visible
@@ -2280,7 +2282,7 @@ Vulkan device selection
   included in the device log. `ZVulkanDeviceSupport` evaluates each device once against the complete Atlas contract: Vulkan
   1.3, graphics queue, portability extension and triangle-fan support where applicable,
   clip/blend/non-solid-fill/fragment-store features and limits, compute workgroup dimensions, dynamic
-  rendering/synchronization2, descriptor indexing/capacity (including the six-buffer shared OIT layout, eight-output
+  rendering/synchronization2, descriptor indexing/capacity (including the shared OIT layout, eight-output
   Block-ID rendering, and PPLL combined fragment outputs), and required image format/usage/filtering combinations.
   The selected context finalizes set 0 after logical-device creation and publishes the resulting immutable support record.
 - Update-after-bind selection charges only the device-owned bindless pool against
@@ -2367,7 +2369,13 @@ Compositor Pass Graph (Vulkan)
 
 Vulkan async readback (offscreen only)
 
-- The compositor requests an end-of-frame GPU copy of the final color attachment into a host-visible staging buffer. The CPU reads the mapped memory after the frame fence signals (default 1-frame latency) and updates the BGRA8 local buffer for UI consumption.
+- The compositor copies the final color attachment to a staging buffer for the BGRA8 display buffer.
+  After the last staging copy, use `vulkanMakeReadbackCopiesHostVisible` for both image and buffer
+  readbacks. Read the coherent mapping only after the submission fence signals.
+- Blocking command-line exports can reuse one GPU output target per eye once the CPU owns the
+  pixels. For these exports, supersampled PPLL can also reclaim the completed output under
+  pressure before downsampling overwrites it. Keep the CPU buffers alternating. Interactive
+  rendering and asynchronous tile workers retain separate GPU targets even at full quality.
 - Use the smallest idle staging buffer that fits. Grow only one idle slot when necessary and add a slot
   only when all existing slots are occupied. Keep mappings valid across slot allocation and release them
   before destroying the buffers.

@@ -5,6 +5,7 @@
 #include "zvulkanbuffer.h"
 #include "zvulkancontext.h"
 #include "zvulkandevice.h"
+#include "zvulkanmemoryutils.h"
 #include "zvulkanpipeline.h"
 #include "zvulkanpipelinecontext_raii.h"
 #include "zvulkanpushconstants.h"
@@ -410,11 +411,7 @@ std::vector<glm::vec2> ZVulkanPagedProbe::sampleFragment(glm::uvec3 extent,
         .imageExtent = {width, height, 1}
       };
       cmd.copyImageToBuffer(output->image(), output->layout(), staging->buffer(), region);
-      const vk::MemoryBarrier2 barrier{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                                       .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                                       .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-                                       .dstAccessMask = vk::AccessFlagBits2::eHostRead};
-      cmd.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+      vulkanMakeReadbackCopiesHostVisible(cmd);
     },
     "paged_probe_fragment");
   const auto readback = staging->mapRange(0, staging->size());

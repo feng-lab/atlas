@@ -129,6 +129,13 @@ void main()
   }
 
   const uint base = ppll_offsets.offsets[pixelIndex];
+  // A short store leaves unwritten records. Excess attempts did not write past the reservation.
+  count = min(count, ppllReservedCount(pixelIndex, base));
+  if (count == 0u) {
+    FragData0 = vec4(0.0);
+    gl_FragDepth = 1.0;
+    return;
+  }
 
   // Opaque depth at this pixel. Any transparent fragments with depth >= opaqueDepth are occluded and should not
   // contribute to the resolved transparent layer. This mirrors the intended "depth-test against opaque" behavior
@@ -145,25 +152,6 @@ void main()
   }
   if (!ppllDepthIsValid(opaqueDepth)) {
     opaqueDepth = 1.0;
-  }
-
-  // A shorter store must not expose stale records from a previous frame.
-  count = min(count, ppll_cursors.cursors[pixelIndex]);
-  // Guard against out-of-bounds reads if offsets/counts are corrupted.
-  const uint capacity = ppll_params.fragmentCapacity;
-  if (base >= capacity) {
-    FragData0 = vec4(0.0);
-    gl_FragDepth = 1.0;
-    return;
-  }
-  const uint maxCount = capacity - base;
-  if (count > maxCount) {
-    count = maxCount;
-  }
-  if (count == 0u) {
-    FragData0 = vec4(0.0);
-    gl_FragDepth = 1.0;
-    return;
   }
 
   uint visibleCount = 0u;

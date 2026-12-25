@@ -12,6 +12,7 @@
 #include "zvulkandevice.h"
 #include "zvulkanresidencymanager.h"
 #include "zvulkancontext.h"
+#include "zvulkanmemoryutils.h"
 #include "zvulkanshader.h"
 #include "zvulkantexture.h"
 #include "z3dscratchresourcepool.h"
@@ -1466,8 +1467,12 @@ void Z3DRendererVulkanBackend::endRender(Z3DRendererBase& renderer)
     }
   }
 
+  const bool hasReadbacks = !frame.pendingColorReadbacks.empty() || !frame.pendingBufferReadbacks.empty();
   if (m_frameRecording) {
     try {
+      if (hasReadbacks) {
+        vulkanMakeReadbackCopiesHostVisible(frameHandle.commandBuffer());
+      }
       frameHandle.commandBuffer().end();
       if (VLOG_IS_ON(2)) {
         VLOG(2) << "VK cmdEnd";
@@ -1495,8 +1500,6 @@ void Z3DRendererVulkanBackend::endRender(Z3DRendererBase& renderer)
   // semaphores; no swapchain presentation participates in this submission.
 
   // Diagnostics: log submission intent with frame identity and wait conditions.
-  const bool hasReadbacks = (m_activeFrame && (!m_activeFrame->pendingColorReadbacks.empty() ||
-                                               !m_activeFrame->pendingBufferReadbacks.empty()));
   const bool progressivePassHint = frame.progressivePassHint;
   const ReadbackCompletionPolicy readbackCompletionPolicy = frame.readbackCompletionPolicy;
   const bool waitForReadbacksPolicy = readbackCompletionRequiresWait(readbackCompletionPolicy, progressivePassHint);
@@ -2800,7 +2803,7 @@ void Z3DRendererVulkanBackend::ensureSharedDescriptorLayouts()
     // OIT descriptor set (set=3):
     // - binding 0: OIT params SSBO (viewport, pixelCount) for exact per-pixel fragment list (PPLL/A-buffer)
     // - binding 1: DDP "changed" flag SSBO (preserved binding index for existing shaders)
-    // - bindings 2..5: PPLL buffers (counts/offsets/cursors/fragments)
+    // - bindings 2..4: PPLL buffers (counts/offsets/fragments)
     std::array<vk::DescriptorSetLayoutBinding, vkbind::kOITStorageBufferBindingCount> bindings{
       vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingOITParams,
                                      .descriptorType = vk::DescriptorType::eStorageBuffer,
@@ -2815,10 +2818,6 @@ void Z3DRendererVulkanBackend::ensureSharedDescriptorLayouts()
                                      .descriptorCount = 1,
                                      .stageFlags = vk::ShaderStageFlagBits::eFragment},
       vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingOITPPLLOffsets,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eFragment},
-      vk::DescriptorSetLayoutBinding{.binding = vkbind::kBindingOITPPLLCursors,
                                      .descriptorType = vk::DescriptorType::eStorageBuffer,
                                      .descriptorCount = 1,
                                      .stageFlags = vk::ShaderStageFlagBits::eFragment},
@@ -3948,9 +3947,8 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
   const ZVulkanPPLLStorage storage{pixelCount64, requestedFragments};
   ppll.blockCount = static_cast<uint32_t>(storage.blocks());
   ppll.requestedFragmentCount = requestedFragments;
-  const uint64_t fragCount = std::max<uint64_t>(requestedFragments, 1u);
-  CHECK(fragCount <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
-    << fmt::format("PPLL fragment capacity overflow: fragments={}", fragCount);
+  CHECK(requestedFragments <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+    << fmt::format("PPLL fragment capacity overflow: fragments={}", requestedFragments);
 
   // Params SSBO (host-visible).
   const size_t paramsBytes = sizeof(PPLLParamsStd430);
@@ -3973,7 +3971,7 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
     params.pixelCount = ppll.pixelCount;
     params.blockCount = ppll.blockCount;
     params.storePass = storeFragmentCount.has_value() ? 1u : 0u;
-    params.fragmentCapacity = static_cast<uint32_t>(fragCount);
+    params.fragmentCapacity = static_cast<uint32_t>(requestedFragments);
     auto mapped = ppll.params->mapRange(0, paramsBytes);
     std::memcpy(mapped.data(), &params, sizeof(params));
   }
@@ -3999,10 +3997,6 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
                     perPixelBytes,
                     vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst);
   ensureDeviceLocal(ppll.offsets, ppll.offsetsCapacityBytes, perPixelBytes, vk::BufferUsageFlagBits::eStorageBuffer);
-  ensureDeviceLocal(ppll.cursors,
-                    ppll.cursorsCapacityBytes,
-                    perPixelBytes,
-                    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst);
 
   const size_t blocksBytes = static_cast<size_t>(ppll.blockCount) * sizeof(uint32_t);
   ensureDeviceLocal(ppll.blockSums,
@@ -4027,7 +4021,7 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
   const uint64_t fragBytes64 = storage.fragmentBytes();
   CHECK(fragBytes64 <= static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
     << fmt::format("PPLL fragment buffer size overflow: fragments={} stride={}B bytes={}",
-                   fragCount,
+                   requestedFragments,
                    ZVulkanPPLLStorage::kFragmentStride,
                    fragBytes64);
   ensureDeviceLocal(ppll.fragments,
@@ -4193,7 +4187,7 @@ bool Z3DRendererVulkanBackend::ddpIndirectCountEnabled() const
          m_supportsFragStoresAndAtomics;
 }
 
-void Z3DRendererVulkanBackend::releaseCompletedStrictPPLLStorage()
+void Z3DRendererVulkanBackend::releaseCompletedStrictPPLLStorage(bool keepFragments)
 {
   CHECK(device().residencyManager().strictBudgetActive());
   // Cancellation can precede count priming, or reach us after either fence.
@@ -4202,10 +4196,45 @@ void Z3DRendererVulkanBackend::releaseCompletedStrictPPLLStorage()
       m_activeFrame || inFlightCount() != 0u) {
     return;
   }
-  // The count readback or the explicit resolve wait has retired this slot.
-  // A dense tile must not reserve its peak fragment storage for the next one.
-  m_ppllFrameRing[*m_ppllRingIndex] = PPLLResources{};
+  auto& slot = m_ppllFrameRing[*m_ppllRingIndex];
+  if (keepFragments && slot.requestedFragmentCount > 0) {
+    m_idlePPLLFragments = std::move(slot.fragments);
+  }
+  slot = PPLLResources{};
   ++m_oitResourcesRevision;
+}
+
+uint64_t Z3DRendererVulkanBackend::discardIdlePPLLFragments()
+{
+  if (!m_idlePPLLFragments) {
+    return 0;
+  }
+  const auto bytes = m_idlePPLLFragments->size();
+  m_idlePPLLFragments.reset();
+  return bytes;
+}
+
+bool Z3DRendererVulkanBackend::reuseStrictPPLLFragments(uint64_t fragmentBytes)
+{
+  if (!m_idlePPLLFragments) {
+    return false;
+  }
+  CHECK(device().residencyManager().strictBudgetActive());
+  CHECK(!m_activeFrame && m_ppllRingIndex && *m_ppllRingIndex < m_ppllFrameRing.size());
+  CHECK_EQ(m_ppllRingFrameToken, Z3DRenderGlobalState::instance().currentRenderFrameToken());
+  auto& slot = m_ppllFrameRing[*m_ppllRingIndex];
+  CHECK(slot.fragments && slot.requestedFragmentCount == 0);
+  if (fragmentBytes <= slot.fragments->size() || m_idlePPLLFragments->size() < fragmentBytes) {
+    discardIdlePPLLFragments();
+    return false;
+  }
+
+  // Count readback has retired the placeholder. Pin the idle allocation in
+  // this slot before preflight so intervening allocations cannot reclaim it.
+  slot.fragments = std::move(m_idlePPLLFragments);
+  slot.fragmentsCapacityBytes = slot.fragments->size();
+  ++m_oitResourcesRevision;
+  return true;
 }
 
 void Z3DRendererVulkanBackend::primePPLL(const glm::uvec4& viewport, std::optional<uint64_t> storeFragmentCount)
@@ -4328,19 +4357,6 @@ ZVulkanBuffer* Z3DRendererVulkanBackend::ppllOffsetsBufferObj()
   return ppll.offsets ? ppll.offsets.get() : m_defaultPlaceholderStorageBuffer.get();
 }
 
-ZVulkanBuffer* Z3DRendererVulkanBackend::ppllCursorsBufferObj()
-{
-  if (!m_activeFrameHandle || !m_activeFrameHandle->valid()) {
-    return nullptr;
-  }
-  ensureDefaultPlaceholders();
-  if (!m_activePPLLIndex.has_value() || *m_activePPLLIndex >= m_ppllFrameRing.size()) {
-    return m_defaultPlaceholderStorageBuffer.get();
-  }
-  auto& ppll = m_ppllFrameRing[*m_activePPLLIndex];
-  return ppll.cursors ? ppll.cursors.get() : m_defaultPlaceholderStorageBuffer.get();
-}
-
 ZVulkanBuffer* Z3DRendererVulkanBackend::ppllFragmentsBufferObj()
 {
   if (!m_activeFrameHandle || !m_activeFrameHandle->valid()) {
@@ -4409,9 +4425,6 @@ void Z3DRendererVulkanBackend::primeOITDescriptorSet(ZVulkanDescriptorSet& set)
   }
   if (auto* buf = ppllOffsetsBufferObj()) {
     set.updateStorageBuffer(vkbind::kBindingOITPPLLOffsets, *buf);
-  }
-  if (auto* buf = ppllCursorsBufferObj()) {
-    set.updateStorageBuffer(vkbind::kBindingOITPPLLCursors, *buf);
   }
   if (auto* buf = ppllFragmentsBufferObj()) {
     set.updateStorageBuffer(vkbind::kBindingOITPPLLFragments, *buf);
@@ -4524,18 +4537,6 @@ void Z3DRendererVulkanBackend::ppllResetCounts(vk::raii::CommandBuffer& cmd)
   cmd.fillBuffer(ppll.counts->buffer(), 0, bytes, 0u);
 }
 
-void Z3DRendererVulkanBackend::ppllResetCursors(vk::raii::CommandBuffer& cmd)
-{
-  CHECK(m_activePPLLIndex.has_value()) << "ppllResetCursors called without active PPLL resources";
-  CHECK(*m_activePPLLIndex < m_ppllFrameRing.size());
-  auto& ppll = m_ppllFrameRing[*m_activePPLLIndex];
-  if (ppll.pixelCount == 0u || !ppll.cursors) {
-    return;
-  }
-  const vk::DeviceSize bytes = static_cast<vk::DeviceSize>(static_cast<size_t>(ppll.pixelCount) * sizeof(uint32_t));
-  cmd.fillBuffer(ppll.cursors->buffer(), 0, bytes, 0u);
-}
-
 void Z3DRendererVulkanBackend::ddpBarrierTransferToFrag(vk::raii::CommandBuffer& cmd)
 {
   vk::MemoryBarrier2 mb{.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
@@ -4575,10 +4576,12 @@ void Z3DRendererVulkanBackend::ddpBarrierFragToCompute(vk::raii::CommandBuffer& 
 
 void Z3DRendererVulkanBackend::ppllBarrierFragToCompute(vk::raii::CommandBuffer& cmd)
 {
-  vk::MemoryBarrier2 mb{.srcStageMask = vk::PipelineStageFlagBits2::eFragmentShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+  // The local scan reads and clears every counter, even pixels touched only by the initial fill.
+  vk::MemoryBarrier2 mb{.srcStageMask =
+                          vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eFragmentShader,
+                        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite,
                         .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead};
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
   vk::DependencyInfo dep{.memoryBarrierCount = 1, .pMemoryBarriers = &mb};
   cmd.pipelineBarrier2(dep);
 }
@@ -4674,6 +4677,14 @@ void Z3DRendererVulkanBackend::ppllDispatchScanAdd(vk::raii::CommandBuffer& cmd)
   CHECK(m_activeFrame != nullptr) << "ppllDispatchScanAdd requires an active frame";
   CHECK(m_activeFrame->ppllScanAddComputeDescriptorSet != nullptr)
     << "ppllDispatchScanAdd requires a pre-record primed descriptor set";
+
+  // The readback covers the block sums. Scan-add also consumes the local offsets.
+  vk::MemoryBarrier2 mb{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
+  vk::DependencyInfo dep{.memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+  cmd.pipelineBarrier2(dep);
 
   cmd.bindPipeline(vk::PipelineBindPoint::eCompute, **m_ppllScanAddPipeline);
   notifyPipelineBound(**m_ppllScanAddPipeline);
@@ -5501,6 +5512,25 @@ void Z3DRendererVulkanBackend::installMemoryBrokerProviders()
   });
 
   registerProvider(ZVulkanResidencyManager::ResourceProvider{
+    .resourceClass = ZVulkanResidencyManager::ResourceClass::ScratchBacking,
+    .priority = kBrokerPriorityScratchBacking,
+    .label = "renderer_ppll_idle",
+    .reclaim =
+      [this](const ZVulkanResidencyManager::ReclaimRequest&) {
+        const auto bytes = discardIdlePPLLFragments();
+        return ZVulkanResidencyManager::ReclaimStats{.resourcesReleased = bytes ? 1u : 0u, .bytesReleased = bytes};
+      },
+    .report =
+      [this]() {
+        return ZVulkanResidencyManager::ResourceReport{
+          .resourceClass = ZVulkanResidencyManager::ResourceClass::ScratchBacking,
+          .residentObjects = m_idlePPLLFragments ? 1u : 0u,
+          .residentBytes = m_idlePPLLFragments ? m_idlePPLLFragments->size() : 0u,
+          .label = "renderer_ppll_idle"};
+      },
+  });
+
+  registerProvider(ZVulkanResidencyManager::ResourceProvider{
     .resourceClass = ZVulkanResidencyManager::ResourceClass::PersistentCompositorTarget,
     .label = "renderer_ppll",
     .report =
@@ -5512,7 +5542,6 @@ void Z3DRendererVulkanBackend::installMemoryBrokerProviders()
         for (const auto& slot : m_ppllFrameRing) {
           for (const auto* buffer : {slot.counts.get(),
                                      slot.offsets.get(),
-                                     slot.cursors.get(),
                                      slot.blockSums.get(),
                                      slot.fragments.get()}) {
             if (buffer) {
@@ -5575,6 +5604,7 @@ void Z3DRendererVulkanBackend::installMemoryBrokerProviders()
 
 void Z3DRendererVulkanBackend::uninstallMemoryBrokerProviders()
 {
+  discardIdlePPLLFragments();
   if (m_sharedDevice == nullptr || m_memoryBrokerProviderIds.empty()) {
     m_memoryBrokerProviderIds.clear();
     return;
@@ -7195,6 +7225,7 @@ std::vector<uint8_t> Z3DRendererVulkanBackend::readBufferRangeAfterCompletion(ZV
 
       const vk::BufferCopy region{.srcOffset = srcOffset, .dstOffset = 0, .size = bytes};
       cmd.copyBuffer(src.buffer(), staging->buffer(), region);
+      vulkanMakeReadbackCopiesHostVisible(cmd);
     },
     debugLabel.empty() ? "buffer_range_readback_after_completion" : debugLabel);
 
