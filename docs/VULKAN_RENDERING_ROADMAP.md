@@ -1107,6 +1107,14 @@ changes.
 - [x] **Use each frame's backend for tile assembly.** A legacy OpenGL → Vulkan → OpenGL
   animation applied the last frame's readback orientation to the entire range, reversing
   rows inside every Vulkan tile. All three frames now match their single-backend references.
+- [x] **Overlap direct animation rendering with PNG output.** On the M5 Pro, 24 frames
+  of the three moving meshes at 1280 × 960 took 2.26 → 0.42 s on Vulkan and
+  2.47 → 0.60 s on OpenGL. At 1024 × 768 with the default tile size the same
+  comparison took 1.66 → 0.31 s and 1.80 → 0.41 s. Times average both run
+  orders and include PNG writes, excluding video compression. All 192 PNG pairs
+  matched. With performance collection disabled, Vulkan took 3.13 → 0.96 s
+  with 201 SWCs added and OpenGL took 2.51 → 0.61 s for the meshes alone.
+  The usual tiled 4K path already saves assembled frames in parallel.
 - [x] **Protect static geometry updates under pressure.** At 2 GiB, acquiring an index buffer
   could evict its own unfinished mesh replacement. At 1.5 GiB, optional geometry could prevent
   the final copy from restoring scratch targets. All 42 frames matched across seven Vulkan
@@ -1253,12 +1261,20 @@ changes.
 - [ ] **Evaluate PPLL sorting on representative depth distributions.** Sorting up to 32
   fragments in private arrays reduced M5 Pro renderer time for 32 reversed layers from
   12.0 to 6.5 ms. In the dense SWC scene the resolve itself went from 0.48 to 0.54 ms.
-  A separate eight-fragment variant helped the three-mesh scene. With 201 SWCs
-  added at 1280 × 960 it saved about 0.9 ms in the resolve batch, but full
-  rendering improved in only three of six pairs. The unchanged count pass
-  varied from 6.4 to 14.8 ms across baseline runs. Investigate that variation
-  before changing the sort. Preserve all fragments above the crossover and
-  separate equal-depth color variation from coverage changes.
+  With overlapping PNG writes, an eight-fragment variant reduced warm rendering
+  time in all eight pairs of 32-frame runs at 1280 × 960. The three meshes
+  went from 9.12 to 8.14 ms and adding 201 SWCs gave 24.96 to 23.68 ms.
+  Full export improved in seven pairs, but one slower start outweighed the
+  gains on the mixed scene. Verify the crossover and long-list costs before
+  adopting it. Preserve every fragment and check exact depth ties separately.
+- [x] **Isolate PPLL count variability.** The first count after a long break
+  varied from about 6 to 15 ms. The submission's fence time tracked the change.
+  Delaying frames without writing PNGs also reproduced slow counts. Overlapping
+  PNG writes shortened the median gap between frames from 86–88 ms to 2 ms.
+  Both 24-frame runs on the mixed scene then measured 5.7 ms for the main
+  count and 10.9 ms for store. Fragment counts and alpha matched. Ordering
+  exact depth ties in diagnostic copies reproduced all 24 PNGs. The specific
+  hardware or scheduling mechanism remains open.
 - [x] **Add opt-in compute discovery for paged volumes.** Use
   `--atlas_vk_compute_blockid_discovery=true` with GPU-unique compaction. Both paths share
   traversal and visit each output pixel. Compute marks the bitset directly and reuses list

@@ -476,7 +476,8 @@ private:
                                                             bool reportProgress = false,
                                                             folly::CancellationToken cancellationToken = {},
                                                             int tileSize = 0,
-                                                            int tileBorder = 0);
+                                                            int tileBorder = 0,
+                                                            const std::function<void(ZImg)>& saveDirectFrame = {});
 
   void takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePrivate(const QString& filename,
                                                                   const QString& rightFilename,
@@ -488,11 +489,10 @@ private:
   renderDirectExportTile(const Z3DTileDescriptor& tile, bool stereo, const folly::CancellationToken& cancellationToken);
 
   // private version will throw exception on error
-  void takeScreenShotPrivate(const QString& filename,
-                             Z3DScreenShotType sst,
-                             bool reportProgress,
-                             folly::CancellationToken cancellationToken,
-                             uint32_t retryBorder);
+  [[nodiscard]] ZImg renderScreenShot(Z3DScreenShotType sst,
+                                      bool reportProgress,
+                                      folly::CancellationToken cancellationToken,
+                                      uint32_t retryBorder);
 
   void restoreOutputSizeAfterCapture(glm::uvec2 size) noexcept;
 

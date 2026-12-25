@@ -2135,6 +2135,10 @@ Stereo and Screenshots
 - Select runtime mesh detail once for both eyes before cropping the frame. Include chunks visible to either
   eye and use the finer requested detail where both see a chunk. Resolve parent fallback on that shared
   selection so a coarse parent cannot overlap detail requested by the other eye.
+- Direct animation exports assemble and orient each frame on the rendering thread. CPU workers
+  may save the resulting images out of order. Bound the number of outstanding frames by available
+  cores and the process memory budget. Drain writes on every exit and check for errors before
+  replacing an existing video or starting the encoder. Single screenshots remain synchronous.
 - For tiled stereo animation, paste the two eyes into adjacent halves of one frame. Resize half-width
   exports only after assembly so interpolation at tile edges and the eye boundary stays consistent.
 - Screenshots: a single shot uses the current canvas size. `makeZ3DTileDescriptors()` produces the validated descriptors

@@ -4473,6 +4473,88 @@ TEST(Z3DAnimationExportTest, VulkanUsesFullCanvasOrCustomSize)
   checkAnimationExportSize(RenderBackend::Vulkan);
 }
 
+void checkDirectAnimationWrites(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("output_image_name_prefix", "frame_"));
+  ASSERT_TRUE(setCommandLineOption("output_image_name_field_width", "4"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto folder = directory.path();
+  QFile video(directory.filePath("previous.mp4"));
+  ASSERT_TRUE(video.open(QIODevice::WriteOnly));
+  ASSERT_EQ(video.write("previous"), 8);
+  video.close();
+
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  Z3DAnimation animation(doc);
+  animation.bindView(&engine);
+  animation.setDuration(1.);
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+  const auto render = [&](bool skipVideo) {
+    engine.export3DAnimation(&animation,
+                             video.fileName(),
+                             24,
+                             1,
+                             13,
+                             glm::ivec2(320, 240),
+                             true,
+                             Z3DScreenShotType::MonoView,
+                             &folder,
+                             skipVideo,
+                             320,
+                             16);
+  };
+
+  // Fail the last write. Encoding must wait for it before replacing an existing video.
+  const auto last = directory.filePath("frame_0012.png");
+  ASSERT_TRUE(QDir().mkdir(last));
+  render(false);
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_TRUE(errors.takeFirst().front().toString().contains("frame_0012.png"));
+  ASSERT_TRUE(video.open(QIODevice::ReadOnly));
+  EXPECT_EQ(video.readAll(), QByteArray("previous"));
+  video.close();
+  ASSERT_TRUE(QDir().rmdir(last));
+
+  // Cancel after handing off a frame, then immediately reuse the same paths.
+  auto cancel = QObject::connect(&engine, &Z3DRenderingEngine::progressChanged, &animation, [&](int percent) {
+    if (percent > 0 && percent < 100) {
+      engine.cancelCapture();
+    }
+  });
+  render(true);
+  QObject::disconnect(cancel);
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_EQ(errors.takeFirst().front().toString(), QStringLiteral("cancelled"));
+  render(true);
+  ASSERT_TRUE(errors.isEmpty());
+  ASSERT_EQ(QDir(folder).entryList({"frame_*.png"}, QDir::Files).size(), 12);
+  for (int i = 1; i <= 12; ++i) {
+    EXPECT_EQ(QImage(directory.filePath(QString("frame_%1.png").arg(i, 4, 10, QChar('0')))).size(), QSize(320, 240));
+  }
+}
+
+TEST(Z3DAnimationExportTest, VulkanWaitsForDirectFrameWrites)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test animation export";
+  }
+  checkDirectAnimationWrites(RenderBackend::Vulkan);
+}
+
+TEST(Z3DAnimationExportTest, OpenGLWaitsForDirectFrameWrites)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test animation export";
+  }
+  checkDirectAnimationWrites(RenderBackend::OpenGL);
+}
+
 void runPagedCameraReturnSmoke(RenderBackend backend)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
@@ -5577,6 +5659,15 @@ void runMeshLodExportSmoke(RenderBackend backend)
     render(mode);
     ASSERT_TRUE(errors.isEmpty());
     EXPECT_EQ(visits, (std::vector<int>{1, 1, 1, 1, 2, 2, 2, 2}));
+    for (const auto& file : files) {
+      EXPECT_EQ(QImage(frames.filePath(file)), reference);
+    }
+    // Exercise direct stereo assembly and saving with the same frame range.
+    for (const auto& file : files) {
+      ASSERT_TRUE(QFile::remove(frames.filePath(file)));
+    }
+    engine.export3DAnimation(&animation, {}, 24, 1, 3, glm::ivec2(320, 240), true, mode, &folder, true, 320, 16);
+    ASSERT_TRUE(errors.isEmpty());
     for (const auto& file : files) {
       EXPECT_EQ(QImage(frames.filePath(file)), reference);
     }
