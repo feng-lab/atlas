@@ -5,6 +5,7 @@
 #include "z3dimg.h"
 #include "z3dimgfilter.h"
 #include "z3dlinerenderer.h"
+#include "z3dmainwindow.h"
 #include "z3dmeshrenderer.h"
 #include "z3dperfcollector.h"
 #include "z3dregionannotationview.h"
@@ -32,16 +33,19 @@
 #include "zimgreadstats.h"
 #include "zjson.h"
 #include "zlog.h"
+#include "zmainwindow.h"
 #include "zmeshdoc.h"
 #include "zregionannotationdoc.h"
 #include "zneuroglancerexternalsource.h"
 #include "zneuroglancerremotecontext.h"
 #include "zparameter.h"
 #include "zrenderthreadexecutor_tls.h"
+#include "zscenejsonio.h"
 #include "zswc.h"
 #include "zswcdoc.h"
 #include "zswcpack.h"
 #include "ztracesettings.h"
+#include "zview.h"
 #include "zvulkanbindlessdescriptorset.h"
 #include "zvulkanblockidplan.h"
 #include "zvulkanbuffer.h"
@@ -279,6 +283,18 @@ TEST(Z3DRenderingEngineTest, VulkanSurvivesUnavailableOpenGL)
     Z3DRenderingEngine engine(doc);
     EXPECT_THROW(engine.init(), ZException);
   }
+  {
+    Z3DCanvas canvas(QString(), 128, 128);
+    canvas.setDoc(&doc);
+    Z3DRenderingEngine engine(doc);
+    QSignalSpy failed(&engine, &Z3DRenderingEngine::canvasInitializationFailed);
+    QSignalSpy ready(&engine, &Z3DRenderingEngine::initialized);
+    const auto size = canvas.physicalSize();
+    engine.initAndAttachToCanvas(&canvas, size.x, size.y, 128, 128, canvas.devicePixelRatio());
+    ASSERT_EQ(failed.count(), 1);
+    EXPECT_FALSE(failed.front().front().toString().isEmpty());
+    EXPECT_EQ(ready.count(), 0);
+  }
 
   absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
   Z3DRenderingEngine engine(doc);
@@ -303,6 +319,73 @@ TEST(Z3DRenderingEngineTest, VulkanSurvivesUnavailableOpenGL)
   EXPECT_FALSE(QImage(before).isNull());
   EXPECT_EQ(QImage(before), QImage(after));
   EXPECT_EQ(errors.size(), 1);
+}
+
+TEST(Z3DRenderingEngineTest, VulkanClosingStartingViewEndsWaitAndIgnoresQueuedReady)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test 3D window startup";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZMainWindow owner(QStringLiteral("test"));
+  QSignalSpy ready(&owner, &ZMainWindow::window3DReady);
+  // Queue the close before the rendering thread can post its initialized notification.
+  QTimer::singleShot(0, &owner, [&owner]() {
+    if (auto* window = owner.get3DWindow()) {
+      window->close();
+    }
+  });
+  owner.ensure3DWindow();
+  std::unique_ptr<Z3DMainWindow> window(owner.get3DWindow());
+  ASSERT_NE(window, nullptr);
+  window->setAttribute(Qt::WA_DeleteOnClose, false);
+  EXPECT_FALSE(window->waitUntilReady());
+  QCoreApplication::sendPostedEvents(window.get(), QEvent::MetaCall);
+  EXPECT_TRUE(ready.isEmpty());
+  EXPECT_EQ(owner.get3DWindow(), nullptr);
+  EXPECT_EQ(window->engine(), nullptr);
+}
+
+TEST(Z3DRenderingEngineTest, VulkanSceneWith2DOnlyObjectsKeepsThe3DWindowAndAppliesGlobalSettings)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test scene restoration";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZDoc doc;
+  ZView view(doc);
+  QString error;
+  json::object scene = json::parse(R"({"100":{"View3D":{}},"101":{"View3D":{}}})").as_object();
+  const std::map<size_t, size_t> idMap{
+    {100, 200}
+  };
+  auto views = ZSceneJsonIO::readViews(scene, idMap, view, error);
+  ASSERT_EQ(views.size(), 1u);
+  EXPECT_EQ(views.front().objectId, 200u);
+  EXPECT_TRUE(views.front().settings.empty());
+
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+  EXPECT_TRUE(engine.applyScene3D(std::move(views)));
+  json::object general;
+  engine.write(general);
+  auto& axis = general.at("Compositor").as_object().at("Show Axis Bool").as_bool();
+  axis = !axis;
+  scene.at("100").as_object().at("View3D") = {
+    {"Visible Bool", true}
+  };
+  scene["View3DGeneral"] = general;
+  EXPECT_TRUE(engine.applyScene3D(ZSceneJsonIO::readViews(scene, idMap, view, error)));
+  json::object saved;
+  engine.write(saved);
+  EXPECT_EQ(saved.at("Compositor").as_object().at("Show Axis Bool").as_bool(), axis);
+  EXPECT_TRUE(error.isEmpty());
+  EXPECT_TRUE(errors.isEmpty());
 }
 
 TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWarning)

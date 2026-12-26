@@ -138,8 +138,7 @@ Entry Points
   - Atlas routes `--command` to the migrated runner in `src/img/zrunneutucommand2.*` (type-safe config parsing via `boost::json`).
   - Headless 3D export modes live in `src/atlas/zrunexport3danimation.*` and `src/atlas/zrunexport3dscene.*`.
     - `--run_export_3d_animation` exports a frame sequence / video from a `.animation3d`.
-    - `--run_export_3d_scene` exports a single image from a `.scene` after applying `View3DGeneral` plus per-object
-      `View3D` state and waiting for deferred object-view readiness to settle.
+    - `--run_export_3d_scene` exports a single image from a `.scene` after restoring its 3D settings.
     - For image sequences, `ZImgSource` writes the concatenation dimension as `catDim`. Readers prefer this key,
       accept `CatDim`, `catDimension` and `CatDimension` in that order, and default to Z when the key is absent.
     - `--atlas_vk_multi_device_tile_worker_indices=0,1,...` configures a canonical engine's private Vulkan worker pool.
@@ -821,14 +820,9 @@ This mirrors the Coding Standards in `AGENTS.md` and helps simplify control flow
 
 Scene Load/Save (JSON)
 
-- Load: `ZMainWindow::loadJsonSceneImpl`
-  - Reads the `Doc` section via `ZDoc::read` which creates objects.
-  - For 3D:
-    - UI ensures 3D window is ready
-    - Engine session starts via `beginScene3DApply()`
-    - Applies `View3DGeneral` and per-object `View3D` via `applyView3D*` methods on the engine thread
-    - Per-object JSON is queued if its 3D view isn’t ready; engine applies after `objViewReady`.
-    - Optionally block until `scene3DApplyFinished()` using flag `--atlas_block_scene_3d_apply`.
+- Desktop loading and still export use `ZSceneJsonIO::readViews` after `ZDoc::read` maps saved IDs to live objects.
+  Apply 3D settings on the rendering thread after the corresponding object additions. A 2D-only object has no
+  3D view to wait for. Closing a desktop view cancels any wait for that view.
 - Save: UI collects 2D and 3D view JSON via direct 2D calls and engine-thread `write` calls (`BlockingQueuedConnection`).
 
 Animation System
@@ -1600,7 +1594,6 @@ Logging
   buffered file output, after 30 seconds on the next log write, on explicit `absl::FlushLogSinks()`, and during logging
   shutdown. Console output still flushes immediately.
 - Notable info logs:
-  - “3D scene parameters applied” — deferred scene apply queue drained.
   - “3D animation parameters bound” — first animation binding completed.
   - In debug builds (`ATLAS_DEBUG_VERSION`), you’ll also see: “image filter invalidate: …” with parameter/global reasons and state bits.
 - Vulkan logging hygiene:

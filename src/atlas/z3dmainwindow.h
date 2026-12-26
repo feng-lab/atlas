@@ -48,6 +48,13 @@ public:
     return m_engine;
   }
 
+  [[nodiscard]] bool isReady() const
+  {
+    return m_ready;
+  }
+
+  [[nodiscard]] bool waitUntilReady();
+
   [[nodiscard]] CanvasSizeInfo canvasSizeInfo() const;
 
   [[nodiscard]] CanvasSizeInfo setCanvasLogicalSize(int logicalWidth, int logicalHeight);
@@ -63,7 +70,7 @@ Q_SIGNALS:
 
   void viewReady(Z3DRenderingEngine* view);
 
-  void renderingEngineInitialized();
+  void closed();
 
 protected:
   void closeEvent(QCloseEvent* event) override;
@@ -124,6 +131,8 @@ private:
   [[nodiscard]] QWidget* createCaptureWidget() const;
 
   void initRenderingEngine();
+
+  void stopRendering();
 
   void onRenderingError(const QString& error);
 
@@ -190,6 +199,7 @@ private:
   //
   ZDoc& m_doc;
   Z3DRenderingEngine* m_engine = nullptr;
+  bool m_ready = false;
 
   Z3DCanvas* m_canvas = nullptr;
 

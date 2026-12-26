@@ -1281,7 +1281,6 @@ X/Y/Z cut spans clip data globally; they affect all objects in the 3D scene.
 
 1. Long-running processes (full-res rendering, screenshots, animation export) update the progress bar.
 2. **Cancel Rendering** – stop the current render or capture job without exiting the application.
-3. Check logs for “waiting for 3D scene apply to finish” messages when using blocking options.
 
 <!-- > 📸 **Screenshot to add:** 3D window with Progress toolbar visible during a render.-->
 ![3D rendering progress toolbar](images/Progress_toolbar.png)
@@ -1349,15 +1348,12 @@ shared-memory resources. Validate image quality and measure the complete device 
    - **File → Load Scene...**
    - **Command line**: pass the scene as a positional argument (e.g. `Atlas /path/to/example.scene`). This can be combined with flags such as `--atlas_default_render_backend=vulkan`.
 2. Atlas parses the JSON, restores documents, and updates the Objects Manager.
-3. If 3D state is present and the 3D window is not open, Atlas launches it and waits for `renderingEngineInitialized`.
-4. View settings are applied. Logs may contain “waiting for 3d window initialization” until the engine is ready.
-5. If `--atlas_block_scene_3d_apply` is active, Atlas blocks until “3D scene parameters applied” appears in the log.
+3. Atlas restores the saved views. A scene saved with the 3D window open can reopen it even if all objects are 2D.
 
 ### 7.3 Troubleshooting Scene Loads
 
 - **Missing files** – Atlas reports missing resources in a message box and continues loading remaining data. Use the Object Detailed Info dock to inspect paths.
 - **Errors** – messages such as `Can not load scene <file>: <error>` appear when JSON parsing or object restoration fails. Check logs for stack traces.
-- **Partial 3D apply** – enable `--atlas_block_scene_3d_apply` for deterministic apply when scripts depend on fully realized scenes.
 
 ---
 
@@ -1786,7 +1782,7 @@ Smaller caches can make revisiting the same areas slower.
 | Symptom | Likely Cause | Resolution |
 | --- | --- | --- |
 | “Can not read file ...” | Unsupported format or missing file | Validate path, convert format, or ensure file exists. |
-| Scene load waits indefinitely | 3D window not ready | Watch logs; ensure 3D window is visible. Use `--atlas_block_scene_3d_apply` only when necessary. |
+| Empty 3D window after opening a scene | The scene may contain only 2D objects | Check the Objects Manager and use the 2D window to view those objects. |
 | 3D window fails to open | GPU initialization error | Update GPU drivers, verify OpenGL/Vulkan support, and check the startup logs for renderer initialization errors. |
 | Runtime switch to Vulkan reports an initialization error | No compatible Vulkan context or device could be created | Atlas keeps OpenGL active and restores the Render Backend selection; review the reported driver/device error before retrying. |
 | Multi-device Vulkan setup reports an error and the 3D view continues on one device | The selection is invalid, duplicated, incompatible, unavailable, or unsupported by the active canvas build; an interactive worker may also have failed | Check the reported error and the preference-sorted device indices. After changing the device list, close and reopen the 3D window. |

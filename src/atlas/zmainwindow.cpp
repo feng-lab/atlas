@@ -62,7 +62,9 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QSignalBlocker>
-#include <QSignalSpy>
+#include <QEventLoop>
+#include <QFutureWatcher>
+#include <QPromise>
 #include <QTimer>
 #include <utility>
 #include <memory>
@@ -155,7 +157,11 @@ void ZMainWindow::loadUrls(const QList<QUrl>& urlList)
   QStringList::iterator it = fileList.begin();
   while (it != fileList.end()) {
     if (it->endsWith(".scene", Qt::CaseInsensitive)) {
+      QPointer<ZMainWindow> owner(this);
       loadJsonScene(*it);
+      if (!owner || owner->m_isClosed) {
+        return;
+      }
       it = fileList.erase(it);
     } else {
       ++it;
@@ -494,12 +500,17 @@ void ZMainWindow::open3DWindow()
   try {
     if (!m_3dWindow) {
       m_3dWindow = new Z3DMainWindow(*m_doc, *this, false);
-      connect(m_3dWindow, &Z3DMainWindow::renderingEngineInitialized, this, &ZMainWindow::window3DReady);
+      connect(m_3dWindow, &Z3DMainWindow::closed, this, [this, window = m_3dWindow.data()]() {
+        if (m_3dWindow == window) {
+          m_3dWindow.clear();
+        }
+      });
       m_3dWindow->setWindowTitle(QString("3D View  %1").arg(windowTitle()));
       connect(m_3dWindow, &Z3DMainWindow::loadScene, this, &ZMainWindow::loadScene);
       connect(m_3dWindow, &Z3DMainWindow::saveScene, this, &ZMainWindow::saveScene);
       connect(m_3dWindow, &Z3DMainWindow::loadJsonScene, this, &ZMainWindow::loadJsonScene);
       connect(m_3dWindow, &Z3DMainWindow::viewReady, &m_doc->animation3DDoc(), &Z3DAnimationDoc::bindView);
+      connect(m_3dWindow, &Z3DMainWindow::viewReady, this, &ZMainWindow::window3DReady);
     }
 
     m_3dWindow->showNormal();
@@ -525,8 +536,15 @@ void ZMainWindow::loadScene()
                                             tr("Scene file (*.scene)"));
   if (!fn.isEmpty()) {
     QString err;
-    if (!loadJsonSceneImpl(fn, err)) {
-      showCriticalWithDetails(QApplication::activeWindow(), tr("Can not load scene %1").arg(fn), err);
+    QPointer<ZMainWindow> owner(this);
+    const bool loaded = loadJsonSceneImpl(fn, err);
+    if (!owner || owner->m_isClosed) {
+      return;
+    }
+    if (!loaded) {
+      if (!err.isEmpty()) {
+        showCriticalWithDetails(QApplication::activeWindow(), tr("Can not load scene %1").arg(fn), err);
+      }
     } else {
       m_doc->setLastOpenedFilePath(fn);
       ZSystemInfo::instance().addFileToRecentFileList(fn);
@@ -565,8 +583,15 @@ void ZMainWindow::saveScene()
 void ZMainWindow::loadJsonScene(const QString& fn)
 {
   QString err;
-  if (!loadJsonSceneImpl(fn, err)) {
-    showCriticalWithDetails(QApplication::activeWindow(), tr("Can not load scene %1").arg(fn), err);
+  QPointer<ZMainWindow> owner(this);
+  const bool loaded = loadJsonSceneImpl(fn, err);
+  if (!owner || owner->m_isClosed) {
+    return;
+  }
+  if (!loaded) {
+    if (!err.isEmpty()) {
+      showCriticalWithDetails(QApplication::activeWindow(), tr("Can not load scene %1").arg(fn), err);
+    }
   } else {
     if (!err.isEmpty()) {
       showCriticalWithDetails(QApplication::activeWindow(), tr("Error while loading scene %1").arg(fn), err);
@@ -1058,91 +1083,51 @@ bool ZMainWindow::loadJsonSceneImpl(const QString& fn, QString& err)
 
     QDir::setCurrent(QFileInfo(fn).absolutePath());
 
+    // A starting engine snapshots the document before it subscribes to new objects.
+    if (m_3dWindow && !m_3dWindow->waitUntilReady()) {
+      return false;
+    }
     std::map<size_t, size_t> idmap = m_doc->read(sceneObj.at("Doc").as_object(), err);
 
     if (idmap.empty()) {
       LOG(WARNING) << "Scene " << fn << " contains zero objects";
     }
 
-    // If 3D state exists, ensure 3D window/engine is ready and set up a deferred apply session
-    bool has3DGeneral = sceneObj.contains("View3DGeneral");
-    size_t numView3DPerObject = 0;
-    for (const auto& [key, value] : sceneObj) {
-      if (key != "Doc" && key != "Version" && key != "View2DGeneral" && key != "View3DGeneral") {
-        const auto& viewObjCandidate = value.as_object();
-        if (viewObjCandidate.contains("View3D")) {
-          ++numView3DPerObject;
-        }
-      }
+    auto views = ZSceneJsonIO::readViews(sceneObj, idmap, *m_view, err);
+    if (views.empty()) {
+      return true;
     }
 
-    if ((has3DGeneral || numView3DPerObject > 0) && !m_3dWindow) {
-      QSignalSpy spy(this, &ZMainWindow::window3DReady);
+    if (!m_3dWindow) {
       open3DWindow();
-      while (!spy.wait(5000)) {
-        LOG(INFO) << "waiting for 3d window initialization";
-      }
+    }
+    const QPointer<Z3DMainWindow> window = m_3dWindow;
+    if (!window || !window->waitUntilReady()) {
+      return false;
     }
 
-    std::unique_ptr<QSignalSpy> sceneApplySpy;
-    if (m_3dWindow && (has3DGeneral || numView3DPerObject > 0)) {
-      // Listen before posting tasks to avoid missing early finish
-      sceneApplySpy = std::make_unique<QSignalSpy>(m_3dWindow->engine(), &Z3DRenderingEngine::scene3DApplyFinished);
-      // Reset engine-side apply session
-      QMetaObject::invokeMethod(
-        m_3dWindow->engine(),
-        [eng = m_3dWindow->engine()]() {
-          eng->beginScene3DApply();
-        },
-        Qt::BlockingQueuedConnection);
-    }
-
-    for (const auto& [key, value] : sceneObj) {
-      if (key == "View2DGeneral") {
-        m_view->read(value.as_object());
-      } else if (key == "View3DGeneral") {
-        if (m_3dWindow) {
-          auto j = value.as_object();
-          QMetaObject::invokeMethod(
-            m_3dWindow->engine(),
-            [eng = m_3dWindow->engine(), j]() {
-              eng->applyView3DGeneral(j);
-            },
-            Qt::QueuedConnection);
-        }
-      } else if (key != "Doc" && key != "Version") {
-        QString qkey = QString::fromUtf8(key.data(), key.size());
-        bool ok;
-        size_t objectId = qkey.toLongLong(&ok);
-        if (ok) {
-          if (idmap.contains(objectId)) {
-            size_t id = idmap.at(objectId);
-            // VLOG(1) << id;
-            const auto& viewObj = value.as_object();
-            if (viewObj.contains("View2D")) {
-              m_view->read(id, viewObj.at("View2D").as_object());
-            }
-            if (viewObj.contains("View3D")) {
-              if (m_3dWindow) {
-                auto j = viewObj.at("View3D").as_object();
-                QMetaObject::invokeMethod(
-                  m_3dWindow->engine(),
-                  [eng = m_3dWindow->engine(), id, j]() {
-                    eng->applyView3DForId(id, j);
-                  },
-                  Qt::QueuedConnection);
-              }
-            }
-          }
-        } else {
-          err += QString("Unknown scene key %1\n").arg(qkey);
-        }
-      }
-    }
-    // Optionally wait until all 3D settings have been applied
-    if (m_3dWindow && (has3DGeneral || numView3DPerObject > 0) && absl::GetFlag(FLAGS_atlas_block_scene_3d_apply)) {
-      while (sceneApplySpy && sceneApplySpy->count() == 0 && !sceneApplySpy->wait(5000)) {
-        LOG(INFO) << "waiting for 3D scene apply to finish";
+    auto* engine = window->engine();
+    QPromise<bool> completion;
+    auto result = completion.future();
+    completion.start();
+    const bool queued = QMetaObject::invokeMethod(
+      engine,
+      [engine, views = std::move(views), completion = std::move(completion)]() mutable {
+        completion.addResult(engine->applyScene3D(std::move(views)));
+        completion.finish();
+      },
+      Qt::QueuedConnection);
+    CHECK(queued) << "Failed to queue 3D scene settings";
+    if (absl::GetFlag(FLAGS_atlas_block_scene_3d_apply)) {
+      QEventLoop wait;
+      QFutureWatcher<bool> watcher;
+      connect(&watcher, &QFutureWatcher<bool>::finished, &wait, &QEventLoop::quit);
+      connect(window, &Z3DMainWindow::closed, &wait, &QEventLoop::quit);
+      connect(window, &QObject::destroyed, &wait, &QEventLoop::quit);
+      watcher.setFuture(result);
+      wait.exec();
+      if (!window || !window->isReady() || !result.isFinished() || result.isCanceled() || !result.result()) {
+        return false;
       }
     }
     LOG(INFO) << "Finish loading scene";

@@ -10,6 +10,40 @@
 
 namespace nim {
 
+std::vector<ZSceneView3D>
+ZSceneJsonIO::readViews(const json::object& scene, const std::map<size_t, size_t>& idMap, ZView& view, QString& error)
+{
+  std::vector<ZSceneView3D> views;
+  for (const auto& [key, value] : scene) {
+    if (key == "View2DGeneral") {
+      view.read(value.as_object());
+    } else if (key == "View3DGeneral") {
+      views.push_back({std::nullopt, value.as_object()});
+    } else if (key != "Doc" && key != "Version") {
+      const QString name = QString::fromUtf8(key.data(), key.size());
+      bool ok = false;
+      const size_t objectId = name.toULongLong(&ok);
+      if (!ok) {
+        error += QString("Unknown scene key %1\n").arg(name);
+        continue;
+      }
+      auto it = idMap.find(objectId);
+      if (it == idMap.end()) {
+        continue;
+      }
+      const auto& settings = value.as_object();
+      if (const auto* state = settings.if_contains("View2D")) {
+        view.read(it->second, state->as_object());
+      }
+      // Even an empty View3D records that the workspace had a 3D window.
+      if (const auto* state = settings.if_contains("View3D")) {
+        views.push_back({it->second, state->as_object()});
+      }
+    }
+  }
+  return views;
+}
+
 bool ZSceneJsonIO::saveToPath(ZDoc* doc, ZView* view, Z3DRenderingEngine* engineOrNull, const QString& path, QString& error)
 {
   try {

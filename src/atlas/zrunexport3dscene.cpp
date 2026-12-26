@@ -6,6 +6,7 @@
 #include "zcpuinfo.h"
 #include "zdoc.h"
 #include "zjson.h"
+#include "zscenejsonio.h"
 #include "zlog.h"
 #include "zstringutils.h"
 #include "zview.h"
@@ -14,12 +15,9 @@
 
 #include <folly/ScopeGuard.h>
 
-#include <QCoreApplication>
 #include <QDir>
-#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
-#include <QThread>
 
 #include <cstdint>
 #include <limits>
@@ -143,110 +141,11 @@ bool loadSceneForExport(const QString& filename, ZDoc& doc, ZView& view, Z3DRend
     LOG(WARNING) << "Scene " << filename << " contains zero objects";
   }
 
-  bool has3DGeneral = sceneObj.contains("View3DGeneral");
-  size_t numView3DPerObject = 0;
-  for (const auto& [key, value] : sceneObj) {
-    if (key == "Doc" || key == "Version" || key == "View2DGeneral" || key == "View3DGeneral") {
-      continue;
-    }
-    if (value.is_object() && value.as_object().contains("View3D")) {
-      ++numView3DPerObject;
-    }
-  }
-
-  const bool waitFor3DApply = has3DGeneral || numView3DPerObject > 0;
-  bool sceneApplyFinished = !waitFor3DApply;
-  bool sceneApplyFailed = false;
-  QMetaObject::Connection sceneApplyConn;
-  QMetaObject::Connection renderErrorConn;
-  if (waitFor3DApply) {
-    sceneApplyConn = QObject::connect(
-      &engine,
-      &Z3DRenderingEngine::scene3DApplyFinished,
-      &view,
-      [&sceneApplyFinished]() {
-        sceneApplyFinished = true;
-      },
-      Qt::QueuedConnection);
-    renderErrorConn = QObject::connect(
-      &engine,
-      &Z3DRenderingEngine::renderingError,
-      &view,
-      [&sceneApplyFailed, &error](const QString& err) {
-        sceneApplyFailed = true;
-        if (!err.isEmpty()) {
-          if (!error.isEmpty()) {
-            error += '\n';
-          }
-          error += err;
-        }
-      },
-      Qt::QueuedConnection);
-    engine.beginScene3DApply();
-  }
-  auto disconnectSceneApplyGuard = folly::makeGuard([&sceneApplyConn, &renderErrorConn]() {
-    if (sceneApplyConn) {
-      QObject::disconnect(sceneApplyConn);
-    }
-    if (renderErrorConn) {
-      QObject::disconnect(renderErrorConn);
-    }
-  });
-
-  for (const auto& [key, value] : sceneObj) {
-    if (key == "View2DGeneral") {
-      view.read(value.as_object());
-      continue;
-    }
-    if (key == "View3DGeneral") {
-      engine.applyView3DGeneral(value.as_object());
-      continue;
-    }
-    if (key == "Doc" || key == "Version") {
-      continue;
-    }
-
-    QString qkey = QString::fromUtf8(key.data(), key.size());
-    bool ok = false;
-    const size_t objectId = qkey.toULongLong(&ok);
-    if (!ok) {
-      error += QString("Unknown scene key %1\n").arg(qkey);
-      continue;
-    }
-    if (!idmap.contains(objectId)) {
-      continue;
-    }
-
-    const size_t id = idmap.at(objectId);
-    const auto& viewObj = value.as_object();
-    if (viewObj.contains("View2D")) {
-      view.read(id, viewObj.at("View2D").as_object());
-    }
-    if (viewObj.contains("View3D")) {
-      engine.applyView3DForId(id, viewObj.at("View3D").as_object());
-    }
-  }
-
-  if (!waitFor3DApply) {
-    LOG(INFO) << "Finish loading scene";
-    return true;
-  }
-
-  while (!sceneApplyFinished && !sceneApplyFailed) {
-    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-    if (sceneApplyFinished || sceneApplyFailed) {
-      break;
-    }
-    QThread::msleep(10);
-  }
-
-  if (sceneApplyFailed) {
-    if (error.isEmpty()) {
-      error = "3D scene apply failed";
-    }
+  auto views = ZSceneJsonIO::readViews(sceneObj, idmap, view, error);
+  if (!engine.applyScene3D(std::move(views))) {
+    error = "Failed to apply 3D scene settings";
     return false;
   }
-
   LOG(INFO) << "Finish loading scene";
   return true;
 }

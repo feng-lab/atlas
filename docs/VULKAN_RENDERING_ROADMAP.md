@@ -170,11 +170,8 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   can release scratch targets through borrowed lease addresses. At teardown, each lease returns its
   own slot on destruction. When replacing an image, `Z3DImgFilter::setData()` disconnects its three
   connections to the old pack and preserves unrelated subscriptions.
-- [ ] **Check scene loading when no rendering backend can start.** The desktop
-  loader waits for `window3DReady` after opening the 3D view. Exercise terminal
-  canvas initialization failure and closing the window during startup. Both
-  should end the wait. A Vulkan error followed by successful OpenGL fallback
-  should still load the scene.
+- [x] **End scene loading when the 3D view cannot start.** Verified that closing the view or its owner
+  ends startup, a failed view can reopen, and a successful Vulkan-to-OpenGL fallback restores the scene.
 - [ ] **Retest the integer-attachment diagnostic after updating MoltenVK.** Atlas disables blending on both
   block-ID pipelines. The [SDK 1.4.363.1 driver](https://github.com/KhronosGroup/MoltenVK/blob/db66022459ffb663aa2b50f6b018bc2e124f5edf/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1835-L1836)
   warns for non-blendable formats even with blending disabled. [Upstream](https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1807-L1808)

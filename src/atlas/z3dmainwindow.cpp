@@ -1,6 +1,7 @@
 #include "z3dmainwindow.h"
 
 #include "zdoc.h"
+#include "z3danimationdoc.h"
 #include "zimgdoc.h"
 #include "z3drenderingengine.h"
 #include "zrpcservice.h"
@@ -19,6 +20,7 @@
 #include "ztracesettings.h"
 #include "ztracesettingswidget.h"
 #include "zbackgroundtaskmanagerwidget.h"
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QAction>
@@ -74,8 +76,6 @@ Z3DMainWindow::Z3DMainWindow(ZDoc& doc, ZMainWindow& win2d, bool stereoView, QWi
   m_canvas = new Z3DCanvas("", 512, 512, this);
   m_canvas->setDoc(&m_doc);
 
-  connect(m_engine, &Z3DRenderingEngine::initialized, this, &Z3DMainWindow::renderingEngineInitialized);
-
 #if defined(ATLAS_USE_OPENGLWIDGET)
   connect(m_canvas, &Z3DCanvas::openGLContextInitialized, this, &Z3DMainWindow::initRenderingEngine);
 #endif
@@ -85,6 +85,13 @@ Z3DMainWindow::Z3DMainWindow(ZDoc& doc, ZMainWindow& win2d, bool stereoView, QWi
   setCurrentFile("");
 
   connect(m_engine, &Z3DRenderingEngine::renderingError, this, &Z3DMainWindow::onRenderingError);
+  connect(m_engine, &Z3DRenderingEngine::canvasInitializationFailed, this, [this](const QString& error) {
+    if (m_engine) {
+      auto* owner = &m_2dWindow;
+      close();
+      showCriticalWithDetails(owner, tr("Could not open the 3D view"), error);
+    }
+  });
   connect(
     m_engine,
     &Z3DRenderingEngine::renderingWarning,
@@ -98,6 +105,9 @@ Z3DMainWindow::Z3DMainWindow(ZDoc& doc, ZMainWindow& win2d, bool stereoView, QWi
   // Keep a thread-safe snapshot of Trace Settings on the rendering thread so
   // Z3DImgFilter can decide whether to emit seed-trace menu requests.
   connect(&m_doc.traceSettings(), &ZTraceSettings::changed, this, [this]() {
+    if (!m_engine) {
+      return;
+    }
     const bool enabled = m_doc.traceSettings().traceToolEnabled();
     const bool inProgress = m_doc.traceSettings().traceInProgress();
     const std::optional<size_t> sourceImgId = m_doc.traceSettings().sourceImageId();
@@ -136,7 +146,16 @@ Z3DMainWindow::Z3DMainWindow(ZDoc& doc, ZMainWindow& win2d, bool stereoView, QWi
 
 Z3DMainWindow::~Z3DMainWindow()
 {
-  if (!m_renderingThread.isFinished()) {
+  stopRendering();
+}
+
+void Z3DMainWindow::stopRendering()
+{
+  if (m_engine) {
+    if (m_ready) {
+      m_doc.animation3DDoc().bindView(nullptr);
+      m_ready = false;
+    }
     m_engine->cancelLongRendering();
     m_engine->cancelCapture();
     QMetaObject::invokeMethod(m_engine,
@@ -144,7 +163,22 @@ Z3DMainWindow::~Z3DMainWindow()
                               Qt::BlockingQueuedConnection);
     m_renderingThread.quit();
     m_renderingThread.wait();
+    m_engine = nullptr;
   }
+}
+
+bool Z3DMainWindow::waitUntilReady()
+{
+  if (m_ready || !m_engine) {
+    return m_ready;
+  }
+  const QPointer<Z3DMainWindow> window(this);
+  QEventLoop wait;
+  connect(this, &Z3DMainWindow::viewReady, &wait, &QEventLoop::quit);
+  connect(this, &Z3DMainWindow::closed, &wait, &QEventLoop::quit);
+  connect(this, &QObject::destroyed, &wait, &QEventLoop::quit);
+  wait.exec();
+  return window && window->isReady();
 }
 
 Z3DMainWindow::CanvasSizeInfo Z3DMainWindow::canvasSizeInfo() const
@@ -208,14 +242,12 @@ void Z3DMainWindow::openEditWidget(size_t id)
 void Z3DMainWindow::closeEvent(QCloseEvent* event)
 {
   if (maybeSave()) {
-    writeSettings();
-    m_engine->cancelLongRendering();
-    QMetaObject::invokeMethod(m_engine,
-                              &Z3DRenderingEngine::drainVulkanFrameExecutorForTeardown,
-                              Qt::BlockingQueuedConnection);
-    m_renderingThread.quit();
-    m_renderingThread.wait();
+    if (m_ready) {
+      writeSettings();
+    }
+    stopRendering();
     event->accept();
+    Q_EMIT closed();
   } else {
     event->ignore();
   }
@@ -230,33 +262,7 @@ void Z3DMainWindow::dragEnterEvent(QDragEnterEvent* event)
 
 void Z3DMainWindow::dropEvent(QDropEvent* event)
 {
-  QList<QUrl> urlList = event->mimeData()->urls();
-  QStringList fileList;
-  for (const auto& url : urlList) {
-    // load files inside if is folder
-    QFileInfo dirCheck(url.toLocalFile());
-    if (dirCheck.isDir()) {
-      QDir dir = dirCheck.absoluteDir();
-      QFileInfoList list = dir.entryInfoList(QDir::Files | QDir::NoSymLinks);
-      for (const auto& fi : list) {
-        fileList.append(fi.canonicalFilePath());
-      }
-    } else {
-      fileList.append(dirCheck.canonicalFilePath());
-    }
-  }
-  QStringList::iterator it = fileList.begin();
-  while (it != fileList.end()) {
-    if (it->endsWith(".scene", Qt::CaseInsensitive)) {
-      loadJsonScene(*it);
-      it = fileList.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  if (!fileList.isEmpty()) {
-    m_doc.loadFileList(fileList);
-  }
+  m_2dWindow.loadUrls(event->mimeData()->urls());
 }
 
 void Z3DMainWindow::open() {}
@@ -396,6 +402,9 @@ void Z3DMainWindow::createActions()
   m_resetCameraAction = new QAction(tr("&Reset Camera"), this);
   m_resetCameraAction->setStatusTip(tr("Reset camera to show all objects in scene"));
   connect(m_resetCameraAction, &QAction::triggered, this, &Z3DMainWindow::resetCamera);
+  m_zoomInAction->setEnabled(false);
+  m_zoomOutAction->setEnabled(false);
+  m_resetCameraAction->setEnabled(false);
 
   m_changeBackgroundAction =
     new QAction(ZTheme::instance().icon(ZTheme::BackgroundIcon), tr("&Change Background"), this);
@@ -738,7 +747,15 @@ void Z3DMainWindow::setCurrentFile(const QString& fileName)
 
 void Z3DMainWindow::onViewReady()
 {
+  // A queued notification can outlive the engine when the view closes during startup.
+  if (!m_engine) {
+    return;
+  }
   fillDockWindows();
+  m_zoomInAction->setEnabled(true);
+  m_zoomOutAction->setEnabled(true);
+  m_resetCameraAction->setEnabled(true);
+  m_ready = true;
   Q_EMIT viewReady(m_engine);
 }
 
@@ -778,6 +795,9 @@ QWidget* Z3DMainWindow::createCaptureWidget() const
 
 void Z3DMainWindow::initRenderingEngine()
 {
+  if (!m_engine) {
+    return;
+  }
   CHECK(QThread::currentThread() == m_canvas->thread());
   const glm::uvec2 physicalSize = m_canvas->physicalSize();
   const glm::uvec2 logicalSize = m_canvas->logicalSize();
@@ -801,7 +821,9 @@ void Z3DMainWindow::initRenderingEngine()
 
 void Z3DMainWindow::onRenderingError(const QString& error)
 {
-  showCriticalWithDetails(this, tr("Rendering error"), error);
+  if (m_engine) {
+    showCriticalWithDetails(this, tr("Rendering error"), error);
+  }
 }
 
 void Z3DMainWindow::onProgressChanged(int v)

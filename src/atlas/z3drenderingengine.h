@@ -46,6 +46,7 @@ class Z3DMeshFilter;
 class Z3DCanvas;
 
 class ZDoc;
+struct ZSceneView3D;
 
 class Z3DObjView;
 
@@ -341,9 +342,7 @@ public:
   void updatePipeline();
 
   // Scene apply helpers (run on engine thread)
-  void beginScene3DApply();
-
-  void applyView3DGeneral(const json::object& json);
+  [[nodiscard]] bool applyScene3D(std::vector<ZSceneView3D> views);
 
   void applyView3DForId(size_t id, json::object json);
 
@@ -368,10 +367,9 @@ Q_SIGNALS:
 
   void initialized();
 
-  void backendChanged();
+  void canvasInitializationFailed(const QString& error);
 
-  // Emitted when all queued scene 3D apply operations finish
-  void scene3DApplyFinished();
+  void backendChanged();
 
   // Emitted when a view setting widgets group changes (any id)
   void viewSettingWidgetsGroupChanged(size_t id);
@@ -717,9 +715,10 @@ private:
   // a single event to re-run rendering.
   std::optional<QEvent::Type> m_vkDeferredRenderEventType;
 
+  bool tryApplyView3DForId(size_t id, json::object& settings);
+
   // Pending per-object View3D json waiting for objViewReady
   std::unordered_map<size_t, json::object> m_pendingObjViewJson;
-  int m_sceneApplyOutstanding = 0;
 
   // Non-null only for an explicitly configured Vulkan worker participant set.
   // Declared last so worker lanes are released before the engine's render

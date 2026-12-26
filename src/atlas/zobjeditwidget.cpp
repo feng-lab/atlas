@@ -20,11 +20,9 @@ ZObjEditWidget::ZObjEditWidget(ZDoc& doc, QWidget* mw)
   setMinimumHeight(250);
   setTabsClosable(true);
   connect(this, &ZObjEditWidget::tabCloseRequested, this, &ZObjEditWidget::closeTab);
-#ifdef __APPLE__
-  tabBar()->tabButton(0, QTabBar::LeftSide)->hide();
-#else
-  tabBar()->tabButton(0, QTabBar::RightSide)->hide();
-#endif
+  // The Log tab stays open regardless of which side the Qt style uses.
+  tabBar()->setTabButton(0, QTabBar::LeftSide, nullptr);
+  tabBar()->setTabButton(0, QTabBar::RightSide, nullptr);
 }
 
 bool ZObjEditWidget::showObjEditWidgetOfObj(size_t id)

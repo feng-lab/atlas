@@ -1,4 +1,5 @@
 #include "z3drenderingengine.h"
+#include "zscenejsonio.h"
 #include "zcommandlineflags.h"
 
 #include "z3dcanvas.h"
@@ -2454,7 +2455,11 @@ void Z3DRenderingEngine::init()
       const auto errorMsg =
         fmt::format("Failed to initialize Vulkan backend at startup: {}. Falling back to OpenGL.", e.what());
       LOG(ERROR) << errorMsg;
-      reportRenderingError(errorMsg);
+      if (m_canvas) {
+        Q_EMIT renderingWarning(QString::fromStdString(errorMsg));
+      } else {
+        reportRenderingError(errorMsg);
+      }
 
       // Reset partially-initialized Vulkan state so a later backend switch can retry cleanly.
       m_vkDevice.reset();
@@ -2634,27 +2639,17 @@ void Z3DRenderingEngine::init()
   Q_EMIT progressChanged(100);
 
   m_initialized = true;
-  Q_EMIT initialized();
 
   // When object views become ready, apply any pending per-object View3D JSON
   connect(this, &Z3DRenderingEngine::objViewReady, this, [this](size_t id) {
     auto it = m_pendingObjViewJson.find(id);
-    if (it != m_pendingObjViewJson.end()) {
-      json::object merged;
-      this->write(id, merged);
-      for (auto& [k, v] : it->second) {
-        merged[k] = std::move(v);
-      }
-      this->read(id, merged);
+    if (it != m_pendingObjViewJson.end() && tryApplyView3DForId(id, it->second)) {
       m_pendingObjViewJson.erase(it);
-      if (m_sceneApplyOutstanding > 0) {
-        --m_sceneApplyOutstanding;
-        if (m_sceneApplyOutstanding == 0) {
-          Q_EMIT scene3DApplyFinished();
-        }
-      }
     }
   });
+  if (!m_canvas) {
+    Q_EMIT initialized();
+  }
 }
 
 void Z3DRenderingEngine::initAndAttachToCanvas(Z3DCanvas* canvas,
@@ -2685,10 +2680,10 @@ void Z3DRenderingEngine::initAndAttachToCanvas(Z3DCanvas* canvas,
   try {
     init();
   }
-  catch (const ZException& e) {
+  catch (const std::exception& e) {
     detachCanvas();
     Q_EMIT progressChanged(100);
-    reportRenderingError(e.what());
+    Q_EMIT canvasInitializationFailed(QString::fromUtf8(e.what()));
     return;
   }
 
@@ -2743,6 +2738,7 @@ void Z3DRenderingEngine::initAndAttachToCanvas(Z3DCanvas* canvas,
             this,
             &Z3DRenderingEngine::onCanvasMotion);
   }
+  Q_EMIT initialized();
 }
 
 void Z3DRenderingEngine::onCanvasMotion()
@@ -3264,57 +3260,49 @@ void Z3DRenderingEngine::finishMeshFiltersForExport()
   m_exportPreparedMeshFilters.clear();
 }
 
-void Z3DRenderingEngine::beginScene3DApply()
+bool Z3DRenderingEngine::applyScene3D(std::vector<ZSceneView3D> views)
 {
-  // Reset apply session
-  m_pendingObjViewJson.clear();
-  m_sceneApplyOutstanding = 0;
-}
-
-void Z3DRenderingEngine::applyView3DGeneral(const json::object& json)
-{
-  // One job starts
-  ++m_sceneApplyOutstanding;
-  // Apply immediately on engine thread
-  this->read(json);
-  // Job finished
-  --m_sceneApplyOutstanding;
-  if (m_sceneApplyOutstanding == 0) {
-    LOG(INFO) << "3D scene parameters applied";
-    Q_EMIT scene3DApplyFinished();
+  CHECK(QThread::currentThread() == thread());
+  // Document reads commit objects before this batch. Their objAdded handlers run
+  // inline for export or ahead of the queued batch on the desktop rendering thread.
+  try {
+    for (auto& [id, settings] : views) {
+      if (!id) {
+        read(settings);
+      } else if (!settings.empty()) {
+        // A 2D-only object has no 3D settings to restore.
+        tryApplyView3DForId(*id, settings);
+      }
+    }
+    return true;
+  }
+  catch (const std::exception& e) {
+    reportRenderingError(e.what());
+    return false;
   }
 }
 
-void Z3DRenderingEngine::applyView3DForId(size_t id, json::object json)
+void Z3DRenderingEngine::applyView3DForId(size_t id, json::object settings)
 {
-  // One job starts
-  ++m_sceneApplyOutstanding;
-  bool found = false;
-  for (auto& objView : m_3dObjViews) {
-    if (objView->hasObj(id)) {
-      found = true;
-      break;
-    }
+  // Edits such as SWC creation can arrive before the new object's view.
+  if (!tryApplyView3DForId(id, settings)) {
+    m_pendingObjViewJson[id] = std::move(settings);
   }
-  if (found) {
-    // applyView3DForId() is used both for full scene loads and for partial updates.
-    // Merge the provided json into the current per-object view state so parameter
-    // reads don't emit warnings for missing keys.
-    json::object merged;
-    this->write(id, merged);
-    for (auto& [k, v] : json) {
-      merged[k] = std::move(v);
-    }
-    this->read(id, merged);
-    --m_sceneApplyOutstanding;
-    if (m_sceneApplyOutstanding == 0) {
-      LOG(INFO) << "3D scene parameters applied";
-      Q_EMIT scene3DApplyFinished();
-    }
-  } else {
-    // Queue it until objViewReady(id)
-    m_pendingObjViewJson[id] = std::move(json);
+}
+
+bool Z3DRenderingEngine::tryApplyView3DForId(size_t id, json::object& settings)
+{
+  // write() includes the object type and version whenever a view exists.
+  json::object merged;
+  write(id, merged);
+  if (merged.empty()) {
+    return false;
   }
+  for (auto& [key, value] : settings) {
+    merged[key] = std::move(value);
+  }
+  read(id, merged);
+  return true;
 }
 
 std::vector<ZParameter*> Z3DRenderingEngine::parametersOfViewSetting(size_t id)

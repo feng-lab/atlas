@@ -277,7 +277,7 @@ bool ZRpcUiDispatcher::engineReady() const
     return false;
   }
   auto* w3d = mainWin->get3DWindow();
-  if (!w3d) {
+  if (!w3d || !w3d->isReady()) {
     return false;
   }
   auto* engine = w3d->engine();
