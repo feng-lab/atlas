@@ -921,10 +921,31 @@ changes.
 - [ ] **Repeat the projected-edge tests on independent GPU implementations.** Include
   `Z3DGeometryTest.*WideMeshPreservesProjectedEdges`, `*MeshLodTileFragments` and
   `*PeelsTransformedSlopingMesh`. Compare coverage before counting color differences.
-- [ ] **Check PPLL color repeatability separately.** Repeating the same two untiled
-  translucent frames three times per build produced 220–252 differing RGB pixels
-  between runs of the previous build and 232–262 with the shared crop. Alpha matched
-  in every pair. Investigate equal-depth ordering before attributing changes to projection.
+- [x] **Stabilize PPLL color at coincident surfaces.** On the M5 Pro, eight visits to
+  each of two 4K views of 69 translucent meshes from `testsene7.scene` exposed 616
+  varying pixel positions across the two views. Every one contained different colors
+  at identical stored depth. At (2059, 709), reversing the append order changed red
+  from 73 to 91. Combining the tied fragments as one layer gave 82 on every visit.
+  All eight untiled visits and five tiled visits matched within each configuration.
+  Comparing the two untiled reference frames before and after the change, alpha
+  matched everywhere and RGB changed only at pixels containing exact ties.
+
+  With 201 SWCs and three meshes from `testscene2.scene`, the 72 stationary
+  4K PNGs changed from 72 distinct images to one. At 2×2 supersampling and
+  80,687,171 fragments per frame, median GPU time rose from 45.29 to 45.66 ms
+  across four runs per build, excluding the first two frames of each run.
+  With default tiling and profiling off, two runs per build in opposite orders
+  averaged 3.66 → 3.67 s for 16 frames at 4K and 5.10 → 5.12 s for eight at 8K.
+  Both differences were within run-to-run variation.
+  Comparing the first frame per build at each size, the new blend also changed
+  some previously stable colors. All 135,491 changed pixels at 4K and 511,938
+  at 8K contained differently colored fragments tied in depth. Only 18 and 83
+  pixels respectively changed by more than ten levels in any channel. Alpha matched.
+
+  The cost grows when many surfaces coincide. For 33 full-screen layers at
+  640 × 480, the GPU batch containing resolve took 2.35 → 7.23 ms at identical
+  depth and 4.80 → 5.30 ms at distinct depths. The latter images matched the
+  original, as did stacks of 8, 32 and 96 layers at distinct depths.
 - [ ] **Isolate residual mesh differences.** Of the 305 outliers, 253 had unchanged alpha
   and only four were within two pixels of a seam. Compare depth winners and shading at
   matching sample positions before changing rasterization or depth rules.
@@ -951,8 +972,7 @@ changes.
   pixel observations across three settled Qt views also had exact depth ties. The
   production sort and the private short-list experiment marked the same pixels.
   A diagnostic assigning the same shade only to tied fragments eliminated the variation, including
-  on return from fog. Preserve the existing [equal-depth policy](DEVELOPER_GUIDE.md#L2067) until
-  there is a meaningful ordering rule for coincident surfaces.
+  on return from fog. This isolated the cause before the coincident-layer change.
 - [x] **Check peeling capacity before resizing Vulkan targets.** At 512 MiB, the six-frame
   2560 × 1280 mixed export requested 1280-pixel tiles with a 64-pixel guard and 2×2 supersampling.
   The two required slots originally needed 544.5 MiB. Rejecting all 12 parent regions before target
@@ -1371,7 +1391,7 @@ changes.
   fell from 405 to 126 at 4K and 39 at 8K on the M5 Pro. Fragment counts
   and alpha matched across all 272 tiles. Each API reproduced all
   eight opaque images. PPLL reproduced all eight with diagnostic ordering
-  of equal-depth fragments. Production tie ordering remains unchanged.
+  of equal-depth fragments. That experiment left production ordering unchanged.
 
   With 2×2 supersampling and profiling off, median PNG export time fell
   by 8.7% at 4K and 14.9% at 8K for Vulkan PPLL, and by 9.7% and 17.5%
@@ -1387,7 +1407,7 @@ changes.
 
   Both APIs matched the opaque references. PPLL matched alpha and fragment
   counts on every tile. Ordering equal-depth fragments by color in diagnostic
-  builds reproduced all six images. Keep production tie handling unchanged.
+  builds reproduced all six images.
 - [x] **Composite each volume once in OpenGL OIT.** A second copy in the
   Stay On Top pass could obscure both a foreground neuron and a neuron
   explicitly assigned to that pass. Group image layers with their own

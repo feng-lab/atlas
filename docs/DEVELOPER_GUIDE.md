@@ -2076,9 +2076,10 @@ Transparency Methods
       depths and leaves the color and depth records immutable. Short lists use insertion sort
       on private indices and depths. For longer lists, resolve copies the private prefix
       into the index workspace before heap-sorting the complete list in O(n log n) time.
-      Both paths composite every valid visible fragment exactly once.
-      Exact equal-depth fragments have no scene-order key in the PPLL record, so their compositing order is intentionally
-      unspecified. Do not add depth-bit or color-bit tie-breaks solely to force identical output hashes.
+      Composite distinct depths front to back. Transparent fragments at exactly the same stored
+      depth form one layer with opacity-weighted mean color and transmission equal to the product
+      of their transmissions. Use a fixed summation order for repeatable rounding. Color must
+      never decide which surface is in front. The opaque surface still wins at equal depth.
       Keep the compiled fragment array stride in sync with `ZVulkanPPLLStorage` for allocation and export budgeting.
     - PPLL resolve selects its opaque-depth binding from logical-device capabilities. When `VK_KHR_push_descriptor` is
       enabled and `maxPushDescriptors >= 1`, resolve pushes one samplerless sampled-image descriptor at set 1, binding 0;

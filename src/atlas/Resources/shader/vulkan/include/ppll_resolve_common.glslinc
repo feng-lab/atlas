@@ -17,22 +17,30 @@ bool ppllDepthIsValid(float depth)
   return !isnan(depth) && !isinf(depth) && depth >= 0.0 && depth <= 1.0;
 }
 
-int ppllCompareRecordIndices(uint base, uint lhsRecordIndex, uint rhsRecordIndex)
+vec4 ppllColor(uint index)
 {
-  const uint lhsIndex = base + lhsRecordIndex;
-  const uint rhsIndex = base + rhsRecordIndex;
-  const float lhsDepth = ppll_fragments.fragments[lhsIndex].depth;
-  const float rhsDepth = ppll_fragments.fragments[rhsIndex].depth;
-  if (lhsDepth < rhsDepth) {
-    return -1;
-  }
-  if (rhsDepth < lhsDepth) {
-    return 1;
+  return vec4(ppll_fragments.fragments[index].rg, ppll_fragments.fragments[index].ba);
+}
+
+bool ppllBefore(float lhsDepth, uint lhs, float rhsDepth, uint rhs)
+{
+  if (lhsDepth != rhsDepth) {
+    return lhsDepth < rhsDepth;
   }
 
-  // Exact equal-depth fragments have no scene-order key in the PPLL record, so
-  // their compositing order is intentionally unspecified.
-  return 0;
+  // Exact ties form one layer. Use the stored bits only to fix the order of
+  // floating-point sums and products, never to select a front color.
+  const uvec4 a = floatBitsToUint(ppllColor(lhs));
+  const uvec4 b = floatBitsToUint(ppllColor(rhs));
+  if (a.w != b.w) return a.w < b.w;
+  if (a.x != b.x) return a.x < b.x;
+  if (a.y != b.y) return a.y < b.y;
+  return a.z < b.z;
+}
+
+bool ppllBefore(uint lhs, uint rhs)
+{
+  return ppllBefore(ppll_fragments.fragments[lhs].depth, lhs, ppll_fragments.fragments[rhs].depth, rhs);
 }
 
 uint ppllLoadSortIndex(uint base, uint slot)
@@ -58,13 +66,13 @@ void ppllSiftDownSortIndices(uint base, uint count, uint root, uint rootRecordIn
     uint largestChildRecordIndex = ppllLoadSortIndex(base, left);
     if (right < count) {
       const uint rightRecordIndex = ppllLoadSortIndex(base, right);
-      if (ppllCompareRecordIndices(base, largestChildRecordIndex, rightRecordIndex) < 0) {
+      if (ppllBefore(base + largestChildRecordIndex, base + rightRecordIndex)) {
         largestChild = right;
         largestChildRecordIndex = rightRecordIndex;
       }
     }
 
-    if (ppllCompareRecordIndices(base, rootRecordIndex, largestChildRecordIndex) >= 0) {
+    if (!ppllBefore(base + rootRecordIndex, base + largestChildRecordIndex)) {
       break;
     }
     ppllStoreSortIndex(base, i, largestChildRecordIndex);
@@ -88,11 +96,16 @@ void ppllHeapSortRecordIndices(uint base, uint count)
   }
 }
 
-void ppllCompositeFragment(vec4 color, inout vec3 accumRgb, inout float accumAlpha)
+void ppllCompositeLayer(vec4 layerSum, float layerAlpha, inout vec3 accumRgb, inout float accumAlpha)
 {
+  // RGB is premultiplied. Give coincident surfaces their opacity-weighted
+  // mean color at the layer's combined opacity. Singletons pass through.
+  if (layerSum.a != layerAlpha && layerSum.a > 0.0) {
+    layerSum.rgb *= layerAlpha / layerSum.a;
+  }
   const float oneMinusA = 1.0 - accumAlpha;
-  accumRgb += color.rgb * oneMinusA;
-  accumAlpha += color.a * oneMinusA;
+  accumRgb += layerSum.rgb * oneMinusA;
+  accumAlpha += layerAlpha * oneMinusA;
 }
 
 void main()
@@ -163,12 +176,11 @@ void main()
 
   const bool fitsLocally = visibleCount <= kPPLLLocalListSize;
   if (fitsLocally) {
-    // Shift strictly greater depths to preserve the incoming order of ties.
     for (uint i = 1u; i < visibleCount; ++i) {
       const uint key = indices[i];
       const float depth = depths[i];
       uint j = i;
-      while (j > 0u && depths[j - 1u] > depth) {
+      while (j > 0u && ppllBefore(depth, base + key, depths[j - 1u], base + indices[j - 1u])) {
         depths[j] = depths[j - 1u];
         indices[j] = indices[j - 1u];
         --j;
@@ -187,11 +199,23 @@ void main()
 
   vec3 accumRgb = vec3(0.0);
   float accumAlpha = 0.0;
+  vec4 layerSum = vec4(0.0);
+  float layerAlpha = 0.0;
+  float previousDepth = 0.0;
   for (uint slot = 0u; slot < visibleCount; ++slot) {
     const uint index = base + (fitsLocally ? indices[slot] : ppllLoadSortIndex(base, slot));
-    vec4 color = vec4(ppll_fragments.fragments[index].rg, ppll_fragments.fragments[index].ba);
-    ppllCompositeFragment(color, accumRgb, accumAlpha);
+    const float depth = ppll_fragments.fragments[index].depth;
+    if (slot > 0u && depth != previousDepth) {
+      ppllCompositeLayer(layerSum, layerAlpha, accumRgb, accumAlpha);
+      layerSum = vec4(0.0);
+      layerAlpha = 0.0;
+    }
+    const vec4 color = ppllColor(index);
+    layerSum += color;
+    layerAlpha += color.a * (1.0 - layerAlpha);
+    previousDepth = depth;
   }
+  ppllCompositeLayer(layerSum, layerAlpha, accumRgb, accumAlpha);
 
   FragData0 = vec4(accumRgb, accumAlpha);
   const uint nearestRecordIndex = fitsLocally ? indices[0] : ppllLoadSortIndex(base, 0u);

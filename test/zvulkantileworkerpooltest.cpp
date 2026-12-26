@@ -6323,6 +6323,34 @@ TEST(Z3DGeometryTest, VulkanPeelsTranslucentSwc)
   runTranslucentSwcPeelingSmoke(RenderBackend::Vulkan);
 }
 
+void configurePpllStackScene(Z3DRenderingEngine& engine, size_t id, size_t opaqueId)
+{
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  for (const auto meshId : {id, opaqueId}) {
+    json::object state;
+    engine.write(meshId, state);
+    state["Color Mode StringIntOption"] = "Mesh Color";
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    state["Opacity Float"] = meshId == id ? 0.5 : 1.;
+    engine.read(meshId, state);
+  }
+  setOrthographicTestView(engine, -280.f);
+  auto& params = engine.globalParas();
+  params.transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
+  params.fogMode.select(QStringLiteral("None"));
+  // Unit diffuse lighting makes each facing triangle contribute its vertex color.
+  params.lightCount.set(1);
+  params.lightPositions.front()->set(glm::vec4(0, 0, 1, 0));
+  params.lightDiffuses.front()->set(glm::vec4(1.f));
+  params.lightAmbients.front()->set(glm::vec4(0.f));
+  params.lightSpeculars.front()->set(glm::vec4(0.f));
+  params.sceneAmbient.set(glm::vec4(0.f));
+  params.geometriesAAMode.select(QStringLiteral("None"));
+}
+
 TEST(Z3DGeometryTest, VulkanPpllSortsTransparentStacksAcrossDepths)
 {
   if (!vulkanSmokeEnabled()) {
@@ -6378,32 +6406,9 @@ TEST(Z3DGeometryTest, VulkanPpllSortsTransparentStacksAcrossDepths)
   const auto id = doc.meshDoc().addMeshFromExternalSource(stacks, QStringLiteral("stacks"), {}, json::object{});
   const auto opaqueId = doc.meshDoc().addMeshFromExternalSource(opaque, QStringLiteral("opaque"), {}, json::object{});
   Z3DRenderingEngine engine(doc);
-  engine.init();
-  engine.read(json::object{
-    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
-  });
-  for (const auto meshId : {id, opaqueId}) {
-    json::object state;
-    engine.write(meshId, state);
-    state["Color Mode StringIntOption"] = "Mesh Color";
-    state["Bound Box StringIntOption"] = "No Bound Box";
-    state["Opacity Float"] = meshId == id ? 0.5 : 1.;
-    engine.read(meshId, state);
-  }
-  setOrthographicTestView(engine, -280.f);
-  auto& params = engine.globalParas();
-  params.transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
-  params.fogMode.select(QStringLiteral("None"));
-  // Unit diffuse lighting makes each facing triangle contribute its vertex color.
-  params.lightCount.set(1);
-  params.lightPositions.front()->set(glm::vec4(0, 0, 1, 0));
-  params.lightDiffuses.front()->set(glm::vec4(1.f));
-  params.lightAmbients.front()->set(glm::vec4(0.f));
-  params.lightSpeculars.front()->set(glm::vec4(0.f));
-  params.sceneAmbient.set(glm::vec4(0.f));
+  configurePpllStackScene(engine, id, opaqueId);
   // Shift the nonuniform stacks across scan lanes on each row and leave a
   // partial final block. One sample per pixel keeps the scan width explicit.
-  params.geometriesAAMode.select(QStringLiteral("None"));
   constexpr int width = 321;
   constexpr int height = 241;
   const auto path = directory.filePath(QStringLiteral("stacks.png"));
@@ -6429,6 +6434,113 @@ TEST(Z3DGeometryTest, VulkanPpllSortsTransparentStacksAcrossDepths)
       EXPECT_NEAR(pixel.green(), occluded ? 0. : 255. * (alpha - red) / alpha, 2.);
       EXPECT_NEAR(pixel.blue(), occluded ? 255. * (1. - red) : 0., 2.);
     }
+  }
+}
+
+TEST(Z3DGeometryTest, VulkanPpllCombinesCoincidentLayersSymmetrically)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test PPLL depth ties";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+
+  // Pair each stack with the reverse submission order. Exercise both sides
+  // of the private sort limit. The last two pairs have a distinct blue front
+  // layer, and an opaque surface at the tied depth covers only the last pair.
+  constexpr std::array counts{2, 3, 32, 33, 2, 2};
+  constexpr float tiedZ = 4.f;
+  // Exercise a shared opacity with different colors on both sort paths.
+  const auto vertexAlpha = [](int count, int channel) {
+    return count == 3 || count == 33 ? 0.5f : 0.25f * (channel + 1);
+  };
+  const auto centerX = [](size_t column) {
+    return 9.f + 10.f * static_cast<float>(column);
+  };
+  std::vector<glm::vec3> vertices;
+  std::vector<glm::vec4> colors;
+  std::vector<uint32_t> indices;
+  auto append = [&](float x, float z, glm::vec4 color) {
+    const auto first = static_cast<uint32_t>(vertices.size());
+    vertices.emplace_back(x - 4.f, 28.f, z);
+    vertices.emplace_back(x, 68.f, z);
+    vertices.emplace_back(x + 4.f, 28.f, z);
+    colors.insert(colors.end(), 3, color);
+    indices.insert(indices.end(), {first, first + 1, first + 2});
+  };
+  for (size_t column = 0; column < 2 * counts.size(); ++column) {
+    const size_t pair = column / 2;
+    const int count = counts[pair];
+    for (int i = 0; i < count; ++i) {
+      const int channel = (column % 2 == 0 ? i : count - 1 - i) % 3;
+      glm::vec4 color(0.f);
+      color[channel] = 1.f;
+      color.a = vertexAlpha(count, channel);
+      append(centerX(column), tiedZ, color);
+    }
+    if (pair >= counts.size() - 2) {
+      append(centerX(column), tiedZ - 0.001f, {0.f, 0.f, 1.f, 1.f});
+    }
+  }
+  ZMesh stacks;
+  stacks.setVertices(vertices);
+  stacks.setColors(colors);
+  stacks.setIndices(indices);
+  stacks.generateNormals();
+  ZMesh opaque;
+  opaque.setVertices(std::vector<glm::vec3>{
+    {94.f,  28.f, tiedZ},
+    {114.f, 68.f, tiedZ},
+    {134.f, 28.f, tiedZ}
+  });
+  opaque.setColors(std::vector<glm::vec4>(3, glm::vec4(1, 0, 0, 1)));
+  opaque.setIndices({0, 1, 2});
+  opaque.generateNormals();
+  ZDoc doc;
+  const auto id = doc.meshDoc().addMeshFromExternalSource(stacks, QStringLiteral("stacks"), {}, json::object{});
+  const auto opaqueId = doc.meshDoc().addMeshFromExternalSource(opaque, QStringLiteral("opaque"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  configurePpllStackScene(engine, id, opaqueId);
+  constexpr int width = 320;
+  constexpr int height = 240;
+  const auto path = directory.filePath(QStringLiteral("ties.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, width, height));
+  const QImage image(path);
+  ASSERT_EQ(image.size(), QSize(width, height));
+  for (size_t pair = 0; pair < counts.size(); ++pair) {
+    SCOPED_TRACE(pair);
+    // The mesh opacity halves the vertex alphas. A coincident layer has
+    // opacity-weighted straight color and the product of all transmissions.
+    glm::dvec3 weights(0.);
+    double transmission = 1.;
+    for (int i = 0; i < counts[pair]; ++i) {
+      const double opacity = 0.5 * vertexAlpha(counts[pair], i % 3);
+      weights[i % 3] += opacity;
+      transmission *= 1. - opacity;
+    }
+    double alpha = 1. - transmission;
+    glm::dvec3 rgb = weights * (alpha / (weights.r + weights.g + weights.b));
+    if (pair == counts.size() - 1) {
+      alpha = 1.;
+      rgb = {1., 0., 0.};
+    }
+    if (pair >= counts.size() - 2) {
+      rgb = 0.5 * rgb + glm::dvec3(0., 0., 0.5);
+      alpha = 0.5 * alpha + 0.5;
+    }
+    const auto sample = [&](size_t column) {
+      const auto p = engine.camera().get().worldToScreen({centerX(column), 48.f, tiedZ}, {0, 0, width, height});
+      return image.pixelColor(static_cast<int>(p.x), height / 2);
+    };
+    const auto pixel = sample(2 * pair);
+    EXPECT_EQ(pixel, sample(2 * pair + 1));
+    EXPECT_NEAR(pixel.alpha(), 255. * alpha, 2.);
+    EXPECT_NEAR(pixel.red(), 255. * rgb.r / alpha, 2.);
+    EXPECT_NEAR(pixel.green(), 255. * rgb.g / alpha, 2.);
+    EXPECT_NEAR(pixel.blue(), 255. * rgb.b / alpha, 2.);
   }
 }
 
