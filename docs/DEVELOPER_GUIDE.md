@@ -939,7 +939,13 @@ Vulkan Notes
 - Vulkan residency broker (`ZVulkanResidencyManager`):
   - `ZVulkanDevice` owns one device-level broker that coordinates Vulkan memory pressure across allocation classes instead of leaving each pipeline context to make local decisions. Large allocation wrappers ask the broker before over-budget allocations and retry once after broker reclaim if VMA still fails.
   - Resource classes are explicit: completed transient upload pages, free scratch backing, static geometry, dense R8 2D/3D image textures, paged R8 image caches, readback staging, and non-evictable compositor/attachment-style requests. Providers register callbacks with the broker; render code continues to request normal textures/buffers through backend helpers.
-  - Reclaim order is intentionally conservative and cost-aware: poll/drain safe points at the caller boundary, release completed upload pages, release free scratch backing while keeping slot/texture identity, trim free readback staging, demote cold static geometry streams, evict unpinned paged image caches, then evict unpinned dense volumes. Host-backed cold leased scratch that is not in the next pass hot set is a last resort for scratch pass preparation because it preserves correctness but can require large readbacks.
+  - Return temporary targets to the pool as soon as their last consumer has submitted work. The pool gates
+    reuse on GPU completion. Keep ray accumulators through unfinished rounds and keep the merged output for
+    the compositor. Interactive previews can reuse their channel layers across camera moves. Blocking captures
+    can share those layers between volumes.
+  - The broker tries free scratch and unpinned image caches before static geometry. See
+    `ZVulkanResidencyManager::reclaimMemory` for the allocation order. Backing up leased scratch to the host
+    is a last resort because it can require large readbacks.
   - Managed textures include paged R8 `imageCache` textures, page directories, page tables and dense R8 3D
     previews. Dense previews restore from the owning `Z3DImg` channel image and generation. Page metadata
     restores from its cache views.

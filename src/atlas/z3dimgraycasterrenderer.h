@@ -277,6 +277,9 @@ public:
   // Reset progressive accumulation state for an eye
   void resetProgress(Z3DEye eye);
 
+  // Called after the last Vulkan merge is submitted, or when abandoning a cycle.
+  void releaseProgressiveTargets(Z3DEye eye, bool keepPreviewLayers);
+
   // Release entry/exit lease so the scratch pool can reuse it
   void releaseEntryExit()
   {
@@ -372,7 +375,6 @@ private:
   void bindAnalyticRaySetupGL(Z3DShaderProgram& shader) const;
 
   void ensureRaycastAccumulators(Z3DEye eye);
-  void releaseRaycastAccumulators(Z3DEye eye);
   void releaseAllRaycastAccumulators();
 
 protected:

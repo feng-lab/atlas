@@ -411,7 +411,8 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   }
 
   if (!common.fastPathOnly) {
-    if (!planarGeometry) {
+    // The preview only seeds the layer array. Round zero initializes the accumulators.
+    if (!planarGeometry && common.channelIndexRaw >= 0) {
       ensureRaycastAccumulators(eye);
 
       CHECK(m_lastRaycastAccum[eye]) << "Vulkan progressive raycaster missing last accum lease.";
@@ -1054,6 +1055,9 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
       appendBatchWithExternalSamples(std::move(stagePayload), {}, {});
     };
 
+    // The filter overlays the bounding box on the same color and depth targets.
+    // Let that node submit the final draw too, keeping earlier residency boundaries intact.
+    [[maybe_unused]] auto group = writesOutput ? std::optional{script.scopedSubmissionGroup()} : std::nullopt;
     prevStage = prevStage ? script.raster(label, {prevStage}, recordStage) : script.raster(label, {}, recordStage);
   }
 
@@ -1150,10 +1154,21 @@ void Z3DImgRaycasterRenderer::advanceChannel(Z3DEye eye, size_t channelCount)
   }
 }
 
-void Z3DImgRaycasterRenderer::releaseRaycastAccumulators(Z3DEye eye)
+void Z3DImgRaycasterRenderer::releaseProgressiveTargets(Z3DEye eye, bool keepPreviewLayers)
 {
-  m_lastRaycastAccum[eye].release();
-  m_currentRaycastAccum[eye].release();
+  releaseEntryExit();
+  // Interactive previews seed every volume's layers together. Blocking captures
+  // finish one volume at a time and can share the layer array immediately.
+  if (!keepPreviewLayers) {
+    m_vulkanProgressiveLayerLease[eye].release();
+  }
+  // OpenGL can still read the accumulated MIP for a benchmark after rendering.
+  if (m_lastRaycastAccum[eye].hasVulkanImage()) {
+    m_lastRaycastAccum[eye].release();
+  }
+  if (m_currentRaycastAccum[eye].hasVulkanImage()) {
+    m_currentRaycastAccum[eye].release();
+  }
 }
 
 void Z3DImgRaycasterRenderer::releaseAllRaycastAccumulators()
@@ -1183,13 +1198,7 @@ void Z3DImgRaycasterRenderer::resetProgress(Z3DEye eye)
     m_img->setReadStatsSink(nullptr);
   }
 
-  // Also release per-frame resources that can be reacquired on demand.
-  if (m_entryExitLease) {
-    m_entryExitLease.release();
-  }
-  if (m_vulkanProgressiveLayerLease[eye]) {
-    m_vulkanProgressiveLayerLease[eye].release();
-  }
+  releaseProgressiveTargets(eye, /*keepPreviewLayers=*/false);
   if (m_progressiveLayerLease) {
     m_progressiveLayerLease.release();
   }

@@ -1195,14 +1195,30 @@ changes.
   pre-record needs and host dependencies. Dump submission boundaries and their reasons before coalescing compatible
   work. Preserve descriptor safety, cancellation, secondary-buffer retirement and device failure handling.
 
-  Start with strict residency in the shared volume passes. On the M5 Pro, the 30 GiB scene at
-  3,200 × 1,800 produced 60 submissions with 12 explicit waits during 12 spaced camera moves
-  at automatic residency. At 1,680 MiB it produced 324 submissions with 324 waits, 264 without
-  readback. A 4K still took 16 submissions with 8 waits and 94 with 94 waits respectively.
-  The two PNGs matched. The smaller budget also required more refinement passes. Check peak
-  memory and visible progress before grouping any nodes. Keep the PPLL count readback. At
-  automatic residency, each completed SWC and mesh frame needed only that submission and the
-  final image submission.
+  Keep the PPLL count readback. At automatic residency, each completed SWC and mesh frame
+  needed only that submission and the final image submission.
+- [x] **Measure the final volume draw and bounding box together.** Both use the same color
+  and depth targets. On the M5 Pro at 1,680 MiB, grouping them reduced waits from 324 to
+  288 for 12 spaced camera moves at 3,200 × 1,800 and from 94 to 79 for a 4K still of the
+  30 GiB volume. All 36 displayed frames matched and sampled peak Metal allocation was
+  unchanged. Automatic residency already grouped them and all 24 frames matched. Across
+  four pairs covering both execution orders, the mean of the preview medians fell from
+  37.42 to 37.23 ms. Full refinement and 4K rendering showed no consistent speedup.
+- [x] **Reuse completed volume targets across images.** On the M5 Pro, 12 spaced camera
+  moves at 3,200 × 1,800 in `testscene1.scene` reuploaded 1.87 GB of static geometry at
+  1,680 MiB. Returning finished accumulators to the pool eliminated those uploads without
+  changing eviction order. At 3,072 MiB it also eliminated 3,979 host restores. Across
+  both execution orders, time to the refined frame fell from 183 to 125 ms at
+  1,680 MiB and from 144 to 70 ms at 3,072 MiB (mean of run medians, offscreen Qt).
+  Warm 4K rendering fell from 307 to 207 ms per still at 1,680 MiB and from 120 to
+  111 ms at automatic residency, excluding encoding.
+  All 96 preview and refined frames matched at their respective budgets, including
+  2,048 MiB and automatic residency.
+- [ ] **Reduce repeated cache restores in mixed scenes.** A private 128 MiB per-channel
+  image cache eliminated 3,979 host restores at 2,048 MiB in the camera test but saved
+  none at 1,680 MiB. At 1,680 MiB it increased submissions from 148 to 238 across two
+  4K captures of the 30 GiB volume. All images matched. Check which temporary targets
+  must remain live when several volumes refine before considering a smaller cache tier.
 - [x] **Wake tile workers on GPU completion.** Export tiles and interactive regions share one
   bounded wait for any submitted fence. In a private M5 Pro test, the median time for eight
   1,080-pixel tiles in a 4K capture of 69 meshes from `testsene7.scene` fell from 44.46 to

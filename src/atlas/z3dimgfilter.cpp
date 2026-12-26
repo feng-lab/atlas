@@ -1453,7 +1453,7 @@ double Z3DImgFilter::process(Z3DEye eye)
       if (runTransparentPass) {
         imagePassComplete = !doImage || !useProgressiveImage || !m_imgRaycasterRenderer.renderingStarted(eye);
         if (doImage && imagePassComplete) {
-          m_imgRaycasterRenderer.releaseEntryExit();
+          m_imgRaycasterRenderer.releaseProgressiveTargets(eye, /*keepPreviewLayers=*/m_progressiveRendering);
         }
         transparentPassComplete = imagePassComplete;
         m_transparentValid[eye] = true;

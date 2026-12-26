@@ -2256,6 +2256,11 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
   }
   if (capture && backend == RenderBackend::Vulkan) {
     const auto candidates = engine.globalParas().scratchPool().vulkanScratchBackingCandidates(true);
+    for (const auto& target : candidates) {
+      if (target.usage == ScratchImageUsage::RaycastAccumulator || target.usage == ScratchImageUsage::LayerArray) {
+        EXPECT_FALSE(target.inUse) << target.label;
+      }
+    }
     capture->hasBlockIdTarget = std::ranges::any_of(candidates, [](const auto& candidate) {
       return candidate.usage == ScratchImageUsage::BlockId;
     });
@@ -4552,6 +4557,13 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
       ASSERT_TRUE(engine.hasNewRenderingFlag());
       ASSERT_GE(progress.size(), 2);
       copyReadyFrame(engine, backend, frame);
+      // No accumulator is needed for the preview or after this one-round
+      // volume has finished, even while the slice still needs refinement.
+      for (const auto& target : engine.globalParas().scratchPool().vulkanScratchBackingCandidates(true)) {
+        if (target.usage == ScratchImageUsage::RaycastAccumulator) {
+          EXPECT_FALSE(target.inUse) << target.label;
+        }
+      }
     };
 
     engine.setOutputSize(glm::uvec2(resizedReturn.width(), resizedReturn.height()));
