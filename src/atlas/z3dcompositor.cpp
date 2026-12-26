@@ -95,13 +95,13 @@ bool isDedicatedExport()
 
 // Called only between submissions. A refusal here can safely subdivide the
 // export. Once a Vulkan frame is open, a failed submission is never retried.
-void checkTransparencyExportBudget(Z3DRendererVulkanBackend& backend,
-                                   std::string_view stage,
-                                   const Z3DScratchResourcePool::RenderTargetLease& target,
-                                   AttachmentHandle depth,
-                                   const std::vector<Z3DCompositorImageLayer>& layers,
-                                   uint64_t additionalBytes,
-                                   Z3DScratchResourcePool::RenderTargetLease* pendingOutput = nullptr)
+void checkTransparencyBudget(Z3DRendererVulkanBackend& backend,
+                             std::string_view stage,
+                             const Z3DScratchResourcePool::RenderTargetLease& target,
+                             AttachmentHandle depth,
+                             const std::vector<Z3DCompositorImageLayer>& layers,
+                             uint64_t additionalBytes,
+                             Z3DScratchResourcePool::RenderTargetLease* pendingOutput = nullptr)
 {
   const auto& residency = backend.device().residencyManager();
   if (!residency.strictBudgetActive()) {
@@ -141,7 +141,7 @@ void checkTransparencyExportBudget(Z3DRendererVulkanBackend& backend,
   if (pressure.needsReclaim() && backend.discardIdlePPLLFragments() > 0) {
     pressure = residency.allocationPressureFor(incoming);
   }
-  VLOG(1) << fmt::format("VK export budget: pass={} resident={}B missing={}B additional={}B budget={}B",
+  VLOG(1) << fmt::format("VK transparency budget: pass={} resident={}B missing={}B additional={}B budget={}B",
                          stage,
                          pressure.usageBytes,
                          scratch.missingBytes,
@@ -1113,10 +1113,11 @@ void Z3DCompositor::invalidate(State inv)
 {
   // VLOG(1) << "1";
   CHECK(inv != State::Valid);
-  if (isFlagSet(m_state, inv)) {
+  if (isFlagSet(m_state, inv) && !m_notifyAfterCapacityError) {
     return;
   }
   // VLOG(1) << std::to_underlying(m_state) << " " << to_underlying(inv);
+  m_notifyAfterCapacityError = false;
   setFlag(m_state, inv);
 
   Q_EMIT sceneParaUpdated();
@@ -1130,8 +1131,20 @@ void Z3DCompositor::setProgressiveRenderingMode(bool v)
 
 double Z3DCompositor::process(Z3DEye eye)
 {
+  m_notifyAfterCapacityError = false;
   if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-    return processVulkan(eye);
+    try {
+      return processVulkan(eye);
+    }
+    catch (const Z3DExportCapacityError& e) {
+      if (!m_progressiveRendering) {
+        throw;
+      }
+      // No frame was produced. Keep the result invalid, but let the next resize
+      // or parameter change schedule a new frame without retrying this one.
+      m_notifyAfterCapacityError = true;
+      throw ZException(fmt::format("{} Reduce anti-aliasing or the size of the 3D view.", e.what()));
+    }
   }
   return processGL(eye);
 }
@@ -4780,7 +4793,7 @@ void Z3DCompositor::renderTransparentDDPVulkan(
         ? depthAttachmentHandle
         : AttachmentHandle{reinterpret_cast<uint64_t>(targetLease.colorAttachment(0)), 0, RenderBackend::Vulkan};
     try {
-      checkTransparencyExportBudget(*vulkanBackend, "dual depth peeling", ddpLease, source, imageLayers, 0);
+      checkTransparencyBudget(*vulkanBackend, "dual depth peeling", ddpLease, source, imageLayers, 0);
     }
     catch (const Z3DExportCapacityError&) {
       if (depthAttachmentHandle.valid() && imageLayers.empty()) {
@@ -5360,23 +5373,17 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   const auto maxBuffer =
     std::min<uint64_t>({limits.maxStorageBufferRange, limits.maxBufferSize, limits.maxMemoryAllocationSize});
   // The descriptor covers the whole buffer, even when the device has more free memory.
-  const auto bufferTooLarge = [this](const char* message) {
-    if (m_progressiveRendering) {
-      throw ZException(fmt::format("{} Reduce anti-aliasing or the size of the 3D view.", message));
-    }
-    throw Z3DExportCapacityError(message);
-  };
   if (countStorage.pixelBufferBytes() > maxBuffer) {
-    bufferTooLarge("Vulkan PPLL pixel buffers exceed the device storage buffer limit.");
+    throw Z3DExportCapacityError("Vulkan PPLL pixel buffers exceed the device storage buffer limit.");
   }
-  if (!m_progressiveRendering) {
-    checkTransparencyExportBudget(*vulkanBackend,
-                                  "PPLL count",
-                                  targetLease,
-                                  depthAttachmentHandle,
-                                  imageLayers,
-                                  countStorage.deviceBytes(),
-                                  pendingOutput);
+  if (strict) {
+    checkTransparencyBudget(*vulkanBackend,
+                            "PPLL count",
+                            targetLease,
+                            depthAttachmentHandle,
+                            imageLayers,
+                            countStorage.deviceBytes(),
+                            pendingOutput);
   }
   CHECK(m_rendererBase.frameState().viewport.z == targetSize.x &&
         m_rendererBase.frameState().viewport.w == targetSize.y)
@@ -5569,21 +5576,21 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
     }
     totalFragments64 += static_cast<uint64_t>(sum);
     if (totalFragments64 > maxBuffer / ZVulkanPPLLStorage::kFragmentStride) {
-      bufferTooLarge("Vulkan PPLL fragments exceed the device storage buffer limit.");
+      throw Z3DExportCapacityError("Vulkan PPLL fragments exceed the device storage buffer limit.");
     }
   }
-  if (!m_progressiveRendering) {
+  if (strict) {
     // Readback fenced the count pass. Charge only the growth beyond the
     // placeholder when the broker does not already account for the records.
     const ZVulkanPPLLStorage storage{countStorage.pixels, totalFragments64};
     const bool reused = reuseFragments && vulkanBackend->reuseStrictPPLLFragments(storage.fragmentBytes());
-    checkTransparencyExportBudget(*vulkanBackend,
-                                  "PPLL store",
-                                  targetLease,
-                                  depthAttachmentHandle,
-                                  imageLayers,
-                                  reused ? 0u : storage.fragmentBytes() - countStorage.fragmentBytes(),
-                                  pendingOutput);
+    checkTransparencyBudget(*vulkanBackend,
+                            "PPLL store",
+                            targetLease,
+                            depthAttachmentHandle,
+                            imageLayers,
+                            reused ? 0u : storage.fragmentBytes() - countStorage.fragmentBytes(),
+                            pendingOutput);
   }
   CHECK(totalFragments64 <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
     << fmt::format("PPLL fragment count overflow: totalFragments={}", totalFragments64);

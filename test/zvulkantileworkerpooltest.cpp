@@ -6538,7 +6538,7 @@ TEST(Z3DGeometryTest, VulkanPeelsTranslucentSwc)
   runTranslucentSwcPeelingSmoke(RenderBackend::Vulkan);
 }
 
-TEST(Z3DGeometryTest, VulkanPpllRecoversAfterInteractiveBufferLimit)
+void checkInteractivePpllRecovery(bool strictBudget)
 {
   if (!vulkanSmokeEnabled()) {
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test interactive PPLL limits";
@@ -6546,9 +6546,12 @@ TEST(Z3DGeometryTest, VulkanPpllRecoversAfterInteractiveBufferLimit)
   auto app = makeSmokeTestApplicationIfNeeded();
   absl::FlagSaver flags;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  if (strictBudget) {
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(256u * 1024 * 1024)));
+  }
 
-  // 240 full-screen triangles at 1024 x 768 need more than UINT32_MAX bytes
-  // of records. Only the small pixel buffers should be allocated for the count.
+  // The records need 270 MiB at 256 x 192 and exceed UINT32_MAX bytes at
+  // 1024 x 768. Only the small pixel buffers should be allocated for the count.
   ZMesh mesh;
   mesh.setVertices(std::vector<glm::vec3>{
     {-100, -100, 48},
@@ -6578,18 +6581,33 @@ TEST(Z3DGeometryTest, VulkanPpllRecoversAfterInteractiveBufferLimit)
   engine.globalParas().transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
   QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
   engine.clearNewRenderingFlag();
-  engine.setOutputSize({1024, 768});
+  engine.setOutputSize(strictBudget ? glm::uvec2(256, 192) : glm::uvec2(1024, 768));
+  QSignalSpy updates(&engine, &Z3DRenderingEngine::sceneParaUpdated);
   engine.renderFast();
   ASSERT_EQ(errors.size(), 1);
-  EXPECT_TRUE(errors.takeFirst().at(0).toString().contains("PPLL fragments"));
+  const auto error = errors.takeFirst().at(0).toString();
+  EXPECT_TRUE(error.contains("PPLL fragments") || (strictBudget && error.contains("PPLL store"))) << error;
+  EXPECT_TRUE(error.contains("Reduce anti-aliasing"));
   EXPECT_FALSE(engine.hasNewRenderingFlag());
+  EXPECT_TRUE(updates.isEmpty());
 
   engine.setOutputSize({64, 48});
+  ASSERT_EQ(updates.count(), 1);
   engine.renderFast();
   ASSERT_TRUE(errors.isEmpty());
   QImage frame;
   ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, RenderBackend::Vulkan, frame));
   EXPECT_EQ(frame.pixelColor(32, 24).alpha(), 255);
+}
+
+TEST(Z3DGeometryTest, VulkanPpllRecoversAfterInteractiveBufferLimit)
+{
+  checkInteractivePpllRecovery(false);
+}
+
+TEST(Z3DGeometryTest, VulkanPpllRecoversAfterInteractiveResidencyLimit)
+{
+  checkInteractivePpllRecovery(true);
 }
 
 void configurePpllStackScene(Z3DRenderingEngine& engine, size_t id, size_t opaqueId)

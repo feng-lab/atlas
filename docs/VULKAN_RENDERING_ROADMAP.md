@@ -4,6 +4,9 @@ Atlas should show a useful preview quickly, refine every requested region and ex
 volume exceeds device memory. Keep OpenGL as the reference for camera behavior, clipping, depth, picking and final color.
 Each item below can be reviewed and tested separately. Update the checklist and record the evidence as each change lands.
 
+Prioritize optimizations that benefit both interaction and export. Measure at a representative high-resolution
+viewport and in a full-resolution capture. Revisit export-only work after addressing shared rendering costs.
+
 See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rendering loop,
 [multi-device rendering](VULKAN_MULTI_GPU_DESIGN.md) for tile ownership and the
 [developer guide](DEVELOPER_GUIDE.md) for the frame and resource contracts.
@@ -1147,11 +1150,12 @@ changes.
   Replaying the same subdivisions with automatic budgeting matched exactly for depth peeling and
   within one level for PPLL. Different region boundaries still produce small rasterization differences.
   Starting at 1,080 saved 13–15% of the 8K tile phase under pressure but cost 16% on automatic PPLL.
-- [x] **Check PPLL buffer limits in the interactive view.** Apply the same device
-  limits before counting fragments and before allocating their records. When a
-  view exceeds a limit, report the error and allow a smaller view to render.
-  Exports still subdivide. `VulkanPpllRecoversAfterInteractiveBufferLimit` covers
-  an oversized fragment list and a successful resize on the same engine.
+- [x] **Check PPLL capacity in the interactive view.** Check device limits and strict residency
+  before counting fragments and before allocating their records. Exports can subdivide. An
+  interactive refusal leaves the result invalid and allows the next change to request a frame.
+  With a 1,680 MiB cap on the M5 Pro, the 3,200 × 1,800 SWC and mesh view exceeded the budget.
+  Resizing to 1,280 × 720 displayed the new view and all 12 subsequent drag updates. The old
+  window stayed blank. Both automatic and capped exports reproduced their own previous 4K PNGs.
 - [x] **Preserve saved camera poses at interior keys and during stationary Center segments.**
   Reconstructing the eye from the rotation and distance shifted a held 4K view even without subdivision.
   Restoring the key directly kept repeated poses identical for depth peeling and within one level for
@@ -1190,6 +1194,15 @@ changes.
 - [ ] Keep `ZVulkanLinearScript` ordered. Describe node reads, writes, attachment load/store operations, lifetimes,
   pre-record needs and host dependencies. Dump submission boundaries and their reasons before coalescing compatible
   work. Preserve descriptor safety, cancellation, secondary-buffer retirement and device failure handling.
+
+  Start with strict residency in the shared volume passes. On the M5 Pro, the 30 GiB scene at
+  3,200 × 1,800 produced 60 submissions with 12 explicit waits during 12 spaced camera moves
+  at automatic residency. At 1,680 MiB it produced 324 submissions with 324 waits, 264 without
+  readback. A 4K still took 16 submissions with 8 waits and 94 with 94 waits respectively.
+  The two PNGs matched. The smaller budget also required more refinement passes. Check peak
+  memory and visible progress before grouping any nodes. Keep the PPLL count readback. At
+  automatic residency, each completed SWC and mesh frame needed only that submission and the
+  final image submission.
 - [x] **Wake tile workers on GPU completion.** Export tiles and interactive regions share one
   bounded wait for any submitted fence. In a private M5 Pro test, the median time for eight
   1,080-pixel tiles in a 4K capture of 69 meshes from `testsene7.scene` fell from 44.46 to

@@ -278,6 +278,7 @@ private:
   double processVulkan(Z3DEye eye);
 
 private:
+  bool m_notifyAfterCapacityError = false;
   Z3DTextureBlendRenderer m_alphaBlendRenderer;
   Z3DTextureBlendRenderer m_firstOnTopBlendRenderer;
   Z3DTextureBlendRenderer m_firstOnTopRenderer;
