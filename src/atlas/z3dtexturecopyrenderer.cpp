@@ -45,6 +45,10 @@ void Z3DTextureCopyRenderer::render(Z3DEye eye)
   Z3DShaderProgram& shader = m_copyTextureShaderGrp->get();
   m_rendererBase.setGlobalShaderParameters(shader, eye);
   shader.setUniform("discard_transparent", m_discardTransparent);
+  const auto& viewport = m_rendererBase.frameState().viewport;
+  const glm::vec2 source(m_colorTexture->width(), m_colorTexture->height());
+  shader.setUniform("source_uv_bounds",
+                    m_rendererBase.viewState().supersampleUvBounds(source, {viewport.z, viewport.w}));
 
   // pass texture parameters to the shader
   // Match Vulkan's bindless linear-clamp sampling for fullscreen copy/resolve

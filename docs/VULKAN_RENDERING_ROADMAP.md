@@ -750,12 +750,18 @@ changes.
   with single-tile references on both APIs. Test lines, meshes, annotations and transparent
   geometry crossing edges and corners, including antialiasing, animated glow and depth
   compositing with volumes.
+- [x] **Match the full frame at supersampled volume edges.** A guarded tile
+  could interpolate with samples outside the output when enlarging an image
+  layer for 2×2 composition. Clamping at the full frame fixed a 22-level
+  checkerboard corner error on both APIs. On the M5 Pro, all 33 MIP and
+  mixed-scene frames matched their untiled references. The two planar
+  frames retained differences of at most one level. All 35 untiled images
+  and all tiled interiors matched the previous build.
 
-  With a MIP and two SWCs at 480 × 288 on the M5 Pro, tiled and untiled
-  output matched without supersampling. At 2×2 only the outermost pixels of
-  the full image differed, by up to five levels in OpenGL and six in Vulkan.
-  The original build reproduced this with the volume alone. Check how
-  sampling beyond the image edge differs between a guarded tile and a single target.
+  All eight 4K MIP frames per API matched the single-target exports.
+  With four runs per build in both orders, median PNG export time changed
+  by less than 0.1% on both APIs. One slower Vulkan run raised the mean
+  by 2.9%. These timings cover the synthetic volume on the M5 Pro.
 
 ## 4. Reduce interaction latency and clarify ownership
 

@@ -2146,6 +2146,9 @@ Stereo and Screenshots
   output rectangle, and guard width, and derives attachment geometry, normalized frustum bounds, and top-left assembly
   origin. Guard regions may extend outside the full output; assembly copies only the valid rectangle. Descriptors are
   traversed bottom-row-first in serpentine order. Direct export and worker rendering use the same descriptor geometry.
+- When enlarging an image layer for supersampled composition, clamp its color and depth samples
+  to the outer texel centers of the full frame. Keep neighboring samples across internal tile edges.
+  Apply the same bounds when counting and storing PPLL fragments.
 - `Z3DRenderingEngine::setRenderingRegion()` updates the shared tile descriptor and camera frustum.
   Geometry and gradient backgrounds share `RendererViewState::fullViewport()`. Compute the full-image
   pixel center before normalizing so rounding stays independent of tile placement and supersampling.

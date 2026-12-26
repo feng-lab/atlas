@@ -17,6 +17,8 @@ layout(push_constant) uniform CompositorPC {
   uint depth_texture_0;
   uint color_texture_1;
   uint depth_texture_1;
+  vec4 source_uv_bounds_0;
+  vec4 source_uv_bounds_1;
 } cpc;
 
 layout(location = 0) out vec4 FragData0;
@@ -25,10 +27,12 @@ void main()
 {
   vec2 texCoords = gl_FragCoord.xy * cpc.screen_dim_RCP;
 
-  vec4 color0 = texture(atlas_bindlessSampler2DLinear(cpc.color_texture_0), texCoords);
-  float depth0 = texture(atlas_bindlessSampler2DLinear(cpc.depth_texture_0), texCoords).r;
-  vec4 color1 = texture(atlas_bindlessSampler2DLinear(cpc.color_texture_1), texCoords);
-  float depth1 = texture(atlas_bindlessSampler2DLinear(cpc.depth_texture_1), texCoords).r;
+  vec2 uv0 = clamp(texCoords, cpc.source_uv_bounds_0.xy, cpc.source_uv_bounds_0.zw);
+  vec2 uv1 = clamp(texCoords, cpc.source_uv_bounds_1.xy, cpc.source_uv_bounds_1.zw);
+  vec4 color0 = texture(atlas_bindlessSampler2DLinear(cpc.color_texture_0), uv0);
+  float depth0 = texture(atlas_bindlessSampler2DLinear(cpc.depth_texture_0), uv0).r;
+  vec4 color1 = texture(atlas_bindlessSampler2DLinear(cpc.color_texture_1), uv1);
+  float depth1 = texture(atlas_bindlessSampler2DLinear(cpc.depth_texture_1), uv1).r;
 
   if (COMPOSE_MODE == 0) { // DEPTH_TEST
     if (depth0 < depth1) { FragData0 = color0; gl_FragDepth = depth0; }

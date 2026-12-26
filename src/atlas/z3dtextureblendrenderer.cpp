@@ -61,6 +61,15 @@ void Z3DTextureBlendRenderer::render(Z3DEye eye)
 
   m_blendTextureShader->bind();
   m_rendererBase.setGlobalShaderParameters(*m_blendTextureShader, eye);
+  const auto& viewport = m_rendererBase.frameState().viewport;
+  const glm::vec2 target(viewport.z, viewport.w);
+  const auto& view = m_rendererBase.viewState();
+  m_blendTextureShader->setUniform(
+    "source_uv_bounds_0",
+    view.supersampleUvBounds({m_colorTexture1->width(), m_colorTexture1->height()}, target));
+  m_blendTextureShader->setUniform(
+    "source_uv_bounds_1",
+    view.supersampleUvBounds({m_colorTexture2->width(), m_colorTexture2->height()}, target));
 
   m_blendTextureShader->bindTexture("color_texture_0", m_colorTexture1);
   m_blendTextureShader->bindTexture("depth_texture_0", m_depthTexture1);

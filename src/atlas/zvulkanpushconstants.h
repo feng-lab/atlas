@@ -67,6 +67,8 @@ struct TextureBlendPushConstants
   uint32_t depthTexture0 = 0;
   uint32_t colorTexture1 = 0;
   uint32_t depthTexture1 = 0;
+  alignas(16) glm::vec4 sourceUvBounds0;
+  glm::vec4 sourceUvBounds1;
 };
 
 // CopyImagePC in copyimage_func.glslinc. The color-only variant reads just colorTex.
@@ -76,6 +78,7 @@ struct CopyImagePushConstants
   uint32_t depthTex = 0;
   uint32_t ddpDepthBlender = 0;
   uint32_t ddpFrontBlender = 0;
+  glm::vec4 sourceUvBounds;
 };
 
 // Matches push-constant blocks in dual_peeling_{carry,blend,final}.frag.

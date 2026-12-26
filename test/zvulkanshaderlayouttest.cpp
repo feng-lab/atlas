@@ -326,7 +326,9 @@ Block pushBlock(std::string_view block, std::string_view file)
                  ALIAS(colorTexture0, color_texture_0),
                  ALIAS(depthTexture0, depth_texture_0),
                  ALIAS(colorTexture1, color_texture_1),
-                 ALIAS(depthTexture1, depth_texture_1)}
+                 ALIAS(depthTexture1, depth_texture_1),
+                 ALIAS(sourceUvBounds0, source_uv_bounds_0),
+                 ALIAS(sourceUvBounds1, source_uv_bounds_1)}
     };
   }
   if (block == "CopyImagePC" || block == "CopyImageColorPC") {
@@ -339,7 +341,8 @@ Block pushBlock(std::string_view block, std::string_view file)
       .fields = {ALIAS(colorTex, color_tex),
                  ALIAS(depthTex, depth_tex),
                  FIELD(ddpDepthBlender),
-                 FIELD(ddpFrontBlender)}
+                 FIELD(ddpFrontBlender),
+                 ALIAS(sourceUvBounds, source_uv_bounds)}
     };
   }
   if (block == "CopyRaycasterPC" || block == "Image2DArrayCompositorPC") {

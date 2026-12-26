@@ -1,4 +1,5 @@
 uniform vec2 screen_dim_RCP;
+uniform vec4 source_uv_bounds;
 
 uniform sampler2D color_texture;
 uniform sampler2D depth_texture;
@@ -18,7 +19,7 @@ out vec4 FragData0;  // call glBindFragDataLocation before linking
 
 void main()
 {
-  vec2 texCoords = gl_FragCoord.xy * screen_dim_RCP;
+  vec2 texCoords = clamp(gl_FragCoord.xy * screen_dim_RCP, source_uv_bounds.xy, source_uv_bounds.zw);
   vec4 fragColor = texture(color_texture, texCoords);
 
   if (discard_transparent && fragColor.a == 0.0)

@@ -115,6 +115,19 @@ struct RendererViewState
     return glm::vec4(full.origin + 0.5f * full.extent, 2.f / full.extent);
   }
 
+  // When a 1x layer is sampled at 2x, the outer subpixels interpolate
+  // with the guard. Match clamp-to-edge at the full frame, never at a seam.
+  [[nodiscard]] glm::vec4 supersampleUvBounds(glm::vec2 source, glm::vec2 target) const
+  {
+    if (!tile || source != glm::vec2(tile->attachmentExtent()) || target != 2.f * source) {
+      return {0.f, 0.f, 1.f, 1.f};
+    }
+    const auto full = fullViewport({}, source);
+    const auto first = glm::max(full.origin + 0.5f, 0.f);
+    const auto last = glm::min(full.origin + full.extent - 0.5f, source);
+    return glm::vec4(first / source, last / source);
+  }
+
   // Keep all tiles at the same scale on the same projection. Check both
   // extreme translations, including the guard on the first and last tile.
   [[nodiscard]] std::optional<ViewportDesc>

@@ -12,6 +12,7 @@ layout(push_constant) uniform CopyImagePC {
   // Optional indices used by dual-peeling image peel shader.
   uint ddpDepthBlender;
   uint ddpFrontBlender;
+  vec4 source_uv_bounds;
 } copy_pc;
 
 // Receive UVs from the vertex shader; Vulkan SPIR-V build uses pass_with_2dtexture.vert
@@ -23,7 +24,7 @@ vec2 copyimage_compute_uv()
   if (YFLIP) {
     uv.y = 1.0 - uv.y;
   }
-  return uv;
+  return clamp(uv, copy_pc.source_uv_bounds.xy, copy_pc.source_uv_bounds.zw);
 }
 
 bool copyimage_fragment_depth_only(out float fragDepth)

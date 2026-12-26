@@ -40,7 +40,6 @@ void ZVulkanTextureCopyPipelineContext::record(Z3DRendererBase& renderer,
                                                const vk::Rect2D& scissor,
                                                vk::raii::CommandBuffer& cmd)
 {
-  (void)renderer;
   CHECK(batch.shaderHook.captured) << "Texture copy batch missing shader hook snapshot";
   CHECK(payload.copyDepth || batch.shaderHook.type == Z3DRendererBase::ShaderHookType::Normal)
     << "Depth-disabled texture copy is only valid for normal color copy passes";
@@ -83,6 +82,9 @@ void ZVulkanTextureCopyPipelineContext::record(Z3DRendererBase& renderer,
   m_vertexCount = 4;
   const bool ddpPeel = (batch.shaderHook.type == Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
   CopyImagePushConstants copyPC{};
+  const auto& view = batch.viewStateOverride ? *batch.viewStateOverride : renderer.viewState();
+  copyPC.sourceUvBounds =
+    view.supersampleUvBounds({colorTexture.width(), colorTexture.height()}, {viewport.width, viewport.height});
   copyPC.colorTex = m_backend.bindlessLookupSampledImageAutoOrCrash(colorTexture, "texture_copy color");
   if (payload.copyDepth) {
     copyPC.depthTex = m_backend.bindlessLookupSampledImageAutoOrCrash(*depthTexture, "texture_copy depth");

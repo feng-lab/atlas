@@ -5402,6 +5402,82 @@ TEST(ZVulkanImageDepthTest, OrthographicSliceOccludesOnlyTheRearPeak)
   runOrthographicSliceDepthSmoke(RenderBackend::Vulkan);
 }
 
+void runSupersampledMipEdgeSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto source = directory.filePath(QStringLiteral("checker.tif"));
+  // At the peak plane one voxel spans one output pixel. Checker transitions
+  // cross both the full frame edges and the interior 40-pixel tile seams.
+  ZImg volume(ZImgInfo(128, 112, 16));
+  volume.fill(0);
+  for (size_t z = 6; z < 10; ++z) {
+    for (size_t y = 0; y < volume.height(); ++y) {
+      auto* row = volume.data<uint8_t>(0, y, z);
+      for (size_t x = 0; x < volume.width(); ++x) {
+        row[x] = (x / 2 + y / 2) % 2 == 0 ? 32 : 224;
+      }
+    }
+  }
+  volume.save(source, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const auto id = doc.imgDoc().loadFile(source, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.setOutputSize(glm::uvec2(96, 80));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("2x2"));
+  json::object state;
+  engine.write(id, state);
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+  engine.camera().setCamera({64.f, 56.f, -152.f}, {64.f, 56.f, 8.f}, {0.f, -1.f, 0.f});
+  engine.camera().setFrustum(2.f * std::atan(0.25f), 1.f, 1.f, 1000.f);
+  const auto output = directory.filePath(QStringLiteral("mip.png"));
+  const auto oit = backend == RenderBackend::Vulkan ? QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")
+                                                    : QStringLiteral("Dual Depth Peeling");
+  for (const auto& mode : {oit, QStringLiteral("Blend Delayed")}) {
+    SCOPED_TRACE(mode.toStdString());
+    engine.globalParas().transparencyMethod.select(mode);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 96, 80));
+    const QImage full(output);
+    ASSERT_EQ(full.size(), QSize(96, 80));
+    ASSERT_GT(std::abs(qRed(full.pixel(0, 0)) - qRed(full.pixel(2, 0))), 40);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 96, 80, Z3DScreenShotType::MonoView, 40, 4));
+    const QImage tiled(output);
+    ASSERT_EQ(tiled.size(), full.size());
+    for (int y = 0; y < full.height(); ++y) {
+      for (int x = 0; x < full.width(); ++x) {
+        ASSERT_NEAR(qRed(tiled.pixel(x, y)), qRed(full.pixel(x, y)), 1) << x << ", " << y;
+      }
+    }
+  }
+}
+
+TEST(Z3DImageDepthTest, OpenGLSupersampledMipMatchesAcrossTileAndFrameEdges)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the supersampled MIP smoke";
+  }
+  runSupersampledMipEdgeSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImageDepthTest, SupersampledMipMatchesAcrossTileAndFrameEdges)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the supersampled MIP smoke";
+  }
+  runSupersampledMipEdgeSmoke(RenderBackend::Vulkan);
+}
+
 void setOrthographicTestView(Z3DRenderingEngine& engine, float eyeZ)
 {
   engine.setOutputSize(glm::uvec2(320, 240));

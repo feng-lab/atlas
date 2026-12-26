@@ -62,9 +62,6 @@ void ZVulkanTextureBlendPipelineContext::record(Z3DRendererBase& renderer,
                                                 const vk::Rect2D& scissor,
                                                 vk::raii::CommandBuffer& cmd)
 {
-  (void)renderer;
-  (void)payload;
-
   CHECK(payload.colorAttachmentHandle0.valid() && payload.depthAttachmentHandle0.valid() &&
         payload.colorAttachmentHandle1.valid() && payload.depthAttachmentHandle1.valid())
     << "Skipping Vulkan texture blend pass due to missing attachments";
@@ -117,6 +114,9 @@ void ZVulkanTextureBlendPipelineContext::record(Z3DRendererBase& renderer,
   constants.depthTexture0 = depth0Idx;
   constants.colorTexture1 = color1Idx;
   constants.depthTexture1 = depth1Idx;
+  const auto& view = batch.viewStateOverride ? *batch.viewStateOverride : renderer.viewState();
+  constants.sourceUvBounds0 = view.supersampleUvBounds({color0.width(), color0.height()}, extent);
+  constants.sourceUvBounds1 = view.supersampleUvBounds({color1.width(), color1.height()}, extent);
 
   cmd.pushConstants<TextureBlendPushConstants>(pipeline.pipeline->pipelineLayout(),
                                                vk::ShaderStageFlagBits::eFragment,

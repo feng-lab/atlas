@@ -1,4 +1,6 @@
 uniform vec2 screen_dim_RCP;
+uniform vec4 source_uv_bounds_0;
+uniform vec4 source_uv_bounds_1;
 
 uniform sampler2D color_texture_0;
 uniform sampler2D depth_texture_0;
@@ -21,10 +23,12 @@ void main()
 {
   vec2 texCoords = gl_FragCoord.xy * screen_dim_RCP;
 
-  vec4 color0 = texture(color_texture_0, texCoords);
-  float depth0 = texture(depth_texture_0, texCoords).r;
-  vec4 color1 = texture(color_texture_1, texCoords);
-  float depth1 = texture(depth_texture_1, texCoords).r;
+  vec2 uv0 = clamp(texCoords, source_uv_bounds_0.xy, source_uv_bounds_0.zw);
+  vec2 uv1 = clamp(texCoords, source_uv_bounds_1.xy, source_uv_bounds_1.zw);
+  vec4 color0 = texture(color_texture_0, uv0);
+  float depth0 = texture(depth_texture_0, uv0).r;
+  vec4 color1 = texture(color_texture_1, uv1);
+  float depth1 = texture(depth_texture_1, uv1).r;
 
 #if defined(DEPTH_TEST)
   if (depth0 < depth1) {

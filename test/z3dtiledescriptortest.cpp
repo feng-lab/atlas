@@ -275,6 +275,24 @@ TEST(Z3DTileDescriptorTest, PerspectiveStereoConvergesAtTargetAcrossClipRanges)
   }
 }
 
+TEST(Z3DTileDescriptorTest, SupersamplingClampsAtFrameEdgesButKeepsInteriorGuards)
+{
+  RendererViewState view;
+  const glm::vec4 unrestricted(0.f, 0.f, 1.f, 1.f);
+  EXPECT_EQ(view.supersampleUvBounds({12, 12}, {24, 24}), unrestricted);
+
+  view.tile = Z3DTileDescriptor({20, 17}, {0, 4}, {8, 8}, 2);
+  EXPECT_EQ(view.supersampleUvBounds({12, 12}, {24, 24}), glm::vec4(2.5f / 12.f, 0.f, 1.f, 1.f));
+  EXPECT_EQ(view.supersampleUvBounds({12, 12}, {12, 12}), unrestricted);
+  EXPECT_EQ(view.supersampleUvBounds({24, 24}, {12, 12}), unrestricted);
+
+  // The tile below a one-pixel tail can still sample that last row.
+  view.tile = Z3DTileDescriptor({20, 17}, {8, 8}, {8, 8}, 2);
+  EXPECT_EQ(view.supersampleUvBounds({12, 12}, {24, 24}), glm::vec4(0.f, 0.f, 1.f, 10.5f / 12.f));
+  view.tile = Z3DTileDescriptor({20, 17}, {16, 16}, {4, 1}, 2);
+  EXPECT_EQ(view.supersampleUvBounds({8, 5}, {16, 10}), glm::vec4(0.f, 0.f, 5.5f / 8.f, 2.5f / 5.f));
+}
+
 TEST(Z3DTileDescriptorTest, FullViewportChecksBothEndsOfTheGuardedSupersampledLayout)
 {
   RendererViewState view;
