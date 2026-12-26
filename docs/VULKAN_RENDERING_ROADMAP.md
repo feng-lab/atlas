@@ -170,6 +170,11 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   can release scratch targets through borrowed lease addresses. At teardown, each lease returns its
   own slot on destruction. When replacing an image, `Z3DImgFilter::setData()` disconnects its three
   connections to the old pack and preserves unrelated subscriptions.
+- [ ] **Check scene loading when no rendering backend can start.** The desktop
+  loader waits for `window3DReady` after opening the 3D view. Exercise terminal
+  canvas initialization failure and closing the window during startup. Both
+  should end the wait. A Vulkan error followed by successful OpenGL fallback
+  should still load the scene.
 - [ ] **Retest the integer-attachment diagnostic after updating MoltenVK.** Atlas disables blending on both
   block-ID pipelines. The [SDK 1.4.363.1 driver](https://github.com/KhronosGroup/MoltenVK/blob/db66022459ffb663aa2b50f6b018bc2e124f5edf/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1835-L1836)
   warns for non-blendable formats even with blending disabled. [Upstream](https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1807-L1808)
@@ -712,7 +717,7 @@ changes.
   storage from 265.70 to 202.42 MiB. Final PNG compression stayed unchanged. The
   OpenGL and restricted Vulkan runs also matched all 50 reference images per backend
   and their respective 334 and 454 paging records.
-- [ ] **Evaluate faster PNG compression for temporary video frames.** A diagnostic
+- [x] **Evaluate faster PNG compression for temporary video frames.** A diagnostic
   build used zlib level 4 instead of 6 for assembled animation PNGs. On the M5 Pro,
   all 108 decoded frames matched. Mean Vulkan export times exclude application
   startup and video encoding. Each workload ran in both orders.
@@ -726,8 +731,51 @@ changes.
   | Two images from `test.animation3d`, six frames at 4K | 4 | 2.04 s | 2.17 s | +11.5% |
 
   On the volume animation, time after the last tile fell from 0.30 to 0.21 s.
-  Earlier work varied enough to outweigh the saving. Measure through video
-  encoding and include disk use before changing how Atlas writes temporary frames.
+  Earlier work varied enough to outweigh the saving.
+
+  A follow-up on the same device included video encoding. The table gives mean
+  elapsed seconds from Atlas export start to finish, excluding process startup.
+  Each workload ran at levels 6, 4 and 1, then in reverse. All 540 decoded RGBA
+  frames matched their references. Each workload produced byte-identical MP4s.
+
+  | Vulkan export including H.264 encoding | Level 6 | Level 4 | Level 1 | PNG bytes, 1 vs 6 |
+  |---|---:|---:|---:|---:|
+  | 30 GiB volume, 50 frames at 4K | 23.21 | 20.82 | 20.14 | −4.0% |
+  | Same volume, frames 15–20 | 8.90 | 7.73 | 7.47 | −4.3% |
+  | 201 SWCs and three meshes, 16 frames at 4K | 4.19 | 3.93 | 3.83 | +26.8% |
+  | Zoom through 69 meshes, six frames at 4K | 3.58 | 3.41 | 3.26 | +12.5% |
+  | Same zoom at 8K | 10.72 | 9.57 | 9.07 | +14.0% |
+  | Two images from `test.animation3d`, six frames at 4K | 2.59 | 2.26 | 2.18 | +45.3% |
+
+  Use level 1 for disposable frames. Retained PNGs keep the existing compression.
+  A separate comparison of the two Release builds ran in both orders without
+  collecting temporary frames. The 50-frame Vulkan export took 22.34 → 19.91 s.
+  The interval between the last tile and encoder launch fell from 3.37 to 1.11 s.
+  On OpenGL, frames 15–20 took 10.12 → 8.81 s. MP4s matched within each backend.
+- [x] **Overlap tiled mesh rendering and PNG writes.** On the M5 Pro, starting
+  disk-backed assembly early reduced peak scratch space on the six-frame 8K
+  mesh zoom from about 83 to 26 MiB. Vulkan export time barely changed
+  (8.43 → 8.36 s). Reusing still-image assembly removed tile files altogether.
+  The following comparisons use the same 69 meshes from `testsene7.scene` and
+  average both execution orders. Times exclude process startup. Both builds
+  use fast PNG compression only for temporary video frames.
+
+  | Export | Assemble after rendering | Assemble in memory |
+  |---|---:|---:|
+  | Vulkan, 18 PNGs at 4K | 5.18 s | 4.66 s |
+  | Vulkan, six PNGs zooming in at 8K | 8.20 s | 7.71 s |
+  | Vulkan, same poses in reverse | 8.44 s | 6.32 s |
+  | Vulkan, zooming in at 8K with H.264 encoding | 9.15 s | 8.44 s |
+  | OpenGL, six PNGs zooming in at 8K | 22.44 s | 21.83 s |
+
+  The closest view was the most expensive PNG to write. Rendering it first
+  allowed more of that work to overlap. Mean peak process footprint grew by
+  149 MiB on the forward Vulkan PNG run and 353 MiB in reverse. At 8K a
+  1 GiB host sizing budget kept disk-backed assembly and 2 GiB allowed two
+  frames in flight. The final build matched all 124 reference PNGs and the
+  six-frame 8K video byte for byte, including separate checks of volume
+  traversal and a legacy backend switch. See `MeshLodExportRequiresVisibleRows`
+  for cancellation, failed writes and immediate retry.
 - [x] **Match Vulkan block-ID discovery to the active outputs.** Interactive volume refinement uses
   two RGBA32UI targets by default. The fragment module writes exactly the leased count and traverses
   up to four IDs per target. At an unscaled 3840 × 2160 this requires 253 MiB instead of 1,013 MiB

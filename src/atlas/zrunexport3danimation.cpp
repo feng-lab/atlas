@@ -52,6 +52,10 @@ ABSL_FLAG(int32_t, output_height, 2160, "Export output height. Default: 2160");
 ABSL_FLAG(bool, overwrite, false, "Overwrite an existing output file. Default: false");
 ABSL_FLAG(std::string, output_image_folder_name, "", "Folder for output images. Uses temp folder if empty");
 ABSL_FLAG(bool, skip_video_compression, false, "Skip video compression. If true, specify --output_image_folder_name");
+ABSL_FLAG(bool,
+          animation_worker_temporary_frames,
+          false,
+          "Mark temporary frames owned by the animation supervisor (internal use)");
 ABSL_DECLARE_FLAG(std::string, output_image_name_prefix);
 ABSL_DECLARE_FLAG(int32_t, output_image_name_field_width);
 ABSL_DECLARE_FLAG(nim::RenderBackend, atlas_default_render_backend);
@@ -529,6 +533,7 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
         const int outputImageFieldWidth =
           std::max(absl::GetFlag(FLAGS_output_image_name_field_width), requiredImageFieldWidth);
         const bool overwrite = absl::GetFlag(FLAGS_overwrite);
+        const bool temporaryFrames = temporaryFrameDirectory.has_value();
         const QStringList qpaPlatformArguments = childQpaPlatformArguments;
         const QStringList pagingArguments = workerPagingArguments();
         for (size_t workerIndex = 0; workerIndex < frameRanges.size(); ++workerIndex) {
@@ -550,6 +555,8 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
                       << "--output_width" << QString::number(absl::GetFlag(FLAGS_output_width)) << "--output_height"
                       << QString::number(absl::GetFlag(FLAGS_output_height)) << "--output_image_folder_name"
                       << outputImageFolderName << "--skip_video_compression"
+                      << (temporaryFrames ? "--animation_worker_temporary_frames=true"
+                                          : "--animation_worker_temporary_frames=false")
                       << "--limit_memory_usage_in_gb_to"
                       << QString::number(static_cast<qulonglong>(workerMemoryLimitGiB)) << "--output_image_name_prefix"
                       << QString::fromStdString(absl::GetFlag(FLAGS_output_image_name_prefix))

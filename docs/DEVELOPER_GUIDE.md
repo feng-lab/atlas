@@ -2138,12 +2138,15 @@ Stereo and Screenshots
 - Select runtime mesh detail once for both eyes before cropping the frame. Include chunks visible to either
   eye and use the finer requested detail where both see a chunk. Resolve parent fallback on that shared
   selection so a coarse parent cannot overlap detail requested by the other eye.
-- Direct animation exports assemble and orient each frame on the rendering thread. CPU workers
-  may save the resulting images out of order. Bound the number of outstanding frames by available
-  cores and the process memory budget. Drain writes on every exit and check for errors before
-  replacing an existing video or starting the encoder. Single screenshots remain synchronous.
-- For tiled stereo animation, paste the two eyes into adjacent halves of one frame. Resize half-width
-  exports only after assembly so interpolation at tile edges and the eye boundary stays consistent.
+- When all tiles of a mesh frame are rendered together, reuse still-image assembly and the direct
+  animation writer if the CPU and memory budgets permit concurrent frames. Keep disk-backed tiles
+  for tighter budgets and for scenes with image layers, including layers hidden at the start.
+  Visiting one tile across frames preserves volume cache locality.
+- Finish direct frame assembly and orientation on the rendering thread before handing the image
+  to a CPU writer. Drain writes on every exit and check for errors before replacing an existing
+  video or starting the encoder. Single screenshots remain synchronous.
+- Assemble both stereo views side by side before resizing half-width exports so interpolation at
+  tile edges and the eye boundary stays consistent.
 - Screenshots: a single shot uses the current canvas size. `makeZ3DTileDescriptors()` produces the validated descriptors
   used by tiled still and animation export. Each descriptor stores the full output extent, a bottom-left-origin valid
   output rectangle, and guard width, and derives attachment geometry, normalized frustum bounds, and top-left assembly
@@ -2342,6 +2345,9 @@ Vulkan device selection
   automation should treat those warnings as a possible sign that multiple workers fell back to the same adapter. An empty
   list retains the direct one-process path. With `--v=1`, the supervisor emits one wall-time summary for each successful
   range worker, including its requested device and frame interval.
+- Use fast lossless PNG compression only for temporary animation frames that Atlas deletes after video encoding.
+  Keep standard image settings for retained frames and screenshots. The supervisor must tell rendering workers
+  who owns the frame directory because workers always receive a path and skip video encoding.
 - `--animation_worker_report_directory` enables Vulkan animation worker reports. The supervisor resolves the directory to
   an absolute path and passes it only to rendering children; the supervisor and final compression process do not write
   reports. Each successful rendering process atomically writes one `atlas.animation.worker` version-1 JSON object with its

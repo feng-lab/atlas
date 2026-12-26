@@ -478,7 +478,8 @@ private:
                                                             folly::CancellationToken cancellationToken = {},
                                                             int tileSize = 0,
                                                             int tileBorder = 0,
-                                                            const std::function<void(ZImg)>& saveDirectFrame = {});
+                                                            const std::function<void(ZImg)>& saveDirectFrame = {},
+                                                            const std::function<void(double)>& tileProgress = {});
 
   void takeFixedSizeScreenShotWithoutResetCanvasSizeByTilePrivate(const QString& filename,
                                                                   const QString& rightFilename,

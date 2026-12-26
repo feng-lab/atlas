@@ -139,6 +139,7 @@ ABSL_FLAG(
 
 ABSL_DECLARE_FLAG(std::string, output_image_name_prefix);
 ABSL_DECLARE_FLAG(int32_t, output_image_name_field_width);
+ABSL_DECLARE_FLAG(bool, animation_worker_temporary_frames);
 ABSL_DECLARE_FLAG(int32_t, maximum_output_width);
 ABSL_DECLARE_FLAG(int32_t, maximum_output_height);
 ABSL_DECLARE_FLAG(bool, atlas_vk_copy_yflip_in_shader);
@@ -454,9 +455,9 @@ std::pair<QString, QString> animationTilePaths(const QDir& directory,
   return {path + "_left.tile", path + "_right.tile"};
 }
 
-void saveRenderedImage(const ZImg& image, const QString& filename)
+void saveRenderedImage(const ZImg& image, const QString& filename, const ZImgWriteParameters& params = {})
 {
-  image.save(filename);
+  image.save(filename, FileFormat::Unknown, params);
   LOG(INFO) << fmt::format("Saved rendering ({}, {}) to file: {}", image.width(), image.height(), filename);
 }
 
@@ -482,6 +483,7 @@ folly::coro::Task<void> composeAnimationFrameAsync(QDir tileDirectory,
                                                    std::shared_ptr<const std::vector<Z3DTileDescriptor>> tiles,
                                                    bool flipYForSave,
                                                    Z3DScreenShotType screenshotType,
+                                                   ZImgWriteParameters frameWrite,
                                                    folly::CancellationToken cancellationToken)
 {
   CHECK(tiles);
@@ -524,7 +526,7 @@ folly::coro::Task<void> composeAnimationFrameAsync(QDir tileDirectory,
   if (flipYForSave) {
     img.flip(Dimension::Y);
   }
-  saveRenderedImage(img, targetFilepath);
+  saveRenderedImage(img, targetFilepath, frameWrite);
   co_return;
 }
 
@@ -2132,13 +2134,28 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
       }
     }
     QDir tmpdir(imageOuputFolder ? *imageOuputFolder : tempdir->path());
+    // Only PNGs owned by the encoder can trade temporary disk space for speed.
+    // A rendering worker receives its supervisor's directory as an explicit path.
+    ZImgWriteParameters frameWrite;
+    if (tempdir || (skipVideoCompression && absl::GetFlag(FLAGS_animation_worker_temporary_frames))) {
+      frameWrite.zlibCompressionLevel = 1;
+    }
     const auto applyFrame = [&](int i) {
       applyAnimationFrame([&] {
         animation->setCurrentTime(static_cast<double>(i) / framePerSecond);
       });
     };
-    if (tileSize == 0 || (tileSize >= width && tileSize >= height)) {
-      const size_t window = directAnimationWindow(width, height, sst, numFrame);
+    constexpr int kAnimationMinimumTileBorder = 16;
+    constexpr int kTileRenderProgressMax = 98;
+    constexpr int kTileComposeProgress = 99;
+    const bool tiled = tileSize > 0 && (tileSize < width || tileSize < height);
+    const int resolvedTileBorder = tiled ? std::max(tileBorder, kAnimationMinimumTileBorder) : tileBorder;
+    const bool frameMajor = tiled && useFrameMajorAnimationExport(m_pipeline);
+    const size_t window = directAnimationWindow(width, height, sst, numFrame);
+    // Mesh tiles already arrive one frame at a time. Assemble them like a still
+    // when we can hold both the next frame and a frame being saved. Otherwise
+    // keep the scratch path, including the tile order used for volume locality.
+    if (!tiled || (frameMajor && window > 1)) {
       std::vector<folly::Future<folly::Unit>> writes(window > 1 ? window : 0);
       // On cancellation or a failed frame, join every other writer before
       // the temporary directory goes away. The normal path propagates errors.
@@ -2151,7 +2168,14 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
       });
       for (int i = startFrame; i < endFrame; ++i) {
         maybeCancel(token);
-        Q_EMIT progressChanged(std::clamp<int>(std::floor((i - startFrame) * 1. / numFrame * 100.), 0, 99));
+        std::function<void(double)> tileProgress;
+        if (tiled) {
+          tileProgress = [&, i](double fraction) {
+            Q_EMIT progressChanged(static_cast<int>((i - startFrame + fraction) * kTileRenderProgressMax / numFrame));
+          };
+        } else {
+          Q_EMIT progressChanged(std::clamp<int>(std::floor((i - startFrame) * 1. / numFrame * 100.), 0, 99));
+        }
 
         const QString filename = QString("%1%2.png").arg(namePrefix).arg(i, fieldWidth, 10, QChar('0'));
         const QString filepath = tmpdir.filePath(filename);
@@ -2162,11 +2186,15 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
             std::move(slot).get();
           }
           maybeCancel(token);
-          saveFrame = [&slot, filepath, token](ZImg image) {
-            slot = folly::via(folly::getGlobalCPUExecutor(), [image = std::move(image), filepath, token]() {
+          saveFrame = [&slot, filepath, token, frameWrite](ZImg image) {
+            slot = folly::via(folly::getGlobalCPUExecutor(), [image = std::move(image), filepath, token, frameWrite]() {
               maybeCancel(token);
-              saveRenderedImage(image, filepath);
+              saveRenderedImage(image, filepath, frameWrite);
             });
+          };
+        } else {
+          saveFrame = [&](ZImg image) {
+            saveRenderedImage(image, filepath, frameWrite);
           };
         }
         applyFrame(i);
@@ -2178,8 +2206,12 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
                                                              /*reportProgress=*/false,
                                                              token,
                                                              tileSize,
-                                                             tileBorder,
-                                                             saveFrame);
+                                                             resolvedTileBorder,
+                                                             saveFrame,
+                                                             tileProgress);
+      }
+      if (tiled) {
+        Q_EMIT progressChanged(kTileComposeProgress);
       }
       for (auto& write : writes) {
         if (write.valid()) {
@@ -2193,15 +2225,11 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
         throw ZException(fmt::format("Could not create animation tile directory: {}", tileScratch.errorString()));
       }
       const QDir tileDirectory(tileScratch.path());
-      constexpr int kAnimationMinimumTileBorder = 16;
-      const int resolvedTileBorder = std::max(tileBorder, kAnimationMinimumTileBorder);
       auto tileDescriptors = std::make_shared<const std::vector<Z3DTileDescriptor>>(
         makeZ3DTileDescriptors(glm::uvec2(width, height),
                                glm::uvec2(tileSize),
                                static_cast<uint32_t>(resolvedTileBorder)));
       CHECK(!tileDescriptors->empty());
-      constexpr int kTileRenderProgressMax = 98;
-      constexpr int kTileComposeProgress = 99;
       CHECK_LE(tileDescriptors->size(),
                static_cast<size_t>(std::numeric_limits<int64_t>::max() / static_cast<int64_t>(numFrame)))
         << "Animation tile-frame count overflow";
@@ -2226,7 +2254,7 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
           0,
           kTileRenderProgressMax));
       };
-      if (useFrameMajorAnimationExport(m_pipeline)) {
+      if (frameMajor) {
         for (int i = startFrame; i < endFrame; ++i) {
           selectFrame(i);
           for (const auto& tile : *tileDescriptors) {
@@ -2272,6 +2300,7 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
                                                                                        tileDescriptors,
                                                                                        flipYForSave[i - startFrame],
                                                                                        sst,
+                                                                                       frameWrite,
                                                                                        token)));
       }
       Q_EMIT progressChanged(kTileComposeProgress);
@@ -4051,7 +4080,8 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
   folly::CancellationToken cancellationToken,
   int tileSize,
   int tileBorder,
-  const std::function<void(ZImg)>& saveDirectFrame)
+  const std::function<void(ZImg)>& saveDirectFrame,
+  const std::function<void(double)>& tileProgress)
 {
   CHECK_GT(width, 0);
   CHECK_GT(height, 0);
@@ -4089,7 +4119,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
     m_globalParas->camera.viewportChanged(glm::uvec2(width, height));
     const bool useWorkerPool = allowVulkanWorkerPool && m_vulkanTileWorkerPool != nullptr;
     const bool logVulkanTiledCapture =
-      backend == RenderBackend::Vulkan && sst == Z3DScreenShotType::MonoView && VLOG_IS_ON(1);
+      !saveDirectFrame && backend == RenderBackend::Vulkan && sst == Z3DScreenShotType::MonoView && VLOG_IS_ON(1);
     const auto tilePhaseStart =
       logVulkanTiledCapture ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     double tilePhaseMilliseconds = 0.0;
@@ -4174,10 +4204,13 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
         }
 
         ++completedTiles;
+        if (tileProgress) {
+          tileProgress(static_cast<double>(completedTiles) / tileDescriptors.size());
+        }
         if (reportProgress) {
-          const auto tileProgress = static_cast<int>(
+          const auto progress = static_cast<int>(
             std::floor(static_cast<double>(completedTiles) * 70.0 / static_cast<double>(tileDescriptors.size())));
-          Q_EMIT progressChanged(20 + tileProgress);
+          Q_EMIT progressChanged(20 + progress);
         }
       }
     }
@@ -4188,14 +4221,23 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
     }
 
     maybeCancel(cancellationToken);
-    if (sst == Z3DScreenShotType::MonoView) {
-      const auto finalOutputStart =
-        logVulkanTiledCapture ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      if (flipYForSave) {
-        img.flip(Dimension::Y).save(filename);
-      } else {
-        img.save(filename);
+    const auto finalOutputStart =
+      logVulkanTiledCapture ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (sst != Z3DScreenShotType::MonoView) {
+      img = ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X);
+      if (sst == Z3DScreenShotType::HalfSideBySideStereoView) {
+        img.zoom(0.5, 1);
       }
+    }
+    if (flipYForSave) {
+      img.flip(Dimension::Y);
+    }
+    if (saveDirectFrame) {
+      saveDirectFrame(std::move(img));
+      return;
+    }
+    img.save(filename);
+    if (sst == Z3DScreenShotType::MonoView) {
       if (logVulkanTiledCapture) {
         const double finalOutputMilliseconds =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - finalOutputStart).count();
@@ -4210,26 +4252,10 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
           finalOutputMilliseconds);
       }
       LOG(INFO) << "Saved rendering (" << img.width() << ", " << img.height() << ") to file: " << filename;
+    } else if (sst == Z3DScreenShotType::FullSideBySideStereoView) {
+      LOG(INFO) << "Saved stereo rendering (" << width << " x 2, " << height << ") to file: " << filename;
     } else {
-      if (sst == Z3DScreenShotType::FullSideBySideStereoView) {
-        if (flipYForSave) {
-          ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X).flip(Dimension::Y).save(filename);
-        } else {
-          ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X).save(filename);
-        }
-        LOG(INFO) << "Saved stereo rendering (" << img.width() << " x 2, " << img.height() << ") to file: " << filename;
-      } else {
-        if (flipYForSave) {
-          ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X)
-            .zoom(0.5, 1)
-            .flip(Dimension::Y)
-            .save(filename);
-        } else {
-          ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X).zoom(0.5, 1).save(filename);
-        }
-        LOG(INFO) << "Saved half sbs stereo rendering (" << img.width() << ", " << img.height()
-                  << ") to file:" << filename;
-      }
+      LOG(INFO) << "Saved half sbs stereo rendering (" << width << ", " << height << ") to file:" << filename;
     }
     if (reportProgress) {
       Q_EMIT progressChanged(95);

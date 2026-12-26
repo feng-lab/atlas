@@ -4361,7 +4361,9 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
     canvas = std::make_unique<Z3DCanvas>(QString(), 384, 96);
     canvas->setDoc(&doc);
     const auto size = canvas->physicalSize();
+    QSignalSpy initialized(&engine, &Z3DRenderingEngine::initialized);
     engine.initAndAttachToCanvas(canvas.get(), size.x, size.y, 384, 96, canvas->devicePixelRatio());
+    ASSERT_EQ(initialized.count(), 1);
   } else {
     engine.init();
   }
@@ -4617,7 +4619,9 @@ void checkAnimationExportSize(RenderBackend backend)
   canvas.setDoc(&doc);
   Z3DRenderingEngine engine(doc);
   const auto initial = canvas.physicalSize();
+  QSignalSpy initialized(&engine, &Z3DRenderingEngine::initialized);
   engine.initAndAttachToCanvas(&canvas, initial.x, initial.y, 320, 180, canvas.devicePixelRatio());
+  ASSERT_EQ(initialized.count(), 1);
   ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
   Z3DAnimation animation(doc);
   animation.bindView(&engine);
@@ -4684,18 +4688,18 @@ void checkDirectAnimationWrites(RenderBackend backend)
   animation.bindView(&engine);
   animation.setDuration(1.);
   QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
-  const auto render = [&](bool skipVideo) {
+  const auto render = [&](bool skipVideo, int tileSize = 320, int endFrame = 13) {
     engine.export3DAnimation(&animation,
                              video.fileName(),
                              24,
                              1,
-                             13,
+                             endFrame,
                              glm::ivec2(320, 240),
                              true,
                              Z3DScreenShotType::MonoView,
                              &folder,
                              skipVideo,
-                             320,
+                             tileSize,
                              16);
   };
 
@@ -4725,6 +4729,36 @@ void checkDirectAnimationWrites(RenderBackend backend)
   ASSERT_EQ(QDir(folder).entryList({"frame_*.png"}, QDir::Files).size(), 12);
   for (int i = 1; i <= 12; ++i) {
     EXPECT_EQ(QImage(directory.filePath(QString("frame_%1.png").arg(i, 4, 10, QChar('0')))).size(), QSize(320, 240));
+  }
+
+  // Both kinds of worker receive a folder and skip encoding. Only a supervisor's
+  // temporary frames should differ from ordinary PNG output.
+  const auto first = directory.filePath("frame_0001.png");
+  const auto reference = directory.filePath("reference.png");
+  for (const auto& [tileSize, endFrame] : {
+         std::pair{320, 2},
+         std::pair{320, 3},
+         std::pair{160, 3}
+  }) {
+    SCOPED_TRACE(tileSize);
+    SCOPED_TRACE(endFrame);
+    ASSERT_TRUE(setCommandLineOption("animation_worker_temporary_frames", "false"));
+    render(true, tileSize, endFrame);
+    ASSERT_TRUE(errors.isEmpty());
+    ZImg(first).save(reference);
+    QFile frame(first);
+    QFile ordinary(reference);
+    ASSERT_TRUE(frame.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(ordinary.open(QIODevice::ReadOnly));
+    const auto retained = frame.readAll();
+    EXPECT_EQ(retained, ordinary.readAll());
+    frame.close();
+    ASSERT_TRUE(setCommandLineOption("animation_worker_temporary_frames", "true"));
+    render(true, tileSize, endFrame);
+    ASSERT_TRUE(errors.isEmpty());
+    ASSERT_TRUE(frame.open(QIODevice::ReadOnly));
+    EXPECT_NE(frame.readAll(), retained);
+    EXPECT_EQ(QImage(first), QImage(reference));
   }
 }
 
@@ -5996,19 +6030,21 @@ void runMeshLodExportSmoke(RenderBackend backend)
   EXPECT_GT(QImage(recolored).pixelColor(160, 120).blue(), QImage(output).pixelColor(160, 120).blue());
 
   // Both mono and stereo reuse each frame's mesh data across four tiles.
-  // Interrupt a frame after the first tile, then reuse the same engine.
+  // Interrupt each frame after its first tile, then reuse the same engine.
   QTemporaryDir frames;
   ASSERT_TRUE(frames.isValid());
+  ASSERT_TRUE(setCommandLineOption("output_image_name_prefix", "frame_"));
+  ASSERT_TRUE(setCommandLineOption("output_image_name_field_width", "4"));
   const QString folder = frames.path();
   std::vector<int> visits;
-  bool cancel = true;
+  size_t cancelAt = 1;
   Z3DAnimation animation(doc);
   animation.bindView(&engine);
   QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
   QObject::connect(&engine, &Z3DRenderingEngine::progressChanged, &animation, [&](int percent) {
     if (percent > 0 && percent < 99) {
       visits.push_back(static_cast<int>(std::lround(24 * animation.currentTime())));
-      if (cancel) {
+      if (visits.size() == cancelAt) {
         engine.cancelCapture();
       }
     }
@@ -6023,8 +6059,24 @@ void runMeshLodExportSmoke(RenderBackend backend)
   EXPECT_EQ(visits, (std::vector<int>{1}));
   EXPECT_TRUE(QDir(folder).isEmpty(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot));
 
-  cancel = false;
+  // A completed first frame may remain. Any pending writer must have joined
+  // before the caller can reuse these paths.
+  cancelAt = 5;
   errors.clear();
+  render(Z3DScreenShotType::MonoView);
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_EQ(errors.takeFirst().front().toString(), QStringLiteral("cancelled"));
+  EXPECT_EQ(visits, (std::vector<int>{1, 1, 1, 1, 2}));
+  EXPECT_TRUE(QDir(folder).isEmpty(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot));
+  const auto last = frames.filePath("frame_0002.png");
+  EXPECT_FALSE(QFileInfo::exists(last));
+
+  cancelAt = 0;
+  ASSERT_TRUE(QDir().mkdir(last));
+  render(Z3DScreenShotType::MonoView);
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_TRUE(errors.takeFirst().front().toString().contains("frame_0002.png"));
+  ASSERT_TRUE(QDir().rmdir(last));
   render(Z3DScreenShotType::MonoView);
   ASSERT_TRUE(errors.isEmpty());
   EXPECT_EQ(visits, (std::vector<int>{1, 1, 1, 1, 2, 2, 2, 2}));
@@ -6032,8 +6084,7 @@ void runMeshLodExportSmoke(RenderBackend backend)
   ASSERT_EQ(files.size(), 2);
   EXPECT_EQ(QImage(frames.filePath(files[0])), QImage(frames.filePath(files[1])));
 
-  // Still export assembles each eye separately. Check that pasting animation
-  // tiles directly into a shared image preserves eye order and the half-size filter.
+  // Compare eye order and the half-size filter with a synchronous still.
   for (const auto mode : {Z3DScreenShotType::FullSideBySideStereoView, Z3DScreenShotType::HalfSideBySideStereoView}) {
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, mode, 160, 16));
     const QImage reference(output);
