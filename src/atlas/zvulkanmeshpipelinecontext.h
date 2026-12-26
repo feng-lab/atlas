@@ -53,7 +53,6 @@ public:
               const MeshPayload& payload,
               const vk::Viewport& viewport,
               const vk::Rect2D& scissor,
-              vk::DeviceSize frameTransformsOffset,
               vk::raii::CommandBuffer& cmd);
 
 private:

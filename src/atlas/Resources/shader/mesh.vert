@@ -25,7 +25,9 @@ attribute vec3 attr_3dTexCoord0;
 #endif
 
 uniform mat4 view_matrix;
-uniform mat4 projection_view_matrix;
+uniform mat4 full_projection_view_matrix;
+uniform vec4 mesh_clip_crop;
+#include "mesh_projection.glslinc"
 //uniform vec3 pos_scale = vec3(1.0, 1.0, 1.0);
 uniform mat4 pos_transform = mat4(1.0);
 uniform mat3 pos_transform_normal_matrix = mat3(1.0);
@@ -77,7 +79,7 @@ void main()
   // Calculate vertex position in modelview space
   vec4 eyeSpacePos = view_matrix * vertex;
   point = eyeSpacePos.xyz / eyeSpacePos.w;
-  gl_Position = projection_view_matrix * vertex;
+  gl_Position = atlasMeshPosition(full_projection_view_matrix * vertex, mesh_clip_crop);
 #ifdef USE_MESH_COLOR
   color = attr_color;
 #elif defined(USE_MESH_1DTEXTURE)

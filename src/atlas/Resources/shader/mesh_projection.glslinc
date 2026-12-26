@@ -1,0 +1,11 @@
+// Project with the same camera for every tile, then move the guarded
+// rectangle into local clip space. Keep depth and perspective unchanged.
+vec4 atlasMeshPosition(vec4 position, vec4 crop)
+{
+#if __VERSION__ >= 400
+  position.xy = fma(-crop.xy, vec2(position.w), position.xy) * crop.zw;
+#else
+  position.xy = (position.xy - crop.xy * position.w) * crop.zw;
+#endif
+  return position;
+}

@@ -853,13 +853,78 @@ changes.
   69 streamed meshes from `testsene7.scene`, the count fell from 841 to 305. Of these,
   137 were new. Median export time changed by less than 1% on both tiled workloads.
   Stereo, clipping, guard-dependent glow and fallback beyond the viewport limit have
-  separate checks. Keep the current LOD selection and border.
-- [ ] **Explain large shifted viewport errors.** With 2×2 supersampling at 16384 × 482
-  on the M5 Pro, two frames of the isolated perspective meshes produced 19,822 pixels
-  over ten levels versus 30 with the cropped projection. Opacity changed well inside
-  tiles. The device advertised a 32768-pixel viewport and validation was clean.
-  Keep the cropped projection beyond a 16384-pixel draw extent on either axis until
-  the larger range is verified. This also covers supersampling.
+  separate checks. The wide mesh experiment below exposed a coverage problem with this approach.
+- [x] **Check wide mesh coverage against projected geometry.**
+  [Vulkan viewport limits](https://docs.vulkan.org/spec/latest/chapters/limits.html)
+  allow negative origins within the device bounds. Atlas previously limited the shifted
+  projection to 16,384 draw pixels per axis, including supersampling. That empirical
+  safeguard did not guarantee coverage. On the M5 Pro with MoltenVK 1.4.2 the
+  device reported 32,768 pixels per axis. The earlier 16384 × 482 test at 2×2
+  found 19,822 pixels over ten levels versus 30 with cropped projection.
+
+  A smaller case also failed within the safeguard. Render a 7680 × 128 strip at
+  2×2 using a 30° vertical field of view, looking along +Z with −Y up. Connect
+  the vertical edges at (X, Z) = (−6360, 145) and (6360, 238), each spanning
+  Y = −31 to 30. With 1080-pixel tiles and a 16-pixel guard, at column 6897
+  the bottom edge projects to Y ≈ 97.92 from the top. Pixel (6897, 99) was
+  fully opaque with the shifted viewport and clear with either crop method.
+  A native Metal test with precomputed positions, constant depth and no lighting
+  also reproduced the earlier shallow quad's coverage on all ten widths compared. The discrepancy
+  survives removing the Atlas camera and MoltenVK. Its cause remains open.
+
+  Two experiments eliminated the large strip errors. Both regressed agreement
+  with the untiled reference in a six-frame 4K zoom through 69 streamed meshes
+  from `testsene7.scene` at 2×2. Four warm PNG exports per variant on the M5 Pro
+  gave the following results.
+
+  | Vulkan projection | Alpha differences | Pixels over ten levels | Median export |
+  |---|---:|---:|---:|
+  | Original shifted viewport | 284 | 1,060 | 3.238 s |
+  | Crop above 6,144 draw pixels | 1,086 | 3,337 | 3.241 s |
+  | Full camera followed by a vertex shader crop | 337 | 1,175 | 3.231 s |
+
+- [x] **Use a common mesh projection with a local clip-space crop.** In a second Atlas
+  fixture, place a strip of 320-pixel-wide quads two output pixels below the long edge
+  at matching depths. Pan the camera and its target together by −0.1 world units in Y
+  per frame for 17 frames. On the same device the shifted viewport closed the gap in
+  960 columns initially, including 418 consecutive columns. In 1,592 columns the gap
+  opened and closed during the pan. Both crop methods kept it open throughout on both
+  APIs. Two equally long edges retained the gap even with the shifted viewport.
+
+  The second `testsene7.scene` sequence combined a pan, rotation and zoom. The table
+  counts pixels with different alpha relative to each backend's own untiled export
+  at 2×2 supersampling. These counts measure agreement. The geometric checks above
+  establish whether a gap should be visible.
+
+  | Workload | Shifted viewport | Cropped camera | Shared vertex crop |
+  |---|---:|---:|---:|
+  | Vulkan 4K, six frames | 251 | 503 | 280 |
+  | OpenGL 4K, six frames | — | 507 | 284 |
+  | Vulkan 8K, two frames | 313 | 656 | 332 |
+  | OpenGL 8K, two frames | — | 652 | 336 |
+  | Vulkan PPLL 4K, two translucent frames | 194 | 414 | 237 |
+  | Vulkan DDP 4K, two translucent frames | 631 | 880 | 670 |
+  | OpenGL DDP 4K, two translucent frames | — | 972 | 776 |
+
+  No pixel switched between fully opaque and fully transparent in these comparisons.
+  Across APIs, tiled alpha differences fell from 462 to 26 at 4K and from 511 to 17
+  at 8K on the opaque sequence. The recorded LOD preload counts and bytes agreed.
+  All 51 wide synthetic frames matched across APIs with the shared crop, up from
+  five with the previous paths.
+
+  Four warm 4K PNG exports per configuration in alternating orders took a median
+  2.484 s → 2.488 s on Vulkan and 3.304 s → 3.293 s on OpenGL. Summed Vulkan GPU
+  scopes moved from 107.84 to 108.10 ms per export. A separate OpenGL draw of
+  460,800 triangles with the application vertex shaders took 0.340 → 0.339 ms
+  for a guarded supersampled tile (48 samples per variant). These small changes
+  were within run-to-run variation.
+- [ ] **Repeat the projected-edge tests on independent GPU implementations.** Include
+  `Z3DGeometryTest.*WideMeshPreservesProjectedEdges`, `*MeshLodTileFragments` and
+  `*PeelsTransformedSlopingMesh`. Compare coverage before counting color differences.
+- [ ] **Check PPLL color repeatability separately.** Repeating the same two untiled
+  translucent frames three times per build produced 220–252 differing RGB pixels
+  between runs of the previous build and 232–262 with the shared crop. Alpha matched
+  in every pair. Investigate equal-depth ordering before attributing changes to projection.
 - [ ] **Isolate residual mesh differences.** Of the 305 outliers, 253 had unchanged alpha
   and only four were within two pixels of a seam. Compare depth winners and shading at
   matching sample positions before changing rasterization or depth rules.

@@ -883,6 +883,8 @@ try {
       const float orthoFlag = eyeState.isPerspective ? 0.0f : 1.0f;
       xf.parameters.y = orthoFlag;
       xf.geometry_projection = eyeState.geometryProjection;
+      xf.full_projection_view_matrix = eyeState.fullProjectionViewMatrix;
+      xf.mesh_clip_crop = viewState.meshClipCrop();
 
       auto slice = suballocateUniform(sizeof(FrameTransformsUBOStd140), align);
       if (slice.mapped) {
@@ -890,14 +892,6 @@ try {
       }
 
       frameResources.frameTransformsDynOffsetByEye[eyeIndex] = slice.offset;
-      if (viewState.tile) {
-        // Both mesh vertex programs project with this one matrix. Leave the
-        // tile projection in the shared slice for other geometry and images.
-        xf.projection_view_matrix = eyeState.fullProjectionViewMatrix;
-        const auto fullSlice = suballocateUniform(sizeof(xf), align);
-        std::memcpy(fullSlice.mapped, &xf, sizeof(xf));
-        frameResources.fullMeshTransformsOffsetByEye[eyeIndex] = fullSlice.offset;
-      }
       frameResources.frameTransformsDynOffsetValidMask |= (1u << static_cast<uint32_t>(eyeIndex));
     }
   }
@@ -2425,17 +2419,7 @@ void Z3DRendererVulkanBackend::processBatches(Z3DRendererBase& renderer, const R
         CHECK(m_meshContext != nullptr) << "Mesh pipeline context missing";
         m_boundDevice.observeStream(*this, mesh->streamKey);
         timeContext(cpuTimes.meshMs, [&]() {
-          auto viewport = vkViewport;
-          auto offset = frameTransformsOffset(batch.eye);
-          if (!batch.viewStateOverride && !batch.needsExteriorGuard) {
-            if (const auto full = renderer.viewState().tiledFullViewport(batch.pass.viewport,
-                                                                         m_maxViewportDimensions,
-                                                                         m_viewportBounds)) {
-              viewport = vulkan::toVkViewport(*full);
-              offset = m_activeFrame->fullMeshTransformsOffsetByEye[static_cast<size_t>(batch.eye)];
-            }
-          }
-          m_meshContext->record(renderer, batch, *mesh, viewport, vkScissor, offset, cmd);
+          m_meshContext->record(renderer, batch, *mesh, vkViewport, vkScissor, cmd);
         });
         handled = true;
       }
@@ -2639,11 +2623,10 @@ size_t Z3DRendererVulkanBackend::uniformAlignmentForEstimates() const
   return uniformAlignment();
 }
 
-size_t Z3DRendererVulkanBackend::estimateFrameUniformOverheadBytes(bool tiled)
+size_t Z3DRendererVulkanBackend::estimateFrameUniformOverheadBytes()
 {
   // beginRender() always suballocates two lighting UBO slices (scene lighting +
-  // picking lighting), plus per-eye transforms for the local and, on tiles,
-  // full-frame mesh projections.
+  // picking lighting), plus one transform slice per eye.
   //
   // Provide a conservative (alignment-rounded) estimate so higher-level
   // schedulers can size the arena before opening a Vulkan frame.
@@ -2651,7 +2634,7 @@ size_t Z3DRendererVulkanBackend::estimateFrameUniformOverheadBytes(bool tiled)
   const size_t align = uniformAlignment();
   const size_t szLighting = vulkan::alignUp(sizeof(LightingUBOStd140), align);
   const size_t szFrameTransforms = vulkan::alignUp(sizeof(FrameTransformsUBOStd140), align);
-  return 2u * szLighting + (tiled ? 6u : 3u) * szFrameTransforms;
+  return 2u * szLighting + 3u * szFrameTransforms;
 }
 
 size_t Z3DRendererVulkanBackend::estimateAdditionalUniformBytesForBatches(const RendererCPUState& state)
@@ -6404,14 +6387,6 @@ void Z3DRendererVulkanBackend::ensureDevice()
     try {
       auto& phys = m_sharedDevice->context().physicalDevice();
       auto props = phys.getProperties();
-      // A legal viewport can still change coverage far inside the scissor.
-      // On the M5 Pro, wide perspective meshes gained fragments with shifted
-      // 24K–32K viewports. Keep the cropped projection beyond the tested
-      // range, including when supersampling takes an export above it.
-      constexpr uint32_t maxTestedShiftedExtent = 16384;
-      m_maxViewportDimensions = {std::min(props.limits.maxViewportDimensions[0], maxTestedShiftedExtent),
-                                 std::min(props.limits.maxViewportDimensions[1], maxTestedShiftedExtent)};
-      m_viewportBounds = {props.limits.viewportBoundsRange[0], props.limits.viewportBoundsRange[1]};
       m_timestampPeriod = props.limits.timestampPeriod; // nanoseconds per tick
       if (m_timestampPeriod <= 0.0f) {
         m_timestampPeriod = 1.0f;

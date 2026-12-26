@@ -398,16 +398,6 @@ static void recordFilterBatchesToSurfaceUnifiedWithViewport(Z3DRendererBase& com
   source.resetCPUState();
 }
 
-static void renderGlowGeometry(Z3DBoundedFilter& filter, Z3DEye eye)
-{
-  auto& batches = filter.rendererBase().cpuState().batches;
-  const auto first = batches.size();
-  filter.renderOpaque(eye);
-  for (auto i = first; i < batches.size(); ++i) {
-    batches[i].needsExteriorGuard = true;
-  }
-}
-
 static void recordFilterBatchesToSurfaceUnified(Z3DRendererBase& compositor,
                                                 Z3DBoundedFilter* filter,
                                                 const RendererFrameState::ActiveSurface& surface,
@@ -2396,7 +2386,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
           m_rendererBase.frameState().activeSurface.depthAttachment->finalUse = AttachmentFinalUse::Sampled;
         }
         recordFilterBatchesToSurface(filter, *glowGeomLease, targetSize, [&]() {
-          renderGlowGeometry(*filter, eye);
+          filter->renderOpaque(eye);
         });
       });
 
@@ -3610,7 +3600,7 @@ void Z3DCompositor::recordSceneSegmentsVulkan(const std::vector<Z3DBoundedFilter
                           filter,
                           glowGeomSurface,
                           [&]() {
-                            renderGlowGeometry(*filter, eye);
+                            filter->renderOpaque(eye);
                           },
                           /*propagateHookPara=*/false);
                       });

@@ -25,6 +25,7 @@ layout(location = 5) out vec3  v_point;
 // UBOs for transforms/material
 #include "include/matrices_material.glslinc"
 #include "include/clip_distance.glslinc"
+#include "mesh_projection.glslinc"
 
 void main()
 {
@@ -34,7 +35,7 @@ void main()
   atlas_write_clip_distances(vertex);
   vec4 eyeSpacePos = xf.view_matrix * vertex;
   v_point = eyeSpacePos.xyz / eyeSpacePos.w;
-  gl_Position = xf.projection_view_matrix * vertex;
+  gl_Position = atlasMeshPosition(xf.full_projection_view_matrix * vertex, xf.mesh_clip_crop);
 
   if (USE_MESH_COLOR)      v_color = attr_color;
   if (USE_MESH_1DTEXTURE)  v_tc1d  = attr_tc1d;

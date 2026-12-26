@@ -2157,9 +2157,11 @@ Stereo and Screenshots
   Clearing the region restores the full frame. The axis square uses the shorter full output edge.
   Each intersecting tile draws its portion with a cropped copy of the axis camera at the integer guard offset.
   This also covers an axis that spans multiple tiles or interactive regions.
-- For Vulkan scene meshes, project each eye with its full camera and translate the viewport into
-  the tile. Keep attachments and scissors local. Use the cropped projection for custom views,
-  glow passes that sample beyond the image edge and layouts outside the device viewport limits.
+- For meshes on both backends, use the full projection for each eye and crop clip-space XY
+  to the guarded tile in `mesh_projection.glslinc`. Keep the viewport local and preserve Z and W.
+  Color, depth, picking and transparency passes must agree on vertex positions. Test silhouettes,
+  gaps and motion against the geometry first. Use untiled comparisons to detect residual edge
+  differences, allowing for rasterization rounding at individual samples.
 - Evaluate the fog gradient across the full image. Its tile endpoints can extend past the image
   when guards are present. Keep the geometry attachment size through deferred Vulkan submission
   so the supersample resolve cannot change the gradient.

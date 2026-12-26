@@ -16,6 +16,8 @@ layout(set = 2, binding = 0) uniform FrameTransforms {
   // parameters.y = ortho flag (0 perspective, 1 ortho)
   vec4 parameters;
   vec4 geometry_projection;
+  mat4 full_projection_view_matrix;
+  vec4 mesh_clip_crop;
 } xf;
 
 mat3 compute_view_normal_matrix()

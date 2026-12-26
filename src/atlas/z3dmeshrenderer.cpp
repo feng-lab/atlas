@@ -51,6 +51,12 @@ static_assert(sizeof(glm::vec4) == sizeof(GLfloat) * 4, "Z3DMeshRenderer assumes
   return denominator == 0 ? 0 : (numerator + denominator - 1) / denominator;
 }
 
+void setMeshProjection(Z3DShaderProgram& shader, const RendererViewState& view, Z3DEye eye)
+{
+  shader.setUniform("full_projection_view_matrix", view.eyes[eye].fullProjectionViewMatrix);
+  shader.setUniform("mesh_clip_crop", view.meshClipCrop());
+}
+
 // Bound each of the two vertex shader matrix products separately. Use the
 // magnitude of the terms to allow for float rounding even after cancellation.
 ZBBox<glm::dvec4> transformMeshBox(const glm::mat4& matrix, const ZBBox<glm::dvec4>& box)
@@ -835,12 +841,11 @@ std::vector<uint8_t> Z3DMeshRenderer::meshesOutsideTile(Z3DEye eye, size_t start
 
   const auto& camera = view.eyes[eye];
   const auto& tile = *view.tile;
-  // Include the guard and one extra output pixel for rasterization. Vulkan
-  // can use a shifted full viewport or fall back to the tile projection.
-  const auto margin = 2. / glm::dvec2(tile.fullOutputExtent());
-  const auto lower = 2. * glm::dvec2(tile.normalizedLeft(), tile.normalizedBottom()) - 1. - margin;
-  const auto upper = 2. * glm::dvec2(tile.normalizedRight(), tile.normalizedTop()) - 1. + margin;
-  const auto limit = 1. + 2. / glm::dvec2(tile.attachmentExtent());
+  // Match the crop used by the vertex shader, including the guard. Keep
+  // one extra output pixel at each edge for rasterization.
+  const auto crop = view.meshClipCrop();
+  const glm::dvec2 center(crop.x, crop.y);
+  const auto halfExtent = (1. + 2. / glm::dvec2(tile.attachmentExtent())) / glm::dvec2(crop.z, crop.w);
   std::vector<uint8_t> outside(count);
   for (size_t i = 0; i < count; ++i) {
     const auto& box = bounds[start + i];
@@ -849,8 +854,9 @@ std::vector<uint8_t> Z3DMeshRenderer::meshesOutsideTile(Z3DEye eye, size_t start
     }
     const auto model = coord * (*m_meshPosTransformsPt)[start + i];
     const auto world = transformMeshBox(model, {glm::dvec4(box.minCorner, 1.), glm::dvec4(box.maxCorner, 1.)});
-    outside[i] = outsideClipRect(transformMeshBox(camera.projectionViewMatrix, world), -limit, limit) &&
-                 outsideClipRect(transformMeshBox(camera.fullProjectionViewMatrix, world), lower, upper);
+    outside[i] = outsideClipRect(transformMeshBox(camera.fullProjectionViewMatrix, world),
+                                 center - halfExtent,
+                                 center + halfExtent);
   }
   return outside;
 }
@@ -899,6 +905,7 @@ void Z3DMeshRenderer::render(Z3DEye eye)
   m_meshShaderGrp->bind();
   Z3DShaderProgram& shader = m_meshShaderGrp->get();
   m_rendererBase.setGlobalShaderParameters(shader, eye);
+  setMeshProjection(shader, m_rendererBase.viewState(), eye);
   setShaderParameters(shader);
 
   if (m_colorSource == MeshColorSource::Mesh2DTexture || m_colorSource == MeshColorSource::Mesh3DTexture ||
@@ -1278,6 +1285,7 @@ void Z3DMeshRenderer::renderPicking(Z3DEye eye)
   m_meshShaderGrp->bind();
   Z3DShaderProgram& shader = m_meshShaderGrp->get();
   m_rendererBase.setGlobalShaderParameters(shader, eye);
+  setMeshProjection(shader, m_rendererBase.viewState(), eye);
   setPickingShaderParameters(shader);
   shader.setUseCustomColorUniform(true);
 

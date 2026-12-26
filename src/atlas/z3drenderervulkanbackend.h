@@ -301,7 +301,7 @@ public:
   // regardless of which batches are recorded (e.g. frame-global lighting UBO
   // slices). This is used by higher-level scheduling (linear scripts / segment
   // managers) to pre-size the arena before opening a Vulkan frame.
-  [[nodiscard]] size_t estimateFrameUniformOverheadBytes(bool tiled);
+  [[nodiscard]] size_t estimateFrameUniformOverheadBytes();
 
   // Conservative upper-bound estimate of additional uniform-arena bytes
   // required to execute the given CPU batches (e.g., dynamic transforms/material
@@ -1381,7 +1381,6 @@ private:
     // rendering can bind the correct view/projection matrices without per-batch
     // UBO rebuilds.
     std::array<vk::DeviceSize, 3> frameTransformsDynOffsetByEye{0, 0, 0};
-    std::array<vk::DeviceSize, 3> fullMeshTransformsOffsetByEye{};
     uint32_t frameTransformsDynOffsetValidMask = 0;
 
     // All peels write the convergence flag. Only indirect draws need the count and args.
@@ -1693,8 +1692,6 @@ public:
   // fences completed in the last pollCompletions() call.
   std::vector<void*> m_completedFrameKeysScratch;
   uint32_t m_maxFramesInFlight = 2;
-  glm::uvec2 m_maxViewportDimensions{};
-  glm::vec2 m_viewportBounds{};
   float m_timestampPeriod = 1.0f;
   mutable size_t m_cachedUniformAlignment = 0;
   std::unique_ptr<ZVulkanLinePipelineContext> m_lineContext;

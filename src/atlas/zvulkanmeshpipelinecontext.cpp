@@ -324,7 +324,6 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
                                         const MeshPayload& payload,
                                         const vk::Viewport& viewport,
                                         const vk::Rect2D& scissor,
-                                        vk::DeviceSize frameTransformsOffset,
                                         vk::raii::CommandBuffer& cmd)
 {
   // Ensure previously used UBOs survive until this submission completes.
@@ -368,7 +367,8 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
   // When per-mesh transforms are present we allocate object transforms per draw
   // from the per-frame uniform arena (no persistent offsets / secondary caching).
   const bool usePersistentTransforms = (!hasPerMeshTransforms && payload.streamKey != 0);
-  m_dynFrameTransformsOffset = frameTransformsOffset;
+  CHECK(!batch.viewStateOverride) << "Mesh draws use the shared per-eye frame transforms";
+  m_dynFrameTransformsOffset = m_backend.frameTransformsOffset(batch.eye);
   if (!hasPerMeshTransforms) {
     updateTransformUBO(renderer, batch, payload);
   } else {

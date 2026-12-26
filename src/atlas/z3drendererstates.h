@@ -128,26 +128,16 @@ struct RendererViewState
     return glm::vec4(first / source, last / source);
   }
 
-  // Keep all tiles at the same scale on the same projection. Check both
-  // extreme translations, including the guard on the first and last tile.
-  [[nodiscard]] std::optional<ViewportDesc>
-  tiledFullViewport(const ViewportDesc& local, glm::uvec2 maxExtent, glm::vec2 bounds) const
+  // Map full-frame clip coordinates into the guarded attachment. The crop
+  // is independent of eye, viewport origin and supersampling.
+  [[nodiscard]] glm::vec4 meshClipCrop() const
   {
     if (!tile) {
-      return std::nullopt;
+      return {0.f, 0.f, 1.f, 1.f};
     }
-    auto full = fullViewport(local.origin, local.extent);
-    const glm::vec2 scale = local.extent / glm::vec2(tile->attachmentExtent());
-    const auto first = local.origin + glm::vec2(tile->validAttachmentOrigin()) * scale;
-    const auto last = first - (glm::vec2(tile->fullOutputExtent()) - 1.f) * scale;
-    if (glm::any(glm::greaterThan(full.extent, glm::vec2(maxExtent))) ||
-        glm::any(glm::lessThan(last, glm::vec2(bounds.x))) ||
-        glm::any(glm::greaterThan(first + full.extent, glm::vec2(bounds.y)))) {
-      return std::nullopt;
-    }
-    full.minDepth = local.minDepth;
-    full.maxDepth = local.maxDepth;
-    return full;
+    const glm::dvec2 center(tile->normalizedLeft() + tile->normalizedRight() - 1.,
+                            tile->normalizedBottom() + tile->normalizedTop() - 1.);
+    return glm::vec4(center, glm::dvec2(tile->fullOutputExtent()) / glm::dvec2(tile->attachmentExtent()));
   }
 
   float nearClip = 0.f;

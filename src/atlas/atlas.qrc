@@ -11,6 +11,7 @@
         <file>Resources/shader/line.frag</file>
         <file>Resources/shader/line.vert</file>
         <file>Resources/shader/mesh.vert</file>
+        <file>Resources/shader/mesh_projection.glslinc</file>
         <file>Resources/shader/pass_with_2dtexture.vert</file>
         <file>Resources/shader/pass.vert</file>
         <file>Resources/shader/render_3dtexture_coordinate.frag</file>

@@ -293,28 +293,23 @@ TEST(Z3DTileDescriptorTest, SupersamplingClampsAtFrameEdgesButKeepsInteriorGuard
   EXPECT_EQ(view.supersampleUvBounds({8, 5}, {16, 10}), glm::vec4(0.f, 0.f, 5.5f / 8.f, 2.5f / 5.f));
 }
 
-TEST(Z3DTileDescriptorTest, FullViewportChecksBothEndsOfTheGuardedSupersampledLayout)
+TEST(Z3DTileDescriptorTest, MeshClipCropMapsGuardedEdgesAndPartialTiles)
 {
   RendererViewState view;
-  // A 100 x 80 image with a 3-pixel guard at 2x resolution. At the
-  // extremes, the first tile ends at 206 and a one-pixel tail starts at -192.
-  const glm::uvec2 maxExtent(200, 160);
-  const glm::vec2 bounds(-192.f, 206.f);
-  ViewportDesc local{.minDepth = 0.25f, .maxDepth = 0.75f};
-  EXPECT_FALSE(view.tiledFullViewport(local, maxExtent, bounds));
+  EXPECT_EQ(view.meshClipCrop(), glm::vec4(0.f, 0.f, 1.f, 1.f));
   for (const auto& tile : makeZ3DTileDescriptors({100, 80}, {33, 30}, 3)) {
     view.tile = tile;
-    local.extent = glm::vec2(tile.attachmentExtent()) * 2.f;
-    const auto full = view.tiledFullViewport(local, maxExtent, bounds);
-    ASSERT_TRUE(full);
-    EXPECT_EQ(full->origin, (glm::vec2(3.f) - glm::vec2(tile.validOutputOrigin())) * 2.f);
-    EXPECT_EQ(full->extent, glm::vec2(maxExtent));
-    EXPECT_EQ(full->minDepth, local.minDepth);
-    EXPECT_EQ(full->maxDepth, local.maxDepth);
-    EXPECT_FALSE(view.tiledFullViewport(local, {199, 160}, bounds));
-    EXPECT_FALSE(view.tiledFullViewport(local, {200, 159}, bounds));
-    EXPECT_FALSE(view.tiledFullViewport(local, maxExtent, {-191.f, 206.f}));
-    EXPECT_FALSE(view.tiledFullViewport(local, maxExtent, {-192.f, 205.f}));
+    const auto crop = view.meshClipCrop();
+    const glm::vec2 center(crop.x, crop.y);
+    const glm::vec2 scale(crop.z, crop.w);
+    const auto origin = glm::vec2(tile.validOutputOrigin()) - glm::vec2(tile.validAttachmentOrigin());
+    for (float side : {-1.f, 1.f}) {
+      const auto corner = origin + (0.5f + 0.5f * side) * glm::vec2(tile.attachmentExtent());
+      const auto ndc = 2.f * corner / glm::vec2(tile.fullOutputExtent()) - 1.f;
+      const auto local = (ndc - center) * scale;
+      EXPECT_NEAR(local.x, side, 2.e-6f);
+      EXPECT_NEAR(local.y, side, 2.e-6f);
+    }
   }
 }
 

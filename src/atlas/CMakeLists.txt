@@ -479,6 +479,7 @@ list(APPEND ATLAS_VK_SHADER_INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/analytic_ray_segment.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/cone_hit.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/geometry_ray.glslinc
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/mesh_projection.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/paged_lod_transition.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/paged_ray_traversal.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/slice_depth.glslinc
@@ -517,8 +518,8 @@ foreach(SRC ${ATLAS_BLOCK_ID_READERS})
   atlas_compile_vulkan_shader(${SRC} r32_${SRC} -DATLAS_SCALAR_BLOCK_ID)
 endforeach()
 
-# Keep progress checks out of ordinary SPIR-V. Even a disabled specialization
-# constant slowed block discovery on the M5 Pro with MoltenVK.
+# Compile progress checks separately so ordinary block discovery pays no
+# cost for the guarded path, even with specialization disabled.
 foreach(SRC image3d_raycaster.frag image3d_raycaster_blockID.frag image3d_raycaster_blockID.comp)
   atlas_compile_vulkan_shader(${SRC} guarded_${SRC} -DATLAS_GUARD_RAY_PROGRESS)
 endforeach()

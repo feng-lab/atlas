@@ -94,6 +94,8 @@ struct FrameTransformsUBOStd140
   // parameters.y = ortho flag (0 perspective, 1 ortho)
   glm::vec4 parameters{0.0f, 0.0f, 0.0f, 0.0f};
   glm::vec4 geometry_projection{};
+  glm::mat4 full_projection_view_matrix{1.f};
+  glm::vec4 mesh_clip_crop{0.f, 0.f, 1.f, 1.f};
 };
 
 // Per-object transform UBO (std140). This carries state that is expected to

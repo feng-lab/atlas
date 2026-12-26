@@ -5667,6 +5667,65 @@ auto addMeshLodTestSource(ZDoc& doc, const QString& root, bool splitRows = false
   return store;
 }
 
+// The fixtures below contain disjoint, single-layer triangles. Check both
+// images against the projected edges, including gaps and the interiors of
+// translucent surfaces. Clipping a triangle to a tile can change which side
+// of an edge a sample falls on after rasterizer subpixel rounding.
+using TestTriangle = std::array<glm::vec3, 3>;
+
+void checkMeshCoverage(const QImage& full,
+                       const QImage& tiled,
+                       const Z3DCamera& camera,
+                       Z3DEye eye,
+                       const std::vector<TestTriangle>& triangles,
+                       int samplesPerAxis,
+                       double opacity)
+{
+  ASSERT_EQ(tiled.size(), full.size());
+  const glm::ivec4 viewport(0, 0, full.width(), full.height());
+  std::vector<std::array<glm::dvec3, 3>> edges;
+  for (const auto& triangle : triangles) {
+    std::array<glm::dvec2, 3> points;
+    for (size_t i = 0; i < 3; ++i) {
+      points[i] = glm::dvec2(camera.worldToScreen(triangle[i], viewport, eye));
+    }
+    // Inward unit normals for these counterclockwise screen triangles.
+    auto& lines = edges.emplace_back();
+    for (size_t i = 0; i < 3; ++i) {
+      const auto side = points[(i + 1) % 3] - points[i];
+      const auto normal = glm::normalize(glm::dvec2(-side.y, side.x));
+      lines[i] = glm::dvec3(normal, -glm::dot(normal, points[i]));
+    }
+  }
+  const double alphaPerSample = 255. * opacity / (samplesPerAxis * samplesPerAxis);
+  // Allow uncertainty only within 1/16 of a raster pixel of an actual edge.
+  const double epsilon = 1. / (16 * samplesPerAxis);
+  for (int y = 0; y < full.height(); ++y) {
+    for (int x = 0; x < full.width(); ++x) {
+      int inside = 0, possible = 0;
+      for (int j = 0; j < samplesPerAxis; ++j) {
+        for (int i = 0; i < samplesPerAxis; ++i) {
+          const glm::dvec3 p(x + (i + 0.5) / samplesPerAxis, full.height() - y - (j + 0.5) / samplesPerAxis, 1.);
+          for (const auto& edge : edges) {
+            const auto d = std::min({glm::dot(edge[0], p), glm::dot(edge[1], p), glm::dot(edge[2], p)});
+            inside += d > epsilon;
+            possible += d >= -epsilon;
+          }
+        }
+      }
+      const auto a = full.pixel(x, y);
+      const auto b = tiled.pixel(x, y);
+      for (auto pixel : {a, b}) {
+        ASSERT_GE(qAlpha(pixel), std::floor(inside * alphaPerSample)) << x << ", " << y;
+        ASSERT_LE(qAlpha(pixel), std::ceil(possible * alphaPerSample)) << x << ", " << y;
+      }
+      if (inside == possible || qAlpha(a) == qAlpha(b)) {
+        ASSERT_EQ(a, b) << x << ", " << y;
+      }
+    }
+  }
+}
+
 void runMeshLodTileFragments(RenderBackend backend)
 {
   auto app = makeSmokeTestApplicationIfNeeded(backend);
@@ -5697,19 +5756,20 @@ void runMeshLodTileFragments(RenderBackend backend)
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, 320, 240, Z3DScreenShotType::MonoView, 160, 16));
   const QImage assembled(tiled);
   ASSERT_EQ(assembled.size(), reference.size());
-  // GL's tile projection can shift coverage at triangle edges. Check the
-  // interiors and the gap on both sides of the horizontal tile seam.
-  for (int y : {40, 120, 200}) {
-    EXPECT_GT(reference.pixelColor(42, y).alpha(), 0);
-    EXPECT_EQ(reference.pixelColor(160, y).alpha(), 0);
-    EXPECT_GT(reference.pixelColor(278, y).alpha(), 0);
-    for (int x : {42, 160, 278}) {
-      EXPECT_EQ(assembled.pixel(x, y), reference.pixel(x, y));
-    }
-  }
-  if (backend == RenderBackend::Vulkan) {
-    EXPECT_EQ(assembled, reference);
-  }
+  // Check that both chunks and the gap are visible independently of the
+  // camera used to project the expected edges.
+  ASSERT_GT(qAlpha(reference.pixel(42, 120)), 0);
+  ASSERT_EQ(qAlpha(reference.pixel(160, 120)), 0);
+  ASSERT_GT(qAlpha(reference.pixel(278, 120)), 0);
+  // Decode the fixture's quantized vertices independently of the LOD loader.
+  const auto fragment = [](float x) {
+    constexpr float midpoint = 512.f / 1023.f;
+    constexpr float z = 96.f * midpoint;
+    return TestTriangle{
+      {{x, 0.f, z}, {x + 32.f * midpoint, 96.f, z}, {x + 32.f, 0.f, z}}
+    };
+  };
+  checkMeshCoverage(reference, assembled, camera, MonoEye, {fragment(0.f), fragment(96.f)}, 1, 1.);
 }
 
 void runMeshLodBatchRetry(RenderBackend backend)
@@ -6479,6 +6539,89 @@ TEST(Z3DGeometryTest, VulkanPeelsPastTransparentBackLayers)
   runTransparentRearPeelingSmoke(RenderBackend::Vulkan);
 }
 
+void runWideMeshCoverageSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  // Both ends of this shallow quad extend beyond the full image. A large
+  // viewport translation can move its silhouette by several output rows.
+  constexpr int width = 7680;
+  constexpr int height = 128;
+  const double fov = glm::radians(30.);
+  constexpr float halfWidth = 6360.f;
+  constexpr float leftZ = 145.f;
+  constexpr float rightZ = 238.f;
+  constexpr float top = -31.f;
+  constexpr float bottom = 30.f;
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {-halfWidth, top,    leftZ },
+    {-halfWidth, bottom, leftZ },
+    {halfWidth,  bottom, rightZ},
+    {halfWidth,  top,    rightZ}
+  });
+  mesh.setIndices({0, 1, 2, 0, 2, 3});
+  mesh.generateNormals();
+  ZDoc doc;
+  const auto id = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("wide"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("2x2"));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Perspective);
+  camera.setCamera({0.f, 0.f, 0.f}, {0.f, 0.f, (leftZ + rightZ) / 2.f}, {0.f, -1.f, 0.f});
+  camera.setFrustum(static_cast<float>(fov), 1.f, 1.f, 1000.f);
+  engine.camera().set(camera);
+  const auto path = directory.filePath(QStringLiteral("wide.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, width, height, Z3DScreenShotType::MonoView, 1080, 16));
+  const QImage image(path);
+  ASSERT_EQ(image.size(), QSize(width, height));
+
+  // Project the endpoints independently and interpolate in screen space.
+  // Leave the row containing each edge unconstrained. The adjacent rows
+  // have all four supersamples safely on one side of this nearly flat edge.
+  const double focal = height * 0.5 / std::tan(fov * 0.5);
+  const double left = width * 0.5 - halfWidth * focal / leftZ;
+  const double right = width * 0.5 + halfWidth * focal / rightZ;
+  for (int x = 0; x < width; ++x) {
+    const double fraction = (x + 0.5 - left) / (right - left);
+    const double scale = std::lerp(focal / leftZ, focal / rightZ, fraction);
+    const int first = static_cast<int>(std::floor(height * 0.5 + top * scale));
+    const int last = static_cast<int>(std::floor(height * 0.5 + bottom * scale));
+    ASSERT_EQ(qAlpha(image.pixel(x, first - 1)), 0) << x;
+    ASSERT_EQ(qAlpha(image.pixel(x, first + 1)), 255) << x;
+    ASSERT_EQ(qAlpha(image.pixel(x, last - 1)), 255) << x;
+    ASSERT_EQ(qAlpha(image.pixel(x, last + 1)), 0) << x;
+  }
+}
+
+TEST(Z3DGeometryTest, OpenGLWideMeshPreservesProjectedEdges)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the wide mesh smoke";
+  }
+  runWideMeshCoverageSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanWideMeshPreservesProjectedEdges)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the wide mesh smoke";
+  }
+  runWideMeshCoverageSmoke(RenderBackend::Vulkan);
+}
+
 TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
 {
   if (!vulkanSmokeEnabled()) {
@@ -6490,11 +6633,10 @@ TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
   ZMesh mesh;
-  mesh.setVertices(std::vector<glm::vec3>{
-    {8.f,   8.f,  29.1f},
-    {64.f,  88.f, 40.3f},
-    {120.f, 8.f,  68.5f}
-  });
+  const TestTriangle vertices{
+    {{8.f, 8.f, 29.1f}, {64.f, 88.f, 40.3f}, {120.f, 8.f, 68.5f}}
+  };
+  mesh.setVertices(std::vector<glm::vec3>(vertices.begin(), vertices.end()));
   mesh.setIndices({0, 1, 2});
   mesh.generateNormals();
   ZDoc doc;
@@ -6509,12 +6651,17 @@ TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
   state["Bound Box StringIntOption"] = "No Bound Box";
   state["Opacity Float"] = 0.5;
   // Keep the material fixed and exclude view-dependent specular highlights
-  // from the comparison of coverage across viewport translations.
+  // from the comparison of coverage across tiles.
   state["Color Mode StringIntOption"] = "Single Color";
   state["Mesh Color Vec4"] = json::array{1., 0., 0., 1.};
   state["Material Specular Vec4"] = json::array{0., 0., 0., 1.};
   auto& transform = state.at("Coord Transform 3DTransform").as_object();
-  transform["Translation Vec3"] = json::array{0.7, -1.3, 2.2};
+  const glm::vec3 translation(0.7f, -1.3f, 2.2f);
+  transform["Translation Vec3"] = json::array{translation.x, translation.y, translation.z};
+  auto world = vertices;
+  for (auto& point : world) {
+    point += translation;
+  }
   engine.read(id, state);
   setOrthographicTestView(engine, -134.f);
   auto camera = engine.camera().get();
@@ -6535,7 +6682,7 @@ TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
   }
   // Cross the sampled patch, with partial tiles on both far edges.
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, Z3DScreenShotType::MonoView, 79, 7));
-  EXPECT_EQ(QImage(path), image);
+  checkMeshCoverage(image, QImage(path), camera, MonoEye, {world}, 1, 0.5);
   engine.globalParas().geometriesAAMode.select(QStringLiteral("2x2"));
   constexpr auto stereo = Z3DScreenShotType::FullSideBySideStereoView;
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, stereo));
@@ -6543,7 +6690,12 @@ TEST(Z3DGeometryTest, VulkanPeelsTransformedSlopingMesh)
   ASSERT_EQ(pair.size(), QSize(640, 240));
   EXPECT_NE(pair.copy(0, 0, 320, 240), pair.copy(320, 0, 320, 240));
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, stereo, 113, 9));
-  EXPECT_EQ(QImage(path), pair);
+  const QImage tiled(path);
+  ASSERT_EQ(tiled.size(), pair.size());
+  for (auto eye : {LeftEye, RightEye}) {
+    const QRect half(eye == LeftEye ? 0 : 320, 0, 320, 240);
+    checkMeshCoverage(pair.copy(half), tiled.copy(half), camera, eye, {world}, 2, 0.5);
+  }
 }
 
 ZRegionAnnotationPack& addRegionMeshForTest(ZDoc& doc)

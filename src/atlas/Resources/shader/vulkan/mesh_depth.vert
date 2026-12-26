@@ -12,10 +12,11 @@ layout(location = 0) in vec3 attr_vertex;
 
 #include "include/matrices_material.glslinc"
 #include "include/clip_distance.glslinc"
+#include "mesh_projection.glslinc"
 
 void main()
 {
   vec4 vertex = xo.pos_transform * vec4(attr_vertex, 1.0);
   atlas_write_clip_distances(vertex);
-  gl_Position = xf.projection_view_matrix * vertex;
+  gl_Position = atlasMeshPosition(xf.full_projection_view_matrix * vertex, xf.mesh_clip_crop);
 }

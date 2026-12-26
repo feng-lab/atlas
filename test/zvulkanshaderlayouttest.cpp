@@ -150,7 +150,9 @@ Block uniformBlock(std::string_view block, std::string_view file)
                  FIELD(projection_matrix),
                  FIELD(inverse_projection_matrix),
                  FIELD(parameters),
-                 FIELD(geometry_projection)},
+                 FIELD(geometry_projection),
+                 FIELD(full_projection_view_matrix),
+                 FIELD(mesh_clip_crop)},
       .set = 2,
       .binding = 0
     };
