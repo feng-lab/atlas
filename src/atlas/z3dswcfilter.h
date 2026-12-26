@@ -119,6 +119,9 @@ protected:
 
   void prepareData();
   void prepareGeometry();
+  void prepareClippingGroups();
+  [[nodiscard]] bool outsideTile(Z3DEye eye);
+  void renderGeometry(Z3DEye eye);
 
   void updateData();
 
@@ -160,6 +163,7 @@ private:
 
   // Object-space center bounds and radius range. Camera and transform changes reuse them.
   double m_maxNodeRadius = 0.;
+  ZBBox<glm::vec4> m_clippingBounds;
   std::vector<ZBBox<glm::vec4>> m_clippingGroups;
   std::optional<Z3DPerspectiveBounds> m_clippingView;
   std::vector<double> m_groupDepths;

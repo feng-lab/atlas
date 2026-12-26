@@ -2166,6 +2166,9 @@ Stereo and Screenshots
   Keep the signed tile offset and supersampling scale in the pixel mapping, including for picking and
   axis overlays. The rasterized bounds must cover every possible hit. The intersection determines the
   final silhouette and depth. Both backends share this math in `geometry_ray.glslinc` and `cone_hit.glslinc`.
+- Tiled perspective draws can skip a solid SWC only when its entire padded box lies outside one
+  side of the guarded tile for that eye. Keep selection overlays, picking, layer composition and
+  full-scene camera clipping independent of this draw decision.
 - `makeZ3DFixedRegionDescriptors()` creates one stable, left-to-right, full-height physical-pixel region per interactive
   participant. It distributes remainder columns to the first regions and covers the output exactly once. Interactive region
   guards derive from the active supersampling and glow screen-space support and are cropped before presentation. Before a

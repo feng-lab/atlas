@@ -193,6 +193,27 @@ void expectTileProjectionMatchesFullCamera(RenderBackend backend, Z3DCamera::Pro
   }
 }
 
+TEST(Z3DTileDescriptorTest, RejectsOnlyBoundsCompletelyOutsideTheGuardedPerspectiveTile)
+{
+  const Z3DTileDescriptor tile({400, 400}, {200, 100}, {100, 200}, 10);
+  const auto outside = [&](glm::dvec3 lo, glm::dvec3 hi, float shift = 0.f) {
+    return Z3DPerspectiveBounds::outsideTile({lo, hi}, tile, {1.f, 1.f, shift, 0.f}, 1.);
+  };
+  // At depth 100 the guarded tile covers [-5,55] horizontally and [-55,55] vertically.
+  EXPECT_TRUE(outside({-9., -1., -100.}, {-6., 1., -100.}));
+  EXPECT_TRUE(outside({56., -1., -100.}, {60., 1., -100.}));
+  EXPECT_TRUE(outside({0., -60., -100.}, {1., -56., -100.}));
+  EXPECT_TRUE(outside({0., 56., -100.}, {1., 60., -100.}));
+  EXPECT_FALSE(outside({-9., -1., -100.}, {-5., 1., -100.}));
+  EXPECT_FALSE(outside({54., -1., -100.}, {60., 1., -100.}));
+  // Crossing segment, far end entering the frustum, eye shift and near-plane crossing.
+  EXPECT_FALSE(outside({-30., 0., -100.}, {70., 0., -100.}));
+  EXPECT_FALSE(outside({56., -1., -110.}, {60., 1., -100.}));
+  EXPECT_FALSE(outside({56., -1., -100.}, {60., 1., -100.}, 0.02f));
+  EXPECT_FALSE(outside({56., -1., -100.}, {60., 1., -1.}));
+  EXPECT_FALSE(outside({56., -1., -100.}, {60., 1., 5.}));
+}
+
 TEST(Z3DTileDescriptorTest, StereoUsesCurrentPoseAndFrustumRegardlessOfUpdateOrder)
 {
   for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {

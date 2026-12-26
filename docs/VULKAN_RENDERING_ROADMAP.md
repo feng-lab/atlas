@@ -1277,15 +1277,29 @@ changes.
   and after the change. With profiling off, four pairs went from 4.89 to
   4.51 ms. At 1920 × 1440 both configurations improved. Retest the complete
   write and scan on discrete GPUs before generalizing the M5 Pro timings.
-- [ ] **Verify tighter sphere and cone bounds on both APIs.** Across three
-  M5 Pro views, the SWC sphere quads covered 3.6–4.0 samples per accepted hit
-  and the cone quads covered 5.8–6.4. In private Vulkan builds, rounding to
-  pixel edges with a 1/16-pixel margin around sample centers reduced warm
-  rendering from 22.60 to 18.04 ms on the mixed scene and from 19.64 to
-  15.31 ms for SWCs alone. All 22 views matched with controlled depth ties
-  and nine geometry tests passed. Check near-eye, off-axis, tiled and extreme
-  coordinate cases before changing the shared bounds. Keep the hit calculations
-  intact. Removing lighting alone changed one view's total by three fragments.
+- [x] **Evaluate tighter sphere and cone bounds.** Keep the original outward
+  rounding. Tightening lost samples near the eye and at extreme zoom. A
+  guarded prototype passed the M5 Pro stress tests but relied on empirical
+  precision limits. Vulkan PPLL export time changed by less than 1% at
+  4K and 8K. Opaque OpenGL exports took about 1–2% longer.
+
+  The improvement from 22.63 to 18.10 ms was an offscreen Vulkan measurement
+  at 1280 × 960 with 2×2 supersampling. For interactive comparisons record
+  the physical Qt canvas size, device pixel ratio, supersampling and
+  input-to-paint latency on the target display.
+- [x] **Skip whole SWCs outside guarded perspective tiles.** Reuse the
+  endpoint and radius bounds for solid neurons. Keep near-plane crossings,
+  selection and boxes on the ordinary draw path. With 201 SWCs and three
+  meshes from `testscene2.scene`, draws per tile in each PPLL geometry pass
+  fell from 405 to 126 at 4K and 39 at 8K on the M5 Pro. Fragment counts
+  and alpha matched across all 272 tiles. Each API reproduced all
+  eight opaque images. PPLL reproduced all eight with diagnostic ordering
+  of equal-depth fragments. Production tie ordering remains unchanged.
+
+  With 2×2 supersampling and profiling off, median PNG export time fell
+  by 8.7% at 4K and 14.9% at 8K for Vulkan PPLL, and by 9.7% and 17.5%
+  for opaque OpenGL. Each build ran in both orders with 16 frames at 4K
+  and eight at 8K. Repeat runs brought OpenGL 4K to four runs per build.
 - [x] **Keep short PPLL sorts local.** In four alternating pairs of 36-frame
   exports at 1280 × 960 on the M5 Pro, mean warm renderer medians fell from
   8.94 to 8.24 ms for three meshes and from 24.52 to 24.06 ms with 201 SWCs.

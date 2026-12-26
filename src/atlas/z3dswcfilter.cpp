@@ -257,37 +257,20 @@ std::shared_ptr<ZWidgetsGroup> Z3DSwcFilter::widgetsGroup()
 
 void Z3DSwcFilter::renderOpaque(Z3DEye eye)
 {
-  if (m_renderingPrimitive.isSelected("Normal")) {
-    if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-      m_rendererBase.renderVulkan(eye, m_sphereRendererForCone, m_coneRenderer);
-    } else {
-      m_rendererBase.render(eye, m_sphereRendererForCone, m_coneRenderer);
-    }
-  } else if (m_renderingPrimitive.isSelected("Cylinder")) {
-    if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-      m_rendererBase.renderVulkan(eye, m_coneRenderer);
-    } else {
-      m_rendererBase.render(eye, m_coneRenderer);
-    }
-  } else if (m_renderingPrimitive.isSelected("Line")) {
-    if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-      m_rendererBase.renderVulkan(eye, m_lineRenderer);
-    } else {
-      m_rendererBase.render(eye, m_lineRenderer);
-    }
-  } else /* (m_renderingPrimitive.get() == "Sphere") */ {
-    if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-      m_rendererBase.renderVulkan(eye, m_lineRenderer, m_sphereRenderer);
-    } else {
-      m_rendererBase.render(eye, m_lineRenderer, m_sphereRenderer);
-    }
-  }
-  renderBoundBox(eye);
-  renderEditingSelectionBox(eye);
+  renderGeometry(eye);
 }
 
 void Z3DSwcFilter::renderTransparent(Z3DEye eye)
 {
+  renderGeometry(eye);
+}
+
+void Z3DSwcFilter::renderGeometry(Z3DEye eye)
+{
+  // Cull only the draw. Layer routing, camera clipping and picking stay independent of the tile.
+  if (outsideTile(eye)) {
+    return;
+  }
   if (m_renderingPrimitive.isSelected("Normal")) {
     if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
       m_rendererBase.renderVulkan(eye, m_sphereRendererForCone, m_coneRenderer);
@@ -457,17 +440,15 @@ namespace {
 // This is a search granularity, never a limit on how many primitives can be visited.
 constexpr size_t kClippingGroupSize = 256;
 
-// Sphere centers and segment endpoints use the object's affine transform. Radii
-// are world-space distances scaled independently, including on reflected axes.
-ZBBox<glm::dvec3> worldBound(const glm::mat4& transform, float scale, const ZBBox<glm::vec4>& local)
+ZBBox<glm::dvec3> transformedBound(const glm::mat4& transform, const ZBBox<glm::dvec3>& box, double radius = 0.)
 {
   glm::dvec3 lo(transform[3]);
   glm::dvec3 hi = lo;
   glm::dvec3 magnitude = glm::abs(lo);
   for (int i = 0; i < 3; ++i) {
     const glm::dvec3 column(transform[i]);
-    const auto a = column * double(local.minCorner[i]);
-    const auto b = column * double(local.maxCorner[i]);
+    const auto a = column * box.minCorner[i];
+    const auto b = column * box.maxCorner[i];
     lo += glm::min(a, b);
     hi += glm::max(a, b);
     magnitude += glm::max(glm::abs(a), glm::abs(b));
@@ -475,8 +456,17 @@ ZBBox<glm::dvec3> worldBound(const glm::mat4& transform, float scale, const ZBBo
   // Bound the error of a float affine transform even when large terms cancel.
   // CPU and shader compilers can group or contract the four products differently.
   constexpr double transformError = 8. * std::numeric_limits<float>::epsilon();
-  const auto padding = magnitude * transformError + double(scale * local.maxCorner.w);
+  const auto padding = magnitude * transformError + radius;
   return {lo - padding, hi + padding};
+}
+
+// Sphere centers and segment endpoints use the object's affine transform. Radii
+// are world-space distances scaled independently, including on reflected axes.
+ZBBox<glm::dvec3> worldBound(const glm::mat4& transform, float scale, const ZBBox<glm::vec4>& local)
+{
+  return transformedBound(transform,
+                          {glm::dvec3(local.minCorner), glm::dvec3(local.maxCorner)},
+                          double(scale * local.maxCorner.w));
 }
 
 } // namespace
@@ -487,16 +477,11 @@ bool Z3DSwcFilter::supportsTightClipping() const
   return m_renderingPrimitive.isSelected("Normal") && m_boundBoxMode.isSelected("No Bound Box") && !m_hasNodeSelection;
 }
 
-std::span<const double> Z3DSwcFilter::clippingGroupDepths(const Z3DPerspectiveBounds& view)
+void Z3DSwcFilter::prepareClippingGroups()
 {
-  // Loading and applying transforms updates objects one at a time. Reuse the
-  // bounds of untouched trees, including any groups already refined at this pose.
-  if (m_clippingView == view) {
-    return m_groupDepths;
-  }
-
   prepareGeometry();
   if (m_clippingGroups.empty()) {
+    m_clippingBounds.reset();
     // A forest may have isolated roots. Cover the node and segment arrays independently.
     for (size_t start = 0; start < m_pointAndRadius.size(); start += kClippingGroupSize) {
       auto& group = m_clippingGroups.emplace_back();
@@ -510,8 +495,39 @@ std::span<const double> Z3DSwcFilter::clippingGroupDepths(const Z3DPerspectiveBo
           group.expand(glm::vec4(base.xyz() + axis.xyz(), axis.w));
         }
       }
+      m_clippingBounds.expand(group);
     }
   }
+}
+
+bool Z3DSwcFilter::outsideTile(Z3DEye eye)
+{
+  const auto& view = m_rendererBase.viewState();
+  const auto& camera = view.eyes[eye];
+  if (!view.tile || !camera.isPerspective || isSelected() || !supportsTightClipping()) {
+    return false;
+  }
+
+  // Mixed scenes and export workers can bypass the camera's depth query.
+  // The union encloses the endpoint balls and therefore each connecting cone.
+  prepareClippingGroups();
+  if (m_clippingBounds.empty()) {
+    return false;
+  }
+  const auto world = worldBound(coordTransform(), sizeScale(), m_clippingBounds);
+  const auto eyeBox = transformedBound(camera.viewMatrix, world);
+  return Z3DPerspectiveBounds::outsideTile(eyeBox, *view.tile, camera.geometryProjection, view.nearClip);
+}
+
+std::span<const double> Z3DSwcFilter::clippingGroupDepths(const Z3DPerspectiveBounds& view)
+{
+  // Loading and applying transforms updates objects one at a time. Reuse the
+  // bounds of untouched trees, including any groups already refined at this pose.
+  if (m_clippingView == view) {
+    return m_groupDepths;
+  }
+
+  prepareClippingGroups();
   m_groupDepths.clear();
   m_groupDepths.reserve(m_clippingGroups.size());
   const auto transform = coordTransform();

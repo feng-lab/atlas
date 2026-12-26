@@ -2504,6 +2504,81 @@ TEST(Z3DGeometryTest, VulkanConeSpanningTileRemainsVisible)
   runTileSpanningConeSmoke(RenderBackend::Vulkan);
 }
 
+void runSubpixelGeometrySmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  constexpr int tile = 33;
+  constexpr int size = 3 * tile;
+  constexpr int center = size / 2;
+  // Four world units per pixel at z = 0. The line and the isolated node
+  // barely cover sample centers at a tile edge. The other node falls in a gap.
+  ZDoc doc;
+  ZSwc swc;
+  auto root = swc.appendRoot(SwcNode(1, 3, -100., 0.45, 0., 0.5, -1));
+  swc.appendChild(root, SwcNode(2, 3, 100., 0.45, 0., 0.5, 1));
+  swc.appendRoot(SwcNode(3, 3, -64.45, 64., 0., 0.5, -1));
+  swc.appendRoot(SwcNode(4, 3, 66., 64., 0., 0.5, -1));
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("thin.swc"));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.globalParas().setDevicePixelRatio(1.f);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.setOutputSize(glm::uvec2(size));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Rendering Mode StringIntOption"] = "Normal";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Perspective);
+  camera.setFieldOfView(glm::radians(45.f));
+  const float distance = 2.f * size / std::tan(glm::radians(22.5f));
+  camera.setCamera({0.f, 0.f, distance}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+  engine.camera().set(camera);
+
+  const auto full = directory.filePath(QStringLiteral("full.png"));
+  const auto tiled = directory.filePath(QStringLiteral("tiled.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(full, size, size));
+  const QImage image(full);
+  ASSERT_EQ(image.size(), QSize(size, size));
+  auto& picking = engine.globalParas().pickingManager;
+  for (const auto pixel : {glm::ivec2(tile, center), glm::ivec2(tile, tile)}) {
+    EXPECT_GT(qAlpha(image.pixel(pixel.x, pixel.y)), 0);
+    EXPECT_EQ(qAlpha(image.pixel(pixel.x, pixel.y - 1)), 0);
+    EXPECT_EQ(picking.pickingObjectAtWidgetPos(pixel).objectId, id);
+    EXPECT_GT(picking.depthAtWidgetPos(pixel), 0.f);
+    EXPECT_LT(picking.depthAtWidgetPos(pixel), 1.f);
+  }
+  EXPECT_EQ(qAlpha(image.pixel(2 * tile - 1, tile)), 0);
+  EXPECT_EQ(qAlpha(image.pixel(2 * tile, tile)), 0);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, Z3DScreenShotType::MonoView, tile, 4));
+  EXPECT_TRUE(QImage(tiled) == image);
+}
+
+TEST(Z3DGeometryTest, OpenGLSubpixelSphereAndCone)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the subpixel geometry smoke";
+  }
+  runSubpixelGeometrySmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanSubpixelSphereAndCone)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the subpixel geometry smoke";
+  }
+  runSubpixelGeometrySmoke(RenderBackend::Vulkan);
+}
+
 void runTiledGeometryShadingSmoke(RenderBackend backend)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
@@ -3281,6 +3356,39 @@ void runSwcScaleSmoke(RenderBackend backend)
   state["Size Scale Float"] = 1.5;
   engine.read(id, state);
   checkSurface(15.f);
+
+  // Move a single node between the outer columns of a 3x3 grid. Only
+  // its world-space radius reaches the center tile. Empty tiles before
+  // and after the node must stay clear even when an entire layer is skipped.
+  constexpr int tile = size / 3;
+  const auto tiled = directory.filePath(QStringLiteral("sphere-tiles.png"));
+  state["Rendering Mode StringIntOption"] = "Normal";
+  state["Size Scale Float"] = 1.;
+  transform["Scale Vec3"] = json::value_from(glm::vec3(.1f));
+  engine.globalParas().transparencyMethod.select(backend == RenderBackend::Vulkan
+                                                   ? QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")
+                                                   : QStringLiteral("Dual Depth Peeling"));
+  for (bool onTop : {false, true}) {
+    SCOPED_TRACE(onTop);
+    state["Stay On Top Bool"] = onTop;
+    state["Opacity Float"] = onTop ? 0.5 : 1.;
+    for (int side : {-1, 1}) {
+      SCOPED_TRACE(side);
+      transform["Translation Vec3"] = json::value_from(glm::vec3(side * 20.f, 0.f, 0.f));
+      engine.read(id, state);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+      const QImage full(output);
+      ASSERT_EQ(full.size(), QSize(size, size));
+      const int edge = center + side * (tile / 2);
+      EXPECT_NEAR(qAlpha(full.pixel(edge, center)), onTop ? 128 : 255, 1);
+      EXPECT_EQ(qAlpha(full.pixel(center, center)), 0);
+      EXPECT_EQ(engine.globalParas().pickingManager.pickingObjectAtWidgetPos({edge, center}).objectId, id);
+      const auto nearPlane = engine.camera().get().nearDist();
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, Z3DScreenShotType::MonoView, tile, 4));
+      EXPECT_EQ(QImage(tiled), full);
+      EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), nearPlane);
+    }
+  }
 }
 
 TEST(Z3DGeometryTest, OpenGLSwcClippingPreservesWorldRadii)

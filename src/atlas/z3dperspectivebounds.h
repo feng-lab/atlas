@@ -1,6 +1,7 @@
 #pragma once
 
 #include "z3dcamera.h"
+#include "z3dtiledescriptor.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,6 +35,31 @@ public:
 
   bool operator==(const Z3DPerspectiveBounds&) const = default;
 
+  // The full-frame lens maps NDC to eye XY at unit depth, including the stereo shift.
+  // Over the box's depth interval each side of the guarded tile is linear in depth.
+  // Reject only when the entire box is strictly beyond the same side.
+  [[nodiscard]] static bool
+  outsideTile(const ZBBox<glm::dvec3>& eyeBox, const Z3DTileDescriptor& tile, const glm::vec4& lens, double nearClip)
+  {
+    const double front = -eyeBox.maxCorner.z;
+    const double back = -eyeBox.minCorner.z;
+    if (!(front > nearClip && back >= front)) {
+      return false;
+    }
+    const glm::dvec2 lo(tile.normalizedLeft(), tile.normalizedBottom());
+    const glm::dvec2 hi(tile.normalizedRight(), tile.normalizedTop());
+    const glm::dvec2 scale(lens.x, lens.y);
+    const glm::dvec2 offset(lens.z, lens.w);
+    const auto leftBottom = (2. * lo - 1.) * scale + offset;
+    const auto rightTop = (2. * hi - 1.) * scale + offset;
+    // Allow for float arithmetic in the full-frame pixel-to-ray mapping.
+    const auto margin = projectionError * back * (glm::abs(scale) + glm::abs(offset));
+    const auto minimum = glm::min(front * leftBottom, back * leftBottom) - margin;
+    const auto maximum = glm::max(front * rightTop, back * rightTop) + margin;
+    return eyeBox.maxCorner.x < minimum.x || eyeBox.minCorner.x > maximum.x || eyeBox.maxCorner.y < minimum.y ||
+           eyeBox.minCorner.y > maximum.y;
+  }
+
   // A box entirely outside any one side plane cannot contribute. Retain uncertain boxes,
   // including those crossing the eye plane. Infinity means no constraint from this box.
   [[nodiscard]] double nearestDepth(const ZBBox<glm::dvec3>& box) const
@@ -42,7 +68,6 @@ public:
     // A float view transform can cancel large camera and world coordinates.
     // Allow for the transform and projection before rejecting at any plane.
     const auto magnitude = glm::abs(m_eye) + glm::max(glm::abs(box.minCorner), glm::abs(box.maxCorner));
-    constexpr double projectionError = 16. * std::numeric_limits<float>::epsilon();
     const auto halfSize = box.size() * 0.5 + projectionError * (magnitude.x + magnitude.y + magnitude.z + m_offset);
     const auto depth = glm::dot(m_forward, center);
     const auto extent = glm::dot(glm::abs(m_forward), halfSize);
@@ -60,6 +85,7 @@ public:
   }
 
 private:
+  static constexpr double projectionError = 16. * std::numeric_limits<float>::epsilon();
   glm::dvec3 m_eye;
   glm::dvec3 m_forward;
   double m_offset;
