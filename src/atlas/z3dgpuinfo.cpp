@@ -328,8 +328,9 @@ void Z3DGpuInfo::detectGpuInfo()
 
     glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &m_maxTextureBufferSize);
 
-    //
-    glGetIntegerv(GL_MAX_VIEWPORT_DIMS, &m_maxViewportDims);
+    GLint viewportDims[2]{};
+    glGetIntegerv(GL_MAX_VIEWPORT_DIMS, viewportDims);
+    m_maxViewportDims = std::min(viewportDims[0], viewportDims[1]);
     glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &m_maxRenderbufferSize);
     // Texturing
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &m_maxTexureSize);
