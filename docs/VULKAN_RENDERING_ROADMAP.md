@@ -13,6 +13,12 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
 
 ## 1. Correctness
 
+- [x] **Merge all volume and slice channels.** The Vulkan shader silently ignored layers
+  after the sixteenth. The merge now uses the pipeline's layer count for both projection
+  and depth sorting. On the M5 Pro, the last channel contributed to MIP, direct volume
+  rendering and Z slices at 17, 24, 32 and 64 channels. All 30 comparisons with the previous
+  shader at 2, 3, 4, 8, 15 and 16 channels matched, including overlapping layers at different
+  depths. See `VolumeAndSliceMergeIncludeSeventeenthChannel`.
 - [x] **Preserve block requests under collisions.** At `a4fc4c00`, a ninth distinct ID sharing the same eight probe
   positions could disappear before readback. The three parallel-flush shaders now share a full-cycle probe in
   `Resources/shader/vulkan/include/block_id_workgroup.glslinc`. A 16 × 16 group can contribute at most 1,024 IDs.
@@ -1620,6 +1626,14 @@ changes.
 - [ ] **Validate compute discovery on other drivers before changing the default.** Compare
   first-frame cost, refinement, exact requests and scratch usage under both budgets. Include
   simultaneous tile workers on the Intel Mac and a native discrete GPU driver.
+
+  On the M5 Pro with automatic residency, warm 4K rendering fell from 109 to 78 ms for
+  the 30 GiB volume and from 99 to 57 ms for `testscene1.scene` with PPLL. Each result
+  averages two run medians in opposite orders, excluding initialization and encoding.
+  All 48 PNGs matched their scene reference. At 4K in offscreen Qt, the mixed scene
+  refined in 67 versus 62 ms. The single volume showed no consistent interactive gain.
+  Both modes matched at every camera position after initial loading. The interactive
+  raster path already uses fewer block-ID attachments than a blocking capture.
 - [x] **Measure skipping resident bricks during global MIP.** An isolated M5 Pro Vulkan build
   measured each padded R8 brick after conversion. When the running peak exceeded that maximum
   by more than two intensity levels, it kept the ray steps and skipped texture lookups.

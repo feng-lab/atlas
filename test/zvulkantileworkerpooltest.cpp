@@ -5744,6 +5744,83 @@ TEST(ZVulkanImageDepthTest, SupersampledMipMatchesAcrossTileAndFrameEdges)
   runSupersampledMipEdgeSmoke(RenderBackend::Vulkan);
 }
 
+TEST(ZVulkanImageDepthTest, VolumeAndSliceMergeIncludeSeventeenthChannel)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the multi-channel merge smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto source = directory.filePath(QStringLiteral("channels.nim"));
+  // All channels hit the same depths. Only the last adds green and blue.
+  constexpr size_t channels = 17;
+  ZImg volume(ZImgInfo(32, 32, 16, channels));
+  volume.fill(0);
+  for (size_t c = 0; c < channels; ++c) {
+    for (size_t z = 6; z < 10; ++z) {
+      for (size_t y = 8; y < 24; ++y) {
+        std::fill_n(volume.data<uint8_t>(8, y, z, c), 16, 255);
+      }
+    }
+  }
+  volume.save(source, FileFormat::HDF5Img);
+  ZDoc doc;
+  QString error;
+  const auto id = doc.imgDoc().loadFile(source, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  for (size_t c = 0; c < channels; ++c) {
+    doc.imgDoc().setImgChannelColor(id, c, c == channels - 1 ? col4(255, 255, 255) : col4(255, 0, 0));
+  }
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), RenderBackend::Vulkan);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  engine.camera().setCamera({16.f, 16.f, -72.f}, {16.f, 16.f, 8.f}, {0.f, -1.f, 0.f});
+  engine.camera().setFrustum(2.f * std::atan(0.25f), 1.f, 1.f, 1000.f);
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  const auto output = directory.filePath(QStringLiteral("merge.png"));
+  for (const auto* mode : {"Maximum Intensity Projection", "Direct Volume Rendering"}) {
+    SCOPED_TRACE(mode);
+    state["Compositing StringIntOption"] = mode;
+    QImage reference;
+    for (bool all : {false, true}) {
+      for (size_t c = 1; c <= channels; ++c) {
+        state["Show Channel " + std::to_string(c) + " Bool"] = all || c == channels;
+      }
+      engine.read(id, state);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 64, 64));
+      const QImage image(output);
+      ASSERT_EQ(image.size(), QSize(64, 64));
+      if (!all) {
+        ASSERT_GT(qBlue(image.pixel(32, 32)), 128);
+        reference = image;
+      } else {
+        EXPECT_EQ(image, reference);
+      }
+    }
+  }
+  // Slices merge every channel independently of the volume visibility flags.
+  for (size_t c = 1; c <= channels; ++c) {
+    state["Show Channel " + std::to_string(c) + " Bool"] = false;
+  }
+  state["Show Z Slice Bool"] = true;
+  state["Z Slice Position Int"] = 8;
+  engine.read(id, state);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 64, 64));
+  const QImage slice(output);
+  ASSERT_EQ(slice.size(), QSize(64, 64));
+  EXPECT_GT(qBlue(slice.pixel(32, 32)), 128);
+}
+
 void setOrthographicTestView(Z3DRenderingEngine& engine, float eyeZ)
 {
   engine.setOutputSize(glm::uvec2(320, 240));

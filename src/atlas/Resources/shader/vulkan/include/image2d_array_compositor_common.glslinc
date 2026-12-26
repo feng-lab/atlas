@@ -4,9 +4,6 @@ layout(constant_id = 71) const bool MAX_PROJ_MERGE = false;
 
 layout(location = 0) out vec4 FragData0;
 
-// Upper bound for sorting buffers
-const int MAX_VOLUMES = 16;
-
 void main()
 {
   if (NUM_VOLUMES < 1) { discard; }
@@ -25,8 +22,7 @@ void main()
     // Use nearest depth (min). RESULT_OPAQUE no-hit pixels are encoded as exit depth
     // in the raycaster shaders, so silhouette fill does not override real hits.
     float depth = 1.0;
-    int n = min(NUM_VOLUMES, MAX_VOLUMES);
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < NUM_VOLUMES; ++i) {
       vec4 tmpColor = atlasImage2DArrayColorFetch(ivec3(ivec2(gl_FragCoord.xy), i));
       if (tmpColor.a <= 0.0) continue;
       color = max(color, tmpColor);
@@ -39,12 +35,11 @@ void main()
     return;
   }
 
-  vec4 colors[MAX_VOLUMES];
-  float depths[MAX_VOLUMES];
+  vec4 colors[NUM_VOLUMES];
+  float depths[NUM_VOLUMES];
   int numValid = 0;
-  int n = min(NUM_VOLUMES, MAX_VOLUMES);
 
-  for (int i = 0; i < n; ++i) {
+  for (int i = 0; i < NUM_VOLUMES; ++i) {
     vec4 c = atlasImage2DArrayColorFetch(ivec3(ivec2(gl_FragCoord.xy), i));
     if (c.a > 0.0) {
       colors[numValid] = c;
@@ -74,11 +69,9 @@ void main()
     colors[i + 1] = c;
   }
 
-  vec4 color;
+  vec4 color = colors[0];
   const float epsilon = 1e-6;
-  if (abs(depths[1] - depths[0]) < epsilon) color = max(colors[1], colors[0]);
-  else color = colors[1] + (1.0 - colors[1].a) * colors[0];
-  for (int i = 2; i < numValid; ++i) {
+  for (int i = 1; i < numValid; ++i) {
     if (abs(depths[i] - depths[i - 1]) < epsilon) color = max(color, colors[i]);
     else color = colors[i] + (1.0 - colors[i].a) * color;
   }

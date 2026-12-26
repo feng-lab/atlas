@@ -1762,7 +1762,9 @@ Notes
   - When full-res is active (`!fast && isVolumeDownsampled()`), the renderer:
     - Renders a “block-id” pass (`image3d_raycaster_blockID.frag`) to discover which cache blocks are needed along the rays for the current view.
     - Downloads per-pixel block IDs to CPU, compacts/deduplicates them, and asks `Z3DImg::updateAndUploadPageDirectoryCaches()` to read/upload those blocks.
-    - Then renders per channel into a layer-array target; raycaster and slice layer-array results use the shared image-array compositor algorithm and select its bindless or hybrid depth-push wrapper from the logical device's capabilities.
+    - Render each channel into a layer array. The shared Vulkan compositor merges every populated
+      layer. Use the visible channel count for volumes and the full channel count for slices.
+      Both the bindless and depth-push variants use the same merge logic.
   - Both backends use the [source maximum](Atlas_Image_Paging_and_Progressive_Rendering.md) to skip
     empty image blocks. Reuse it across display ranges only for the same source and pyramid.
     Clear local maxima when replacing the source.
