@@ -34,8 +34,9 @@ ABSL_DECLARE_FLAG(nim::VulkanBlockIdCompactionMethod, atlas_vk_blockid_compactio
 ABSL_DECLARE_FLAG(bool, atlas_benchmark_vk_blockid_compaction);
 ABSL_FLAG(bool,
           atlas_vk_compute_blockid_discovery,
-          false,
-          "Experimental Vulkan compute discovery for paged volumes using GPU-unique compaction. "
+          true,
+          "Discover paged Vulkan volume blocks directly in compute with GPU-unique compaction. "
+          "Disable to use raster discovery. "
           "Other compaction methods and compaction benchmarks use raster discovery.");
 
 ABSL_FLAG(uint32_t,
@@ -46,9 +47,9 @@ ABSL_FLAG(uint32_t,
 ABSL_FLAG(uint32_t,
           atlas_volume_rendering_progressive_blockid_effective_attachments,
           2,
-          "Caps how many Block-ID attachments are processed per progressive 3D volume rendering round. "
+          "Caps groups of four block IDs per ray in each interactive volume refinement round. "
           "Lower values reduce per-round latency (more frequent refinement updates) but may require more rounds "
-          "to converge. Set to 0 to disable the cap and use all available attachments.");
+          "to converge. Set to 0 to use the full configured limit.");
 
 ABSL_FLAG(bool,
           atlas_volume_rendering_sample_lod_transitions,
@@ -92,15 +93,15 @@ uint32_t volumeRoundLimit()
   return volume_refinement::checkedRoundLimit(absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round));
 }
 
-void checkVolumeDiscoveryCapacity(const ImgRaycasterPayload& payload, const ZVulkanResidencyManager& residency)
+void checkVolumeRefinementCapacity(const ImgRaycasterPayload& payload,
+                                   const Z3DScratchResourcePool::RenderTargetLease& output,
+                                   const ZVulkanResidencyManager& residency)
 {
   if (!residency.strictBudgetActive()) {
     return;
   }
 
-  // Count only the textures needed together by raster discovery. The next
-  // accumulator and the channel layers belong to later submissions.
-  CHECK(payload.lastAccumLease && payload.blockIdDiscovery && payload.blockIdDiscovery->target);
+  CHECK(payload.lastAccumLease && payload.currentAccumLease && payload.channelLayerLease && payload.blockIdDiscovery);
   const auto layer = static_cast<size_t>(payload.channelIndexRaw);
   CHECK_LT(layer, payload.visibleChannels.size());
   const auto texels = [](glm::uvec3 size) {
@@ -112,13 +113,20 @@ void checkVolumeDiscoveryCapacity(const ImgRaycasterPayload& payload, const ZVul
     (texels(image.channelDimensions(channel)) + texels(image.imageCacheSize())) * sizeof(uint8_t);
   const uint64_t metadata =
     (texels(image.pageDirectorySize()) + texels(image.pageTableCacheSize())) * sizeof(glm::uvec4);
-  const uint64_t minimum = samples + metadata + payload.blockIdDiscovery->target->estimatedBytes() +
-                           payload.lastAccumLease->estimatedBytes() +
-                           (payload.entryExitLease ? payload.entryExitLease->estimatedBytes() : 0u);
+  // The raster targets can be reclaimed before drawing. Allow for the larger
+  // of discovery and the refinement cycle, which keeps both accumulators,
+  // the channel layers and the merged output across submissions.
+  const auto& target = payload.blockIdDiscovery->target;
+  const uint64_t discovery = target ? target->estimatedBytes() : 0u;
+  const uint64_t draw =
+    payload.currentAccumLease->estimatedBytes() + payload.channelLayerLease->estimatedBytes() + output.estimatedBytes();
+  const uint64_t estimate = samples + metadata + payload.lastAccumLease->estimatedBytes() +
+                            (payload.entryExitLease ? payload.entryExitLease->estimatedBytes() : 0u) +
+                            std::max(discovery, draw);
   const auto budget = residency.effectiveBrokerBudgetBytes();
-  if (minimum > budget) {
+  if (estimate > budget) {
     throw Z3DExportCapacityError(
-      fmt::format("Vulkan volume discovery needs at least {} bytes with a budget of {} bytes.", minimum, budget));
+      fmt::format("Vulkan volume refinement estimates {} bytes with a budget of {} bytes.", estimate, budget));
   }
 }
 
@@ -586,8 +594,8 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   const VulkanProgressivePhase phase = m_vulkanProgressivePhase[eye];
   switch (phase) {
     case VulkanProgressivePhase::BlockIdDiscovery: {
-      // The shader, render target and compactor use the same prefix. Captures
-      // retain the full configured count even when interactive refinement is capped.
+      // Keep the same four-ID groups per ray with or without raster targets.
+      // Captures retain the full count even when interactive refinement is capped.
       const uint32_t cap = common.interactiveProgressivePaging
                              ? absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments)
                              : 0u;
@@ -606,9 +614,6 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
                                                                                 static_cast<int>(attachments),
                                                                                 /*scale=*/1.0,
                                                                                 RenderBackend::Vulkan));
-        if (!interactiveProgressivePaging) {
-          checkVolumeDiscoveryCapacity(common, pool.ensureVulkanDevice().residencyManager());
-        }
       }
 
       common.stage = ImgRaycasterPayload::Stage::ProgressiveBlockId;
@@ -734,6 +739,10 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
 
     if (stage == ImgRaycasterPayload::Stage::ProgressiveBlockId && stagePayload.roundIndexRaw == 0 &&
         stagePayload.channelIndexRaw >= 0) {
+      if (!interactiveProgressivePaging) {
+        const auto& residency = m_rendererBase.scratchPool().ensureVulkanDevice().residencyManager();
+        checkVolumeRefinementCapacity(stagePayload, outputLease, residency);
+      }
       // GL parity: clear the "last" raycast accumulators at the start of a channel (round 0)
       // before any block-ID or raycast shaders sample them.
       //

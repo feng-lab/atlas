@@ -2303,7 +2303,8 @@ TEST(ZVulkanImagePagingTest, ComputeDiscoveryMatchesRasterAcrossRoundsWithoutBlo
   EXPECT_TRUE(raster.hasBlockIdTarget);
 
   PagedEndpointCapture compute;
-  ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "true"));
+  const auto discovery = getCommandLineFlagInfoOrDie("atlas_vk_compute_blockid_discovery");
+  ASSERT_TRUE(setCommandLineOption(discovery.name, discovery.defaultValue));
   ASSERT_NO_FATAL_FAILURE(runPagedEndpointSmoke(RenderBackend::Vulkan, &compute));
   EXPECT_FALSE(compute.hasBlockIdTarget);
   EXPECT_EQ(compute.forward, raster.forward);
@@ -5077,11 +5078,8 @@ TEST(Z3DImagePagingTest, OpenGLCameraReturnPreservesPagedMipAndSliceAfterSlotReu
   runPagedCameraReturnSmoke(RenderBackend::OpenGL);
 }
 
-TEST(ZVulkanImagePagingTest, SubdividesVolumeBeforeOversizedRasterDiscovery)
+void runVolumeCapacitySmoke(bool compute, int size)
 {
-  if (!vulkanSmokeEnabled()) {
-    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the volume capacity smoke";
-  }
   auto ownedApplication = makeSmokeTestApplicationIfNeeded();
   absl::FlagSaver flagSaver;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
@@ -5089,7 +5087,9 @@ TEST(ZVulkanImagePagingTest, SubdividesVolumeBeforeOversizedRasterDiscovery)
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
   ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
   ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "8"));
-  ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "false"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_blockid_compaction_method", "append_storage_parallel_flush_gpu_unique"));
+  ASSERT_TRUE(setCommandLineOption("atlas_benchmark_vk_blockid_compaction", "false"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", compute ? "true" : "false"));
   ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
@@ -5113,9 +5113,6 @@ TEST(ZVulkanImagePagingTest, SubdividesVolumeBeforeOversizedRasterDiscovery)
   engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
   engine.camera().setCamera({630.f, 80.f, -768.f}, {630.f, 80.f, 32.f}, {0.f, -1.f, 0.f});
 
-  // Eight full-size block-ID outputs and the image cache fill the budget
-  // before the last accumulator is counted. The four children fit.
-  constexpr int size = 1024;
   constexpr int border = 16;
   const auto capture = [&](const QString& name, int tile) {
     const auto path = directory.filePath(name);
@@ -5131,6 +5128,25 @@ TEST(ZVulkanImagePagingTest, SubdividesVolumeBeforeOversizedRasterDiscovery)
   EXPECT_EQ(retries.count(), 1u);
   EXPECT_EQ(capture(QStringLiteral("repeat.png"), size), split);
   EXPECT_EQ(retries.count(), 2u);
+}
+
+TEST(ZVulkanImagePagingTest, SubdividesVolumeBeforeOversizedRasterDiscovery)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the volume capacity smoke";
+  }
+  // Eight raster outputs and the image cache fill the budget before the last accumulator is counted.
+  runVolumeCapacitySmoke(/*compute=*/false, 1024);
+}
+
+TEST(ZVulkanImagePagingTest, SubdividesBeforeComputeDiscoveryWhenRefinementExceedsBudget)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the volume capacity smoke";
+  }
+  // Discovery fits without raster outputs. The two accumulators, channel layers
+  // and merged output together exceed the space left by the image cache.
+  runVolumeCapacitySmoke(/*compute=*/true, 1536);
 }
 
 void runSliceCaptureRetrySmoke(RenderBackend backend)

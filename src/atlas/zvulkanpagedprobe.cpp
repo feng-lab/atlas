@@ -67,11 +67,6 @@ struct ZVulkanPagedProbe::Impl
   {
     CHECK(device);
     const auto& gpu = context.physicalDevice();
-    const auto family = context.queueFamilyIndices().graphicsFamily;
-    CHECK(family.has_value());
-    if (!(gpu.getQueueFamilyProperties().at(*family).queueFlags & vk::QueueFlagBits::eCompute)) {
-      throw ZException("The selected Vulkan graphics queue cannot run the sampling probe");
-    }
     if (!(gpu.getFormatProperties(kFormat).optimalTilingFeatures &
           vk::FormatFeatureFlagBits::eSampledImageFilterLinear)) {
       throw ZException("The selected Vulkan device lacks linear R8_UNORM filtering");

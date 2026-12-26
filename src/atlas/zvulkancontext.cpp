@@ -980,29 +980,6 @@ void ZVulkanContext::pickPhysicalDevice()
   LOG(INFO) << fmt::format("  Driver Version: {}", versionToString(selected.driverVersion));
 }
 
-ZVulkanContext::QueueFamilyIndices ZVulkanContext::findQueueFamilies(vk::raii::PhysicalDevice& physicalDevice) const
-{
-  QueueFamilyIndices indices;
-
-  std::vector<vk::QueueFamilyProperties> queueFamilies = physicalDevice.getQueueFamilyProperties();
-
-  // Find queue family with graphics support
-  for (uint32_t i = 0; i < queueFamilies.size(); i++) {
-    if (queueFamilies[i].queueFlags & vk::QueueFlagBits::eGraphics) {
-      indices.graphicsFamily = i;
-    }
-
-    // For now, using the same queue for presentation
-    indices.presentFamily = i;
-
-    if (indices.isComplete()) {
-      break;
-    }
-  }
-
-  return indices;
-}
-
 ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDevice& physicalDevice) const
 {
   ZVulkanDeviceSupport result;
@@ -1015,8 +992,7 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
   result.maxPerSetDescriptors = maintenance3.maxPerSetDescriptors;
   result.maxMemoryAllocationSize = maintenance3.maxMemoryAllocationSize;
   const auto extensions = physicalDevice.enumerateDeviceExtensionProperties();
-  const auto queueFamilies = findQueueFamilies(physicalDevice);
-  result.graphicsFamily = queueFamilies.graphicsFamily;
+  result.graphicsFamily = ZVulkanDeviceSupport::renderQueueFamily(physicalDevice.getQueueFamilyProperties());
   result.maxBufferSize = properties2.get<vk::PhysicalDeviceMaintenance4Properties>().maxBufferSize;
   result.maxStorageBufferRange = properties.limits.maxStorageBufferRange;
   result.maxComputeWorkGroupCountX = properties.limits.maxComputeWorkGroupCount[0];
@@ -1030,8 +1006,8 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
     reject(ZVulkanDeviceSupport::RejectionCode::ApiVersion,
            fmt::format("Vulkan 1.3 is required, device exposes {}", versionToString(properties.apiVersion)));
   }
-  if (!queueFamilies.graphicsFamily.has_value()) {
-    reject(ZVulkanDeviceSupport::RejectionCode::GraphicsQueue, "no graphics-capable queue family");
+  if (!result.graphicsFamily.has_value()) {
+    reject(ZVulkanDeviceSupport::RejectionCode::GraphicsQueue, "no queue family supports both graphics and compute");
   }
 
 #ifdef __APPLE__

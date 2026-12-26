@@ -219,9 +219,6 @@ private:
   void logBindlessSampledImageCapacities() const;
   ZVulkanDeviceSupport evaluateDeviceSupport(vk::raii::PhysicalDevice& physicalDevice) const;
 
-  // Find queue families that support required operations
-  QueueFamilyIndices findQueueFamilies(vk::raii::PhysicalDevice& physicalDevice) const;
-
   // Vulkan RAII objects
   const uint32_t m_frameSlotCount;
   const std::optional<DeviceSelection> m_exactSelection;

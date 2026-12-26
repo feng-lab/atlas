@@ -1271,14 +1271,15 @@ Vulkan Block-ID Compaction
   logs the fallback to GPU-unique compaction and skips oversized raw benchmark methods. A raw slice
   request beyond the limit reports an error before allocation. Dense readback supports volume and planar
   raycaster passes. Standalone slices use append methods.
-- Set `--atlas_vk_compute_blockid_discovery=true` to test direct volume discovery with GPU-unique compaction.
-  It traces one ray per output pixel and marks the bitset without intermediate block-ID images. Both volume
-  paths index the previous depth by output pixel and ignore `--atlas_blockid_rt_scale`. Slices, planar views,
-  other compaction methods and compaction benchmarks keep the raster path. Compare emitted IDs and empty
-  four-ID bands across paths. Compute counts occupied workgroups per band, so raw counts can differ.
+- With GPU-unique compaction, volumes use compute discovery by default. Each output pixel traces a ray
+  and marks the bitset directly. The attachment limits still control how many groups of four IDs each ray
+  can request. Set `--atlas_vk_compute_blockid_discovery=false` for a raster comparison. Both paths ignore
+  `--atlas_blockid_rt_scale` and use the full output grid. Slices, planar views, other compaction methods and
+  compaction benchmarks keep raster discovery. Compare emitted IDs and empty four-ID bands across paths.
+  Compute counts occupied workgroups per band, so raw counts can differ.
 - Methods:
   - `--atlas_vk_blockid_compaction_method=append_storage_parallel_flush_gpu_unique|append_storage_parallel_flush|append_sampled_parallel_flush|dense_bitset_readback|dense_bitset_flags_readback`
-    - `append_storage_parallel_flush_gpu_unique` (default): Read via `uimage2D + imageLoad` with the append-style workgroup-local scan, atomically mark IDs into a GPU bitset, emit a unique ID payload on GPU, and read back only `unique_count * sizeof(uint32_t)`.
+    - `append_storage_parallel_flush_gpu_unique` (default) emits unique IDs from the GPU bitset. Raster discovery first populates the bitset from the storage images. Read back only `unique_count * sizeof(uint32_t)` bytes of IDs.
     - `append_sampled_parallel_flush`: Read via `usampler2D + texelFetch`, append workgroup-local unique IDs, and flush the local table cooperatively across the workgroup.
     - `append_storage_parallel_flush`: Read via `uimage2D + imageLoad`, append workgroup-local unique IDs, and flush the local table cooperatively across the workgroup.
     - `dense_bitset_readback`: Read via `uimage2D + imageLoad`, atomically OR IDs into a dense SSBO bitset, and read back/scan that bitset on CPU.
@@ -1760,9 +1761,10 @@ Notes
 
 - Block-ID pass and Full-Res Cache
   - When full-res is active (`!fast && isVolumeDownsampled()`), the renderer:
-    - Renders a “block-id” pass (`image3d_raycaster_blockID.frag`) to discover which cache blocks are needed along the rays for the current view.
-    - Downloads per-pixel block IDs to CPU, compacts/deduplicates them, and asks `Z3DImg::updateAndUploadPageDirectoryCaches()` to read/upload those blocks.
-    - Render each channel into a layer array. The shared Vulkan compositor merges every populated
+    - Discovers the bricks needed along unfinished rays. OpenGL collects per-pixel IDs on the CPU.
+      Vulkan normally returns a compact list from the GPU.
+    - Passes the IDs to `Z3DImg::updateAndUploadPageDirectoryCaches()` to load missing bricks.
+    - Renders each channel into a layer array. The shared Vulkan compositor merges every populated
       layer. Use the visible channel count for volumes and the full channel count for slices.
       Both the bindless and depth-push variants use the same merge logic.
   - Both backends use the [source maximum](Atlas_Image_Paging_and_Progressive_Rendering.md) to skip
@@ -2301,7 +2303,7 @@ Vulkan device selection
   their immutable Vulkan device UUID as the final ascending tie-break, so independently launched export workers resolve the
   same sorted indices even if the driver enumeration order differs. UUID does not override any capability preference and is
   included in the device log. `ZVulkanDeviceSupport` evaluates each device once against the complete Atlas contract: Vulkan
-  1.3, graphics queue, portability extension and triangle-fan support where applicable,
+  1.3, a queue supporting both graphics and compute, portability extension and triangle-fan support where applicable,
   clip/blend/non-solid-fill/fragment-store features and limits, compute workgroup dimensions, dynamic
   rendering/synchronization2, descriptor indexing/capacity (including the shared OIT layout, eight-output
   Block-ID rendering, and PPLL combined fragment outputs), and required image format/usage/filtering combinations.

@@ -53,6 +53,19 @@ void enableThreadsafeDeathTests()
   GTEST_FLAG_SET(death_test_style, "threadsafe");
 }
 
+TEST(ZVulkanDeviceSupportTest, RenderQueueMustSupportGraphicsAndComputeTogether)
+{
+  std::vector<vk::QueueFamilyProperties> families(2);
+  families[0].queueFlags = vk::QueueFlagBits::eGraphics;
+  families[1].queueFlags = vk::QueueFlagBits::eCompute;
+  EXPECT_FALSE(ZVulkanDeviceSupport::renderQueueFamily(families).has_value());
+
+  families[1].queueFlags |= vk::QueueFlagBits::eGraphics;
+  EXPECT_EQ(ZVulkanDeviceSupport::renderQueueFamily(families), 1u);
+  families[0].queueFlags |= vk::QueueFlagBits::eCompute;
+  EXPECT_EQ(ZVulkanDeviceSupport::renderQueueFamily(families), 0u);
+}
+
 TEST(ZVulkanDeviceSupportTest, AutomaticSelectionUsesFirstCompatibleDevice)
 {
   const std::vector<ZVulkanDeviceSupport> devices{incompatibleSupport("first rejection"),

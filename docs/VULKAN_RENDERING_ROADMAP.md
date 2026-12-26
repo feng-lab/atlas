@@ -782,7 +782,7 @@ changes.
   six-frame 8K video byte for byte, including separate checks of volume
   traversal and a legacy backend switch. See `MeshLodExportRequiresVisibleRows`
   for cancellation, failed writes and immediate retry.
-- [x] **Match Vulkan block-ID discovery to the active outputs.** Interactive volume refinement uses
+- [x] **Match Vulkan raster discovery to the active outputs.** Interactive raster discovery uses
   two RGBA32UI targets by default. The fragment module writes exactly the leased count and traverses
   up to four IDs per target. At an unscaled 3840 × 2160 this requires 253 MiB instead of 1,013 MiB
   for eight outputs, before allocation overhead. Captures keep the full configured count. Slices
@@ -1227,6 +1227,14 @@ changes.
   tiles, 67 and 435 pixels differed respectively, all on the bounding box. Hiding the box
   restored exact agreement. This check catches passes whose required textures alone exceed
   a strict budget. Allocation overhead or other pinned resources can still exhaust memory.
+- [x] **Check the volume draw as well as discovery under strict budgets.** Compute skipped
+  the raster target check and four oversized captures failed during refinement. Estimate the
+  larger of the two texture footprints before the first request for each channel. On the
+  M5 Pro, all five 4096² and 5120² captures of the 30 GiB scene matched raster at 1,680
+  or 2,048 MiB, including proxy rays. With analytic rays at 4096² and 2,048 MiB, a forced
+  single tile fit with compute but took 14.0 s to render. Raster split it into four regions
+  and took 10.9 s. Keep normal tiling. Both paths still exceeded the synthetic 256 MiB
+  limit on a 1664² fixture after subdivision. The 1536² control passed on both paths.
 - [ ] **Reduce repeated cache restores in mixed scenes.** A private 128 MiB per-channel
   image cache eliminated 3,979 host restores at 2,048 MiB in the camera test but saved
   none at 1,680 MiB. At 1,680 MiB it increased submissions from 148 to 238 across two
@@ -1584,8 +1592,8 @@ changes.
   count and 10.9 ms for store. Fragment counts and alpha matched. Ordering
   exact depth ties in diagnostic copies reproduced all 24 PNGs. The specific
   hardware or scheduling mechanism remains open.
-- [x] **Add opt-in compute discovery for paged volumes.** Use
-  `--atlas_vk_compute_blockid_discovery=true` with GPU-unique compaction. Both paths share
+- [x] **Use compute discovery by default for paged volumes with GPU-unique compaction.**
+  Set `--atlas_vk_compute_blockid_discovery=false` to compare raster discovery. Both paths share
   traversal and visit each output pixel. Compute marks the bitset directly and reuses list
   emission and CPU paging. Planar views, slices and the compaction benchmark retain raster targets.
 
@@ -1623,9 +1631,7 @@ changes.
   19.69 s with automatic residency and from 26.98 to 25.15 s at 1,680 MiB.
   Keep the interactive shader unchanged. Explicit texture LOD and groups of three or five
   samples gave no consistent improvement over the 7.54 ms median pan-to-paint time.
-- [ ] **Validate compute discovery on other drivers before changing the default.** Compare
-  first-frame cost, refinement, exact requests and scratch usage under both budgets. Include
-  simultaneous tile workers on the Intel Mac and a native discrete GPU driver.
+- [x] **Measure discovery during motion and repeated captures.**
 
   On the M5 Pro with automatic residency, warm 4K rendering fell from 109 to 78 ms for
   the 30 GiB volume and from 99 to 57 ms for `testscene1.scene` with PPLL. Each result
@@ -1634,6 +1640,27 @@ changes.
   refined in 67 versus 62 ms. The single volume showed no consistent interactive gain.
   Both modes matched at every camera position after initial loading. The interactive
   raster path already uses fewer block-ID attachments than a blocking capture.
+
+  In a separate 30 GiB trace, preparing raster compaction took 26.18 ms per warm 4K
+  capture versus 0.04 ms with compute. With two equal tiles at 4096 × 2048, both took
+  about 0.03 ms. At 4094 × 2048 the two tile widths alternated and preparation took
+  31.36 versus 0.02 ms. All 60 PNGs matched within their layouts. These intervals
+  include driver work before command recording.
+
+  On the M5 Pro the new default matched the raster override in all 400 PNGs and
+  2,912 paging records across eight paired 50-frame 4K exports. With automatic
+  residency, discovery and compaction took less GPU time in all six pairs, averaging
+  2.42 s with raster and 2.24 s with compute. Total rendering was mixed at 13.75
+  versus 13.96 s. Two compute runs after dataset changes spent about 1.2 s longer
+  filling pages. A separate raster warm-up reproduced the slower fill. The two
+  subsequent pairs in opposite orders averaged 13.84 versus 13.63 s. At 1,680 MiB
+  the two pairs averaged 16.77 versus 16.31 s. Strict budgets disable GPU timestamps.
+- [ ] **Separate first-load paging costs from discovery.** Compare source reads, decompression,
+  cache insertion and upload waits for identical requests after opening a different large
+  volume and on repeat visits. Include interactive refinement and blocking captures.
+- [ ] **Compare compute discovery on additional drivers.** Check first-frame cost, refinement,
+  exact requests and scratch usage under both budgets. Include simultaneous tile workers
+  on the Intel Mac and a native discrete GPU driver.
 - [x] **Measure skipping resident bricks during global MIP.** An isolated M5 Pro Vulkan build
   measured each padded R8 brick after conversion. When the running peak exceeded that maximum
   by more than two intensity levels, it kept the ray steps and skipped texture lookups.

@@ -290,11 +290,13 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
     sentinels. Keep the IDs of known-empty bricks so their page tables remain mapped during the draw. An empty
     brick samples the zero entry of the transfer function. For unmapped bricks the slice shader samples the resident preview.
   - Files: src/atlas/z3dimgslicerenderer.cpp:268, 304, 315
-- 3D Raycaster:
-  - Shader: `image3d_raycaster_blockID.frag`
-  - Render a screen quad using ray entry/exit and the previous accumulators to discover requests on unfinished rays. The pool may provide multiple RGBA32UI attachments. Keep per-attachment occupancy separate from the set of requested IDs when deciding whether another pass is needed.
-  - Files: src/atlas/z3dimgraycasterrenderer.cpp:1264, 1312, 1375
-- Vulkan slices and volumes share the parallel-flush shaders. Each 16 × 16 workgroup deduplicates the active lanes in a table with room for all inputs. The default path combines the groups in a global bitset and emits a unique list. See the [developer guide](DEVELOPER_GUIDE.md) for alternate methods and the [rendering roadmap](VULKAN_RENDERING_ROADMAP.md) for regression checks.
+- Volume discovery uses ray entry and exit positions and the previous accumulators to find requests
+  on unfinished rays. Vulkan normally marks a global bitset directly in compute. OpenGL and the
+  Vulkan raster path write IDs into RGBA32UI attachments.
+- Vulkan can also populate the bitset from raster targets, including slice and planar requests.
+  Both paths emit the same unique ID list. Keep occupancy separate from the set of requested IDs
+  when deciding whether another pass is needed. See the [developer guide](DEVELOPER_GUIDE.md)
+  for alternate methods.
 
 4.2) Upload Missing Bricks and Update Caches
 
@@ -383,7 +385,7 @@ Raycaster Progressive Accumulation (3D)
 - Completion
   - The fast preview and the discovery pass consume no raycast rounds. Count each full-resolution draw against
     the current visible channel of the current eye. A blocking capture uses the exact output grid for discovery.
-  - An empty active attachment proves the request list has room to spare. A draw can finish the channel when
+  - An empty group of four IDs across all rays proves the request list has room to spare. A draw can finish the channel when
     all requested pages were filled and discovery still describes the page tables. Eviction can invalidate
     known-empty bricks that volume discovery skipped. A volume with no requested IDs still needs a draw because
     some rays may sample the resident coarsest level.
@@ -391,6 +393,9 @@ Raycaster Progressive Accumulation (3D)
     generation. The filter submits the matching draw and merge before it yields to the compositor. See the
     [cache protection rule](DEVELOPER_GUIDE.md) for the lifetime across submissions.
     Finish volume refinement before paging slices that use the same cache.
+  - Under a strict Vulkan memory budget, blocking captures check the texture footprint of both discovery
+    and refinement before requesting bricks. If either estimate exceeds the budget, the export retries
+    with smaller regions. Allocation overhead and other resident resources can still limit a capture.
   - When the round limit is reached, the first missing page ends the ray. Both shaders resolve the accumulated
     samples through the usual color and depth path. This needs no extra draw, page request or readback.
   - A failed read leaves the page unmapped for a later retry. Only a successful read or empty-block metadata
@@ -413,7 +418,7 @@ Slice Progressive Accumulation (2D Slices from 3D)
 
 Block‑ID Encoding and Mapping
 
-- Shaders emit a 32‑bit logical block ID per pixel; the CPU maps this ID to (x,y,z,level) with `m_posToBlockIDs[level]` and per‑level dimensions, then to a page‑table entry key.
+- The CPU maps each 32-bit logical block ID to (x,y,z,level) with `m_posToBlockIDs[level]` and per-level dimensions, then to a page-table entry key.
 - Uniforms for block‑ID and render shaders include:
   - `page_directory_bases`, `page_table_block_size`, `image_dimensions[level]`, `voxel_world_sizes[level]`, `image_block_size`, `pos_to_block_ids[level]`
   - For render: `image_address_to_normalized_texture_coord` and bound textures `page_directory`, `page_table_cache`, `image_cache`, and the base `volume`
@@ -422,7 +427,7 @@ Block‑ID Encoding and Mapping
 Scratch Pool Usage
 
 - All heavy render targets are acquired via `Z3DScratchResourcePool` and returned automatically when RAII leases go out of scope or are explicitly `release()`d.
-  - Block‑ID RT: `acquireBlockIdRenderTarget(...)` (R32UI for Vulkan slices and planar cuts, RGBA32UI otherwise)
+  - Only raster discovery calls `acquireBlockIdRenderTarget(...)` (R32UI for Vulkan slices and planar cuts, RGBA32UI otherwise).
   - Entry/exit RT: `acquireEntryExitRenderTarget(...)` (2‑layer RGBA32F array)
   - Layer array RT: `acquireLayerArrayRenderTarget(...)` (color+depth arrays)
   - Raycast accumulators: `acquireRaycastAccumulatorRenderTarget(...)` (color + ray depth)
@@ -554,8 +559,7 @@ Full‑Resolution Progressive Raycaster (paged bricks)
 
 Block‑ID Discovery (raycaster path)
 
-- Emits up to 32 logical block IDs per pixel (8 uvec4 MRT) to drive CPU brick uploads.
-  - src/atlas/Resources/shader/image3d_raycaster_blockID.frag:1
+- Each ray can request up to 32 logical block IDs. Only raster discovery needs an attachment for each group of four.
 - Traversal mirrors the progressive ray LOD/step logic; collects IDs when page directory/table is UNMAPPED or MAPPED‑but‑needed; skips EMPTY.
 - Binding & readback: src/atlas/z3dimgraycasterrenderer.cpp:1277, 1303
 

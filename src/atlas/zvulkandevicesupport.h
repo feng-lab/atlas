@@ -325,6 +325,18 @@ struct ZVulkanDeviceSupport
     return result;
   }
 
+  // Graphics and compute commands share the same command pool and queue.
+  [[nodiscard]] static std::optional<uint32_t> renderQueueFamily(std::span<const vk::QueueFamilyProperties> families)
+  {
+    constexpr auto required = vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute;
+    for (uint32_t i = 0; i < families.size(); ++i) {
+      if ((families[i].queueFlags & required) == required) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  }
+
   // An explicit index is a best-effort preference. If it cannot be honored,
   // automatic selection chooses the first compatible device from the already
   // preference-sorted list and returns a warning for the caller to log.
