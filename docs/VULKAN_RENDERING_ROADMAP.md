@@ -712,6 +712,22 @@ changes.
   storage from 265.70 to 202.42 MiB. Final PNG compression stayed unchanged. The
   OpenGL and restricted Vulkan runs also matched all 50 reference images per backend
   and their respective 334 and 454 paging records.
+- [ ] **Evaluate faster PNG compression for temporary video frames.** A diagnostic
+  build used zlib level 4 instead of 6 for assembled animation PNGs. On the M5 Pro,
+  all 108 decoded frames matched. Mean Vulkan export times exclude application
+  startup and video encoding. Each workload ran in both orders.
+
+  | Tiled animation | Pairs | Level 6 | Level 4 | File size change |
+  |---|---:|---:|---:|---:|
+  | 201 SWCs and three meshes, 16 frames at 4K | 2 | 3.63 s | 3.37 s | +7.8% |
+  | Same view, eight frames at 8K | 2 | 5.17 s | 4.92 s | +6.4% |
+  | Zoom through 69 meshes, six frames at 4K | 2 | 2.93 s | 2.75 s | +0.4% |
+  | Same zoom, six frames at 8K | 4 | 8.61 s | 7.39 s | +0.3% |
+  | Two images from `test.animation3d`, six frames at 4K | 4 | 2.04 s | 2.17 s | +11.5% |
+
+  On the volume animation, time after the last tile fell from 0.30 to 0.21 s.
+  Earlier work varied enough to outweigh the saving. Measure through video
+  encoding and include disk use before changing how Atlas writes temporary frames.
 - [x] **Match Vulkan block-ID discovery to the active outputs.** Interactive volume refinement uses
   two RGBA32UI targets by default. The fragment module writes exactly the leased count and traverses
   up to four IDs per target. At an unscaled 3840 × 2160 this requires 253 MiB instead of 1,013 MiB
@@ -1086,6 +1102,11 @@ changes.
   Replaying the same subdivisions with automatic budgeting matched exactly for depth peeling and
   within one level for PPLL. Different region boundaries still produce small rasterization differences.
   Starting at 1,080 saved 13–15% of the 8K tile phase under pressure but cost 16% on automatic PPLL.
+- [x] **Check PPLL buffer limits in the interactive view.** Apply the same device
+  limits before counting fragments and before allocating their records. When a
+  view exceeds a limit, report the error and allow a smaller view to render.
+  Exports still subdivide. `VulkanPpllRecoversAfterInteractiveBufferLimit` covers
+  an oversized fragment list and a successful resize on the same engine.
 - [x] **Preserve saved camera poses at interior keys and during stationary Center segments.**
   Reconstructing the eye from the rotation and distance shifted a held 4K view even without subdivision.
   Restoring the key directly kept repeated poses identical for depth peeling and within one level for
@@ -1380,6 +1401,19 @@ changes.
   picking on both backends. Desktop screenshots and interactive tiles retain it.
 - [ ] Repeat the compact PPLL and local sorting comparisons on a discrete GPU.
   Measure transparency and picking separately and warm every frame in flight.
+- [x] **Compare separate PPLL color, depth and sort arrays.** Keep the 24-byte
+  records. On the M5 Pro, separating the arrays saved one 4-byte write per
+  fragment with the same allocation. With 201 translucent SWCs and three meshes
+  at 4K, 2×2 supersampling produced 80,687,171 fragments. In two opposite-order
+  runs of 18 untiled frames, skipping the first two, mean warm GPU medians fell
+  from 45.84 to 44.32 ms. Store fell from 21.72 to 21.27 ms and the batch
+  containing resolve from 12.43 to 11.27 ms.
+
+  With default tiling and profiling off, PNG exports took 3.65 → 3.63 s for
+  16 frames at 4K and 5.11 → 5.04 s for eight at 8K. A six-frame 8K zoom
+  through 69 translucent meshes took 8.46 → 8.52 s with a warm cache. Each
+  comparison ran in both orders and all images matched. The small, inconsistent
+  export gains do not justify changing the buffer layout.
 - [x] **Write complete PPLL records and reduce local scan barriers.** Initializing
   the existing sort field completed each 24-byte write. Writing that field separately
   gave a similar speedup on the M5 Pro. The Sklansky scan uses eight barriers instead

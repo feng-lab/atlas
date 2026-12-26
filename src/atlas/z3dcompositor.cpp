@@ -14,6 +14,7 @@
 #include "zimg.h"
 #include "zimgformat.h"
 #include "z3dexportcapacityerror.h"
+#include "zexception.h"
 #include "zvulkandevice.h"
 #include "zvulkancontext.h"
 #include "zvulkanppllstorage.h"
@@ -5358,10 +5359,17 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   const auto& limits = vulkanBackend->device().context().selectedDeviceSupport();
   const auto maxBuffer =
     std::min<uint64_t>({limits.maxStorageBufferRange, limits.maxBufferSize, limits.maxMemoryAllocationSize});
-  if (!m_progressiveRendering) {
-    if (countStorage.pixelBufferBytes() > maxBuffer) {
-      throw Z3DExportCapacityError("Vulkan PPLL pixel buffers exceed the device storage buffer limit.");
+  // The descriptor covers the whole buffer, even when the device has more free memory.
+  const auto bufferTooLarge = [this](const char* message) {
+    if (m_progressiveRendering) {
+      throw ZException(fmt::format("{} Reduce anti-aliasing or the size of the 3D view.", message));
     }
+    throw Z3DExportCapacityError(message);
+  };
+  if (countStorage.pixelBufferBytes() > maxBuffer) {
+    bufferTooLarge("Vulkan PPLL pixel buffers exceed the device storage buffer limit.");
+  }
+  if (!m_progressiveRendering) {
     checkTransparencyExportBudget(*vulkanBackend,
                                   "PPLL count",
                                   targetLease,
@@ -5560,8 +5568,8 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
       maxBlockIdx = i;
     }
     totalFragments64 += static_cast<uint64_t>(sum);
-    if (!m_progressiveRendering && totalFragments64 > maxBuffer / ZVulkanPPLLStorage::kFragmentStride) {
-      throw Z3DExportCapacityError("Vulkan PPLL fragments exceed the device storage buffer limit.");
+    if (totalFragments64 > maxBuffer / ZVulkanPPLLStorage::kFragmentStride) {
+      bufferTooLarge("Vulkan PPLL fragments exceed the device storage buffer limit.");
     }
   }
   if (!m_progressiveRendering) {

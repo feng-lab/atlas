@@ -6404,6 +6404,60 @@ TEST(Z3DGeometryTest, VulkanPeelsTranslucentSwc)
   runTranslucentSwcPeelingSmoke(RenderBackend::Vulkan);
 }
 
+TEST(Z3DGeometryTest, VulkanPpllRecoversAfterInteractiveBufferLimit)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test interactive PPLL limits";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+
+  // 240 full-screen triangles at 1024 x 768 need more than UINT32_MAX bytes
+  // of records. Only the small pixel buffers should be allocated for the count.
+  ZMesh mesh;
+  mesh.setVertices(std::vector<glm::vec3>{
+    {-100, -100, 48},
+    {64,   200,  48},
+    {230,  -100, 48}
+  });
+  std::vector<uint32_t> indices;
+  for (int i = 0; i < 240; ++i) {
+    indices.insert(indices.end(), {0, 1, 2});
+  }
+  mesh.setIndices(indices);
+  mesh.generateNormals();
+  ZDoc doc;
+  const auto id = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("layers"), {}, json::object{});
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Opacity Float"] = 0.5;
+  engine.read(id, state);
+  setOrthographicTestView(engine, -50.f);
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+  engine.clearNewRenderingFlag();
+  engine.setOutputSize({1024, 768});
+  engine.renderFast();
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_TRUE(errors.takeFirst().at(0).toString().contains("PPLL fragments"));
+  EXPECT_FALSE(engine.hasNewRenderingFlag());
+
+  engine.setOutputSize({64, 48});
+  engine.renderFast();
+  ASSERT_TRUE(errors.isEmpty());
+  QImage frame;
+  ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, RenderBackend::Vulkan, frame));
+  EXPECT_EQ(frame.pixelColor(32, 24).alpha(), 255);
+}
+
 void configurePpllStackScene(Z3DRenderingEngine& engine, size_t id, size_t opaqueId)
 {
   engine.init();
