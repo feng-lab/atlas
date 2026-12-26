@@ -7234,6 +7234,98 @@ TEST(ZVulkanImageDepthTest, OpaqueSliceOccludesOnlyTheVolumeBehindIt)
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(directory.filePath(QStringLiteral("delayed-top.png")), 320, 240));
 }
 
+void runSwcOverMipSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto source = directory.filePath(QStringLiteral("slab.tif"));
+  ZImg volume(ZImgInfo(128, 96, 96));
+  volume.fill(0);
+  std::fill_n(volume.data<uint8_t>(0, 0, 46), 128 * 96 * 5, 180);
+  volume.save(source, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const auto imageId = doc.imgDoc().loadFile(source, error);
+  ASSERT_NE(imageId, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(imageId, 0, col4(255, 255, 255));
+
+  // Looking along +Z, the left node precedes the MIP and the right one is behind it.
+  const std::array nodes{glm::vec3(30.f, 48.f, 20.f), glm::vec3(98.f, 48.f, 76.f)};
+  std::array<size_t, 2> ids{};
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    ZSwc swc;
+    swc.appendRoot(SwcNode(1, 3, nodes[i].x, nodes[i].y, nodes[i].z, 9., -1));
+    ids[i] = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("node%1.swc").arg(i));
+  }
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.setOutputSize(glm::uvec2(320, 240));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.globalParas().transparencyMethod.select(backend == RenderBackend::Vulkan
+                                                   ? QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")
+                                                   : QStringLiteral("Dual Depth Peeling"));
+  json::object state;
+  engine.write(imageId, state);
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0.0, 255.0};
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(imageId, state);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    state.clear();
+    engine.write(ids[i], state);
+    state["Rendering Mode StringIntOption"] = "Normal";
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    state["Color Mode StringIntOption"] = "Single Color";
+    state["Color Vec4"] = i == 0 ? json::array{1., 0., 0., 1.} : json::array{0., 1., 0., 1.};
+    engine.read(ids[i], state);
+  }
+  engine.camera().setCamera({64.f, 48.f, -160.f}, {64.f, 48.f, 48.f}, {0.f, -1.f, 0.f});
+  const auto output = directory.filePath(QStringLiteral("composite.png"));
+  for (bool onTop : {false, true}) {
+    SCOPED_TRACE(onTop);
+    state["Stay On Top Bool"] = onTop;
+    engine.read(ids[1], state);
+    for (int tile : {320, 100}) {
+      SCOPED_TRACE(tile);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, Z3DScreenShotType::MonoView, tile, 4));
+      const QImage image(output);
+      ASSERT_EQ(image.size(), QSize(320, 240));
+      const auto colorAt = [&](const glm::vec3& node) {
+        const auto p = engine.camera().get().worldToScreen(node, {0, 0, 320, 240});
+        return image.pixelColor(static_cast<int>(p.x), 239 - static_cast<int>(p.y));
+      };
+      const auto front = colorAt(nodes[0]);
+      const auto rear = colorAt(nodes[1]);
+      EXPECT_GT(front.red(), front.green() + 40);
+      if (onTop) {
+        EXPECT_GT(rear.green(), rear.red() + 40);
+      } else {
+        EXPECT_NEAR(rear.red(), 180, 2);
+        EXPECT_NEAR(rear.green(), 180, 2);
+      }
+    }
+  }
+}
+
+TEST(Z3DGeometryTest, OpenGLSwcOverMipRespectsStayOnTop)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to run the SWC overlay smoke";
+  }
+  runSwcOverMipSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanSwcOverMipRespectsStayOnTop)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC overlay smoke";
+  }
+  runSwcOverMipSmoke(RenderBackend::Vulkan);
+}
+
 void runPpllTileWorkerSmoke(WorkerExecution execution)
 {
   if (!vulkanSmokeEnabled()) {

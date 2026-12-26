@@ -1177,9 +1177,12 @@ double Z3DCompositor::processGL(Z3DEye eye)
 
   const auto transparencyMode = m_rendererBase.sceneState().transparency;
   const bool supersample2x2 = (m_rendererBase.sceneState().geometryAAMode == GeometryAAMode::Supersample2x2);
+  const bool simpleBlend =
+    transparencyMode == TransparencyMode::BlendNoDepthMask || transparencyMode == TransparencyMode::BlendDelayed;
   for (auto vFilter : vFilters) {
     if (vFilter->isReady(eye) && vFilter->hasOpaque(eye)) {
-      normalOpaqueFilters.push_back(vFilter);
+      auto& group = !simpleBlend && vFilter->isStayOnTop() ? onTopOpaqueFilters : normalOpaqueFilters;
+      group.push_back(vFilter);
     }
     if (vFilter->isSelected()) {
       selectedFilters.push_back(vFilter);
@@ -1307,7 +1310,14 @@ double Z3DCompositor::processGL(Z3DEye eye)
 
   glEnable(GL_DEPTH_TEST);
 
-  if (transparencyMode == TransparencyMode::BlendNoDepthMask || transparencyMode == TransparencyMode::BlendDelayed) {
+  if (simpleBlend) {
+    const auto renderBlended = [&](const auto& opaque, const auto& transparent, auto& target) {
+      if (transparencyMode == TransparencyMode::BlendNoDepthMask) {
+        renderGeomsBlendNoDepthMask(opaque, transparent, target, eye);
+      } else {
+        renderGeomsBlendDelayed(opaque, transparent, target, eye);
+      }
+    };
     if (!anyVolumeReady) { // no volume, only geometrys to render
       if (numNormalFilters == 0 || numOnTopFilters == 0) {
         // Acquire temp for geometry-only path (optionally twice the size)
@@ -1316,9 +1326,9 @@ double Z3DCompositor::processGL(Z3DEye eye)
         // VLOG(1) << "lease acquired";
 
         if (numOnTopFilters == 0) {
-          renderGeometries(normalOpaqueFilters, normalTransparentFilters, temp1Lease, eye);
+          renderBlended(normalOpaqueFilters, normalTransparentFilters, temp1Lease);
         } else {
-          renderGeometries(onTopOpaqueFilters, onTopTransparentFilters, temp1Lease, eye);
+          renderBlended(onTopOpaqueFilters, onTopTransparentFilters, temp1Lease);
         }
 
         // copy to out
@@ -1358,10 +1368,10 @@ double Z3DCompositor::processGL(Z3DEye eye)
         }
 
         // render normal geometries to tempport
-        renderGeometries(normalOpaqueFilters, normalTransparentFilters, temp1Lease, eye);
+        renderBlended(normalOpaqueFilters, normalTransparentFilters, temp1Lease);
 
         // render on top geometries to tempport2
-        renderGeometries(onTopOpaqueFilters, onTopTransparentFilters, temp2Lease, eye);
+        renderBlended(onTopOpaqueFilters, onTopTransparentFilters, temp2Lease);
 
         // Blend in supersampled space first when AA=2x2, then resolve once
         // into the final output to match Vulkan ordering.
@@ -1442,9 +1452,9 @@ double Z3DCompositor::processGL(Z3DEye eye)
 
         // render geometries into one temp port
         if (numOnTopFilters == 0) {
-          renderGeometries(normalOpaqueFilters, normalTransparentFilters, tempGeoLease, eye);
+          renderBlended(normalOpaqueFilters, normalTransparentFilters, tempGeoLease);
         } else {
-          renderGeometries(onTopOpaqueFilters, onTopTransparentFilters, tempGeoLease, eye);
+          renderBlended(onTopOpaqueFilters, onTopTransparentFilters, tempGeoLease);
         }
 
         const Z3DTexture* colorTex = nullptr;
@@ -1500,7 +1510,7 @@ double Z3DCompositor::processGL(Z3DEye eye)
         }
 
         // render normal geometries into tempport
-        renderGeometries(normalOpaqueFilters, normalTransparentFilters, temp1LeaseA, eye);
+        renderBlended(normalOpaqueFilters, normalTransparentFilters, temp1LeaseA);
 
         const Z3DTexture* colorTex = nullptr;
         const Z3DTexture* depthTex = nullptr;
@@ -1517,7 +1527,7 @@ double Z3DCompositor::processGL(Z3DEye eye)
         temp2LeaseA.renderTarget->release();
 
         // render on top geometries into tempport
-        renderGeometries(onTopOpaqueFilters, onTopTransparentFilters, temp1LeaseA, eye);
+        renderBlended(onTopOpaqueFilters, onTopTransparentFilters, temp1LeaseA);
 
         // Blend the supersampled intermediate scene and on-top overlays in
         // supersampled space first, then resolve once into the final output.
@@ -1563,24 +1573,30 @@ double Z3DCompositor::processGL(Z3DEye eye)
       }
     }
   } else { // OIT
-    //    for (auto vFilter : vFilters) {
-    //      if (vFilter->isReady(eye) && vFilter->hasTransparent(eye)) {
-    //        normalTransparentFilters.push_back(vFilter);
-    //      }
-    //    }
-
-    // Do not pre-merge image layers here; OIT path collects each non-opaque layer
-    // individually in renderGeomsOIT for correct per-layer composition.
-    numNormalFilters = normalOpaqueFilters.size() + normalTransparentFilters.size() + vFilters.size();
+    // A volume participates in exactly one OIT pass, alongside its own opaque slices.
+    std::vector<Z3DCompositorImageLayer> onTopImageLayers;
+    const auto normalImageLayers = collectNonOpaqueImageLayers(eye, &onTopImageLayers);
+    numNormalFilters += normalImageLayers.size();
+    numOnTopFilters += onTopImageLayers.size();
     if (numNormalFilters == 0 || numOnTopFilters == 0) {
       Z3DScratchResourcePool::RenderTargetLease temp1Lease = m_rendererBase.scratchPool().acquireTempRenderTarget2D(
         supersample2x2 ? (currentOutRenderTarget.size() * 2_u32) : currentOutRenderTarget.size());
       // VLOG(1) << "lease acquired";
 
       if (numOnTopFilters == 0) {
-        renderGeometries(normalOpaqueFilters, normalTransparentFilters, temp1Lease, eye);
+        renderGeomsOIT(normalOpaqueFilters,
+                       normalTransparentFilters,
+                       temp1Lease,
+                       eye,
+                       transparencyMode,
+                       normalImageLayers);
       } else {
-        renderGeometries(onTopOpaqueFilters, onTopTransparentFilters, temp1Lease, eye);
+        renderGeomsOIT(onTopOpaqueFilters,
+                       onTopTransparentFilters,
+                       temp1Lease,
+                       eye,
+                       transparencyMode,
+                       onTopImageLayers);
       }
 
       // copy to out
@@ -1620,10 +1636,15 @@ double Z3DCompositor::processGL(Z3DEye eye)
       }
 
       // render normal geometries to tempport
-      renderGeometries(normalOpaqueFilters, normalTransparentFilters, temp1Lease2, eye);
+      renderGeomsOIT(normalOpaqueFilters,
+                     normalTransparentFilters,
+                     temp1Lease2,
+                     eye,
+                     transparencyMode,
+                     normalImageLayers);
 
       // render on top geometries to tempport2
-      renderGeometries(onTopOpaqueFilters, onTopTransparentFilters, temp2Lease2, eye);
+      renderGeomsOIT(onTopOpaqueFilters, onTopTransparentFilters, temp2Lease2, eye, transparencyMode, onTopImageLayers);
 
       // Blend in supersampled space first when AA=2x2, then resolve once into
       // the final output. This matches the Vulkan ordering and avoids
@@ -3863,21 +3884,6 @@ void Z3DCompositor::switchBackend(RenderBackend backendRequest, const std::uniqu
   VLOG(1) << "Compositor backend switch complete";
 }
 
-void Z3DCompositor::renderGeometries(const std::vector<Z3DBoundedFilter*>& opaqueFilters,
-                                     const std::vector<Z3DBoundedFilter*>& transparentFilters,
-                                     Z3DScratchResourcePool::RenderTargetLease& targetLease,
-                                     Z3DEye eye)
-{
-  const auto transparencyMode = m_rendererBase.sceneState().transparency;
-  if (transparencyMode == TransparencyMode::BlendNoDepthMask) {
-    renderGeomsBlendNoDepthMask(opaqueFilters, transparentFilters, targetLease, eye);
-  } else if (transparencyMode == TransparencyMode::BlendDelayed) {
-    renderGeomsBlendDelayed(opaqueFilters, transparentFilters, targetLease, eye);
-  } else {
-    renderGeomsOIT(opaqueFilters, transparentFilters, targetLease, eye, transparencyMode);
-  }
-}
-
 void Z3DCompositor::renderTransparentFilter(Z3DBoundedFilter* filter,
                                             Z3DScratchResourcePool::RenderTargetLease& targetLease,
                                             Z3DEye eye)
@@ -4005,20 +4011,17 @@ void Z3DCompositor::renderGeomsOIT(const std::vector<Z3DBoundedFilter*>& opaqueF
                                    const std::vector<Z3DBoundedFilter*>& transparentFilters,
                                    Z3DScratchResourcePool::RenderTargetLease& targetLease,
                                    Z3DEye eye,
-                                   TransparencyMode mode)
+                                   TransparencyMode mode,
+                                   std::span<const Z3DCompositorImageLayer> imageLayers)
 {
   auto* glTarget = targetLease.renderTarget;
   CHECK(glTarget != nullptr);
   const auto targetSize = glTarget->size();
 
-  // Build per-layer lists for OIT: start with the base image pair if present
   std::vector<const Z3DTexture*> imageColorTexList;
   std::vector<const Z3DTexture*> imageDepthTexList;
 
-  // Append each non-opaque image layer from connected image filters so they
-  // participate individually in OIT, instead of a pre-merged single layer.
-  auto nonOpaqueLayers = collectNonOpaqueImageLayers(eye);
-  for (const auto& layer : nonOpaqueLayers) {
+  for (const auto& layer : imageLayers) {
     if (layer.glColorTexture && layer.glDepthTexture) {
       imageColorTexList.push_back(layer.glColorTexture);
       imageDepthTexList.push_back(layer.glDepthTexture);

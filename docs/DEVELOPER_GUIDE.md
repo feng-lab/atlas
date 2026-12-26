@@ -2104,7 +2104,7 @@ Transparency Methods
 - Vulkan image and Stay On Top composites sample the current scene and write to a different target. Alternate
   scratch targets while another overlay, supersample resolve or transform handle pass needs to sample the scene.
   The last full-screen pass writes to the output target before selection boxes, axes and readback.
-- Vulkan OIT collects transparent images once. Each image is tested against the opaque depth of its own group
+- OpenGL and Vulkan OIT collect transparent images once. Each image is tested against the opaque depth of its own group
   (scene or Stay On Top), including when that group contains no transparent geometry. When both groups use PPLL,
   finish the scene submission before reusing the fragment buffers for Stay On Top. Retain each pair of merge inputs
   through the submission that samples them, including after intermediate readbacks.

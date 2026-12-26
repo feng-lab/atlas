@@ -751,6 +751,12 @@ changes.
   geometry crossing edges and corners, including antialiasing, animated glow and depth
   compositing with volumes.
 
+  With a MIP and two SWCs at 480 × 288 on the M5 Pro, tiled and untiled
+  output matched without supersampling. At 2×2 only the outermost pixels of
+  the full image differed, by up to five levels in OpenGL and six in Vulkan.
+  The original build reproduced this with the volume alone. Check how
+  sampling beyond the image edge differs between a guarded tile and a single target.
+
 ## 4. Reduce interaction latency and clarify ownership
 
 - [x] **Trace direct canvas interaction through Qt paint.** On the M5 Pro, a diagnostic Release build paired
@@ -1300,6 +1306,12 @@ changes.
   by 8.7% at 4K and 14.9% at 8K for Vulkan PPLL, and by 9.7% and 17.5%
   for opaque OpenGL. Each build ran in both orders with 16 frames at 4K
   and eight at 8K. Repeat runs brought OpenGL 4K to four runs per build.
+- [x] **Composite each volume once in OpenGL OIT.** A second copy in the
+  Stay On Top pass could obscure both a foreground neuron and a neuron
+  explicitly assigned to that pass. Group image layers with their own
+  opaque slices as in Vulkan. With mixed volumes and neurons, enabling
+  tile rejection preserved all 32 frames across OpenGL peeling, both
+  weighted modes and Vulkan PPLL.
 - [x] **Keep short PPLL sorts local.** In four alternating pairs of 36-frame
   exports at 1280 × 960 on the M5 Pro, mean warm renderer medians fell from
   8.94 to 8.24 ms for three meshes and from 24.52 to 24.06 ms with 201 SWCs.

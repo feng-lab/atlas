@@ -150,12 +150,6 @@ private:
                                  bool clearAtStart,
                                  bool drawBackground,
                                  ZVulkanLinearScript& script);
-  // little helper function
-  void renderGeometries(const std::vector<Z3DBoundedFilter*>& opaqueFilters,
-                        const std::vector<Z3DBoundedFilter*>& transparentFilters,
-                        Z3DScratchResourcePool::RenderTargetLease& targetLease,
-                        Z3DEye eye);
-
   void ensureOutputTargets(const glm::uvec2& size);
 
   void renderGeomsBlendDelayed(const std::vector<Z3DBoundedFilter*>& opaqueFilters,
@@ -172,7 +166,8 @@ private:
                       const std::vector<Z3DBoundedFilter*>& transparentFilters,
                       Z3DScratchResourcePool::RenderTargetLease& targetLease,
                       Z3DEye eye,
-                      TransparencyMode mode);
+                      TransparencyMode mode,
+                      std::span<const Z3DCompositorImageLayer> imageLayers);
 
   void renderOpaqueFilters(const std::vector<Z3DBoundedFilter*>& filters,
                            Z3DScratchResourcePool::RenderTargetLease& targetLease,
