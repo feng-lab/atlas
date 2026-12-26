@@ -3,6 +3,7 @@
 #include "zcommandlineflags.h"
 
 #include "z3dtexture.h"
+#include "z3dexportcapacityerror.h"
 #include "z3dvolumerefinement.h"
 #include "z3drendertarget.h"
 #include "z3dblockidcollector.h"
@@ -18,6 +19,7 @@
 #include "z3drenderglobalstate.h"
 #include "z3drenderervulkanbackend.h"
 #include "zvulkanblockidplan.h"
+#include "zvulkanresidencymanager.h"
 #include "zvulkantexture.h"
 #include <folly/OperationCancelled.h>
 #include <algorithm>
@@ -88,6 +90,36 @@ namespace {
 uint32_t volumeRoundLimit()
 {
   return volume_refinement::checkedRoundLimit(absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round));
+}
+
+void checkVolumeDiscoveryCapacity(const ImgRaycasterPayload& payload, const ZVulkanResidencyManager& residency)
+{
+  if (!residency.strictBudgetActive()) {
+    return;
+  }
+
+  // Count only the textures needed together by raster discovery. The next
+  // accumulator and the channel layers belong to later submissions.
+  CHECK(payload.lastAccumLease && payload.blockIdDiscovery && payload.blockIdDiscovery->target);
+  const auto layer = static_cast<size_t>(payload.channelIndexRaw);
+  CHECK_LT(layer, payload.visibleChannels.size());
+  const auto texels = [](glm::uvec3 size) {
+    return uint64_t{size.x} * size.y * size.z;
+  };
+  const auto& image = *payload.image;
+  const auto channel = payload.visibleChannels[layer];
+  const uint64_t samples =
+    (texels(image.channelDimensions(channel)) + texels(image.imageCacheSize())) * sizeof(uint8_t);
+  const uint64_t metadata =
+    (texels(image.pageDirectorySize()) + texels(image.pageTableCacheSize())) * sizeof(glm::uvec4);
+  const uint64_t minimum = samples + metadata + payload.blockIdDiscovery->target->estimatedBytes() +
+                           payload.lastAccumLease->estimatedBytes() +
+                           (payload.entryExitLease ? payload.entryExitLease->estimatedBytes() : 0u);
+  const auto budget = residency.effectiveBrokerBudgetBytes();
+  if (minimum > budget) {
+    throw Z3DExportCapacityError(
+      fmt::format("Vulkan volume discovery needs at least {} bytes with a budget of {} bytes.", minimum, budget));
+  }
 }
 
 [[nodiscard]] std::vector<size_t> visibleChannelIndices(const std::vector<bool>& visibilities)
@@ -574,6 +606,9 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
                                                                                 static_cast<int>(attachments),
                                                                                 /*scale=*/1.0,
                                                                                 RenderBackend::Vulkan));
+        if (!interactiveProgressivePaging) {
+          checkVolumeDiscoveryCapacity(common, pool.ensureVulkanDevice().residencyManager());
+        }
       }
 
       common.stage = ImgRaycasterPayload::Stage::ProgressiveBlockId;

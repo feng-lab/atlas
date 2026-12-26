@@ -1214,6 +1214,13 @@ changes.
   111 ms at automatic residency, excluding encoding.
   All 96 preview and refined frames matched at their respective budgets, including
   2,048 MiB and automatic residency.
+- [x] **Check volume scratch capacity before recording raster discovery.** Two 4K exports
+  of the 30 GiB scene previously failed during submission. With the original 128-pixel
+  border, subdivision produced ten regions at 768 MiB and seven at 1,024 MiB. Both PNGs
+  matched the previous renderer forced to use the same regions. Against uniform 1,024-pixel
+  tiles, 67 and 435 pixels differed respectively, all on the bounding box. Hiding the box
+  restored exact agreement. This check catches passes whose required textures alone exceed
+  a strict budget. Allocation overhead or other pinned resources can still exhaust memory.
 - [ ] **Reduce repeated cache restores in mixed scenes.** A private 128 MiB per-channel
   image cache eliminated 3,979 host restores at 2,048 MiB in the camera test but saved
   none at 1,680 MiB. At 1,680 MiB it increased submissions from 148 to 238 across two

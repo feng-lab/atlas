@@ -946,6 +946,8 @@ Vulkan Notes
   - The broker tries free scratch and unpinned image caches before static geometry. See
     `ZVulkanResidencyManager::reclaimMemory` for the allocation order. Backing up leased scratch to the host
     is a last resort because it can require large readbacks.
+  - When a pass cannot fit a strict budget, request export subdivision before recording the pass.
+    Count only resources needed simultaneously. Never retry a failed GPU submission as a smaller tile.
   - Managed textures include paged R8 `imageCache` textures, page directories, page tables and dense R8 3D
     previews. Dense previews restore from the owning `Z3DImg` channel image and generation. Page metadata
     restores from its cache views.

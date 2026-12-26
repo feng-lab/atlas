@@ -5077,6 +5077,62 @@ TEST(Z3DImagePagingTest, OpenGLCameraReturnPreservesPagedMipAndSliceAfterSlotReu
   runPagedCameraReturnSmoke(RenderBackend::OpenGL);
 }
 
+TEST(ZVulkanImagePagingTest, SubdividesVolumeBeforeOversizedRasterDiscovery)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the volume capacity smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(256u * 1024 * 1024)));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "8"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "false"));
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto source = directory.filePath(QStringLiteral("volume.tif"));
+  savePagedMipAndSliceFixture(source);
+  ZDoc doc;
+  QString error;
+  const auto id = doc.imgDoc().loadFile(source, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), RenderBackend::Vulkan);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  json::object state;
+  engine.write(id, state);
+  configureMipAndSlice(state);
+  state["Show Z Slice Bool"] = false;
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  engine.read(id, state);
+  engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
+  engine.camera().setCamera({630.f, 80.f, -768.f}, {630.f, 80.f, 32.f}, {0.f, -1.f, 0.f});
+
+  // Eight full-size block-ID outputs and the image cache fill the budget
+  // before the last accumulator is counted. The four children fit.
+  constexpr int size = 1024;
+  constexpr int border = 16;
+  const auto capture = [&](const QString& name, int tile) {
+    const auto path = directory.filePath(name);
+    EXPECT_TRUE(engine.takeFixedSizeScreenShot(path, size, size, Z3DScreenShotType::MonoView, tile, border));
+    return QImage(path);
+  };
+  const ScopedLogCapture retries("ATLAS_EXPORT_REGION_RETRY", absl::LogSeverity::kInfo);
+  const QImage split = capture(QStringLiteral("split.png"), size);
+  ASSERT_EQ(split.size(), QSize(size, size));
+  EXPECT_GT(qGray(split.pixel(size / 2, size / 2)), 0);
+  EXPECT_EQ(retries.count(), 1u);
+  EXPECT_EQ(capture(QStringLiteral("manual.png"), size / 2), split);
+  EXPECT_EQ(retries.count(), 1u);
+  EXPECT_EQ(capture(QStringLiteral("repeat.png"), size), split);
+  EXPECT_EQ(retries.count(), 2u);
+}
+
 void runSliceCaptureRetrySmoke(RenderBackend backend)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
