@@ -348,6 +348,8 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
   const bool pickingPass = payload.pickingPass;
   const auto shaderHook = batch.shaderHook.type;
 
+  CHECK(payload.outsideTile.empty() || payload.outsideTile.size() == payload.meshes.size())
+    << "Mesh tile mask must match the segment's mesh count";
   const bool hasPerMeshTransforms =
     !payload.perMeshPosTransforms.empty() || !payload.perMeshPosTransformNormalMatrices.empty();
   if (hasPerMeshTransforms) {
@@ -555,7 +557,7 @@ void ZVulkanMeshPipelineContext::record(Z3DRendererBase& renderer,
   }
 
   for (const auto& draw : m_draws) {
-    if (!draw.mesh) {
+    if (!draw.mesh || (!payload.outsideTile.empty() && payload.outsideTile[draw.payloadMeshIndex])) {
       continue;
     }
     if (drawSurface) {

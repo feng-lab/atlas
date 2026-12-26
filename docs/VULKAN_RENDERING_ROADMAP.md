@@ -1312,6 +1312,17 @@ changes.
   by 8.7% at 4K and 14.9% at 8K for Vulkan PPLL, and by 9.7% and 17.5%
   for opaque OpenGL. Each build ran in both orders with 16 frames at 4K
   and eight at 8K. Repeat runs brought OpenGL 4K to four runs per build.
+- [x] **Skip individual streamed mesh fragments outside guarded tiles.**
+  With 69 meshes from `testsene7.scene` on the M5 Pro, median export time
+  for a six-frame opaque zoom fell 2.2% in Vulkan and 2.6% in OpenGL at
+  4K, and 11.2% and 12.6% respectively at 8K. Transparent Vulkan PPLL
+  took 10.0% less time at 4K. These are warm-cache PNG exports with
+  2×2 supersampling and profiling off. Each build ran four times for
+  opaque 4K and twice otherwise, alternating execution order.
+
+  Both APIs matched the opaque references. PPLL matched alpha and fragment
+  counts on every tile. Ordering equal-depth fragments by color in diagnostic
+  builds reproduced all six images. Keep production tie handling unchanged.
 - [x] **Composite each volume once in OpenGL OIT.** A second copy in the
   Stay On Top pass could obscure both a foreground neuron and a neuron
   explicitly assigned to that pass. Group image layers with their own

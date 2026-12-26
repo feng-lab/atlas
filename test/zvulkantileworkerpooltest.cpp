@@ -5600,6 +5600,7 @@ TEST(ZVulkanImageDepthTest, TwoVolumesRespectDepthAndBlendScale)
 class MeshLodTestStore final : public ZRemoteObjectStore
 {
 public:
+  bool splitRows = false;
   std::atomic<bool> fragmentAvailable = false;
   mutable std::atomic<int> fragmentRequests = 0;
 
@@ -5616,13 +5617,18 @@ public:
         R"({"@type":"neuroglancer_multilod_draco","lod_scale_multiplier":1,"vertex_quantization_bits":10})";
       response.body.assign(info.begin(), info.end());
     } else if (request.url.ends_with("/42.index")) {
-      // One LOD, one row at the origin spanning the test view.
+      // One stored LOD spanning the test view, optionally split into two
+      // identical triangles in separate chunks at grid X = 0 and 3.
       const auto bits = [](float f) {
         return std::bit_cast<uint32_t>(f);
       };
       const auto bytes = static_cast<uint32_t>(triangle.size());
-      const std::array<uint32_t, 16>
-        words{bits(128), bits(96), bits(96), 0, 0, 0, 1, bits(1), 0, 0, 0, 1, 0, 0, 0, bytes};
+      std::vector<uint32_t> words{bits(splitRows ? 32 : 128), bits(96), bits(96), 0, 0, 0, 1, bits(1), 0, 0, 0};
+      if (splitRows) {
+        words.insert(words.end(), {2, 0, 3, 0, 0, 0, 0, bytes, bytes});
+      } else {
+        words.insert(words.end(), {1, 0, 0, 0, bytes});
+      }
       for (const auto word : words) {
         for (unsigned shift = 0; shift < 32; shift += 8) {
           response.body.push_back(static_cast<uint8_t>(word >> shift));
@@ -5635,6 +5641,9 @@ public:
       }
       response.status = 206;
       response.body.assign(triangle.begin(), triangle.end());
+      if (splitRows && request.exactByteRange && request.exactByteRange->length == 2 * response.body.size()) {
+        response.body.insert(response.body.end(), triangle.begin(), triangle.end());
+      }
     } else {
       co_return std::nullopt;
     }
@@ -5642,6 +5651,66 @@ public:
     co_return response;
   }
 };
+
+auto addMeshLodTestSource(ZDoc& doc, const QString& root, bool splitRows = false)
+{
+  auto store = std::make_shared<MeshLodTestStore>();
+  store->splitRows = splitRows;
+  auto remote = ZNeuroglancerRemoteContext::create(std::chrono::seconds(1), store);
+  const auto source = makeNeuroglancerMeshExternalSourceJson(root,
+                                                             root + "mesh/",
+                                                             42,
+                                                             std::array<double, 3>{1, 1, 1},
+                                                             std::array<int64_t, 3>{});
+  ZMesh placeholder;
+  doc.meshDoc().addMeshFromExternalSource(placeholder, root, {}, source, remote);
+  return store;
+}
+
+void runMeshLodTileFragments(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  auto store = addMeshLodTestSource(doc, QStringLiteral("https://example.invalid/fragments/"), true);
+  store->fragmentAvailable = true;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  setOrthographicTestView(engine, -134.f);
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Perspective);
+  engine.camera().set(camera);
+
+  // Each half needs a different fragment of the same mesh. Keep both
+  // transforms intact as tiles reuse the frame's selected rows.
+  const QString output = directory.filePath("fragments.png");
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+  const QImage reference(output);
+  ASSERT_EQ(reference.size(), QSize(320, 240));
+  const QString tiled = directory.filePath("tiled.png");
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, 320, 240, Z3DScreenShotType::MonoView, 160, 16));
+  const QImage assembled(tiled);
+  ASSERT_EQ(assembled.size(), reference.size());
+  // GL's tile projection can shift coverage at triangle edges. Check the
+  // interiors and the gap on both sides of the horizontal tile seam.
+  for (int y : {40, 120, 200}) {
+    EXPECT_GT(reference.pixelColor(42, y).alpha(), 0);
+    EXPECT_EQ(reference.pixelColor(160, y).alpha(), 0);
+    EXPECT_GT(reference.pixelColor(278, y).alpha(), 0);
+    for (int x : {42, 160, 278}) {
+      EXPECT_EQ(assembled.pixel(x, y), reference.pixel(x, y));
+    }
+  }
+  if (backend == RenderBackend::Vulkan) {
+    EXPECT_EQ(assembled, reference);
+  }
+}
 
 void runMeshLodBatchRetry(RenderBackend backend)
 {
@@ -5652,20 +5721,8 @@ void runMeshLodBatchRetry(RenderBackend backend)
   ASSERT_TRUE(directory.isValid());
   ZDoc doc;
   // Independent sources can have identical segment and row numbers.
-  const auto addMesh = [&](const QString& root) {
-    auto store = std::make_shared<MeshLodTestStore>();
-    auto remote = ZNeuroglancerRemoteContext::create(std::chrono::seconds(1), store);
-    const auto source = makeNeuroglancerMeshExternalSourceJson(root,
-                                                               root + "mesh/",
-                                                               42,
-                                                               std::array<double, 3>{1, 1, 1},
-                                                               std::array<int64_t, 3>{});
-    ZMesh placeholder;
-    doc.meshDoc().addMeshFromExternalSource(placeholder, root, {}, source, remote);
-    return store;
-  };
-  auto first = addMesh(QStringLiteral("https://example.invalid/first/"));
-  auto second = addMesh(QStringLiteral("https://example.invalid/second/"));
+  auto first = addMeshLodTestSource(doc, QStringLiteral("https://example.invalid/first/"));
+  auto second = addMeshLodTestSource(doc, QStringLiteral("https://example.invalid/second/"));
   Z3DRenderingEngine engine(doc);
   engine.init();
   setOrthographicTestView(engine, -134.f);
@@ -5856,6 +5913,22 @@ void runMeshLodExportSmoke(RenderBackend backend)
       EXPECT_EQ(QImage(frames.filePath(file)), reference);
     }
   }
+}
+
+TEST(Z3DGeometryTest, VulkanMeshLodTileFragments)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the mesh LOD export smoke";
+  }
+  runMeshLodTileFragments(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, OpenGLMeshLodTileFragments)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the mesh LOD export smoke";
+  }
+  runMeshLodTileFragments(RenderBackend::OpenGL);
 }
 
 TEST(Z3DGeometryTest, VulkanMeshLodBatchRetry)

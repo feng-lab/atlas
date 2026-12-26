@@ -595,6 +595,8 @@ struct MeshPayload
   // rather than CPU-transforming every vertex.
   std::span<const glm::mat4> perMeshPosTransforms;
   std::span<const glm::mat3> perMeshPosTransformNormalMatrices;
+  // Per-draw snapshot. Empty draws every mesh. The geometry stream keeps its original indices.
+  std::vector<uint8_t> outsideTile;
 
   enum class ColorSource
   {

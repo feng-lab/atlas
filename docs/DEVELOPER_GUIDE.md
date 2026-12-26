@@ -443,6 +443,8 @@ Neuroglancer Precomputed (HTTP)
       fragments and the render thread applies each result to its source mesh. Keep successful rows for
       retry, but abort the frame and release its selection if any required row is missing.
       Keep the manifest and its fragment offsets alive together throughout row loading.
+    - Select mesh detail for the full frame. A tile may omit draws for fragments entirely outside
+      its guarded area. Preserve the original fragment order and indices for uploads, transforms and picking.
     - An unchanged ordered list of immutable submeshes can reuse geometry within the same source lifetime. Refresh
       transforms and material values independently. Imported meshes can change in place, even at the same vertex count.
     - Saving/exporting an external-source Neuroglancer mesh materializes the finest mesh into the document before writing, clears the external-source JSON, and emits `meshChanged` so 3D views drop runtime LOD and treat the mesh as an ordinary local object.

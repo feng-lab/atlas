@@ -12,6 +12,7 @@
 #include "zcommandlineflags.h"
 
 #include <algorithm>
+#include <tbb/parallel_for.h>
 #include <utility>
 #include <limits>
 
@@ -48,6 +49,36 @@ static_assert(sizeof(glm::vec4) == sizeof(GLfloat) * 4, "Z3DMeshRenderer assumes
 [[nodiscard]] constexpr size_t ceilDiv(size_t numerator, size_t denominator)
 {
   return denominator == 0 ? 0 : (numerator + denominator - 1) / denominator;
+}
+
+// Bound each of the two vertex shader matrix products separately. Use the
+// magnitude of the terms to allow for float rounding even after cancellation.
+ZBBox<glm::dvec4> transformMeshBox(const glm::mat4& matrix, const ZBBox<glm::dvec4>& box)
+{
+  glm::dvec4 lo(0.), hi(0.), magnitude(0.);
+  for (int i = 0; i < 4; ++i) {
+    const auto a = glm::dvec4(matrix[i]) * box.minCorner[i];
+    const auto b = glm::dvec4(matrix[i]) * box.maxCorner[i];
+    lo += glm::min(a, b);
+    hi += glm::max(a, b);
+    magnitude += glm::max(glm::abs(a), glm::abs(b));
+  }
+  const auto padding = magnitude * (8. * std::numeric_limits<float>::epsilon());
+  return {lo - padding, hi + padding};
+}
+
+// With positive w, each side of the tile is a linear half-space in clip
+// coordinates. Keep boxes crossing the eye or touching the boundary.
+bool outsideClipRect(const ZBBox<glm::dvec4>& clip, glm::dvec2 lower, glm::dvec2 upper)
+{
+  const auto& lo = clip.minCorner;
+  const auto& hi = clip.maxCorner;
+  if (!(lo.w > 0. && hi.w >= lo.w)) {
+    return false;
+  }
+  const auto minimum = glm::min(lower * lo.w, lower * hi.w);
+  const auto maximum = glm::max(upper * lo.w, upper * hi.w);
+  return hi.x < minimum.x || lo.x > maximum.x || hi.y < minimum.y || lo.y > maximum.y;
 }
 
 } // namespace
@@ -784,6 +815,46 @@ void Z3DMeshRenderer::renderPickingUsingOpengl()
 }
 #endif
 
+std::vector<uint8_t> Z3DMeshRenderer::meshesOutsideTile(Z3DEye eye, size_t start, size_t count, const glm::mat4& coord)
+{
+  const auto& view = m_rendererBase.viewState();
+  if (!view.tile || !m_meshPosTransformsPt || m_wireframeModeValue != WireframeMode::NoWireframe) {
+    return {};
+  }
+
+  // Keep the full-frame LOD selection and upload indices. Cache only the
+  // local bounds of the actual pieces, since their transforms can change.
+  auto& bounds = m_segmentationPlan.localBounds;
+  if (bounds.empty()) {
+    const auto& meshes = *m_meshPt;
+    bounds.resize(meshes.size());
+    tbb::parallel_for(size_t{0}, meshes.size(), [&](size_t i) {
+      bounds[i] = meshes[i]->boundBox();
+    });
+  }
+
+  const auto& camera = view.eyes[eye];
+  const auto& tile = *view.tile;
+  // Include the guard and one extra output pixel for rasterization. Vulkan
+  // can use a shifted full viewport or fall back to the tile projection.
+  const auto margin = 2. / glm::dvec2(tile.fullOutputExtent());
+  const auto lower = 2. * glm::dvec2(tile.normalizedLeft(), tile.normalizedBottom()) - 1. - margin;
+  const auto upper = 2. * glm::dvec2(tile.normalizedRight(), tile.normalizedTop()) - 1. + margin;
+  const auto limit = 1. + 2. / glm::dvec2(tile.attachmentExtent());
+  std::vector<uint8_t> outside(count);
+  for (size_t i = 0; i < count; ++i) {
+    const auto& box = bounds[start + i];
+    if (box.empty()) {
+      continue;
+    }
+    const auto model = coord * (*m_meshPosTransformsPt)[start + i];
+    const auto world = transformMeshBox(model, {glm::dvec4(box.minCorner, 1.), glm::dvec4(box.maxCorner, 1.)});
+    outside[i] = outsideClipRect(transformMeshBox(camera.projectionViewMatrix, world), -limit, limit) &&
+                 outsideClipRect(transformMeshBox(camera.fullProjectionViewMatrix, world), lower, upper);
+  }
+  return outside;
+}
+
 void Z3DMeshRenderer::render(Z3DEye eye)
 {
   ensureMeshSegmentationPlan(m_rendererBase.activeBackend());
@@ -963,7 +1034,11 @@ void Z3DMeshRenderer::render(Z3DEye eye)
     }
 
     if (drawSurface) {
+      const auto outside = meshesOutsideTile(eye, 0, m_meshPt->size(), coordMat);
       for (size_t i = 0; i < m_meshPt->size(); ++i) {
+        if (!outside.empty() && outside[i]) {
+          continue;
+        }
         applyPerMeshTransform(i);
         if (m_colorSource == MeshColorSource::CustomColor) {
           shader.setUseCustomColorUniform(true);
@@ -1475,6 +1550,11 @@ void Z3DMeshRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bo
 
   for (const MeshBatchSegment& segment : m_segmentationPlan.batchSegments) {
     auto batch = buildRenderBatch(eye, picking, segment.meshStart, segment.meshCount, segment.streamSegmentOrdinal);
+    if (!picking && m_meshPosTransformsPt) {
+      auto& payload = std::get<MeshPayload>(batch.geometry);
+      const auto coord = payload.followCoordTransform ? payload.params.coordTransform : glm::mat4(1.f);
+      payload.outsideTile = meshesOutsideTile(eye, segment.meshStart, segment.meshCount, coord);
+    }
     m_rendererBase.appendBatch(std::move(batch));
   }
 }

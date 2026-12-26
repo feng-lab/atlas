@@ -118,10 +118,12 @@ private:
     std::vector<ZMesh*> activeMeshPtrs;
     std::vector<size_t> activeMeshSourceIndices;
     std::vector<MeshBatchSegment> batchSegments;
+    std::vector<ZBBox<glm::dvec3>> localBounds;
   };
 
   void invalidateMeshSegmentationPlan();
   void ensureMeshSegmentationPlan(RenderBackend backend);
+  [[nodiscard]] std::vector<uint8_t> meshesOutsideTile(Z3DEye eye, size_t start, size_t count, const glm::mat4& coord);
   void prepareMeshTransforms();
   [[nodiscard]] size_t maxMonolithicGeometryStreamBytesForBackend(RenderBackend backend) const;
   [[nodiscard]] size_t textureStreamBytesForVertexCount(size_t vertexCount) const;
