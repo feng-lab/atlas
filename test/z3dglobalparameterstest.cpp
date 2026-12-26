@@ -170,6 +170,29 @@ TEST(Z3DGlobalParametersTest, PPLLAnimationKeyUsesPeelingOnOpenGL)
   EXPECT_FALSE(parameters.transparencyMethod.hasOption(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")));
 }
 
+TEST(Z3DGlobalParametersTest, FailedOpenGLInitializationKeepsVulkanTransparency)
+{
+  const auto ppll = QStringLiteral("Per-Pixel Fragment List (PPLL Exact)");
+  const auto ddp = QStringLiteral("Dual Depth Peeling");
+  for (const auto& method : {ppll, ddp, QStringLiteral("Weighted Average")}) {
+    Z3DScratchResourcePool pool(RenderBackend::Vulkan);
+    Z3DGlobalParameters parameters(pool, RenderBackend::Vulkan);
+    parameters.transparencyMethod.select(method);
+    int changes = 0;
+    QObject::connect(&parameters.renderBackend, &ZStringIntOptionParameter::valueChanged, [&]() {
+      ++changes;
+      EXPECT_FALSE(parameters.transparencyMethod.hasOption(ppll));
+      parameters.restoreBackendAfterFailedInitialization(RenderBackend::Vulkan);
+    });
+    parameters.renderBackend.select(enumToQString(RenderBackend::OpenGL));
+    EXPECT_EQ(changes, 1);
+    EXPECT_EQ(parameters.renderBackend.get(), enumToQString(RenderBackend::Vulkan));
+    EXPECT_EQ(parameters.camera.get().getBackend(), RenderBackend::Vulkan);
+    EXPECT_TRUE(parameters.transparencyMethod.hasOption(ppll));
+    EXPECT_EQ(parameters.transparencyMethod.get(), method);
+  }
+}
+
 TEST(Z3DGlobalParametersTest, FailedVulkanInitializationRestoresOpenGLAndCanRetry)
 {
   Z3DScratchResourcePool scratchPool(RenderBackend::OpenGL);
@@ -188,7 +211,7 @@ TEST(Z3DGlobalParametersTest, FailedVulkanInitializationRestoresOpenGLAndCanRetr
       failFirstInitialization = false;
       EXPECT_EQ(parameters.renderBackend.get(), vulkan);
       EXPECT_EQ(parameters.transparencyMethod.get(), ppll);
-      parameters.restoreOpenGLAfterFailedVulkanInitialization();
+      parameters.restoreBackendAfterFailedInitialization(RenderBackend::OpenGL);
     }
   });
 

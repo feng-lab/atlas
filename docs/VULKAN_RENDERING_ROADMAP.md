@@ -946,9 +946,34 @@ changes.
   640 × 480, the GPU batch containing resolve took 2.35 → 7.23 ms at identical
   depth and 4.80 → 5.30 ms at distinct depths. The latter images matched the
   original, as did stacks of 8, 32 and 96 layers at distinct depths.
-- [ ] **Isolate residual mesh differences.** Of the 305 outliers, 253 had unchanged alpha
-  and only four were within two pixels of a seam. Compare depth winners and shading at
-  matching sample positions before changing rasterization or depth rules.
+- [x] **Isolate residual mesh differences.** The earlier 305 outliers used the shifted
+  viewport. With the shared crop, repeat the opaque `testsene7.scene` pan, rotation
+  and zoom above on the M5 Pro. Compare untiled output with 1,080-pixel tiles and
+  a 64-pixel border at 2×2 supersampling. The recorded LOD rows and bytes matched.
+  For each output pixel differing by more than ten levels in any channel, inspect
+  the supersample with the largest difference. Keep the lighting calculation live
+  in diagnostic shaders and verify sample coverage against the original draw.
+  Removing lighting changed coverage at 57 of the sampled 4K locations.
+
+  | First difference at the selected Vulkan sample | 4K, six frames | 8K, two frames |
+  |---|---:|---:|
+  | Covered in only one layout | 257 | 325 |
+  | Different mesh | 105 | 134 |
+  | Same mesh, opposite facing | 298 | 290 |
+  | Same mesh and facing, different triangle fingerprint | 93 | 102 |
+  | Total | 753 | 851 |
+
+  At matching coverage, mesh, facing and vertex fingerprints, the sampled colors
+  differed by at most two levels. Only four 4K and two 8K outliers were within two
+  pixels of a seam. OpenGL had 778 and 848 outliers respectively. Neither backend
+  showed a need for wider guards in this experiment.
+
+  In separate 4K front-only and back-only draws, every original winning depth
+  matched the nearer available depth. Among 310 samples that switched facing
+  within one mesh and changed by more than ten levels, 143 had competing depths
+  at most one float step apart in both layouts. Keep strict depth testing.
+  These comparisons identify changes in visibility without establishing which
+  rasterization is closer to the underlying geometry.
 - [x] **Keep the mesh fog gradient continuous across tiles.** Check linear, exponential and
   squared exponential modes. In nine 840 × 632 supersampled frames with contrasting fog colors,
   all Vulkan pixels and all but one OpenGL pixel were within ten levels of the untiled frame.

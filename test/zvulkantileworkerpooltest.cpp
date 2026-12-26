@@ -73,6 +73,7 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QOffscreenSurface>
 #include <QPainter>
 #include <QResizeEvent>
 #include <QSemaphore>
@@ -223,6 +224,86 @@ enum class WorkerExecution
   SameAdapterBatch,
   DistinctDevicesBatch
 };
+
+TEST(Z3DRenderingEngineTest, VulkanAndOpenGLCanSwitchRepeatedly)
+{
+  if (!vulkanSmokeEnabled() || qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Enable both GPU smoke tests to switch between Vulkan and OpenGL";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded(RenderBackend::OpenGL);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+  auto& parameters = engine.globalParas();
+  for (int round = 0; round < 2; ++round) {
+    for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+      const auto name = enumToQString(backend);
+      parameters.renderBackend.select(name);
+      ASSERT_EQ(engine.compositor().rendererBase().activeBackend(), backend);
+      EXPECT_EQ(Z3DGpuInfo::instance().capsBackend(), backend);
+      const auto path = directory.filePath(QStringLiteral("%1-%2.png").arg(name).arg(round));
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 128, 96));
+      EXPECT_EQ(QImage(path).size(), QSize(128, 96));
+      EXPECT_TRUE(errors.isEmpty());
+    }
+  }
+}
+
+TEST(Z3DRenderingEngineTest, VulkanSurvivesUnavailableOpenGL)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test backend initialization failure";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  QOffscreenSurface surface;
+  surface.create();
+  try {
+    Z3DContext probe(surface);
+    if (probe.makeCurrent()) {
+      GTEST_SKIP() << "Requires a Qt platform without OpenGL context support";
+    }
+  }
+  catch (const ZException&) {
+    // Context creation itself can fail on a headless Qt platform.
+  }
+
+  absl::FlagSaver flags;
+  ZDoc doc;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::OpenGL);
+  {
+    Z3DRenderingEngine engine(doc);
+    EXPECT_THROW(engine.init(), ZException);
+  }
+
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& parameters = engine.globalParas();
+  const auto ppll = QStringLiteral("Per-Pixel Fragment List (PPLL Exact)");
+  parameters.transparencyMethod.select(ppll);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto before = directory.filePath(QStringLiteral("before.png"));
+  const auto after = directory.filePath(QStringLiteral("after.png"));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(before, 128, 96));
+
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+  parameters.renderBackend.select(enumToQString(RenderBackend::OpenGL));
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_EQ(parameters.renderBackend.get(), enumToQString(RenderBackend::Vulkan));
+  EXPECT_EQ(parameters.transparencyMethod.get(), ppll);
+  EXPECT_EQ(engine.compositor().rendererBase().activeBackend(), RenderBackend::Vulkan);
+  EXPECT_EQ(Z3DGpuInfo::instance().capsBackend(), RenderBackend::Vulkan);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(after, 128, 96));
+  EXPECT_FALSE(QImage(before).isNull());
+  EXPECT_EQ(QImage(before), QImage(after));
+  EXPECT_EQ(errors.size(), 1);
+}
 
 TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWarning)
 {

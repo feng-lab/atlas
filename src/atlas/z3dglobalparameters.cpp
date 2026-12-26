@@ -437,7 +437,7 @@ void Z3DGlobalParameters::ensureRendererState()
   }
 }
 
-void Z3DGlobalParameters::updateTransparencyOptionsForBackend(RenderBackend backend)
+void Z3DGlobalParameters::updateTransparencyOptionsForBackend(RenderBackend backend, bool preferPpll)
 {
   CHECK(backend == RenderBackend::OpenGL || backend == RenderBackend::Vulkan)
     << "Cannot update transparency options for an invalid render backend";
@@ -451,35 +451,35 @@ void Z3DGlobalParameters::updateTransparencyOptionsForBackend(RenderBackend back
     }
     // Vulkan DDP currently has a CPU readback cost, so preserve the existing
     // OpenGL->Vulkan default to PPLL. Users can still select DDP afterwards.
-    if (enteringVulkan && transparencyMethod.isSelected(ddpLabel)) {
+    if (enteringVulkan && preferPpll && transparencyMethod.isSelected(ddpLabel)) {
       transparencyMethod.select(ppllLabel);
     }
     return;
   }
 
   if (hasPPLL) {
-    if (transparencyMethod.isSelected(ppllLabel)) {
+    // On a failed OpenGL switch, distinguish a user's DDP choice from the temporary fallback.
+    m_wasUsingPpll = transparencyMethod.isSelected(ppllLabel);
+    if (m_wasUsingPpll) {
       transparencyMethod.select(ddpLabel);
     }
     transparencyMethod.removeOption(ppllLabel);
   }
 }
 
-void Z3DGlobalParameters::restoreOpenGLAfterFailedVulkanInitialization()
+void Z3DGlobalParameters::restoreBackendAfterFailedInitialization(RenderBackend activeBackend)
 {
   CHECK(QThread::currentThread() == thread()) << "Render backend recovery must run on the parameters owner thread";
-  CHECK_EQ(renderBackend.associatedData(), static_cast<int>(RenderBackend::Vulkan))
-    << "Vulkan initialization recovery requires a pending Vulkan selection";
-  CHECK(camera.get().getBackend() == RenderBackend::OpenGL)
-    << "Vulkan initialization may only recover to a still-active OpenGL backend";
+  CHECK_NE(renderBackend.associatedData(), static_cast<int>(activeBackend));
+  CHECK(camera.get().getBackend() == activeBackend);
 
   // applyBackendSwitch() can run synchronously from renderBackend.valueChanged,
   // while the normal parameter setter is deliberately non-reentrant.
-  renderBackend.restoreSelectionWithoutValueChanged(enumToQString(RenderBackend::OpenGL));
-  updateTransparencyOptionsForBackend(RenderBackend::OpenGL);
+  renderBackend.restoreSelectionWithoutValueChanged(enumToQString(activeBackend));
+  updateTransparencyOptionsForBackend(activeBackend, m_wasUsingPpll);
   markGlobalSceneStateDirty();
 
-  CHECK_EQ(renderBackend.associatedData(), static_cast<int>(RenderBackend::OpenGL));
+  CHECK_EQ(renderBackend.associatedData(), static_cast<int>(activeBackend));
 }
 
 void Z3DGlobalParameters::setDevicePixelRatio(float f)

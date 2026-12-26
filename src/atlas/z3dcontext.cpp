@@ -1,6 +1,7 @@
 #include "z3dcontext.h"
 #include "zcommandlineflags.h"
 
+#include "zexception.h"
 #include "zlog.h"
 #include <QOpenGLContext>
 #include <QSurfaceFormat>
@@ -86,14 +87,13 @@ namespace nim {
 Z3DContext::Z3DContext(QOffscreenSurface& offscreenSurface, QOpenGLContext* sharedContext)
   : m_offscreenSurface(&offscreenSurface)
 {
-  m_context = new QOpenGLContext();
+  m_context = std::make_unique<QOpenGLContext>();
   m_context->setFormat(QSurfaceFormat::defaultFormat());
   if (sharedContext) {
     m_context->setShareContext(sharedContext);
   }
-  m_context->create();
-  if (!m_context->isValid()) {
-    LOG(ERROR) << "Can not create OpenGL context";
+  if (!m_context->create() || !m_context->isValid()) {
+    throw ZException("Cannot create an OpenGL context");
   }
 }
 
@@ -168,8 +168,6 @@ Z3DContext::~Z3DContext()
   if (m_context) {
     // Ensure no context is current before destruction
     m_context->doneCurrent();
-    delete m_context;
-    m_context = nullptr;
   }
 #if defined(__linux__)
   if (m_eglDisplay && m_eglContext) {
@@ -183,34 +181,30 @@ Z3DContext::~Z3DContext()
 #endif
 }
 
-ProcAddress Z3DContext::getProcAddress(const char* name) const
+ProcAddress Z3DContext::getProcAddress(const char* name)
 {
   if (!name) {
     return nullptr;
   }
-
-#if defined(__linux__)
-  if (absl::GetFlag(FLAGS___use_EGL)) {
-    return eglGetProcAddress(name);
-  } else {
-    return m_context->getProcAddress(name);
+  if (auto* context = QOpenGLContext::currentContext()) {
+    return context->getProcAddress(name);
   }
-#else
-  return m_context->getProcAddress(name);
+#if defined(__linux__)
+  if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+    return eglGetProcAddress(name);
+  }
 #endif
+  return nullptr;
 }
 
-void Z3DContext::makeCurrent() const
+bool Z3DContext::makeCurrent() const
 {
 #if defined(__linux__)
-  if (absl::GetFlag(FLAGS___use_EGL)) {
-    eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, m_eglContext);
-  } else {
-    m_context->makeCurrent(m_offscreenSurface);
+  if (m_eglContext) {
+    return eglMakeCurrent(m_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, m_eglContext) == EGL_TRUE;
   }
-#else
-  m_context->makeCurrent(m_offscreenSurface);
 #endif
+  return m_context->makeCurrent(m_offscreenSurface);
 }
 
 #if defined(__linux__)

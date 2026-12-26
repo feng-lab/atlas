@@ -39,6 +39,7 @@ namespace nim {
 enum class ReadbackCompletionPolicy : uint8_t;
 
 class Z3DFilter;
+class Z3DGpuInfo;
 class Z3DBoundedFilter;
 class Z3DImgFilter;
 class Z3DMeshFilter;
@@ -445,7 +446,7 @@ private:
                        size_t logicalHeight,
                        qreal devicePixelRatio);
 
-  void ensureGLContext();
+  std::unique_ptr<Z3DContext> createGLContext(Z3DGpuInfo& gpuInfo);
   void recoverFromVulkanInitializationFailure(const QString& error);
 
   void rotateX();

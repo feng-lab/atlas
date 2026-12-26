@@ -1,6 +1,7 @@
 #pragma once
 
 #include <compare>
+#include <memory>
 
 class QOpenGLContext;
 class QOffscreenSurface;
@@ -19,13 +20,13 @@ public:
 
   ~Z3DContext();
 
-  // name may be null; returns nullptr in that case
-  ProcAddress getProcAddress(/*nullable*/ const char* name) const;
+  // glbinding can retain the resolver beyond the lifetime of any one context.
+  static ProcAddress getProcAddress(/*nullable*/ const char* name);
 
-  void makeCurrent() const;
+  bool makeCurrent() const;
 
 private:
-  QOpenGLContext* m_context = nullptr;
+  std::unique_ptr<QOpenGLContext> m_context;
   QOffscreenSurface* m_offscreenSurface = nullptr;
 #if defined(__linux__)
   void* m_eglContext = nullptr;

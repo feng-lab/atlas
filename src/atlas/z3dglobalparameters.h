@@ -44,6 +44,7 @@ private:
   RendererSceneState m_rendererSceneState;
   bool m_rendererViewStateDirty = true;
   bool m_rendererSceneStateDirty = true;
+  bool m_wasUsingPpll = false;
 
 public:
   explicit Z3DGlobalParameters(Z3DScratchResourcePool& scratchPool, RenderBackend backend = RenderBackend::OpenGL);
@@ -105,9 +106,8 @@ public:
 
   void requestMeshLodViewCancellation();
 
-  // Vulkan initialization is an external, recoverable failure. Restore the
-  // selector and Vulkan-only transparency options before reporting the error.
-  void restoreOpenGLAfterFailedVulkanInitialization();
+  // Restore the active backend and its transparency options before reporting a failed switch.
+  void restoreBackendAfterFailedInitialization(RenderBackend activeBackend);
 
 private:
   // Keep the StringIntOption type used in scene files and animation tracks.
@@ -123,7 +123,7 @@ private:
 
   void updateLightsArray();
 
-  void updateTransparencyOptionsForBackend(RenderBackend backend);
+  void updateTransparencyOptionsForBackend(RenderBackend backend, bool preferPpll = true);
 
   void markGlobalSceneStateDirty()
   {

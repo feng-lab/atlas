@@ -2456,8 +2456,9 @@ void Z3DRenderingEngine::init()
   // created (RenderTargets, shader programs, etc.). Vulkan startup intentionally
   // avoids creating a GL context.
   if (startupBackend == RenderBackend::OpenGL) {
-    ensureGLContext();
-    getGLFocus();
+    Z3DGpuInfo gpuInfo;
+    m_context = createGLContext(gpuInfo);
+    Z3DGpuInfo::instance() = std::move(gpuInfo);
   }
 
   if (!m_vkCompletionPollTimer) {
@@ -2652,9 +2653,17 @@ void Z3DRenderingEngine::initAndAttachToCanvas(Z3DCanvas* canvas,
   m_canvasOutputSize = glm::uvec2(physicalWidth, physicalHeight);
   m_canvasLogicalSize = glm::uvec2(logicalWidth, logicalHeight);
   m_canvasDevicePixelRatio = devicePixelRatio;
-  connect(m_canvas, &Z3DCanvas::canvasSizeChanged, this, &Z3DRenderingEngine::onCanvasResized);
-  init();
+  try {
+    init();
+  }
+  catch (const ZException& e) {
+    detachCanvas();
+    Q_EMIT progressChanged(100);
+    reportRenderingError(e.what());
+    return;
+  }
 
+  connect(m_canvas, &Z3DCanvas::canvasSizeChanged, this, &Z3DRenderingEngine::onCanvasResized);
   m_globalParas->setDevicePixelRatio(static_cast<float>(m_canvasDevicePixelRatio));
   setOutputSize(m_canvasOutputSize);
 
@@ -3391,48 +3400,41 @@ void Z3DRenderingEngine::onCanvasResized(size_t physicalWidth,
   setOutputSize(m_canvasOutputSize);
 }
 
-void Z3DRenderingEngine::ensureGLContext()
+std::unique_ptr<Z3DContext> Z3DRenderingEngine::createGLContext(Z3DGpuInfo& gpuInfo)
 {
-  if (m_context) {
-    m_context->makeCurrent();
-    return;
-  }
-
-  if (m_canvas) {
-#if defined(ATLAS_USE_OPENGLWIDGET)
-    m_context = std::make_unique<Z3DContext>(*m_offscreenSurface, m_canvas->context());
-#else
-    m_context = std::make_unique<Z3DContext>(*m_offscreenSurface);
-#endif
-  } else {
+  // Only publish a context after creation, activation and capability checks succeed.
+  CHECK(!m_context);
+  std::unique_ptr<Z3DContext> context;
 #if defined(__linux__)
-    if (absl::GetFlag(FLAGS___use_EGL)) {
-      try {
-        m_context = std::make_unique<Z3DContext>();
-      }
-      catch (const ZException& e) {
-        auto errMsg = fmt::format("Can not initialize 3d context: {}", e.what());
-        LOG(ERROR) << errMsg;
-        reportRenderingError(errMsg);
-      }
-    } else {
-      m_context = std::make_unique<Z3DContext>(*m_offscreenSurface);
+  if (!m_canvas && absl::GetFlag(FLAGS___use_EGL)) {
+    context = std::make_unique<Z3DContext>();
+  }
+#endif
+  if (!context) {
+    CHECK(m_offscreenSurface);
+    if (!m_offscreenSurface->isValid()) {
+      throw ZException("Cannot create an OpenGL offscreen surface");
     }
+#if defined(ATLAS_USE_OPENGLWIDGET)
+    context = std::make_unique<Z3DContext>(*m_offscreenSurface, m_canvas ? m_canvas->context() : nullptr);
 #else
-    m_context = std::make_unique<Z3DContext>(*m_offscreenSurface);
+    context = std::make_unique<Z3DContext>(*m_offscreenSurface);
 #endif
   }
+  if (!context->makeCurrent()) {
+    throw ZException("Cannot make the OpenGL rendering context current");
+  }
 
-  m_context->makeCurrent();
-
-  glbinding::initialize(0, [this](const char* name) {
-    return m_context->getProcAddress(name);
-  });
+  glbinding::initialize(Z3DContext::getProcAddress);
   glbinding::useContext(0);
 
   // Populate GL-backed caps and log info
-  Z3DGpuInfo::instance().initializeFromOpenGL();
-  Z3DGpuInfo::instance().logGpuInfo();
+  gpuInfo.initializeFromOpenGL();
+  gpuInfo.logGpuInfo();
+  if (!gpuInfo.isSupported()) {
+    glbinding::releaseContext(0);
+    throw ZException(fmt::format("3D rendering not supported: {}", gpuInfo.notSupportedReason()));
+  }
 
   if (absl::GetFlag(FLAGS_atlas_debug_opengl)) {
     glbinding::setCallbackMaskExcept(glbinding::CallbackMask::After |
@@ -3475,12 +3477,7 @@ void Z3DRenderingEngine::ensureGLContext()
     });
     contextSwitchCallbackRegistered = true;
   }
-
-  if (!Z3DGpuInfo::instance().isSupported()) {
-    auto errMsg = QString("3D Rendering not supported: ") + Z3DGpuInfo::instance().notSupportedReason();
-    LOG(ERROR) << errMsg;
-    reportRenderingError(errMsg);
-  }
+  return context;
 }
 
 void Z3DRenderingEngine::rotateX()
@@ -4413,7 +4410,7 @@ void Z3DRenderingEngine::recoverFromVulkanInitializationFailure(const QString& e
 
   // Restore the source of truth before logging or emitting the user-facing
   // error, because those callbacks may immediately inspect engine parameters.
-  m_globalParas->restoreOpenGLAfterFailedVulkanInitialization();
+  m_globalParas->restoreBackendAfterFailedInitialization(RenderBackend::OpenGL);
   LOG(ERROR) << error;
   reportRenderingError(error);
   QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
@@ -4439,8 +4436,23 @@ void Z3DRenderingEngine::applyBackendSwitch()
     return;
   }
 
-  if (sourceBackend == RenderBackend::Vulkan && m_vulkanTileWorkerPool != nullptr) {
-    releaseVulkanTileWorkerPool();
+  // Validate OpenGL before releasing Vulkan workers, stopping completion polling
+  // or replacing the capabilities used by the active renderer.
+  std::unique_ptr<Z3DContext> glContext;
+  Z3DGpuInfo glInfo;
+  if (backend == RenderBackend::OpenGL) {
+    try {
+      glContext = createGLContext(glInfo);
+    }
+    catch (const ZException& e) {
+      m_globalParas->restoreBackendAfterFailedInitialization(sourceBackend);
+      reportRenderingError(e.what());
+      QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
+      return;
+    }
+    if (m_vulkanTileWorkerPool) {
+      releaseVulkanTileWorkerPool();
+    }
   }
 
   std::unique_lock lock(targetSwitchMutex());
@@ -4464,14 +4476,8 @@ void Z3DRenderingEngine::applyBackendSwitch()
       LOG(ERROR) << "Vulkan waitIdle before pool reset failed: " << e.what();
     }
 
-    VLOG(1) << "Ensuring OpenGL context is current for backend switch";
-    ensureGLContext();
-    if (!m_context) {
-      const auto errorMsg = QStringLiteral("Failed to create OpenGL context for backend switch");
-      LOG(ERROR) << errorMsg;
-      reportRenderingError(errorMsg);
-      return;
-    }
+    m_context = std::move(glContext);
+    Z3DGpuInfo::instance() = std::move(glInfo);
     VLOG(1) << "OpenGL context ready for backend switch";
   }
 

@@ -56,10 +56,10 @@ struct Z3DPagedProbe::Impl
     }
     context = std::make_unique<Z3DContext>(surface);
 #endif
-    context->makeCurrent();
-    glbinding::initialize(0, [this](const char* name) {
-      return context->getProcAddress(name);
-    });
+    if (!context->makeCurrent()) {
+      throw ZException("Cannot make the OpenGL sampling probe context current");
+    }
+    glbinding::initialize(Z3DContext::getProcAddress);
     glbinding::useContext(0);
   }
 

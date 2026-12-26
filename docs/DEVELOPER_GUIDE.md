@@ -895,9 +895,9 @@ Global Cut Mode (Binding)
 Vulkan Notes
 
 - Backend selection is a session-level switch. GL remains supported; Vulkan is the preferred backend for parity.
-- A runtime OpenGL-to-Vulkan request is committed only after both the Vulkan context and device exist. If either external
-  initialization step fails, restore the Render Backend parameter (including Vulkan-only transparency options) to
-  OpenGL before reporting the error; Vulkan-only engine paths must continue to guard a missing device.
+- Validate the requested backend before releasing the active one. OpenGL needs a current, supported context.
+  Vulkan needs both a context and a device. If a switch fails, restore the active backend and its transparency
+  options before reporting the error. Stop startup if no backend can initialize.
 - Renderers expose backend‑neutral batch data via `enqueueRenderBatches`; Vulkan records via the explicit entry points in `Z3DRendererBase` (no implicit frame begin/end).
 - Per-eye `Z3DScratchResourcePool` leases stay with each filter. Vulkan dynamic rendering targets are expressed via `RendererFrameState::ActiveSurface` and set with `setActiveSurfaceWithLoadStore(...)` at the call site.
 - Keep renderer parameters persistent at the filter; renderer objects hold transient GPU resources only.
