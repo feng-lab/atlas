@@ -202,6 +202,32 @@ TEST(ZImgOmeTiffPack, BlockMaximumUsesSourceValuesAcrossDisplayRangeChanges)
   check(VoxelFormat::Float, -0.25f);
 }
 
+TEST(ZImgOmeTiffPack, ReopenedEmptyRegionRevealsItsPeakWhenTheMinimumDrops)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("threshold.tif"));
+  ZImg source(ZImgInfo(32, 16));
+  source.fill(0);
+  *source.data<uint8_t>(7, 9) = 120;
+  source.save(path, FileFormat::Tiff);
+  const ZImgSource file(path, ZImgRegion(), 0, FileFormat::Tiff);
+  const auto read = [](const ZImgPack& pack, double minimum) {
+    return folly::coro::blockingWait(pack.readRegionToImgAsync(1, 1, 0, 0, 0, 0, 0, pack.imgInfo(), minimum, 121.));
+  };
+
+  const auto before = ZImgCache::instance().size();
+  EXPECT_FALSE(read(ZImgPack(file), 120.));
+  ZImgPack reopened(file);
+  EXPECT_FALSE(read(reopened, 120.));
+  EXPECT_EQ(ZImgCache::instance().size(), before);
+  EXPECT_TRUE(reopened.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 32, 16, 1, 120.));
+  EXPECT_FALSE(reopened.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 32, 16, 1, 119.));
+  const auto visible = read(reopened, 119.);
+  ASSERT_TRUE(visible);
+  EXPECT_GT(*visible->data<uint8_t>(7, 9), 0);
+}
+
 TEST(ZImgOmeTiffPack, ReopeningClippedRegionRestoresItsSourceMaximum)
 {
   QTemporaryDir directory;

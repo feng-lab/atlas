@@ -156,6 +156,7 @@ Atlas keeps runtime files in a few key locations:
 
 - **Installation directory**: contains the executable and bundled application resources.
 - **Log directory**: runtime logs, including 3D engine diagnostics.
+- **Disk cache** stores reusable downloads, previews and image regions. After an update, Atlas may rebuild a cache on first use. Opening a dataset can take longer that first time, and remote data may need to download again.
 - **Config directory**: user settings, the saved `user_settings_flagfile.txt`, and animation defaults.
 - **Scene files** (`*.scene`): stored wherever you save them; contain the saved workspace state and view settings.
 - **Animation files** (`*.animation3d`, `*.animation2d`): saved alongside your data or in project folders.

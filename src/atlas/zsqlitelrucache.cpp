@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QLockFile>
 
 #include <vtksqlite/sqlite3.h>
 
@@ -30,6 +31,10 @@ namespace nim {
 namespace {
 
 constexpr int kCacheSchemaVersion = 1;
+// Bump this to discard derived data without making older Atlas builds reject
+// a compatible schema. Caches written before the separate hash index have no generation.
+constexpr int kCacheGeneration = 2;
+constexpr int kInitTimeoutMs = 250;
 constexpr std::chrono::seconds kPruneMinInterval{30};
 constexpr double kPruneTargetFraction = 0.9;
 constexpr int kDisableAfterConsecutiveFailures = 8;
@@ -516,7 +521,7 @@ bool ZSqliteLRUCache::initDbLocked()
   }
 
   // Allow initial schema creation to wait briefly under multi-process startup races.
-  sqlite3_busy_timeout(m_db, /*ms=*/250);
+  sqlite3_busy_timeout(m_db, kInitTimeoutMs);
 
   if (m_readOnly) {
     // Read connections must not attempt schema creation, but can still apply
@@ -595,52 +600,84 @@ bool ZSqliteLRUCache::ensureSchemaLocked()
   CHECK(m_db != nullptr);
   CHECK(!m_readOnly);
 
-  // Read PRAGMA user_version.
-  int userVersion = 0;
-  sqlite3_stmt* stmt = nullptr;
-  if (!prepareLocked("PRAGMA user_version", &stmt)) {
+  // VACUUM cannot run inside a transaction. Serialize the check and reset
+  // across writers, leaving ordinary lookups and writes to SQLite.
+  QLockFile initLock(m_dbPath + QStringLiteral(".init.lock"));
+  if (!initLock.tryLock(kInitTimeoutMs)) {
     return false;
   }
-  if (stmt) {
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-      userVersion = sqlite3_column_int(stmt, 0);
+
+  const auto readInt = [this](std::string_view sql) -> std::optional<int64_t> {
+    sqlite3_stmt* stmt = nullptr;
+    if (!prepareLocked(sql, &stmt)) {
+      return std::nullopt;
+    }
+    std::optional<int64_t> value;
+    if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_INTEGER) {
+      value = sqlite3_column_int64(stmt, 0);
     }
     sqlite3_finalize(stmt);
+    return value;
+  };
+
+  // Only reset a recognized Atlas cache. Leave unrelated and newer databases alone.
+  const auto tables = readInt("SELECT count(*) FROM sqlite_schema WHERE type IN ('table','view')"
+                              " AND name NOT GLOB 'sqlite_*'");
+  if (!tables || (*tables != 0 && *tables != 2)) {
+    return false;
+  }
+  if (*tables != 0) {
+    const auto generation = readInt(fmt::format("SELECT COALESCE((SELECT value_int FROM meta WHERE key='generation'),1)"
+                                                " FROM meta, pragma_user_version WHERE key='{}' AND user_version={}",
+                                                kMetaKeyTotalBytes,
+                                                kCacheSchemaVersion));
+    if (!generation || *generation > kCacheGeneration) {
+      return false;
+    }
+    if (*generation == kCacheGeneration) {
+      return true;
+    }
+
+    // SQLite resets its own file and WAL without unlinking files under live
+    // readers or scanning every cached image. Never retry VACUUM as a copy.
+    if (!execLocked("SELECT key_hash,size_bytes,last_access_ns,value FROM entries LIMIT 0") ||
+        sqlite3_db_config(m_db, SQLITE_DBCONFIG_RESET_DATABASE, 1, nullptr) != SQLITE_OK) {
+      return false;
+    }
+    const bool reset = execLocked("VACUUM");
+    if (sqlite3_db_config(m_db, SQLITE_DBCONFIG_RESET_DATABASE, 0, nullptr) != SQLITE_OK || !reset) {
+      return false;
+    }
   }
 
-  if (userVersion != 0 && userVersion != kCacheSchemaVersion) {
-    // Best-effort reset for incompatible schema (cache is disposable).
-    (void)execLocked("DROP TABLE IF EXISTS entries");
-    (void)execLocked("DROP TABLE IF EXISTS meta");
-    userVersion = 0;
-  }
-
-  if (!execLocked("CREATE TABLE IF NOT EXISTS meta("
-                  "key TEXT PRIMARY KEY,"
-                  "value_int INTEGER NOT NULL)") ||
-      !execLocked("CREATE TABLE IF NOT EXISTS entries("
-                  "key_hash BLOB PRIMARY KEY,"
+  // Publish the layout and its generation together. Closing the connection
+  // rolls back an incomplete initialization, including a race with an older build.
+  if (!execLocked("BEGIN IMMEDIATE") ||
+      !execLocked("CREATE TABLE meta(key TEXT PRIMARY KEY,value_int INTEGER NOT NULL)") ||
+      !execLocked("CREATE TABLE entries("
+                  "key_hash BLOB PRIMARY KEY NOT NULL,"
                   "size_bytes INTEGER NOT NULL,"
                   "last_access_ns INTEGER NOT NULL,"
-                  "value BLOB NOT NULL) WITHOUT ROWID") ||
-      !execLocked("CREATE INDEX IF NOT EXISTS entries_last_access ON entries(last_access_ns)") ||
-      !execLocked(fmt::format("INSERT OR IGNORE INTO meta(key,value_int) VALUES('{}',0)", kMetaKeyTotalBytes)) ||
-      !execLocked(fmt::format("CREATE TRIGGER IF NOT EXISTS entries_total_bytes_insert "
+                  "value BLOB NOT NULL)") ||
+      !execLocked("CREATE INDEX entries_last_access ON entries(last_access_ns)") ||
+      !execLocked(fmt::format("INSERT INTO meta(key,value_int) VALUES('{}',0)", kMetaKeyTotalBytes)) ||
+      !execLocked(fmt::format("CREATE TRIGGER entries_total_bytes_insert "
                               "AFTER INSERT ON entries BEGIN "
                               "UPDATE meta SET value_int=value_int+NEW.size_bytes WHERE key='{}'; "
                               "END",
                               kMetaKeyTotalBytes)) ||
-      !execLocked(fmt::format("CREATE TRIGGER IF NOT EXISTS entries_total_bytes_delete "
+      !execLocked(fmt::format("CREATE TRIGGER entries_total_bytes_delete "
                               "AFTER DELETE ON entries BEGIN "
                               "UPDATE meta SET value_int=value_int-OLD.size_bytes WHERE key='{}'; "
                               "END",
                               kMetaKeyTotalBytes)) ||
-      !execLocked(fmt::format("CREATE TRIGGER IF NOT EXISTS entries_total_bytes_update "
+      !execLocked(fmt::format("CREATE TRIGGER entries_total_bytes_update "
                               "AFTER UPDATE OF size_bytes ON entries BEGIN "
                               "UPDATE meta SET value_int=value_int+(NEW.size_bytes-OLD.size_bytes) WHERE key='{}'; "
                               "END",
                               kMetaKeyTotalBytes)) ||
-      !execLocked(fmt::format("PRAGMA user_version={}", kCacheSchemaVersion))) {
+      !execLocked(fmt::format("INSERT INTO meta(key,value_int) VALUES('generation',{})", kCacheGeneration)) ||
+      !execLocked(fmt::format("PRAGMA user_version={}", kCacheSchemaVersion)) || !execLocked("COMMIT")) {
     return false;
   }
 

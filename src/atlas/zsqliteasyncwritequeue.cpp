@@ -92,12 +92,17 @@ bool ZSqliteAsyncWriteQueue::drain(std::chrono::milliseconds timeout)
     return false;
   }
 
-  folly::Baton<> baton;
-  const bool queued = tryEnqueue([&baton](ZSqliteLRUCache&) { baton.post(); }, /*estimatedBytes=*/0);
+  // The queued signal can run after the caller times out.
+  auto baton = std::make_shared<folly::Baton<>>();
+  const bool queued = tryEnqueue(
+    [baton](ZSqliteLRUCache&) {
+      baton->post();
+    },
+    /*estimatedBytes=*/0);
   if (!queued) {
     return false;
   }
-  return baton.try_wait_for(timeout);
+  return baton->try_wait_for(timeout);
 }
 
 bool ZSqliteAsyncWriteQueue::tryReserveBytes(uint64_t bytes)

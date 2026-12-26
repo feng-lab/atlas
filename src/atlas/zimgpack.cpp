@@ -2767,14 +2767,18 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
       // Converted pixels can be clipped. Only a source measurement can
       // establish emptiness for a different display range.
       const auto& region = hit->value;
-      if (!sourceMaximum && singleBlock && region.sourceMaximum && *region.sourceMaximum > displayRangeMin) {
+      if (!sourceMaximum && singleBlock && region.sourceMaximum &&
+          (!region.image || *region.sourceMaximum > displayRangeMin)) {
         m_blockMaxima.emplace(blockKey, *region.sourceMaximum);
       }
       if (statsSink) {
         const ZImgRegionBlockSource source = (hit->source == ZImgRegionCache::FindSource::Memory)
                                                ? ZImgRegionBlockSource::MemoryCache
                                                : ZImgRegionBlockSource::DiskCache;
-        statsSink->onImgRegionBlockResolved(statsContext, source, region.image->byteNumber(), /*empty=*/false);
+        statsSink->onImgRegionBlockResolved(statsContext,
+                                            source,
+                                            region.image ? region.image->byteNumber() : 0,
+                                            !region.image);
       }
       co_return region.image;
     }
@@ -3009,7 +3013,14 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
     co_await folly::coro::collectAllRange(std::move(reads));
   }
 
+  // Share maxima only after local assembly. Keep floating-point reductions
+  // (including NaN handling) and missing remote chunks local to their pack.
+  const bool shareMaximum = singleBlock && m_imgInfo.voxelFormat != VoxelFormat::Float;
   if (isNewEmptyBlock(*res)) {
+    if (memKey && shareMaximum) {
+      maybeCancel(cancellationToken);
+      co_return ZImgRegionCache::instance().insertOrGet(*memKey, {nullptr, sourceMaximum});
+    }
     co_return std::shared_ptr<ZImg>();
   }
 
@@ -3045,8 +3056,6 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
   // All source tiles, conversion and resizing have finished. A cancelled
   // view can still share this complete region with the next camera position.
   if (memKey.has_value()) {
-    // Keep floating-point reductions (including NaN handling) local to their pack.
-    const bool shareMaximum = singleBlock && m_imgInfo.voxelFormat != VoxelFormat::Float;
     res =
       ZImgRegionCache::instance().insertOrGet(*memKey, {std::move(res), shareMaximum ? sourceMaximum : std::nullopt});
   }

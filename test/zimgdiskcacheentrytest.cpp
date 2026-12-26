@@ -84,6 +84,23 @@ void expectSameImgBytesAndType(const ZImg& expected, const ZImg& actual)
 
 } // namespace
 
+TEST(ZImgDiskCacheEntry, EmptyRegionRequiresAnIntactMaximumWithinTheThreshold)
+{
+  const auto bytes = serializeEmptyImgRegion(-7.);
+  ASSERT_FALSE(bytes.empty());
+  EXPECT_LT(bytes.size(), zimgDiskCacheEntryHeaderBytes());
+  EXPECT_EQ(parseEmptyImgRegion(bytes, -7.), -7.);
+  EXPECT_FALSE(parseEmptyImgRegion(bytes, -8.));
+  EXPECT_FALSE(parseZImgDiskCacheEntry(bytes, kTestMagic, kTestVersion));
+  EXPECT_TRUE(serializeEmptyImgRegion(std::numeric_limits<double>::quiet_NaN()).empty());
+  EXPECT_FALSE(parseEmptyImgRegion(std::span(bytes).first(bytes.size() - 1), 0.));
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    auto corrupt = bytes;
+    corrupt[i] ^= 1;
+    EXPECT_FALSE(parseEmptyImgRegion(corrupt, 0.)) << i;
+  }
+}
+
 TEST(ZImgDiskCacheEntry, HeaderBytesMatchesCompactStructSize)
 {
   EXPECT_GT(zimgDiskCacheEntryHeaderBytes(), 0u);

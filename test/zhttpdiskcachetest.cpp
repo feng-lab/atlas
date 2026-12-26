@@ -1,6 +1,8 @@
 #include "zhttpdiskcache.h"
 #include "zhttpclient.h"
 #include "zdiskcacheutils.h"
+#include "zsqliteasyncwritequeue.h"
+#include "zsqlitelrucache.h"
 
 #include <gtest/gtest.h>
 
@@ -9,9 +11,11 @@
 #include <QTemporaryDir>
 
 #include <boost/hash2/sha2.hpp>
+#include <folly/synchronization/Baton.h>
 
 #include <chrono>
 #include <limits>
+#include <memory>
 
 #include <vtksqlite/sqlite3.h>
 
@@ -195,6 +199,114 @@ ZHttpGetBytesResult makeResult(std::vector<uint8_t> body, uint16_t status = 200)
 }
 
 } // namespace
+
+TEST(ZSqliteLRUCache, RebuildsLegacyCacheOnce)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const auto path = tmp.filePath(QStringLiteral("legacy.sqlite"));
+  sqlite3* db = openDb(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  ASSERT_NE(db, nullptr);
+  const int rc = sqlite3_exec(db,
+                              "PRAGMA user_version=1;"
+                              "CREATE TABLE entries(key_hash BLOB PRIMARY KEY, size_bytes INTEGER NOT NULL,"
+                              "last_access_ns INTEGER NOT NULL, value BLOB NOT NULL) WITHOUT ROWID;"
+                              "INSERT INTO entries VALUES(x'01', 2, 42, x'0203');"
+                              "CREATE TABLE meta(key TEXT PRIMARY KEY, value_int INTEGER NOT NULL);"
+                              "INSERT INTO meta VALUES('total_bytes', 2);",
+                              nullptr,
+                              nullptr,
+                              nullptr);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  ASSERT_EQ(rc, SQLITE_OK);
+
+  const ZSqliteLRUCache::Blob key{1};
+  const ZSqliteLRUCache::Blob replacement{4, 5, 6};
+  ZSqliteLRUCache reader(path, 1024, nullptr, /*readOnly=*/true);
+  const auto legacy = reader.tryGetNoTouch(key);
+  ASSERT_TRUE(legacy);
+  EXPECT_EQ(legacy->value, (ZSqliteLRUCache::Blob{2, 3}));
+  {
+    ZSqliteLRUCache cache(path, 1024);
+    ASSERT_TRUE(cache.isOpen());
+    EXPECT_FALSE(cache.tryGet(key));
+    cache.put(key, replacement);
+  }
+  ZSqliteLRUCache reopened(path, 1024);
+  ASSERT_TRUE(reopened.isOpen());
+  EXPECT_EQ(reopened.tryGet(key), replacement);
+  const auto hit = reader.tryGetNoTouch(key);
+  ASSERT_TRUE(hit);
+  EXPECT_EQ(hit->value, replacement);
+  db = openDb(path, SQLITE_OPEN_READONLY);
+  ASSERT_NE(db, nullptr);
+  EXPECT_EQ(sqlite3_exec(db, "SELECT rowid FROM entries", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(ZSqliteLRUCache, RefusesToResetDatabaseWithUnrelatedTables)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const auto path = tmp.filePath(QStringLiteral("other.sqlite"));
+  sqlite3* db = openDb(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  ASSERT_NE(db, nullptr);
+  EXPECT_EQ(sqlite3_exec(db, "CREATE TABLE entries(id)", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_FALSE(ZSqliteLRUCache(path, 1024).isOpen());
+  EXPECT_EQ(sqlite3_exec(db, "CREATE TABLE other(id)", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_FALSE(ZSqliteLRUCache(path, 1024).isOpen());
+  EXPECT_EQ(sqlite3_exec(db, "SELECT entries.id,other.id FROM entries,other", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
+}
+
+TEST(ZSqliteLRUCache, LeavesNewerCacheGenerationIntact)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const auto path = tmp.filePath(QStringLiteral("future.sqlite"));
+  const ZSqliteLRUCache::Blob key{1};
+  const ZSqliteLRUCache::Blob pixels{2, 3};
+  {
+    ZSqliteLRUCache cache(path, 1024);
+    ASSERT_TRUE(cache.isOpen());
+    cache.put(key, pixels);
+  }
+  sqlite3* db = openDb(path, SQLITE_OPEN_READWRITE);
+  ASSERT_NE(db, nullptr);
+  EXPECT_EQ(sqlite3_exec(db, "UPDATE meta SET value_int=value_int+1 WHERE key='generation'", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_EQ(sqlite3_changes(db), 1);
+  EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
+  EXPECT_FALSE(ZSqliteLRUCache(path, 1024).isOpen());
+  ZSqliteLRUCache reader(path, 1024, nullptr, /*readOnly=*/true);
+  const auto hit = reader.tryGetNoTouch(key);
+  ASSERT_TRUE(hit);
+  EXPECT_EQ(hit->value, pixels);
+}
+
+TEST(ZSqliteAsyncWriteQueue, DrainTimeoutAllowsLateCompletion)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  folly::Baton<> release;
+  folly::Baton<> completed;
+  auto cache = std::make_unique<ZSqliteLRUCache>(tmp.filePath(QStringLiteral("queue.sqlite")), 1024);
+  ZSqliteAsyncWriteQueue queue(std::move(cache), 1024, QStringLiteral("test"));
+  ASSERT_TRUE(queue.tryEnqueue(
+    [&](ZSqliteLRUCache&) {
+      release.wait();
+    },
+    0));
+  EXPECT_FALSE(queue.drain(std::chrono::milliseconds(0)));
+  EXPECT_TRUE(queue.tryEnqueue(
+    [&](ZSqliteLRUCache&) {
+      completed.post();
+    },
+    0));
+  release.post();
+  ASSERT_TRUE(completed.try_wait_for(std::chrono::seconds(5)));
+  EXPECT_TRUE(queue.drain(std::chrono::seconds(5)));
+}
 
 TEST(ZHttpDiskCache, StoreAndHitNoRange)
 {

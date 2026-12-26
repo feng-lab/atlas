@@ -1348,7 +1348,11 @@ ZVulkanResidencyManager::pagingMemoryStats(std::optional<TextureKey> channel) co
   regionImages.reserve(regions.size());
   for (const auto& region : regions) {
     const auto& image = region.image;
-    CHECK(image);
+    if (!image) {
+      // A cached empty region counts as a reference but has no image payload.
+      CHECK(region.sourceMaximum);
+      continue;
+    }
     if (regionImages.insert(image.get()).second) {
       stats.regionBytes += image->byteNumber();
     }

@@ -360,6 +360,10 @@ Neuroglancer Precomputed (HTTP)
     - Multi-process RW: multiple Atlas processes may concurrently read/write the same cache DB. SQLite contention yields best-effort behavior (writes may be dropped; reads degrade to cache misses).
     - On disk, the cache lives at `<root>/atlas_disk_cache_v1/http.sqlite` (WAL mode).
   - Additional persistent cache buckets can live under the same `<root>/atlas_disk_cache_v1/` directory (each bucket is its own SQLite DB).
+    - When stored data must be regenerated, increment `kCacheGeneration` in `ZSqliteLRUCache`.
+      The first writer resets each older cache through SQLite and publishes the new layout atomically.
+      Keep the SQLite schema version stable while older builds can still use the tables.
+      Never unlink a live database or its WAL.
   - `ZImgCache` keys decoded tiles by shared `ZImgSubBlock` identity. Aliases share a pack.
     Atlas removes its entries on save, failed open or final close. Readers retain their pixels,
     and fingerprinted regions remain reusable across opens.

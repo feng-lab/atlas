@@ -54,6 +54,13 @@ struct ZImgDiskCacheEntryHeader
   uint64_t payloadBytes = 0; // bytes stored after the header (compressed or raw)
 };
 
+struct EmptyImgRegion
+{
+  std::array<char, 8> magic{'A', 'T', 'L', 'S', 'M', 'A', 'X', '1'};
+  double maximum = 0;
+  uint32_t crc = 0;
+};
+
 uint32_t maximumCrc(double maximum)
 {
   boost::crc_32_type crc;
@@ -62,6 +69,31 @@ uint32_t maximumCrc(double maximum)
 }
 
 } // namespace
+
+ZSqliteLRUCache::Blob serializeEmptyImgRegion(double sourceMaximum)
+{
+  if (std::endian::native != std::endian::little || !std::isfinite(sourceMaximum)) {
+    return {};
+  }
+  const EmptyImgRegion entry{.maximum = sourceMaximum, .crc = maximumCrc(sourceMaximum)};
+  ZSqliteLRUCache::Blob bytes(compactSize(entry));
+  CHECK_EQ(compactStructToMemory(bytes.data(), bytes.size(), entry), bytes.size());
+  return bytes;
+}
+
+std::optional<double> parseEmptyImgRegion(std::span<const std::uint8_t> bytes, double displayMinimum)
+{
+  EmptyImgRegion entry;
+  if (std::endian::native != std::endian::little || bytes.size() != compactSize(entry)) {
+    return std::nullopt;
+  }
+  readStructFromCompactMemory(entry, bytes.data(), bytes.size());
+  if (entry.magic == EmptyImgRegion{}.magic && std::isfinite(entry.maximum) && entry.maximum <= displayMinimum &&
+      entry.crc == maximumCrc(entry.maximum)) {
+    return entry.maximum;
+  }
+  return std::nullopt;
+}
 
 std::shared_ptr<ZImg> parseZImgDiskCacheEntry(std::span<const std::uint8_t> bytes,
                                               const std::array<char, 8>& expectedMagic,

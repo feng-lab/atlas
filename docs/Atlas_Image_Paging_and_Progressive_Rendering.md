@@ -102,7 +102,8 @@ readRegionToImgAsync — Semantics and Contract
 - Algorithm
   1) Emptiness and region cache
      - The pack tracks source maxima by level, origin, extent, channel and time. Return an empty brick when the known maximum is at or below the display minimum.
-     - Cached pixels also depend on the output format and display range. A memory or disk hit can restore the original maximum for later range edits. Older entries still supply pixels. Never estimate a missing maximum from clipped pixels.
+     - Cached results also depend on the output format and display range. A memory or disk hit can restore the original maximum for later range edits. Never estimate a missing maximum from clipped pixels.
+     - For a completed file-backed integer brick with one channel and time point, Atlas can cache just the source maximum when it is at or below the minimum. A damaged record is a miss. Lowering the threshold below the peak requires pixel data again. Missing remote chunks and interrupted reads cannot establish a persistent empty result.
   2) Choose available pyramid ratio
      - Compute `readRatio = readRatioOf(xyRatio, xyRatio, zRatio)` to select the finest prebuilt pyramid not exceeding the requested ratios in any axis.
      - File: src/atlas/zimgpack.cpp:1432

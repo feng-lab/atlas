@@ -16,6 +16,10 @@ class ZImg;
 // Returns the compact-serialized header size (bytes) used by Atlas ZImg disk-cache entries.
 [[nodiscard]] size_t zimgDiskCacheEntryHeaderBytes();
 
+// A region below the display threshold has a measured maximum but no image payload.
+[[nodiscard]] ZSqliteLRUCache::Blob serializeEmptyImgRegion(double sourceMaximum);
+[[nodiscard]] std::optional<double> parseEmptyImgRegion(std::span<const std::uint8_t> bytes, double displayMinimum);
+
 // The optional source maximum precedes display conversion. It is stored after
 // the image payload so existing readers can still decode the image.
 //

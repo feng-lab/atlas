@@ -1655,9 +1655,66 @@ changes.
   filling pages. A separate raster warm-up reproduced the slower fill. The two
   subsequent pairs in opposite orders averaged 13.84 versus 13.63 s. At 1,680 MiB
   the two pairs averaged 16.77 versus 16.31 s. Strict budgets disable GPU timestamps.
-- [ ] **Separate first-load paging costs from discovery.** Compare source reads, decompression,
-  cache insertion and upload waits for identical requests after opening a different large
-  volume and on repeat visits. Include interactive refinement and blocking captures.
+- [x] **Separate first-load paging costs from discovery.** On the M5 Pro, changing
+  volumes alone did not reproduce the delay. A cold copy of the 30 GiB NIM file
+  reproduced it with unchanged requests. Waiting for decoded bricks accounted for
+  1.13 s of the extra 1.16 s of page filling in a traced 50-frame 4K export.
+  Upload time changed by 24 ms and host cache insertion by less than 1 ms.
+- [x] **Reduce persistent cache lookup time during writes.** SQLite caches keep
+  a separate hash index so misses avoid searching pages containing image data.
+  Older caches rebuild on first use. In opposite-order M5 Pro Vulkan comparisons
+  with fresh databases, 50-frame 4K rendering fell from 14.69 to 12.93 s with a cold
+  source and from 13.45 to 11.58 s with a warm source. All 400 frames and 2,672
+  paging records matched the reference. Each run decoded 17,313 source tiles.
+  With a warm source, offscreen 4K refinement of `testscene6.scene` fell from
+  2.20 to 1.93 s on Vulkan and 2.83 to 2.39 s on OpenGL. The final images matched
+  within each backend. Preview times differed by less than 5 ms on average.
+- [x] **Remember empty bricks across sessions.** In the M5 Pro 50-frame 4K animation,
+  1,791 empty records added 35,820 payload bytes. Reopening a populated cache reduced
+  source tile decodes from 6,305 to zero. With a cold source the prototype reduced
+  rendering from 11.01 to 10.68 s. Warm-source gains varied with cache access updates.
+  The Release build matched all 150 frames and 1,002 paging records across the
+  initial cache rebuild and two repeat exports.
+  In opposite-order offscreen 4K comparisons of `testscene6.scene` with populated
+  caches and access-time updates suppressed, Vulkan refinement averaged 713 → 426 ms
+  at the original display minimum. At a minimum of 120, 2,864 of 7,292 bricks were
+  empty. Vulkan refinement took 1.05–1.67 s before and 0.36–0.42 s after the change.
+  OpenGL averaged 1,479 → 717 ms. The final images matched within each backend.
+- [x] **Compare source and converted bricks during display-range edits.** Private
+  M5 Pro builds used a 6144 × 4608 × 64 crop of the microscopy pyramid with
+  synthetic low bits, stored as unsigned 16-bit voxels. Only native pyramid
+  levels were eligible for source caching. Keep display conversion before
+  resampling on synthesized levels.
+
+  Offscreen 4K runs in opposite orders used the live range control. Times
+  below are mean refinement durations after preview. Vulkan started at
+  0–65535 and OpenGL at 0–4095. Reopen tests used a closer view and a fully
+  populated disk cache for 0–4095.
+
+  | Measurement | Converted | Source | Both |
+  | --- | ---: | ---: | ---: |
+  | Vulkan, new range | 257 ms | 207 ms | 227 ms |
+  | Vulkan, revisit | 163 ms | 220 ms | 174 ms |
+  | OpenGL, new range | 622 ms | 520 ms | 550 ms |
+  | OpenGL, revisit | 492 ms | 539 ms | 505 ms |
+  | Vulkan, region images and host shadows after seven ranges | 6.36 GiB | 2.88 GiB | 8.28 GiB |
+  | Vulkan, reopen saved range | 306 ms | 377 ms | 308 ms |
+  | Vulkan, reopen at 64–2048 | 452 ms | 369 ms | 475 ms |
+  | Region payload on disk before reopening | 119 MiB | 276 MiB | 395 MiB |
+
+  With decoded tiles capped near 330 MiB, keeping both won when the region
+  cache had room. Five Vulkan edits including previews averaged 3.12 / 1.28 /
+  1.16 s in table order. Limiting the region cache to 2.4 GiB changed these
+  to 3.13 / 1.25 / 2.35 s. Splitting the same combined budget equally between
+  tiles and regions gave 1.63 / 1.48 / 1.47 s. All 599 preview and refined
+  image pairs matched within each backend, view and range across the study.
+  Keep converted entries by default.
+- [ ] **Reuse decoded data during range edits.** In separate 4K Vulkan
+  experiments on the same fixture, retaining the 32 MiB source preview reduced
+  repeat preview time from 53 to 30 ms. Copying disjoint cached tiles directly
+  reduced new-range refinement from 234 to 204 ms. Test bounded preview reuse
+  across aliases and cancellation. Preserve clipping and ordering for overlapping
+  tiles. Reusing the conversion lookup table alone showed no clear benefit.
 - [ ] **Compare compute discovery on additional drivers.** Check first-frame cost, refinement,
   exact requests and scratch usage under both budgets. Include simultaneous tile workers
   on the Intel Mac and a native discrete GPU driver.

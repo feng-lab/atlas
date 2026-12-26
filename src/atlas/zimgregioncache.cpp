@@ -204,11 +204,15 @@ public:
     reportUnderlyingIoBytesFromImgReadStatsScope(ZImgUnderlyingIoKind::ImgRegionDiskCache, getOpt->value.size());
 
     DiskLookupResult out;
-    out.value.image = parseZImgDiskCacheEntry(getOpt->value,
-                                              kImgRegionDiskCacheMagic,
-                                              kImgRegionDiskCacheEntryVersion,
-                                              &out.value.sourceMaximum);
-    if (!out.value.image) {
+    if (getOpt->value.size() < zimgDiskCacheEntryHeaderBytes()) {
+      out.value.sourceMaximum = parseEmptyImgRegion(getOpt->value, std::get<17>(key));
+    } else {
+      out.value.image = parseZImgDiskCacheEntry(getOpt->value,
+                                                kImgRegionDiskCacheMagic,
+                                                kImgRegionDiskCacheEntryVersion,
+                                                &out.value.sourceMaximum);
+    }
+    if (!out.value.image && !out.value.sourceMaximum) {
       // Corrupt entry; best-effort cleanup.
       m_bucket->tryEnqueueErase(std::span<const std::uint8_t>(keyHash.data(), keyHash.size()));
       return std::nullopt;
@@ -222,13 +226,13 @@ public:
                                      nowNs,
                                      atlasDiskCacheTouchMinInterval());
 
-    out.objSize = out.value.image->byteNumber();
+    out.objSize = out.value.cacheBytes();
     return out;
   }
 
   void put(const ImageRegionCacheHashKeyType& key, const ZCachedImgRegion& value, size_t objSize) override
   {
-    CHECK(value.image);
+    CHECK(value.image || value.sourceMaximum);
 
     if (!isEnabled()) {
       return;
@@ -247,6 +251,9 @@ public:
     const uint64_t estimatedBytes = overhead + static_cast<uint64_t>(objSize);
 
     m_bucket->tryEnqueuePutValueWithFactory(keyHash, estimatedBytes, [value] {
+      if (!value.image) {
+        return serializeEmptyImgRegion(*value.sourceMaximum);
+      }
       return serializeZImgDiskCacheEntry(*value.image,
                                          kImgRegionDiskCacheMagic,
                                          kImgRegionDiskCacheEntryVersion,

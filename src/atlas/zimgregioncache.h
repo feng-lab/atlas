@@ -40,8 +40,16 @@ using ImageRegionCacheHashKeyType = std::tuple<std::array<uint8_t, 32>,
 
 struct ZCachedImgRegion
 {
+  // A null image denotes a measured empty region for this exact display range.
   std::shared_ptr<ZImg> image;
   std::optional<double> sourceMaximum;
+
+  [[nodiscard]] size_t cacheBytes() const
+  {
+    CHECK(image || sourceMaximum);
+    // Bound empty entries too. The map and LRU list each retain a key.
+    return image ? image->byteNumber() : 2 * sizeof(ImageRegionCacheHashKeyType) + sizeof(ZCachedImgRegion);
+  }
 };
 
 using ZParentImgRegionCache = ZConcurrentLRUCache<ImageRegionCacheHashKeyType, ZCachedImgRegion>;
@@ -55,8 +63,7 @@ public:
 
   [[nodiscard]] std::shared_ptr<ZImg> insertOrGet(const ImageRegionCacheHashKeyType& key, ZCachedImgRegion region)
   {
-    CHECK(region.image);
-    const auto bytes = region.image->byteNumber();
+    const auto bytes = region.cacheBytes();
     return ZParentImgRegionCache::insertOrGet(key, std::move(region), bytes).image;
   }
 };
