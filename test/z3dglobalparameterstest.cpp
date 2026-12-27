@@ -2,13 +2,68 @@
 #include "z3drendererbase.h"
 #include "z3dscratchresourcepool.h"
 #include "z3dshadergroup.h"
+#include "z3dtransferfunction.h"
+#include "zcolormap.h"
 #include "zparameteranimation.h"
 
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <utility>
 
 namespace nim {
 namespace {
+
+template<class Parameter>
+void checkLookupUpdates()
+{
+  const glm::col4 black(0, 0, 0, 255);
+  const glm::col4 red(255, 0, 0, 255);
+  const glm::col4 green(0, 255, 0, 255);
+  Parameter live(QStringLiteral("Lookup"));
+  Parameter key(live.name());
+  live.get().reset(0., 1., black, red);
+  key.get().reset(0., 1., black, green);
+
+  // Both renderers reuse the uploaded table while its generation is unchanged.
+  const auto previous = live.get().generation();
+  live.readValue(key.jsonValue());
+  EXPECT_EQ(live.get().mappedColor(1.), green);
+  EXPECT_NE(live.get().generation(), previous);
+
+  ZParameterAnimation track(live.name(), live.type());
+  track.addKey(std::make_unique<ZParameterKey>(1., key));
+  key.get().reset(0., 1., black, red);
+  track.addKey(std::make_unique<ZParameterKey>(0., key));
+  track.bindParameter(live);
+  for (double time : {0., 1., 0.}) {
+    SCOPED_TRACE(time);
+    const auto generation = live.get().generation();
+    track.setCurrentTime(time);
+    EXPECT_EQ(live.get().mappedColor(1.), time == 0. ? red : green);
+    EXPECT_NE(live.get().generation(), generation);
+  }
+}
+
+TEST(Z3DColorLookupTest, SliceMapRefreshesOnSceneReadAndAnimation)
+{
+  checkLookupUpdates<ZColorMapParameter>();
+}
+
+TEST(Z3DColorLookupTest, TransferFunctionRefreshesOnSceneReadAndAnimation)
+{
+  checkLookupUpdates<Z3DTransferFunctionParameter>();
+}
+
+TEST(Z3DColorLookupTest, MovedMapStillTracksEdits)
+{
+  ZColorMap source;
+  ZColorMap moved(std::move(source));
+  const auto generation = moved.generation();
+  const glm::col4 red(255, 0, 0, 255);
+  moved.setKeyColorL(0, red);
+  EXPECT_EQ(moved.keyColorL(0), red);
+  EXPECT_NE(moved.generation(), generation);
+}
 
 TEST(Z3DGlobalParametersTest, RendererStateAndScratchPoolAreInstanceLocal)
 {

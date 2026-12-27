@@ -56,6 +56,7 @@ Z3DTransferFunction::Z3DTransferFunction(const Z3DTransferFunction& tf)
 {}
 
 Z3DTransferFunction::Z3DTransferFunction(Z3DTransferFunction&& tf) noexcept
+  : m_dimensions(0u)
 {
   swap(tf);
 }
@@ -197,7 +198,6 @@ void Z3DTransferFunctionParameter::setSameAs(const ZParameter& rhs)
   m_bitsStored = src->bitsStored();
   if (m_value != src->get()) {
     m_value = src->get();
-    m_value.invalidateTexture();
     Q_EMIT valueChanged();
   }
   ZParameter::setSameAs(rhs);

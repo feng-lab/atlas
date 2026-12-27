@@ -200,8 +200,8 @@ public:
   bool operator==(const ZColorMap& cm) const;
 
   // CPU LUT helpers (backend-neutral)
-  // Returns a monotonically increasing generation that bumps whenever the
-  // colormap changes. Backends can cache GPU textures keyed by this value.
+  // Compare for equality. The generation travels with the keys on assignment
+  // and swap, and changes on edits and replacement by another map.
   [[nodiscard]] uint64_t generation() const
   {
     return m_generation;
@@ -389,7 +389,7 @@ Q_SIGNALS:
 protected:
   void invalidateTexture()
   {
-    ++m_generation;
+    m_generation = nextGeneration();
   }
 
   void clearKeys()
@@ -399,9 +399,11 @@ protected:
 
   virtual bool equalTo(const ZColorMap& cm) const;
 
-protected:
-  mutable uint64_t m_generation = 0;
+private:
+  static uint64_t nextGeneration() noexcept;
+  uint64_t m_generation = nextGeneration();
 
+protected:
   friend class ZColorMapParameter;
 
   friend class Z3DTransferFunctionParameter;

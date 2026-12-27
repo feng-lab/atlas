@@ -5,6 +5,7 @@
 #include "zcolormapwidgetwitheditorwindow.h"
 #include <QWidget>
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <memory>
 
@@ -202,6 +203,14 @@ ZColorMapKey* ZColorMapKey::clone() const
   }
 }
 
+uint64_t ZColorMap::nextGeneration() noexcept
+{
+  // A renderer can reuse the same channel texture across different maps.
+  // Reserve zero for uninitialized caches. Only uniqueness is needed here.
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 ZColorMap::ZColorMap(double min, double max, const glm::col4& minColor, const glm::col4& maxColor, QObject* parent)
   : QObject(parent)
   , m_hasDataRange(false)
@@ -285,8 +294,12 @@ void ZColorMap::buildLUTRGBA8(std::vector<uint8_t>& out, uint32_t width) const
 }
 
 ZColorMap::ZColorMap(ZColorMap&& other) noexcept
+  : m_hasDataRange(false)
+  , m_dataMin(0)
+  , m_dataMax(0)
 {
   swap(other);
+  connect(this, &ZColorMap::changed, this, &ZColorMap::invalidateTexture);
 }
 
 void ZColorMap::swap(ZColorMap& other) noexcept
@@ -991,6 +1004,7 @@ void ZColorMapParameter::readValue(const json::value& jsonValue)
       LOG(WARNING) << "Invalid transfer function key " << jsonToFormattedQString(keyObj);
     }
   }
+  m_value.invalidateTexture();
   Q_EMIT valueChanged();
 }
 

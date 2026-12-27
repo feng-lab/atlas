@@ -6069,6 +6069,24 @@ void runOrthographicSliceDepthSmoke(RenderBackend backend)
         EXPECT_NEAR(color.blue(), 0, 2);
       }
 
+      // Reload just the colormap on the same image. Both draws must replace
+      // the previous GPU lookup table even though its dimensions are unchanged.
+      auto redSlice = sliceOnly;
+      const ZColorMapParameter redMap(QStringLiteral("Slice Channel 1 Colormap"),
+                                      0.0,
+                                      1.0,
+                                      glm::col4(0, 0, 0, 255),
+                                      glm::col4(255, 0, 0, 255));
+      redSlice["Slice Channel 1 Colormap ColorMap"] = redMap.jsonValue();
+      engine.read(id, redSlice);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+      const auto redPixel = QImage(output).pixelColor(240, 120);
+      EXPECT_NEAR(redPixel.red(), 144, 2);
+      EXPECT_NEAR(redPixel.green(), 0, 2);
+      engine.read(id, sliceOnly);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+      EXPECT_EQ(QImage(output), slice);
+
       // The oblique slice crosses the right slab in front of its MIP peak.
       // Moving it out of the image must reveal the background or the peak,
       // even if the compositor reuses a target from the previous frame.
