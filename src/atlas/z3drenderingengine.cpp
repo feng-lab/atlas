@@ -115,7 +115,7 @@ inline std::string AbslUnparseFlag(RenderBackend value)
 
 ABSL_FLAG(nim::RenderBackend,
           atlas_default_render_backend,
-          nim::RenderBackend::OpenGL,
+          nim::RenderBackend::Vulkan,
           "Default 3D rendering backend at startup. Values: opengl, vulkan. "
           "This sets only the initial value of the 'Render Backend' global parameter; runtime controls such as the UI "
           "or an animation may change it later.");
@@ -2429,7 +2429,7 @@ void Z3DRenderingEngine::setYZView()
   resetCameraClippingRange();
 }
 
-void Z3DRenderingEngine::init()
+void Z3DRenderingEngine::init(BackendFallback fallback)
 {
   CHECK(!m_initialized) << "Z3DRenderingEngine::init may only complete once";
   // All initialization runs on the engine's owning thread. Canonical GUI
@@ -2468,23 +2468,18 @@ void Z3DRenderingEngine::init()
       m_vkContext->logGpuInfo();
     }
     catch (const std::exception& e) {
-      if (m_role == Role::VulkanTileWorker) {
-        m_vkDevice.reset();
-        m_vkContext.reset();
-        throw;
-      }
-      const auto errorMsg =
-        fmt::format("Failed to initialize Vulkan backend at startup: {}. Falling back to OpenGL.", e.what());
-      LOG(ERROR) << errorMsg;
-      if (m_canvas) {
-        Q_EMIT renderingWarning(QString::fromStdString(errorMsg));
-      } else {
-        reportRenderingError(errorMsg);
-      }
-
-      // Reset partially-initialized Vulkan state so a later backend switch can retry cleanly.
+      // Release a partially initialized device before propagating failure or switching APIs.
       m_vkDevice.reset();
       m_vkContext.reset();
+      if (m_role == Role::VulkanTileWorker) {
+        throw;
+      }
+      if (fallback == BackendFallback::Forbid) {
+        throw ZException(fmt::format("This export requires Vulkan, but initialization failed: {}", e.what()));
+      }
+      const QString warning = tr("Vulkan could not start. Falling back to OpenGL.");
+      LOG(WARNING) << warning << " " << e.what();
+      Q_EMIT renderingWarning(warning);
       startupBackend = RenderBackend::OpenGL;
     }
   }

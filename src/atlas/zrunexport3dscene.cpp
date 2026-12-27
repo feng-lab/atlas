@@ -217,9 +217,12 @@ int ZRunExport3DScene::run()
   auto resetEngineGuard = folly::makeGuard([this]() {
     m_engine = nullptr;
   });
-  engine.init();
-  doc.animation3DDoc().bindView(&engine);
   connect(&engine, &Z3DRenderingEngine::renderingError, this, &ZRunExport3DScene::logError);
+  const auto workerIndices = absl::GetFlag(FLAGS_atlas_vk_multi_device_tile_worker_indices);
+  using Fallback = Z3DRenderingEngine::BackendFallback;
+  engine.init(!workerIndices.empty() || absl::GetFlag(FLAGS_atlas_vk_device_index) >= 0 ? Fallback::Forbid
+                                                                                        : Fallback::Allow);
+  doc.animation3DDoc().bindView(&engine);
 
   if (!loadSceneForExport(filename, doc, view, engine, errorMsg)) {
     LOG(ERROR) << "load scene file error: " << errorMsg;
@@ -237,7 +240,6 @@ int ZRunExport3DScene::run()
   }
 
   const auto [tileSize, tileBorder] = resolveSceneTileSettings();
-  const std::vector<std::string> workerIndices = absl::GetFlag(FLAGS_atlas_vk_multi_device_tile_worker_indices);
   if (!engine.configureVulkanTileWorkersFromPreferenceIndices(workerIndices, errorMsg)) {
     LOG(ERROR) << errorMsg;
     return 1;

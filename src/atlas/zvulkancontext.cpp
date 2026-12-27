@@ -439,11 +439,9 @@ ZVulkanContext::ZVulkanContext(std::optional<DeviceSelection> exactSelection)
     LOG(INFO) << "ZVulkanContext initialized successfully";
   }
   catch (const vk::SystemError& e) {
-    LOG(ERROR) << "Vulkan system error: " << e.what();
     throw ZException(fmt::format("Vulkan system error: {}", e.what()));
   }
   catch (const std::exception& e) {
-    LOG(ERROR) << "Error initializing ZVulkanContext: " << e.what();
     throw ZException(fmt::format("Error initializing ZVulkanContext: {}", e.what()));
   }
 }

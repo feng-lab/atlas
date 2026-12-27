@@ -128,8 +128,7 @@ Z3DGlobalParameters::Z3DGlobalParameters(Z3DScratchResourcePool& scratchPool, Re
     std::make_pair(enumToQString(RenderBackend::OpenGL), static_cast<int>(RenderBackend::OpenGL)),
     std::make_pair(enumToQString(RenderBackend::Vulkan), static_cast<int>(RenderBackend::Vulkan)));
   renderBackend.select(enumToQString(backend));
-  renderBackend.setDescription(
-    QStringLiteral("Rendering backend selection. OpenGL is the primary path today; Vulkan is experimental."));
+  renderBackend.setDescription(QStringLiteral("Choose the renderer for this 3D view."));
   // addParameter(renderBackend);
 
   geometriesAAMode.addLegacyName(QStringLiteral("Multisample Anti-Aliasing"));

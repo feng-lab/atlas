@@ -660,8 +660,18 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
   connect(&engine, &Z3DRenderingEngine::renderingError, this, &ZRunExport3DAnimation::logError);
   const auto engineInitStart =
     workerReportingEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  engine.init();
+  // Child processes receive their Vulkan assignment through the device index.
+  const int32_t requestedDeviceIndex = absl::GetFlag(FLAGS_atlas_vk_device_index);
+  using Fallback = Z3DRenderingEngine::BackendFallback;
+  engine.init(workerReportingEnabled || requestedDeviceIndex >= 0 ? Fallback::Forbid : Fallback::Allow);
   const double engineInitMilliseconds = workerReportingEnabled ? elapsedMilliseconds(engineInitStart) : 0.0;
+  if (workerReportingEnabled) {
+    // Legacy timelines can switch APIs, even between two Vulkan frames. A
+    // single Vulkan adapter report cannot describe that frame range.
+    connect(&engine.globalParas().renderBackend, &ZParameter::valueChanged, this, [this]() {
+      logError(QStringLiteral("--animation_worker_report_directory requires Vulkan throughout the animation"));
+    });
+  }
 
   QString errorMsg;
   size_t id;
@@ -718,7 +728,6 @@ int ZRunExport3DAnimation::run(const QStringList& childQpaPlatformArguments)
   CHECK_GE(startFrame, 0);
   CHECK_LT(startFrame, endFrame);
 
-  const int32_t requestedDeviceIndex = absl::GetFlag(FLAGS_atlas_vk_device_index);
   const ZVulkanDeviceSupport::DeviceSelection actualDevice = engine.activeVulkanDeviceSelection();
   json::object actualDeviceJson;
   actualDeviceJson["preference_index"] = static_cast<uint64_t>(actualDevice.preferenceIndex);

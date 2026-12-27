@@ -95,7 +95,7 @@ Atlas is crafted to handle entire imaging pipelines, from loading raw data to pr
 
 ### 1.2 System Requirements
 
-- **Hardware**: A modern CPU and GPU with drivers that support OpenGL 4.5+. Vulkan support provides additional acceleration when enabled. For large volumes, favor GPUs with ≥8 GB VRAM.
+- **Hardware**: A modern CPU and a GPU with Vulkan 1.3 or OpenGL 3.3 support and up-to-date graphics drivers. For large volumes, favor GPUs with ≥8 GB VRAM.
 - **RAM**: At least 16 GB is recommended for large multi-channel stacks.
 - **Storage**: Scenes reference the original data rather than copying it, but high-resolution exports can consume significant disk space. Reserve space for temporary frames.
 - **Operating systems**: macOS, Windows, and Linux builds are supported. Some features (desktop entry creation, EGL flags) are platform-specific.
@@ -144,8 +144,8 @@ Sections 2–6 walk through setup and the interface. Sections 7–10 cover every
 Perform the following steps the first time you open Atlas:
 
 1. **Start Atlas**. The 2D main window appears.
-2. **Confirm GPU initialization**. In the console or log window, look for messages showing that the OpenGL or Vulkan renderer initialized successfully. When Vulkan is enabled, Atlas may present the 3D view with a small display latency because frames are read back asynchronously.
-3. **Open the 3D window** via **View → Open 3D Window** once to confirm that 3D rendering is working correctly. Close it again if you prefer to start in 2D.
+2. **Open the 3D window** via **View → Open 3D Window**. Atlas tries Vulkan by default and falls back to OpenGL if it cannot initialize a Vulkan device.
+3. **Check the renderer** in the 3D view's **Render Backend** setting. Atlas keeps your saved preference. To change it for future sessions, go to **Settings → Rendering → Default 3D render backend**.
 4. **Open the Shortcuts reference** from **Help → Shortcuts** and skim the navigation shortcuts. In both the 2D and 3D windows, this opens the User Guide directly to the keyboard-and-mouse shortcuts section.
 5. **Open Settings...** if you want to customize runtime defaults: **Edit → Settings...** opens the structured settings editor and creates `user_settings_flagfile.txt` when you save for the first time. On macOS, the same action may appear in the standard application menu instead of Edit. Use the dialog’s **Edit Config Flag File...** button if you prefer to work directly in a text editor.
 6. **Set your default working folders** by loading an image to seed the recent-files list and default directory history.
@@ -1719,8 +1719,8 @@ Examples
 # Enable OpenGL debugging (slower; use when diagnosing issues)
 --atlas_debug_opengl=true
 
-# Choose default 3D renderer backend (OpenGL default; Vulkan is experimental)
---atlas_default_render_backend=vulkan
+# Use OpenGL for this session
+--atlas_default_render_backend=opengl
 
 # Optional Vulkan device list. A Vulkan canvas prepends its canonical device
 # when omitted; headless fixed-size scene capture uses the list exactly.
@@ -1865,6 +1865,7 @@ Use **Help → Shortcuts** in either the 2D or 3D window to open this section di
 | `--atlas_gcs_auth` | GCS credential policy: `auto` uses `--atlas_gcs_bearer_token_file` when configured and reads anonymously when no token file is configured; `anonymous` reads anonymously; `required` requires a readable token file. |
 | `--atlas_gcs_bearer_token_file` | Path to a file containing a GCS OAuth bearer token for private remote datasets. |
 | `--filename` | Input path for headless export (`.animation3d` for animation export, `.scene` for scene export). |
+| `--atlas_default_render_backend` | Choose `vulkan` or `opengl` for startup. Ordinary exports can fall back to OpenGL. Exports requesting Vulkan devices or worker reports stop if Vulkan cannot start. For Linux EGL device IDs, select `opengl` explicitly. |
 | `--output_filename` | Output path (`.mp4`/video for animation export, image path for scene export). |
 | `--output_fps`, `--output_start_frame`, `--output_end_frame` | Output frame timing. |
 | `--output_width`, `--output_height` | Frame size. |
@@ -1884,7 +1885,7 @@ Use **Help → Shortcuts** in either the 2D or 3D window to open this section di
 | `--atlas_perf_mode` | Vulkan performance collection mode: `off` disables collector timing/scopes/output while retaining the render-frame identity required for resource and presentation ordering; `light` records top-level submission/pass metrics (default), and `full` also records nested GPU scopes. |
 | `--use_gpu_devices` | Specify comma-separated backend device indices, for example `0,1`. Vulkan animation export supports the list on macOS, Windows, and Linux and uses one single-device process per nonempty frame range; multi-range exports launch child processes. Values are preference-sorted Vulkan indices passed as `--atlas_vk_device_index` preferences. Rejected preferences warn and use automatic selection, which can place multiple workers on the same adapter. OpenGL animation values are EGL device IDs and are Linux-only. Scene export keeps its Linux-only, exactly-one-value canonical-device behavior; use `--atlas_vk_multi_device_tile_worker_indices` for the separate in-process Vulkan tiled-capture device set. Empty retains the direct one-process path. |
 | `--animation_gpu_device_frame_weights` | Optional comma-separated positive integer frame shares corresponding one-to-one with `--use_gpu_devices` during multi-process animation export, for example `2,1`. Empty keeps balanced adjacent frame ranges. Each active device still owns one persistent adjacent range; weights do not distribute animation frames through scene tile workers. |
-| `--animation_worker_report_directory` | Write one atomic JSON diagnostic report per successful Vulkan animation rendering process. Reports identify the requested and actual adapter, assigned frame range, and phase timings. Empty disables reporting. |
+| `--animation_worker_report_directory` | Write one JSON report per successful animation rendering process with the requested and actual adapter, frame range and timings. Requires Vulkan throughout the animation. Empty disables reporting. |
 | `--__use_EGL` | Force EGL context creation (Linux headless). |
 | `--v=LEVEL` | Adjust log verbosity; `--v=1` prints additional diagnostics. |
 

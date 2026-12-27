@@ -2218,6 +2218,35 @@ of difference between APIs. Repeating the original stereo DVR workload in opposi
 gave preview / completion medians of 115.5 / 445.6 ms on OpenGL and 103.0 / 442.3 ms on
 Vulkan. Treat stereo completion as comparable on this machine.
 
+### Sparse remote data and clipping at native 4K
+
+On the M5 Pro, a diagnostic Release build ran the interactive renderer at 3840 × 2160 with
+antialiasing off and picking enabled. Each row shows median / p95 milliseconds from camera
+change through refinement and readback over 32 moves in opposite backend orders. Timings
+exclude Qt painting, image comparison and disk output. Peak process footprint comes from
+macOS `time -l` and includes initialization. The first three rows used weighted average.
+
+| Workload | OpenGL (ms) | Vulkan (ms) | Peak MiB, OpenGL / Vulkan |
+| --- | ---: | ---: | ---: |
+| Sparse MIP, empty disk cache at launch | 123.1 / 127.0 | 87.4 / 91.1 | 2525 / 2556 |
+| Sparse MIP, reopened with disk cache | 122.7 / 126.9 | 86.3 / 90.5 | 2503 / 2532 |
+| Clipped MIPs with geometry | 89.4 / 93.8 | 26.3 / 32.2 | 10329 / 10568 |
+| Clipped MIPs with geometry, OpenGL DDP vs Vulkan PPLL | 98.1 / 102.6 | 30.0 / 44.0 | 10548 / 10239 |
+
+- A loopback server served a sparse 4096 × 256 × 128 Neuroglancer image and an XY-reduced
+  preview. Each cold run made 37 requests for 30 MiB plus metadata. Reopening made none.
+  From engine setup through the first completed view, cold times were 905–929 ms on OpenGL
+  and 247 ms on Vulkan. The driver shader caches were already warm. Both APIs resolved 169
+  bricks over 17 views, found 113 empty and uploaded 56. Vulkan waited 2.5–2.7 ms total for
+  17 compact block-ID readbacks. All 68 cold/reopened image pairs matched. Across eight poses
+  the largest RGB difference between APIs was one level, with identical alpha.
+- In `testscene1.scene`, normalized XYZ cuts kept 20–80%, 12–90% and 13–91% of the bounds.
+  Each API uploaded 493 bricks. The 51 Vulkan block-ID waits took 10.1–12.7 ms total per run.
+  Across eight poses per method, 64 of 66,355,200 pixels differed by more than one level,
+  including one coverage difference at a geometry edge. All 64 differences reproduced with
+  the images hidden. Hiding the geometry reduced the maximum difference to one level.
+  All 136 frame pairs across the two execution orders matched within each configuration.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at
@@ -2229,6 +2258,8 @@ Compare cold and warm runs. Use deterministic hashes within a backend where appl
 across backends, plus depth and picking checks. Report median and p95 time to first paint, first detail,
 convergence and cancellation alongside memory, transfer bytes and queue waits.
 
-If these checks favor Vulkan and no known correctness or compatibility issue blocks the change, make it
-the default while preserving explicit backend selection. Treat additional testing on discrete and integrated
-GPUs, including the Intel Mac, as follow-up coverage. Investigate any regressions it uncovers separately.
+The primary-machine results favor Vulkan at startup. Keep saved backend choices and command-line
+overrides. On the M5 Pro, frames 75–124 of `test.animation3d` at 25 fps and 3840 × 2160 matched
+explicit Vulkan across the MIP-to-DVR transition. With either the driver or loader unavailable,
+ordinary scene and animation exports matched explicit OpenGL. Vulkan-specific requests failed
+cleanly. Repeat on discrete and integrated GPUs, including the Intel Mac, as follow-up coverage.

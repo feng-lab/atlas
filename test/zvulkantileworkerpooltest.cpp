@@ -260,6 +260,45 @@ TEST(Z3DRenderingEngineTest, VulkanAndOpenGLCanSwitchRepeatedly)
   }
 }
 
+TEST(Z3DRenderingEngineTest, OpenGLRecoversUnavailableVulkanUnlessExportRequiresIt)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Requires the OpenGL smoke tests";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded(RenderBackend::OpenGL);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  // Current and older Vulkan loaders use different driver override variables.
+  const auto drivers = qgetenv("VK_DRIVER_FILES");
+  const auto icds = qgetenv("VK_ICD_FILENAMES");
+  auto restoreDrivers = folly::makeGuard([&]() {
+    drivers.isNull() ? qunsetenv("VK_DRIVER_FILES") : qputenv("VK_DRIVER_FILES", drivers);
+    icds.isNull() ? qunsetenv("VK_ICD_FILENAMES") : qputenv("VK_ICD_FILENAMES", icds);
+  });
+  const auto missing = directory.filePath("missing.json").toUtf8();
+  ASSERT_TRUE(qputenv("VK_DRIVER_FILES", missing));
+  ASSERT_TRUE(qputenv("VK_ICD_FILENAMES", missing));
+
+  ZDoc doc;
+  {
+    Z3DRenderingEngine engine(doc);
+    QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+    QSignalSpy warnings(&engine, &Z3DRenderingEngine::renderingWarning);
+    engine.init();
+    if (engine.compositor().rendererBase().activeBackend() == RenderBackend::Vulkan) {
+      GTEST_SKIP() << "The Vulkan loader ignored the driver override";
+    }
+    ASSERT_EQ(engine.compositor().rendererBase().activeBackend(), RenderBackend::OpenGL);
+    EXPECT_EQ(warnings.count(), 1);
+    EXPECT_TRUE(engine.takeFixedSizeScreenShot(directory.filePath("fallback.png"), 128, 96));
+    EXPECT_TRUE(errors.isEmpty());
+  }
+  Z3DRenderingEngine engine(doc);
+  EXPECT_THROW(engine.init(Z3DRenderingEngine::BackendFallback::Forbid), ZException);
+}
+
 TEST(Z3DRenderingEngineTest, VulkanSurvivesUnavailableOpenGL)
 {
   if (!vulkanSmokeEnabled()) {

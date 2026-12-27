@@ -1385,10 +1385,7 @@ void ZAnimation::writeContent(const QString& fn, const QString& jsonKey)
       if (!pas.empty()) {
         json::object jObj;
         for (const auto& pa : pas) {
-          // Backend neutrality: do not persist the render-backend selection in
-          // 3D animation files. Render backend is a runtime/engine configuration
-          // (and Vulkan is still experimental), so encoding it into timelines
-          // makes animations fragile across machines and sessions.
+          // Leave the renderer up to the machine playing or exporting the animation.
           //
           // NOTE: Loading remains backward-compatible: existing .animation3d
           // files that contain this track will still be parsed and can still

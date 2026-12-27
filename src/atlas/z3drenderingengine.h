@@ -202,8 +202,13 @@ public:
 
   void setYZView();
 
-  // for offscreen rendering
-  void init();
+  // Exports with backend-specific worker assignments or reports cannot switch APIs.
+  enum class BackendFallback
+  {
+    Allow,
+    Forbid
+  };
+  void init(BackendFallback fallback = BackendFallback::Allow);
 
   void initAndAttachToCanvas(Z3DCanvas* canvas,
                              size_t physicalWidth,

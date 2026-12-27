@@ -1686,6 +1686,8 @@ Common examples in the generated settings file / dialog
   the [image cache limits](USER_GUIDE.md#image-cache-memory) for source tiles and assembled regions, respectively.
 - `--atlas_debug_opengl` / `--atlas_debug_vulkan` — enable GL/Vulkan debugging aids.
 - `--atlas_default_render_backend` — choose the default 3D renderer backend at startup (`opengl` or `vulkan`).
+  Report recoverable Vulkan startup failures through `renderingWarning`. A `renderingError` cancels an export.
+  Exports that depend on a Vulkan adapter or worker report must reject fallback before rendering.
 - `--atlas_volume_rendering_maximum_round` sets the paging limit per visible volume channel and eye (default 100).
 - `--atlas_log_always_flush_files` — keep file logs immediately flushed for debugging, or disable for lower log overhead.
 - `--v` — set global log verbosity.
