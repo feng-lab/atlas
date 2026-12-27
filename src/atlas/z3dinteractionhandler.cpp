@@ -89,33 +89,18 @@ void Z3DInteractionHandler::setSharing(bool sharing)
 
 void Z3DInteractionHandler::onEvent(QEvent* e, int w, int h)
 {
-  //  if (e->type() == QEvent::MouseButtonPress) {
-  //    auto event = dynamic_cast<QMouseEvent*>(e);
-  //    if (event->button() == Qt::LeftButton) {
-  //      VLOG(1) << "mouse enter interaction";
-  //      Q_EMIT enterInteractionMode();
-  //    }
-  //  } else if (e->type() == QEvent::MouseButtonRelease) {
-  //    auto event = dynamic_cast<QMouseEvent*>(e);
-  //    if (event->button() == Qt::LeftButton && QApplication::keyboardModifiers() == Qt::NoModifier) {
-  //      VLOG(1) << "mouse exit interaction";
-  //      Q_EMIT exitInteractionMode();
-  //    }
-  //  } else if (e->type() == QEvent::KeyPress) {
-  //    auto event = dynamic_cast<QKeyEvent*>(e);
-  //    if (event->modifiers() != Qt::NoModifier) {
-  //      VLOG(1) << "key enter interaction";
-  //      Q_EMIT enterInteractionMode();
-  //    }
-  //  } else if (e->type() == QEvent::KeyRelease) {
-  //    auto event = dynamic_cast<QKeyEvent*>(e);
-  //    if (event->modifiers() == Qt::NoModifier && QApplication::mouseButtons() == Qt::NoButton) {
-  //      VLOG(1) << "key exit interaction";
-  //      Q_EMIT exitInteractionMode();
-  //    }
-  //  }
+  // A modifier change can leave a button event unmatched by every listener.
+  // Never carry a left drag across the boundary between gestures.
+  const auto* mouse = dynamic_cast<QMouseEvent*>(e);
+  const bool left = mouse && mouse->button() == Qt::LeftButton;
+  if (left && e->type() == QEvent::MouseButtonPress) {
+    cancelMouseGesture();
+  }
   for (size_t j = 0; j < m_eventListeners.size() && !e->isAccepted(); ++j) {
     m_eventListeners[j]->sendEvent(e, w, h);
+  }
+  if (left && e->type() == QEvent::MouseButtonRelease) {
+    cancelMouseGesture();
   }
 }
 
@@ -379,41 +364,53 @@ void Z3DTrackballInteractionHandler::keyRollEvent(QKeyEvent* e, int, int)
   }
 }
 
-void Z3DTrackballInteractionHandler::mousePressEvent(QMouseEvent* e, int, int h)
+void Z3DTrackballInteractionHandler::mousePressEvent(QMouseEvent* e, int, int)
 {
-  m_lastMousePosition = glm::ivec2(e->position().x(), h - e->position().y());
+  m_lastMousePosition = e->position();
+  m_dragMoved = false;
   m_lastCenterDistance = m_camera->get().centerDist();
   e->ignore();
 }
 
-void Z3DTrackballInteractionHandler::mouseReleaseEvent(QMouseEvent* e, int, int)
+void Z3DTrackballInteractionHandler::mouseReleaseEvent(QMouseEvent* e, int w, int h)
 {
+  // The release may carry a newer position than the last move. Finish an
+  // existing drag without turning a click into a drag or restarting the idle timer.
+  if (m_dragMoved && m_state != State::None) {
+    mouseMoveEvent(e, w, h);
+  }
   setState(State::None);
-  e->ignore();
+  e->ignore(); // Selection listeners still need the release.
 }
 
 void Z3DTrackballInteractionHandler::mouseMoveEvent(QMouseEvent* e, int w, int h)
 {
   e->ignore();
 
-  glm::ivec2 newMouse(e->position().x(), h - e->position().y());
+  // Convert both endpoints using the current height, even after a resize.
+  const glm::ivec2 previous(m_lastMousePosition.x(), h - m_lastMousePosition.y());
+  const glm::ivec2 current(e->position().x(), h - e->position().y());
+  if (m_state == State::Dolly) {
+    dolly(previous, current, w, h, m_lastCenterDistance);
+    e->accept();
+    return;
+  }
+  if (previous == current) {
+    return;
+  }
 
   if (m_state == State::Rotate) {
-    rotate(m_lastMousePosition, newMouse, w, h);
-    e->accept();
-    m_lastMousePosition = newMouse;
+    rotate(previous, current, w, h);
   } else if (m_state == State::Shift) {
-    shift(m_lastMousePosition, newMouse, w, h);
-    e->accept();
-    m_lastMousePosition = newMouse;
+    shift(previous, current, w, h);
   } else if (m_state == State::Roll) {
-    roll(m_lastMousePosition, newMouse, w, h);
-    e->accept();
-    m_lastMousePosition = newMouse;
-  } else if (m_state == State::Dolly) {
-    dolly(m_lastMousePosition, newMouse, w, h, m_lastCenterDistance);
-    e->accept();
+    roll(previous, current, w, h);
+  } else {
+    return;
   }
+  m_dragMoved = true;
+  m_lastMousePosition = e->position();
+  e->accept();
 }
 
 void Z3DTrackballInteractionHandler::wheelEvent(QWheelEvent* e, int, int)

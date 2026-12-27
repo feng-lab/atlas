@@ -1596,7 +1596,12 @@ Canvas and Lifecycle
   region is replaced when its next result arrives; a result completed before resize may temporarily retain its old size.
   Engine attachment and detachment queue canvas updates and track the canvas through a `QPointer`.
 - Because render loops no longer pump the render thread's Qt event queue mid-frame, queued canvas/input events now apply after the active render unwinds unless the entry point explicitly cancels first.
-- Atlas explicitly cancels the active progressive render for the highest-value interaction starts before queueing the corresponding work: camera/navigation drags and wheel, resize, context-menu / double-click / trackball-navigation key-press delivery, screenshot/export starts, and SWC interaction-mode toggles. The 3D toolbar and Camera Control actions use the same cancellation-first boundary; rotation angles and selected object IDs cross by value, while focus/point-to bounds and every camera mutation are evaluated on the canonical rendering thread. Camera input does not request capture cancellation, so an explicit capture keeps its fixed state and the queued camera change applies afterward. Generic mouse press, generic key press, and passive trailing events such as release events are still delivered later rather than aborting the render again.
+- Route drags, wheel events, trackball navigation keys and resize through the same motion cancellation
+  policy. Smooth navigation gives a moving preview a bounded chance to finish, even during key repeat.
+  Context menus, double-clicks, captures, SWC mode changes and camera actions from the toolbar or
+  Camera Control request cancellation before queueing work. Pass rotation angles and selected object
+  IDs by value. Resolve bounds and mutate the camera on the canonical rendering thread.
+  Camera input leaves an explicit capture intact. Apply the queued camera change after capture.
 - Teardown (ordering and guards):
   - Queued signals can arrive after detaching/destroying engine.
   - `Z3DCanvas::renderingFinished` guards its engine pointer before access.
@@ -2159,7 +2164,9 @@ Stereo and Screenshots
   in backend, camera and object order. Discard an update if its original binding no longer exists.
   Scrubbing stays asynchronous. Key capture waits for pending seeks before reading the pose.
 - Convert pan and object drag distances at the focal plane from the screen delta. Changing only
-  depth precision must leave the same drag displacement.
+  depth precision must leave the same drag displacement. Once a drag has moved, apply any remaining
+  delta on release using the same transform as a move. Let selection listeners see the release
+  and allow refinement to resume immediately.
 - Geometry picking uses top-left widget coordinates. After device scaling, convert to bottom-left
   attachment rows with `height - 1 - y` for object, depth and neighborhood queries. Camera helpers
   use window depth in [0, 1]. Only OpenGL needs a conversion between that range and clip-space Z/W.

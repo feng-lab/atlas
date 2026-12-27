@@ -1232,7 +1232,7 @@ void Z3DCanvas::keyPressEvent(QKeyEvent* e)
   QGraphicsView::keyPressEvent(e);
   if (m_engine) {
     if (Z3DTrackballInteractionHandler::isTrackballNavigationKeyPress(*e)) {
-      m_engine->cancelLongRendering();
+      m_engine->cancelForCanvasMotion();
     }
     QCoreApplication::postEvent(m_engine, e->clone());
   }

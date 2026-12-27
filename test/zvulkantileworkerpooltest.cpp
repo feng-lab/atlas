@@ -4670,7 +4670,10 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
   mouse(QEvent::MouseMove, 144);
   ASSERT_NO_FATAL_FAILURE(preview(second));
   EXPECT_NE(first, second);
-  mouse(QEvent::MouseButtonRelease, 144);
+  // A final delta on release must update the camera without restarting the motion timer.
+  const auto previewEye = engine.camera().get().eye();
+  mouse(QEvent::MouseButtonRelease, 152);
+  EXPECT_NE(engine.camera().get().eye(), previewEye);
   QCoreApplication::sendPostedEvents(&engine, QEvent::LayoutRequest);
   ASSERT_TRUE(complete()) << "Release must resume refinement without waiting for the timer";
 

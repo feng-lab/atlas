@@ -2115,6 +2115,40 @@ division. Across opposite orders the close-up median went from 257.5 to 259.2 ms
 slice from 266.8 to 264.3 ms. Both other DVR medians moved by less than 0.1 ms. Some RGB values
 changed by one level. Keep the existing shaders.
 
+### Sustained navigation at native 4K
+
+On the M5 Pro, a diagnostic Release build drove a 1920 × 1080 Qt canvas at 2× scale with
+antialiasing off. Each run sent 60 moves or key presses over about one second, reversing
+direction halfway. Before aligning keyboard and mouse cancellation, medians covered a pan,
+rotation and keyboard pan in both execution orders. Paints/s counts new pixmaps during input.
+Final paint measures time from release until Qt painted the settled image. The offscreen
+canvas excludes desktop composition and display scanout.
+
+| Workload | OpenGL paints/s | Vulkan paints/s | OpenGL final paint (ms) | Vulkan final paint (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Paged MIP | 26.0 | 31.1 | 262 | 142 |
+| Paged DVR | 18.0 | 20.1 | 267 | 129 |
+| Paged Z slice | 56.1 | 58.0 | 110 | 23 |
+| Trees and meshes, weighted average | 29.5 | 55.3 | 22 | 18 |
+| Trees and meshes, OpenGL DDP vs Vulkan PPLL | 8.0 | 34.5 | 155 | 14 |
+
+The 30 GiB volume used 7% of the original camera distance for MIP and 20% for DVR and
+slice 84. Geometry used `testscene2.scene`. The final row changes both API and transparency
+method. A faster median does not guarantee shorter gaps throughout a gesture. The longest
+MIP gap was 67 ms on OpenGL and 81 ms on Vulkan during keyboard input.
+
+Moving 40 logical pixels and releasing at 60 previously stopped at 40 on both APIs.
+Applying the remaining delta matched a separate move to 60 in all 12 pan, rotation and roll
+comparisons across the volume and geometry scenes. All 60 sustained gestures retained their
+original camera pose and final image within each backend.
+
+During keyboard pans, each key repeat could cancel a moving preview immediately. Reusing
+the mouse motion policy cut cancellations from 98 to zero over four Vulkan PPLL gestures
+in opposite orders. Median paints/s rose from 27.5 to 38.0. Median time to the first paint
+fell from 63 to 48 ms and release to final paint rose from 16 to 21 ms. The paging and
+OpenGL controls showed little change in paint rate. All 20 paired keyboard gestures matched
+in final pose and image. These figures exclude an earlier PPLL pair that overlapped GPU tests.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

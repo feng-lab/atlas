@@ -3,6 +3,7 @@
 #include "zeventlistenerparameter.h"
 #include "zglmutils.h"
 #include <QObject>
+#include <QPointF>
 
 namespace nim {
 
@@ -214,7 +215,8 @@ protected:
   ZEventListenerParameter* m_keyRollEvent;
 
   Z3DCameraParameter* m_camera;
-  glm::ivec2 m_lastMousePosition{};
+  QPointF m_lastMousePosition;
+  bool m_dragMoved = false;
   float m_lastCenterDistance{};
 
   bool m_mouseWheelUpDollyIn;

@@ -135,6 +135,80 @@ TEST(Z3DCameraClippingTest, TrackballPanAndObjectDragFollowScreenDelta)
   }
 }
 
+TEST(Z3DTrackballTest, ReleaseCompletesOnlyAnActiveDrag)
+{
+  for (const auto modifier : {Qt::NoModifier, Qt::ControlModifier, Qt::ShiftModifier, Qt::AltModifier}) {
+    SCOPED_TRACE(static_cast<int>(modifier));
+    Z3DCamera camera;
+    camera.setCamera({48.f, 20.f, 110.f}, {1.f, 2.f, 0.f}, {0.f, 1.f, 0.f});
+    Z3DCameraParameter parameter(QStringLiteral("Camera"), camera);
+    Z3DTrackballInteractionHandler trackball(QStringLiteral("Trackball"), &parameter);
+    auto modifiers = Qt::KeyboardModifiers(modifier);
+    const auto send = [&](QEvent::Type type, int x, int height = 960) {
+      const QPointF pos(x, 220);
+      QMouseEvent event(type,
+                        pos,
+                        pos,
+                        type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                        type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                        modifiers);
+      event.ignore();
+      trackball.onEvent(&event, 1280, height);
+      return event.isAccepted();
+    };
+    send(QEvent::MouseButtonPress, 300);
+    EXPECT_FALSE(send(QEvent::MouseButtonRelease, 301));
+    EXPECT_EQ(parameter.get(), camera);
+
+    send(QEvent::MouseButtonPress, 300);
+    send(QEvent::MouseMove, 340);
+    const auto intermediate = parameter.get();
+    trackball.cancelMouseGesture();
+    EXPECT_FALSE(send(QEvent::MouseButtonRelease, 360));
+    EXPECT_EQ(parameter.get(), intermediate);
+
+    parameter.set(camera);
+    send(QEvent::MouseButtonPress, 300);
+    send(QEvent::MouseMove, 340);
+    send(QEvent::MouseMove, 360);
+    const auto expected = parameter.get();
+    EXPECT_NE(expected, intermediate);
+    EXPECT_FALSE(send(QEvent::MouseButtonRelease, 360, 980));
+    EXPECT_EQ(parameter.get(), expected);
+
+    parameter.set(camera);
+    send(QEvent::MouseButtonPress, 300);
+    send(QEvent::MouseMove, 340);
+    EXPECT_FALSE(send(QEvent::MouseButtonRelease, 360));
+    EXPECT_EQ(parameter.get(), expected);
+
+    // Even an unbound modifier combination must terminate the previous drag.
+    parameter.set(camera);
+    send(QEvent::MouseButtonPress, 300);
+    send(QEvent::MouseMove, 340);
+    modifiers = Qt::ShiftModifier | Qt::ControlModifier;
+    send(QEvent::MouseButtonRelease, 340);
+    send(QEvent::MouseButtonPress, 350);
+    modifiers = modifier;
+    send(QEvent::MouseButtonRelease, 360);
+    EXPECT_EQ(parameter.get(), intermediate);
+
+    if (modifier == Qt::ShiftModifier) {
+      std::vector<glm::dvec3> deltas;
+      QObject::connect(&trackball, &Z3DTrackballInteractionHandler::objectsMoved, [&](double x, double y, double z) {
+        deltas.emplace_back(x, y, z);
+      });
+      trackball.setMoveObjects(true);
+      send(QEvent::MouseButtonPress, 300);
+      send(QEvent::MouseMove, 340);
+      send(QEvent::MouseButtonRelease, 360);
+      ASSERT_EQ(deltas.size(), 2u);
+      EXPECT_EQ(deltas[0], 2. * deltas[1]);
+      EXPECT_EQ(parameter.get(), intermediate);
+    }
+  }
+}
+
 TEST(Z3DCameraClippingTest, FullFrameBoundsContainBothEyeFrustaAcrossConvergence)
 {
   Z3DCamera camera;
