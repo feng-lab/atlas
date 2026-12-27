@@ -360,6 +360,9 @@ Neuroglancer Precomputed (HTTP)
     - Multi-process RW: multiple Atlas processes may concurrently read/write the same cache DB. SQLite contention yields best-effort behavior (writes may be dropped; reads degrade to cache misses).
     - On disk, the cache lives at `<root>/atlas_disk_cache_v1/http.sqlite` (WAL mode).
   - Additional persistent cache buckets can live under the same `<root>/atlas_disk_cache_v1/` directory (each bucket is its own SQLite DB).
+    - The writer groups consecutive pending access-time updates without waiting for more hits.
+      Each hit keeps its timestamp and queue reservation. Never group across a write, erase
+      or drain, or let a delayed hit move a newer timestamp backwards.
     - When stored data must be regenerated, increment `kCacheGeneration` in `ZSqliteLRUCache`.
       The first writer resets each older cache through SQLite and publishes the new layout atomically.
       Keep the SQLite schema version stable while older builds can still use the tables.

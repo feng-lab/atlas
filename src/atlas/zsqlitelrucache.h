@@ -2,6 +2,7 @@
 
 #include <QString>
 
+#include <array>
 #include <cstdint>
 #include <chrono>
 #include <functional>
@@ -34,6 +35,12 @@ public:
     int64_t lastAccessNs = 0;
   };
 
+  struct Touch
+  {
+    std::array<std::uint8_t, 32> keyHash;
+    int64_t nowNs;
+  };
+
   ZSqliteLRUCache(QString dbPath, uint64_t maxBytes, NowNsFn nowNsFn = nullptr, bool readOnly = false);
   ~ZSqliteLRUCache();
 
@@ -59,8 +66,8 @@ public:
   // Inserts or replaces an entry.
   void put(std::span<const std::uint8_t> keyHash, std::span<const std::uint8_t> value);
 
-  // Best-effort access-time update. No-op on failure.
-  void touch(std::span<const std::uint8_t> keyHash, int64_t nowNs);
+  // Apply consecutive access-time updates in one best-effort transaction.
+  void touch(std::span<const Touch> touches);
 
   // Removes an entry if present.
   void erase(std::span<const std::uint8_t> keyHash);
@@ -78,6 +85,8 @@ private:
   void recordSqlSuccessLocked();
 
   [[nodiscard]] int64_t nowNsLocked() const;
+
+  [[nodiscard]] bool touchLocked(std::span<const std::uint8_t> keyHash, int64_t nowNs);
 
   void maybePruneLocked(int64_t nowNs);
 

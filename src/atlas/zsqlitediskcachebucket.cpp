@@ -147,11 +147,7 @@ void ZSqliteDiskCacheBucket::tryEnqueueTouchIfStale(std::span<const std::uint8_t
     return;
   }
 
-  (void)m_writeQueue->tryEnqueue(
-    [keyArr = *keyArrOpt, nowNs](ZSqliteLRUCache& cache) {
-      cache.touch(std::span<const std::uint8_t>(keyArr.data(), keyArr.size()), nowNs);
-    },
-    /*estimatedBytes=*/sizeof(KeyHash32));
+  (void)m_writeQueue->tryEnqueueTouch({*keyArrOpt, nowNs});
 }
 
 bool ZSqliteDiskCacheBucket::drainWrites(std::chrono::milliseconds timeout) const

@@ -13,6 +13,7 @@
 #include <boost/hash2/sha2.hpp>
 #include <folly/synchronization/Baton.h>
 
+#include <array>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -350,6 +351,100 @@ TEST(ZSqliteAsyncWriteQueue, HoldsBudgetUntilWriteCompletes)
   ASSERT_TRUE(queue.drain(std::chrono::seconds(5)));
   EXPECT_TRUE(queue.tryEnqueueWithFactory(1024, prepare));
   EXPECT_EQ(prepared, 1);
+}
+
+TEST(ZSqliteLRUCache, FailedTouchBatchRollsBackAndReleasesWriter)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const auto path = tmp.filePath(QStringLiteral("queue.sqlite"));
+  ZSqliteLRUCache writer(path, 1024, [] {
+    return 10;
+  });
+  const std::array hits{
+    ZSqliteLRUCache::Touch{{1}, 20},
+    ZSqliteLRUCache::Touch{{2}, 30}
+  };
+  const ZSqliteLRUCache::Blob value{1};
+  writer.put(hits[0].keyHash, value);
+  writer.put(hits[1].keyHash, value);
+  sqlite3* db = openDb(path, SQLITE_OPEN_READWRITE);
+  ASSERT_NE(db, nullptr);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TRIGGER reject_touch BEFORE UPDATE OF last_access_ns ON entries "
+                         "WHEN NEW.last_access_ns=30 BEGIN SELECT RAISE(ABORT,'touch failed'); END",
+                         nullptr,
+                         nullptr,
+                         nullptr),
+            SQLITE_OK);
+  writer.touch(hits);
+  EXPECT_EQ(sqlite3_exec(db, "DROP TRIGGER reject_touch", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
+  const auto original = writer.tryGetNoTouch(hits[0].keyHash);
+  ASSERT_TRUE(original);
+  EXPECT_EQ(original->lastAccessNs, 10);
+  writer.touch(hits);
+  for (const auto& hit : hits) {
+    const auto updated = writer.tryGetNoTouch(hit.keyHash);
+    ASSERT_TRUE(updated);
+    EXPECT_EQ(updated->lastAccessNs, hit.nowNs);
+    EXPECT_EQ(updated->value, value);
+  }
+}
+
+TEST(ZSqliteAsyncWriteQueue, GroupsHitsWithoutCrossingWritesOrExceedingBudget)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const auto path = tmp.filePath(QStringLiteral("queue.sqlite"));
+  using Touch = ZSqliteLRUCache::Touch;
+  const Touch first{{1}, 30};
+  const Touch second{{2}, 40};
+  const ZSqliteLRUCache::Blob value{1, 2, 3, 4};
+  int64_t now = 10;
+  auto cache = std::make_unique<ZSqliteLRUCache>(path, 10, [&] {
+    return now;
+  });
+  cache->put(first.keyHash, value);
+  now = 20;
+  cache->put(second.keyHash, value);
+  now = 50;
+
+  folly::Baton<> release;
+  constexpr auto budget = 5 * sizeof(Touch);
+  ZSqliteAsyncWriteQueue queue(std::move(cache), budget, QStringLiteral("test"));
+  // Keep both groups pending. The insert must prune the second key, even
+  // though a newer hit for that key is already waiting behind the insert.
+  ASSERT_TRUE(queue.tryEnqueue(
+    [&](ZSqliteLRUCache&) {
+      release.wait();
+    },
+    0));
+  EXPECT_TRUE(queue.tryEnqueueTouch(first));
+  EXPECT_TRUE(queue.tryEnqueueTouch({first.keyHash, 15}));
+  const Touch third{{3}, 45};
+  EXPECT_TRUE(queue.tryEnqueue(
+    [third, value](ZSqliteLRUCache& writer) {
+      writer.put(third.keyHash, value);
+    },
+    0));
+  EXPECT_TRUE(queue.tryEnqueueTouch(second));
+  EXPECT_TRUE(queue.tryEnqueueTouch(third));
+  EXPECT_TRUE(queue.tryEnqueueTouch({first.keyHash, 35}));
+  EXPECT_FALSE(queue.tryEnqueueTouch({first.keyHash, 100}));
+  release.post();
+  ASSERT_TRUE(queue.drain(std::chrono::seconds(5)));
+
+  ZSqliteLRUCache reader(path, 10, nullptr, /*readOnly=*/true);
+  const auto a = reader.tryGetNoTouch(first.keyHash);
+  const auto c = reader.tryGetNoTouch(third.keyHash);
+  ASSERT_TRUE(a);
+  ASSERT_TRUE(c);
+  EXPECT_EQ(a->lastAccessNs, 35);
+  EXPECT_EQ(c->lastAccessNs, 50);
+  EXPECT_FALSE(reader.tryGetNoTouch(second.keyHash));
+  EXPECT_EQ(queue.stats().droppedOps, 1);
+  EXPECT_TRUE(queue.tryEnqueue([](ZSqliteLRUCache&) {}, budget));
 }
 
 TEST(ZSqliteAsyncWriteQueue, DrainTimeoutAllowsLateCompletion)

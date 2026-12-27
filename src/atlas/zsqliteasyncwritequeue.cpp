@@ -1,7 +1,5 @@
 #include "zsqliteasyncwritequeue.h"
 
-#include "zsqlitelrucache.h"
-
 #include <algorithm>
 #include <chrono>
 #include <limits>
@@ -14,6 +12,8 @@ namespace nim {
 namespace {
 
 constexpr std::chrono::seconds kDropLogMinInterval{10};
+// Limit the time a run of cache hits can hold the SQLite writer lock.
+constexpr size_t kMaxTouchesPerTransaction = 64;
 
 } // namespace
 
@@ -66,6 +66,7 @@ void ZSqliteAsyncWriteQueue::stop()
       return;
     }
     m_enabled.store(false, std::memory_order_release);
+    m_tailTouches.reset();
     executor = std::move(m_executor);
   }
 
@@ -151,21 +152,58 @@ bool ZSqliteAsyncWriteQueue::scheduleReserved(TaskFn fn, uint64_t bytes)
     return false;
   }
 
-  ZSqliteLRUCache* cachePtr = m_cache.get();
-  CHECK(cachePtr != nullptr);
+  // A put, erase or drain closes the preceding batch in FIFO order.
+  m_tailTouches.reset();
+  m_executor->add([this, bytes, fn = std::move(fn)]() mutable {
+    runTask(std::move(fn), bytes);
+  });
+  return true;
+}
 
-  // Serialize all operations for a DB through a single executor thread.
-  m_executor->add([this, cachePtr, bytes, fn = std::move(fn)]() mutable {
-    auto release = [&]() { releaseBytes(bytes); };
-
-    // If we're stopping, drop work without touching the DB.
-    if (!isEnabled()) {
-      release();
-      return;
+bool ZSqliteAsyncWriteQueue::tryEnqueueTouch(const ZSqliteLRUCache::Touch& hit)
+{
+  std::scoped_lock lock(m_mu);
+  if (!tryReserveBytes(sizeof(hit))) {
+    return false;
+  }
+  try {
+    if (m_tailTouches && m_tailTouches->size() < kMaxTouchesPerTransaction) {
+      m_tailTouches->push_back(hit);
+    } else {
+      auto batch = std::make_shared<std::vector<ZSqliteLRUCache::Touch>>();
+      batch->push_back(hit);
+      // Schedule the first hit immediately. Only combine hits that arrive
+      // before the writer is ready, without waiting to fill a transaction.
+      m_executor->add([this, batch] {
+        {
+          std::scoped_lock writerLock(m_mu);
+          if (m_tailTouches == batch) {
+            m_tailTouches.reset();
+          }
+        }
+        runTask(
+          [&](ZSqliteLRUCache& cache) {
+            cache.touch(*batch);
+          },
+          batch->size() * sizeof(ZSqliteLRUCache::Touch));
+      });
+      m_tailTouches = std::move(batch);
     }
+  }
+  catch (...) {
+    releaseBytes(sizeof(hit));
+    return false;
+  }
+  m_enqueuedOps.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
 
+void ZSqliteAsyncWriteQueue::runTask(TaskFn fn, uint64_t bytes)
+{
+  // The cache stays alive until stop() joins this writer.
+  if (isEnabled()) {
     try {
-      fn(*cachePtr);
+      fn(*m_cache);
     } catch (...) {
       // Best-effort: treat as no-op.
       static std::mutex dropMu;
@@ -183,13 +221,11 @@ bool ZSqliteAsyncWriteQueue::scheduleReserved(TaskFn fn, uint64_t bytes)
 
     // A closed database never reopens. Stop admitting factories before
     // releasing their budgets, since they may launch compression work.
-    if (!cachePtr->isOpen()) {
+    if (!m_cache->isOpen()) {
       m_enabled.store(false, std::memory_order_release);
     }
-    release();
-  });
-
-  return true;
+  }
+  releaseBytes(bytes);
 }
 
 void ZSqliteAsyncWriteQueue::recordDrop(uint64_t bytes, const char* reason)

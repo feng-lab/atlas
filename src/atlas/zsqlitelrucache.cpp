@@ -261,11 +261,7 @@ std::optional<ZSqliteLRUCache::Blob> ZSqliteLRUCache::tryGet(std::span<const std
     std::chrono::duration_cast<std::chrono::nanoseconds>(atlasDiskCacheTouchMinInterval()).count();
   const int64_t last = std::max<int64_t>(0, lastAccessNs);
   if (nowNs >= last && (nowNs - last) >= touchMinIntervalNs) {
-    resetStmt(m_stmtTouch);
-    (void)sqlite3_bind_int64(m_stmtTouch, 1, nowNs);
-    (void)sqlite3_bind_blob(m_stmtTouch, 2, keyHash.data(), static_cast<int>(keyHash.size()), SQLITE_TRANSIENT);
-    (void)stepExpectDone(m_stmtTouch);
-    resetStmt(m_stmtTouch);
+    (void)touchLocked(keyHash, nowNs);
   }
 
   return out;
@@ -394,25 +390,44 @@ void ZSqliteLRUCache::put(std::span<const std::uint8_t> keyHash, std::span<const
   maybePruneLocked(nowNs);
 }
 
-void ZSqliteLRUCache::touch(std::span<const std::uint8_t> keyHash, int64_t nowNs)
+bool ZSqliteLRUCache::touchLocked(std::span<const std::uint8_t> keyHash, int64_t nowNs)
+{
+  const bool updated =
+    sqlite3_bind_int64(m_stmtTouch, 1, nowNs) == SQLITE_OK &&
+    sqlite3_bind_blob(m_stmtTouch, 2, keyHash.data(), static_cast<int>(keyHash.size()), SQLITE_STATIC) == SQLITE_OK &&
+    stepExpectDone(m_stmtTouch);
+  if (!updated) {
+    recordSqlErrorLocked(sqlite3_errcode(m_db), "touch");
+  }
+  resetStmt(m_stmtTouch);
+  return updated;
+}
+
+void ZSqliteLRUCache::touch(std::span<const Touch> touches)
 {
   std::scoped_lock lock(m_mu);
   CHECK(!m_readOnly);
-  if (m_disabled || !m_db || !m_stmtTouch) {
+  if (m_disabled || !m_db || !m_stmtTouch || touches.empty()) {
     return;
   }
-  if (keyHash.empty()) {
+  // A single UPDATE already commits atomically in autocommit mode.
+  const bool batch = touches.size() > 1;
+  if (batch && !execLocked("BEGIN IMMEDIATE")) {
     return;
   }
-  if (keyHash.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+  for (const auto& hit : touches) {
+    if (!touchLocked(hit.keyHash, hit.nowNs)) {
+      if (batch) {
+        (void)execLocked("ROLLBACK");
+      }
+      return;
+    }
+  }
+  if (batch && !execLocked("COMMIT")) {
+    (void)execLocked("ROLLBACK");
     return;
   }
-
-  resetStmt(m_stmtTouch);
-  (void)sqlite3_bind_int64(m_stmtTouch, 1, nowNs);
-  (void)sqlite3_bind_blob(m_stmtTouch, 2, keyHash.data(), static_cast<int>(keyHash.size()), SQLITE_TRANSIENT);
-  (void)stepExpectDone(m_stmtTouch);
-  resetStmt(m_stmtTouch);
+  recordSqlSuccessLocked();
 }
 
 void ZSqliteLRUCache::erase(std::span<const std::uint8_t> keyHash)
@@ -576,13 +591,15 @@ bool ZSqliteLRUCache::initDbLocked()
 
   // Prepare hot statements.
   if (!prepareLocked("SELECT value,last_access_ns FROM entries WHERE key_hash=?1", &m_stmtSelectValue) ||
-      !prepareLocked("UPDATE entries SET last_access_ns=?1 WHERE key_hash=?2", &m_stmtTouch) ||
+      // A delayed hit must not age a newer hit or replacement.
+      !prepareLocked("UPDATE entries SET last_access_ns=?1 WHERE key_hash=?2 AND last_access_ns<?1", &m_stmtTouch) ||
       !prepareLocked("INSERT INTO entries(key_hash,size_bytes,last_access_ns,value) VALUES(?1,?2,?3,?4) "
                      "ON CONFLICT(key_hash) DO UPDATE SET "
                      "size_bytes=excluded.size_bytes,last_access_ns=excluded.last_access_ns,value=excluded.value",
                      &m_stmtUpsert) ||
       !prepareLocked("DELETE FROM entries WHERE key_hash=?1", &m_stmtDelete) ||
-      !prepareLocked("SELECT key_hash,size_bytes FROM entries ORDER BY last_access_ns ASC LIMIT ?1", &m_stmtPruneSelect) ||
+      !prepareLocked("SELECT key_hash,size_bytes FROM entries ORDER BY last_access_ns ASC LIMIT ?1",
+                     &m_stmtPruneSelect) ||
       !prepareLocked("SELECT value_int FROM meta WHERE key=?1", &m_stmtSelectTotalBytes)) {
     LOG(WARNING) << "SQLite cache disabled: failed to prepare statements for " << m_dbPath;
     closeDbLocked();

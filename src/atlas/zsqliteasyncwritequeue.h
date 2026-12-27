@@ -2,6 +2,7 @@
 
 #include "zlog.h"
 #include "zfolly.h"
+#include "zsqlitelrucache.h"
 
 #include <QString>
 
@@ -10,10 +11,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace nim {
-
-class ZSqliteLRUCache;
 
 // ZSqliteAsyncWriteQueue serializes blocking SQLite operations onto a dedicated
 // background thread and provides best-effort drop-on-overload semantics.
@@ -47,6 +47,7 @@ public:
 
   // Attempts to enqueue a task. Returns false if the queue is disabled or full.
   [[nodiscard]] bool tryEnqueue(TaskFn fn, uint64_t estimatedBytes);
+  [[nodiscard]] bool tryEnqueueTouch(const ZSqliteLRUCache::Touch& hit);
 
   // Like tryEnqueue, but constructs the task only if it will be accepted.
   // This avoids copying large payloads when the queue is already full.
@@ -91,6 +92,7 @@ private:
   [[nodiscard]] bool tryReserveBytes(uint64_t bytes);
   void releaseBytes(uint64_t bytes);
   [[nodiscard]] bool scheduleReserved(TaskFn fn, uint64_t bytes);
+  void runTask(TaskFn fn, uint64_t bytes);
 
   void recordDrop(uint64_t bytes, const char* reason);
 
@@ -103,6 +105,8 @@ private:
 
   // Serializes stop() vs concurrent enqueue/scheduling.
   mutable std::mutex m_mu;
+  // Append only while this batch is the last task and hasn't started.
+  std::shared_ptr<std::vector<ZSqliteLRUCache::Touch>> m_tailTouches;
 
   std::unique_ptr<ZSqliteLRUCache> m_cache;
   std::unique_ptr<folly::CPUThreadPoolExecutor> m_executor;

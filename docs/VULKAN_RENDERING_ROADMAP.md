@@ -1828,11 +1828,29 @@ changes.
   Means cover 28 edits per build and backend in both execution orders,
   including reopens. Both builds used the same two-worker writer. All
   preview and refined image hashes matched, including returns to prior ranges.
-- [ ] **Reduce the cost of updating disk-cache access times.** In paired
-  profiles with two encoders, 14,541 hits in an older cache nearly doubled
-  aggregate lookup time across reader threads compared with suppressing
-  timestamps. Check whether grouping updates can reduce contention without
-  delaying inserts, changing eviction order or increasing the queue budget.
+- [x] **Group pending disk-cache access-time updates.** With the 30 GiB
+  volume on the M5 Pro, a 3840 × 2160 still hit 8,146 cached regions and
+  read no source tiles. Updating each timestamp in its own transaction
+  slowed concurrent reads. Grouping adjacent hits reduced median render
+  time while refreshing every region in all 16 runs.
+
+  | Backend | Individual updates | Grouped updates |
+  | --- | ---: | ---: |
+  | Vulkan | 768 ms | 611 ms |
+  | OpenGL | 1,274 ms | 1,148 ms |
+
+  Four runs per build and backend used both execution orders and separate
+  copies of the same aged cache. Times sum rendering passes and exclude
+  startup and PNG encoding. These results apply when timestamps are due.
+  With 6,110 hits and 2,036 misses, Vulkan went from 1,583 to 1,536 ms.
+  Empty caches measured 1,812 → 1,835 ms. Suppressing updates in the
+  fully cached control gave 561 → 551 ms. Neither control showed a clear
+  benefit. All 18 paired stills, 100 animation frames and 844 Vulkan
+  paging records matched across the study.
+
+  Two baseline runs lost 15 and 1 inserts to transient SQLite writer
+  contention. The grouped runs persisted all entries. Inserts still
+  follow the same best-effort policy, so contention remains possible.
 - [ ] **Compare compute discovery on additional drivers.** Check first-frame cost, refinement,
   exact requests and scratch usage under both budgets. Include simultaneous tile workers
   on the Intel Mac and a native discrete GPU driver.
