@@ -402,8 +402,10 @@ void ZVulkanResidencyManager::resetRecordForSizeLocked(ManagedTexture& record, g
     return;
   }
 
+  // Host blocks use logical keys. Keep them across physical layout changes.
+  // Restores independently check the display range, source scale and brick extent.
   CHECK(record.pinCount == 0u) << "Attempted to resize managed texture while pinned (in-flight use)";
-
+  CHECK(!textureProtectedLocked(record)) << "Attempted to resize a protected texture";
   if (record.texture) {
     m_reverse.erase(record.texture.get());
     record.texture.reset();
@@ -413,7 +415,6 @@ void ZVulkanResidencyManager::resetRecordForSizeLocked(ManagedTexture& record, g
   record.sourceGeneration = 0;
   record.hasUploadedBlocks = false;
   record.lastUsedTick = 0;
-  record.hostBlocks.clear();
 }
 
 size_t
@@ -1720,7 +1721,7 @@ void ZVulkanResidencyManager::evictLocked(ManagedTexture& victim)
     auto* owner = const_cast<Z3DImg*>(static_cast<const Z3DImg*>(victim.key.owner));
     CHECK(owner != nullptr) << "Paged image-cache eviction requires a Z3DImg owner";
     CHECK(!victim.hostBlocks.empty()) << "Uploaded paged image blocks require a host shadow";
-    owner->invalidateVulkanPagedImageCache(victim.key.index);
+    owner->invalidateVulkanPagedImageCache(victim.key.index, victim.hostBlocks.size());
     victim.hasUploadedBlocks = false;
   }
 

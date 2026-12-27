@@ -1188,6 +1188,12 @@ changes.
   36 refinements matched the original renderer with more headroom and the same sampling
   grid. Automatic and constrained layouts used different grids. With high precision,
   the 1,680 and 2,048 MiB runs also matched automatic rendering.
+- [x] **Recover an untiled view when brick reclamation is insufficient.** The 4K mixed
+  PPLL zoom at 1,680 MiB stopped on the seventh view with fixed grids and on the fifth
+  with adaptive grids. After submissions retire, the compositor can back up unrelated
+  scratch targets to the host and recheck the budget. All 12 previews and 12 refinements
+  matched the 2,048 MiB run. This required eight releases of 94.9 MiB each during the
+  close zoom. Ordinary pans needed none. Keep subdivision for tiles.
 - [x] **Return interactive transparency targets to the pool under strict budgets.**
   A completed depth peel left its targets leased. At 4K and 1,680 MiB the next camera
   move failed during volume refinement, and switching to PPLL failed during count.
@@ -1267,7 +1273,17 @@ changes.
   single tile fit with compute but took 14.0 s to render. Raster split it into four regions
   and took 10.9 s. Keep normal tiling. Both paths still exceeded the synthetic 256 MiB
   limit on a 1664² fixture after subdivision. The 1536² control passed on both paths.
-- [ ] **Reduce repeated cache restores in mixed scenes.** A private 128 MiB per-channel
+- [x] **Start the first refinement round from zero.** Vulkan discovery and raycasting
+  skip the initial clear and reads of a full-size color and ray-depth pair. With automatic
+  residency on the M5 Pro, the maximum scratch bytes recorded at 4K paging events fell
+  by 126.6 MiB on the 30 GiB volume and 253.1 MiB in the mixed scene. Later rounds still
+  need both pairs. In opposite-order runs, the mixed PPLL scene reached full detail in
+  48.8 → 47.1 ms at automatic residency and 125.0 → 120.2 ms at 2,048 MiB. Other cases
+  varied within 2% in either direction. All 432 preview and refined frames and 678 paging
+  records excluding timings matched. Whole-cache eviction continued during camera moves.
+  In a 4K PPLL still at 2,048 MiB, the second tile retained 168 bricks previously restored
+  from host memory, saving 42 MiB in both execution orders. The PNGs matched.
+- [x] **Reduce repeated cache restores in mixed scenes.** A private 128 MiB per-channel
   image cache eliminated 3,979 host restores at 2,048 MiB in the camera test but saved
   none at 1,680 MiB. At 1,680 MiB it increased submissions from 148 to 238 across two
   4K captures of the 30 GiB volume. All images matched. Releasing completed image layers
@@ -1276,8 +1292,48 @@ changes.
   caches and restored 11,781 bricks at either cap. The 30 GiB volume evicted no whole
   caches but restored 66,109 and 64,104 bricks at 1,680 and 2,048 MiB respectively as
   individual slots turned over. Neither scene needed restores with automatic residency.
-  Keep the cache tiers. Investigate how to retain more channels without reducing capacity
-  for single volumes.
+  With first-round initialization in the shaders, a private 128 MiB cache per channel at
+  2,048 MiB eliminated all 11,781 restores in the mixed PPLL scene. Across both execution
+  orders, mean time to full detail (run medians) fell from 116.2 to 55.0 ms. With
+  weighted average it fell from 118.8 to 52.9 ms. At 1,680 MiB, weighted average still
+  required 7,854 restores (100.6 → 84.3 ms). The same smaller cache slowed the 30 GiB
+  volume at 2,048 MiB from 163.3 to 283.8 ms as paging rounds rose from 33 to 152.
+  All 192 preview and refined frames matched their respective baselines.
+  Keep the configured tiers as ceilings. Resize an evicted power-of-two cache using
+  that channel’s peak request and distinct uploads. In opposite-order M5 Pro runs at
+  4K, the mean of the two median times to full detail for 11 camera moves changed
+  as follows. The timings include the preview and exclude Qt presentation.
+
+  | Scene | Budget | Before | After | Host restores before → after |
+  | --- | ---: | ---: | ---: | ---: |
+  | Mixed PPLL | Automatic | 47.3 ms | 47.5 ms | 0 → 0 |
+  | Mixed PPLL | 2,048 MiB | 116.8 ms | 55.6 ms | 11,781 → 1,785 |
+  | Mixed PPLL | 1,680 MiB | 102.3 ms | 79.3 ms | 11,781 → 8,211 |
+  | Mixed weighted average | 2,048 MiB | 114.0 ms | 57.2 ms | 11,781 → 1,071 |
+  | Mixed weighted average | 1,680 MiB | 95.2 ms | 80.1 ms | 11,781 → 8,211 |
+  | 30 GiB volume | Automatic | 81.4 ms | 81.4 ms | 0 → 0 |
+  | 30 GiB volume | 2,048 MiB | 163.6 ms | 164.0 ms | 64,104 → 64,104 |
+  | 30 GiB volume | 1,680 MiB | 199.9 ms | 199.0 ms | 66,109 → 66,109 |
+
+  At 2,048 MiB the last nine PPLL moves needed no paging transfers. A separate zoom raised
+  one channel’s demand from 357 to 1,156 bricks. It regained its original capacity
+  once and kept it on return. The 30 GiB volume retained its paging schedule at all
+  three budgets. Preview and full-detail images matched throughout.
+- [x] **Reuse resident bricks on the first Vulkan MIP draw.** With two fills of
+  demand, a sorted first window could evict bricks still needed by the second.
+  On the M5 Pro, 11 warm 4K moves on the 30 GiB volume at 4,096 MiB needed
+  38,080 → 19,046 uploads. At 2,048 MiB a closer view needed 22,151 → 11,257.
+  Mean time from preview request to full offscreen readback across two opposite-order
+  run medians fell from 131.0 to 111.4 ms and 121.1 to 112.7 ms respectively. Both
+  views kept 22 refinement draws across the 11 moves. All 96 preview and full-detail
+  comparisons matched. With four possible IDs per ray, a limit of eight draws kept
+  the original order and nine allowed reuse. Both matched high-precision references.
+  An oblique green slice fit at full resolution and matched on every camera return.
+  The original view at 2,048 and 1,680 MiB spans more than two fills and keeps
+  its existing schedule. An unrestricted trial added ten draws at 1,680 MiB and
+  changed capped MIP frames, direct volume rendering and X-ray images. Keep those
+  paths unchanged. OpenGL stops collecting at capacity and lacks the spare request
+  group used to bound the remaining work.
 - [x] **Wake tile workers on GPU completion.** Export tiles and interactive regions share one
   bounded wait for any submitted fence. In a private M5 Pro test, the median time for eight
   1,080-pixel tiles in a 4K capture of 69 meshes from `testsene7.scene` fell from 44.46 to
@@ -1978,8 +2034,15 @@ changes.
 
 ## Release checks
 
-Compare cold and warm runs at equal output quality. Use deterministic hashes within a backend where applicable,
-explicit tolerances across backends, plus depth and picking checks. Report median and p95 time to first paint,
-first detail, convergence and cancellation alongside memory, transfer bytes and queue waits. Include discrete,
-integrated and Apple Silicon devices, local and remote sources, GPU-fit and paged images, dense and sparse data,
-slices, MIP, DVR, geometry, stereo, clipping and constrained budgets before changing the default backend.
+After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at
+equal output quality. Use PPLL for the main Vulkan transparency workload and include a common method for
+direct comparisons. Cover interactive use and exports, local and remote sources, GPU-fit and paged images,
+dense and sparse data, slices, MIP, DVR, geometry, stereo, clipping and constrained budgets.
+
+Compare cold and warm runs. Use deterministic hashes within a backend where applicable, explicit tolerances
+across backends, plus depth and picking checks. Report median and p95 time to first paint, first detail,
+convergence and cancellation alongside memory, transfer bytes and queue waits.
+
+If these checks favor Vulkan and no known correctness or compatibility issue blocks the change, make it
+the default while preserving explicit backend selection. Treat additional testing on discrete and integrated
+GPUs, including the Intel Mac, as follow-up coverage. Investigate any regressions it uncovers separately.

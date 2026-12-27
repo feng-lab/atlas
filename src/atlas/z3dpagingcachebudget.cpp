@@ -4,6 +4,7 @@
 #include "zlog.h"
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 
 namespace nim {
@@ -88,6 +89,26 @@ glm::uvec3 Z3DPagingCacheBudget::imageGrid(glm::uvec3 paddedBlockSize, size_t lo
 {
   constexpr uint32_t maxImageEdge = 2048;
   return cacheGrid(paddedBlockSize, logicalBlocks, maxImageEdge, sizeof(uint8_t), imageBytes);
+}
+
+glm::uvec3 Z3DPagingCacheBudget::imageGridAfterEviction(glm::uvec3 grid, glm::uvec3 paddedBlockSize, size_t demand)
+{
+  // Halve whole layers, then rows and columns. Keep the power-of-two sampling
+  // grid and enough space for the observed working set and the smallest tier.
+  const auto extent = grid * paddedBlockSize;
+  if (!std::has_single_bit(extent.x) || !std::has_single_bit(extent.y) || !std::has_single_bit(extent.z)) {
+    return grid;
+  }
+  constexpr uint64_t minBytes = std::rbegin(kTiers)->imageMiB * kMiB;
+  uint64_t bytes = uint64_t{extent.x} * extent.y * extent.z;
+  size_t slots = size_t{grid.x} * grid.y * grid.z;
+  while (bytes / 2 >= minBytes && slots / 2 >= demand && slots > 1) {
+    auto& edge = grid.z > 1 ? grid.z : (grid.y > 1 ? grid.y : grid.x);
+    edge /= 2;
+    bytes /= 2;
+    slots /= 2;
+  }
+  return grid;
 }
 
 glm::uvec3 Z3DPagingCacheBudget::pageTableGrid(glm::uvec3 blockSize, size_t logicalBlocks) const

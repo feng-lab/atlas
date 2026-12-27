@@ -945,9 +945,10 @@ Vulkan Notes
   - `ZVulkanDevice` owns one device-level broker that coordinates Vulkan memory pressure across allocation classes instead of leaving each pipeline context to make local decisions. Large allocation wrappers ask the broker before over-budget allocations and retry once after broker reclaim if VMA still fails.
   - Resource classes are explicit: completed transient upload pages, free scratch backing, static geometry, dense R8 2D/3D image textures, paged R8 image caches, readback staging, and non-evictable compositor/attachment-style requests. Providers register callbacks with the broker; render code continues to request normal textures/buffers through backend helpers.
   - Return temporary targets to the pool as soon as their last consumer has submitted work. The pool gates
-    reuse on GPU completion. Keep ray accumulators through unfinished rounds and keep the merged output for
-    the compositor. Interactive previews can reuse their channel layers across camera moves. Blocking captures
-    can share those layers between volumes.
+    reuse on GPU completion. Vulkan discovery and raycasting start each channel from zero. Only subsequent
+    rounds sample the previous accumulator while writing to a second one. Budget for both when checking
+    export capacity. Keep the merged output for the compositor. Interactive previews can reuse their channel
+    layers across camera moves. Blocking captures can share those layers between volumes.
   - The broker tries free scratch and unpinned image caches before static geometry. See
     `ZVulkanResidencyManager::reclaimMemory` for the allocation order. Backing up leased scratch to the host
     is a last resort because it can require large readbacks.
@@ -975,9 +976,9 @@ Vulkan Notes
     switches. `Z3DPagingCacheBudget` selects the tier from the lower of canonical physical capacity and that
     budget, then limits each grid independently by `maxMemoryAllocationSize`. `ZVulkanTexture` checks padded
     memory requirements for the R8 cache and RGBA32UI metadata before allocation. The broker enforces strict
-    budgets across the entire working set when the textures become resident. The grid stays stable through
-    frame-to-frame fluctuations in memory usage. A backend switch clears channel mappings and advances generations
-    through `Z3DImg::rebuildPagingCaches` even when the grid dimensions match.
+    budgets across the entire working set when the textures become resident. Preflight uses the configured
+    ceiling. After a whole-cache eviction, a channel can use a [smaller R8 grid](Atlas_Image_Paging_and_Progressive_Rendering.md).
+    Use `imageCacheSize(channel)` for uploads and sampling. Backend switches rebuild all channel mappings.
   - Allocation-failure logs include the request class, requested bytes, VMA usage/budget, broker memory grouped by class, and provider/managed-resource labels. Keep new large Vulkan allocation owners behind broker providers instead of adding one-off local retry loops.
 
 Vulkan Pipeline Invariants
@@ -1405,6 +1406,8 @@ primaryRecorder.endRenderingSegment(backgroundSegment);
   boundary can request a smaller region through `renderZ3DExportTile`. Keep the original projection and border.
   For depth peeling, allow room for the final resolve and readback. After a refusal, reuse matching
   child targets while the larger pass would still displace resident geometry.
+- An untiled Vulkan view that still exceeds its strict budget can back up unrelated render targets
+  to host memory after all submissions retire. Protect the current pass inputs and recheck the budget.
 - A completed convergence readback lets the Vulkan compositor discard temporary peel attachments
   under memory pressure. Keep the final front color, accumulated back color and nearest depth
   resident through resolve. Count these inputs in the pass budget and restore the full slot on the

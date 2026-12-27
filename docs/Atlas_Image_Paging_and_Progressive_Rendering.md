@@ -198,8 +198,11 @@ Image Management
   - Vulkan allocates each channel's page directory and page table at attachment. Its R8 brick
     cache is acquired on demand. Allocation runs outside the uploader lock because the memory
     manager can reclaim another image's backing and synchronously invalidate its mappings.
-  - Each rebuild resets channel slot managers, clears page data and advances the metadata generation.
-    Grid dimensions stay fixed across draws and scale changes that preserve the level structure.
+  - When Vulkan reclaims a whole R8 cache, the next allocation can shrink to fit the channel’s peak
+    request and distinct uploaded bricks. Only power-of-two grids shrink, preserving interpolation.
+    A larger request can restore the configured capacity before the fill. Atlas discards old physical
+    mappings and keeps known-empty pages because volume discovery can skip them.
+  - Each rebuild resets channel demand and slot managers, clears page data and advances the metadata generation.
   - Level metadata (`m_levelScales`, `m_imageDimensions`, `m_pageTableDimensions`, `m_pageDirectoryDimensions`, `m_pageDirectoryBases`, `m_posToBlockIDs`) is computed in `setScale(...)`.
 
 Dynamic Block Construction & Eviction (On‑Demand Paging)
@@ -388,6 +391,11 @@ Raycaster Progressive Accumulation (3D)
     every ID has a turn in the first `C` positions within `ceil(N / C)` rounds.
   - Requests awaiting a page table keep their places in each rotated window. The original request count still
     determines completion. Changing demand, page-table eviction and read failures can require additional work.
+  - For Vulkan MIP, the first draw can favor resident bricks when complete demand fits in two fills and
+    the required page tables are already mapped and can stay mapped. Later draws alternate sorted ends.
+    As the request list shrinks, any blocker outside one end stays within reach of the other. Reserve
+    two draws per possible request along a ray after the first draw. Other compositing modes can round
+    intermediate colors differently when a ray pauses at a different brick.
 - Completion
   - The fast preview and the discovery pass consume no raycast rounds. Count each full-resolution draw against
     the current visible channel of the current eye. A blocking capture uses the exact output grid for discovery.

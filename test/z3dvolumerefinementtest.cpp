@@ -215,6 +215,20 @@ TEST(Z3DVolumeRefinementTest, StableDemandCoversEveryBrickWithinOneSweep)
   checkSweep(12, 4, std::numeric_limits<int32_t>::max() - 3u);
 }
 
+TEST(Z3DVolumeRefinementTest, MipReuseRequiresCompleteDiscoveryAndTimeToPassEveryBlocker)
+{
+  const std::vector<uint32_t> full{4, 1};
+  EXPECT_FALSE(canSpendFirstMipRound(full, 100));
+  EXPECT_FALSE(canSpendFirstMipRound({}, 100));
+
+  const std::vector<uint32_t> oneGroup{4, 0};
+  EXPECT_FALSE(canSpendFirstMipRound(oneGroup, 8));
+  EXPECT_TRUE(canSpendFirstMipRound(oneGroup, 9));
+  const std::vector<uint32_t> twoGroups{8, 2, 0, 0};
+  EXPECT_FALSE(canSpendFirstMipRound(twoGroups, 16));
+  EXPECT_TRUE(canSpendFirstMipRound(twoGroups, 17));
+}
+
 TEST(Z3DVolumeRefinementTest, PreservesFirstRoundAndRequestsCoveredByBothEnds)
 {
   const std::vector<uint32_t> ascending{2, 4, 6, 8, 10};

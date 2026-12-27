@@ -46,6 +46,7 @@
 #include "zswcpack.h"
 #include "ztracesettings.h"
 #include "zview.h"
+#include "zvulkanppllstorage.h"
 #include "zvulkanbindlessdescriptorset.h"
 #include "zvulkanblockidplan.h"
 #include "zvulkanbuffer.h"
@@ -1517,6 +1518,55 @@ TEST(ZVulkanImagePagingTest, ReuseEvictedBlocksOnlyWithMatchingConversion)
   EXPECT_EQ(anisotropic, readBrick(reference, 0, 1));
 }
 
+TEST(ZVulkanImagePagingTest, FirstMipWindowReusesMappedBricksWithoutDroppingRequests)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the image paging smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  ZVulkanPagedImageBlockUploader uploader(*device);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("reuse.nim"));
+  ZImg source(ZImgInfo(Z3DGpuInfo::instance().max3DTextureSize() + 1u, 8, 4));
+  source.fill(42);
+  source.save(path, FileFormat::HDF5Img);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::HDF5Img));
+  constexpr Z3DPagingCacheBudget budget{2u * 64 * 64 * 64, 32u * 1024 * 1024};
+  const std::vector<glm::dvec2> ranges{
+    {0., 255.}
+  };
+  Z3DImg image(pack, glm::vec3(1.f), ranges, budget);
+  ASSERT_EQ(image.numCachedImages(0), 2u);
+  image.attachVulkanImageBlockUploader(&uploader);
+  image.setChannelDisplayRanges(ranges);
+  const auto base = image.posToBlockIDsLevels().front().x;
+  ZBenchTimer timer;
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches({base + 3, base + 1}, 0, {}, timer).filled);
+  std::vector<uint32_t> ids{base, base + 1, base + 2, base + 3};
+  image.preferResidentMipBlocks(ids, 0);
+  EXPECT_EQ(ids, (std::vector<uint32_t>{base + 1, base + 3, base, base + 2}));
+  const auto generation = image.pageCacheGeneration(0);
+  EXPECT_FALSE(image.updateAndUploadPageDirectoryCaches(ids, 0, {}, timer).filled);
+  EXPECT_EQ(image.pageCacheGeneration(0), generation);
+
+  for (auto unchanged : {
+         std::vector<uint32_t>{base, base + 1},
+         std::vector<uint32_t>{base, base + 1, base + 2, base + 3, base + 4},
+         std::vector<uint32_t>{base, base + 1, base + image.pageTableBlockSize().x}
+  }) {
+    const auto original = unchanged;
+    image.preferResidentMipBlocks(unchanged, 0);
+    EXPECT_EQ(unchanged, original);
+  }
+}
+
 TEST(ZVulkanImagePagingTest, AllocateChannelMetadataAtAttachAndRestoreIndependently)
 {
   if (!vulkanSmokeEnabled()) {
@@ -1652,6 +1702,112 @@ TEST(ZVulkanImagePagingTest, AllocateChannelMetadataAtAttachAndRestoreIndependen
   ASSERT_NO_FATAL_FAILURE(verify(image, uploader, 1, 1));
   ASSERT_NO_FATAL_FAILURE(verify(image, uploader, 0, 1));
   EXPECT_EQ(metadataCount(), metadataPerImage);
+}
+
+TEST(ZVulkanImagePagingTest, EvictedChannelShrinksAndRegrowsWithoutLosingKnownEmptyPages)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to run the image paging smoke";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  constexpr uint32_t edge = 128;
+  constexpr uint32_t interior = edge - 4;
+  constexpr uint32_t fullSlots = 128;
+  constexpr uint32_t smallSlots = fullSlots / 2;
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", std::to_string(edge)));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  ZVulkanPagedImageBlockUploader uploader(*device, /*allowMetadataReadback=*/true);
+
+  // A thin volume spans the full cache with only two nonempty bricks.
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("adaptive.nim"));
+  const auto width = std::max(Z3DGpuInfo::instance().max3DTextureSize() + 1u, fullSlots * interior);
+  ZImg source(ZImgInfo(width, 8, 4, 2));
+  source.fill(0);
+  *source.data<uint8_t>(10, 3, 2, 0) = 61;
+  *source.data<uint8_t>((smallSlots + 3) * interior + 10, 3, 2, 0) = 197;
+  source.save(path, FileFormat::HDF5Img);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::HDF5Img));
+  constexpr Z3DPagingCacheBudget budget{fullSlots * edge * edge * edge, 4u * 32 * 32 * 32 * sizeof(glm::uvec4)};
+  const std::vector<glm::dvec2> ranges(2, glm::dvec2(0., 255.));
+  Z3DImg image(pack, glm::vec3(1.f), ranges, budget);
+  ASSERT_TRUE(image.isVolumeDownsampled());
+  image.attachVulkanImageBlockUploader(&uploader);
+  image.setChannelDisplayRanges(ranges);
+  const auto ceiling = image.imageCacheSize();
+  const auto otherGeneration = image.pageCacheGeneration(1);
+  const auto base = image.posToBlockIDsLevels().front().x;
+  const std::vector<uint32_t> narrow{base, base + 1};
+  ZBenchTimer timer;
+  auto& perf = Z3DPerfCollector::instance();
+  const auto checkResident = [&](size_t slots) {
+    const auto size = image.imageCacheSize(0);
+    const auto extent = uploader.imageCacheTexture(image, 0)->extent();
+    EXPECT_EQ(glm::uvec3(extent.width, extent.height, extent.depth), size);
+    EXPECT_EQ(image.numCachedImages(0), slots);
+    EXPECT_EQ(size.x * size.y * size.z, slots * image.imageBlockByteSize());
+    EXPECT_EQ(image.pagedSamplingParameters(0), glm::vec4(1.f / glm::vec3(size), 8192.f));
+    EXPECT_EQ(image.imageCacheSize(), ceiling);
+    EXPECT_EQ(image.imageCacheSize(1), ceiling);
+    EXPECT_EQ(image.numCachedImages(1), fullSlots);
+    EXPECT_EQ(image.pageCacheGeneration(1), otherGeneration);
+  };
+  const auto evict = [&] {
+    using Manager = ZVulkanResidencyManager;
+    return device->residencyManager().reclaimMemory({.requestClass = Manager::ResourceClass::PagedImageCacheR8,
+                                                     .force = true,
+                                                     .reason = "adaptive_cache_test",
+                                                     .scope = Manager::ReclaimScope::RequestedClassOnly});
+  };
+
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(narrow, 0, {}, timer).filled);
+  checkResident(fullSlots);
+  ASSERT_EQ(evict().resourcesReleased, 1u);
+  const auto before = perf.immediateStats();
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(narrow, 0, {}, timer).filled);
+  EXPECT_EQ(perf.immediateStats().since(before).hostRestores, 1u);
+  checkResident(smallSlots);
+  ASSERT_EQ(image.pageTableCacheView(0)[1], image.emptyPageTableEntry());
+
+  // Warm two sets of empty pages separately. Their union requires growth
+  // without an R8 upload. The draw protects whatever backing the fill left.
+  std::vector<uint32_t> wide;
+  for (uint32_t x = 2; x <= smallSlots + 1; ++x) {
+    wide.push_back(base + x);
+  }
+  ASSERT_TRUE(image.fillSlicePages(wide, 0, {}, timer).filled);
+  wide.push_back(base + smallSlots + 2);
+  ASSERT_TRUE(image.fillSlicePages({wide.back()}, 0, {}, timer).filled);
+  checkResident(smallSlots);
+  const auto fill = image.fillSlicePages(wide, 0, {}, timer);
+  ASSERT_TRUE(fill.filled);
+  ASSERT_EQ(fill.failedBlockCount, 0u);
+  {
+    auto protection = device->residencyManager().protectResidentPagedImageCache(image, 0);
+    checkResident(fullSlots);
+  }
+  // Volume discovery omits the known-empty page at base + 1. Its marker
+  // must survive the grid change and publication of both nonempty pages.
+  const auto beforeRestore = perf.immediateStats();
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches({base, base + smallSlots + 3}, 0, {}, timer).filled);
+  EXPECT_EQ(perf.immediateStats().since(beforeRestore).hostRestores, 1u);
+  const auto table = image.pageTableCacheView(0);
+  ASSERT_EQ(table[1], image.emptyPageTableEntry());
+  std::vector<std::byte> gpu(table.size_bytes());
+  uploader.pageTableTexture(image, 0)->downloadData(gpu.data(), gpu.size());
+  EXPECT_TRUE(std::ranges::equal(gpu, std::as_bytes(table)));
+
+  // A later narrow view must not restart the shrink/grow cycle.
+  ASSERT_EQ(evict().resourcesReleased, 1u);
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(narrow, 0, {}, timer).filled);
+  ASSERT_EQ(evict().resourcesReleased, 1u);
+  EXPECT_EQ(image.numCachedImages(0), fullSlots);
 }
 
 TEST(ZVulkanImagePagingTest, R8UploadsJoinAdjacentBricksWithinEachRowAndSlice)
@@ -2300,6 +2456,13 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
   }
   if (capture && backend == RenderBackend::Vulkan) {
     const auto candidates = engine.globalParas().scratchPool().vulkanScratchBackingCandidates(true);
+    // The far endpoint needs a second round, so keep the first output as
+    // input while the next round writes to a different accumulator.
+    EXPECT_EQ(std::ranges::count_if(candidates,
+                                    [](const auto& target) {
+                                      return target.usage == ScratchImageUsage::RaycastAccumulator;
+                                    }),
+              2);
     for (const auto& target : candidates) {
       if (target.usage == ScratchImageUsage::RaycastAccumulator || target.usage == ScratchImageUsage::LayerArray) {
         EXPECT_FALSE(target.inUse) << target.label;
@@ -2408,6 +2571,16 @@ void runRayProgressSpecializationSmoke(RenderBackend backend)
     const QImage pixels(output);
     ASSERT_EQ(pixels.size(), QSize(size, size));
     EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), rate == 1.f ? 100 : 200, 1);
+    if (backend == RenderBackend::Vulkan) {
+      // These short rays finish in one round. A fresh draw starts from zero
+      // even when the last draw left a different peak in the pooled target.
+      const auto candidates = engine.globalParas().scratchPool().vulkanScratchBackingCandidates(true);
+      EXPECT_EQ(std::ranges::count_if(candidates,
+                                      [](const auto& target) {
+                                        return target.usage == ScratchImageUsage::RaycastAccumulator;
+                                      }),
+                1);
+    }
   }
 }
 
@@ -6792,6 +6965,39 @@ void checkPpllBrickReclaim(Z3DRenderingEngine& engine)
   EXPECT_EQ(frame.pixelColor(64, 48).alpha(), 255);
   EXPECT_GT(image.pageCacheGeneration(0), generation);
   EXPECT_TRUE(residency.findPagedImageCacheBlockShadow(image, 0, glm::uvec4(0), image.imageBlockExtent()));
+
+  // Repeat at the same budget with a leased 48 MiB target. The 67.5 MiB
+  // pass can run only if the target's contents are preserved on the host.
+  auto& pool = backend->scratchPool();
+  constexpr uint32_t edge = 2048;
+  auto lease = pool.acquireTempRenderTarget2D(glm::uvec2(edge),
+                                              ScratchFormat::RGBA16,
+                                              ScratchFormat::Depth32F,
+                                              RenderBackend::Vulkan);
+  ASSERT_TRUE(lease);
+  auto* color = lease.colorAttachment(0);
+  using Use = Z3DScratchResourcePool::VulkanScratchTextureUse;
+  std::vector<uint8_t> expected(edge * edge * 8u, 17);
+  {
+    const std::array writes{
+      Use{color, false}
+    };
+    auto guard = pool.prepareVulkanScratchTexturesForPass(writes, "prepare cold target");
+    color->uploadData(expected.data(), expected.size(), vk::ImageLayout::eShaderReadOnlyOptimal);
+  }
+  ASSERT_TRUE(residency.allocationPressureFor(128u * 96 * 240 * ZVulkanPPLLStorage::kFragmentStride).needsReclaim());
+  engine.compositor().invalidateResult();
+  engine.clearNewRenderingFlag();
+  engine.renderFast();
+  ASSERT_TRUE(errors.isEmpty());
+  QImage repeated;
+  ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, RenderBackend::Vulkan, repeated));
+  EXPECT_EQ(repeated, frame);
+  EXPECT_FALSE(color->resident());
+  auto guard = pool.prepareVulkanScratchTexturesForPass(std::array{Use{color}}, "restore cold target");
+  std::vector<uint8_t> actual(expected.size());
+  color->downloadData(actual.data(), actual.size());
+  EXPECT_EQ(actual, expected);
 }
 
 void checkInteractivePpllRecovery(bool strictBudget)

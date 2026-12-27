@@ -18,6 +18,7 @@ struct Z3DPagingCacheBudget
   fromDevice(uint64_t memoryMiB, uint64_t brokerBudgetBytes, uint64_t maxAllocationBytes);
 
   [[nodiscard]] glm::uvec3 imageGrid(glm::uvec3 paddedBlockSize, size_t logicalBlocks) const;
+  [[nodiscard]] static glm::uvec3 imageGridAfterEviction(glm::uvec3 grid, glm::uvec3 paddedBlockSize, size_t demand);
   [[nodiscard]] glm::uvec3 pageTableGrid(glm::uvec3 blockSize, size_t logicalBlocks) const;
 };
 

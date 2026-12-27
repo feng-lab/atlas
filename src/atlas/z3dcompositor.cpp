@@ -101,6 +101,7 @@ void checkTransparencyBudget(Z3DRendererVulkanBackend& backend,
                              AttachmentHandle depth,
                              const std::vector<Z3DCompositorImageLayer>& layers,
                              uint64_t additionalBytes,
+                             bool allowHostBackup,
                              Z3DScratchResourcePool::RenderTargetLease* pendingOutput = nullptr)
 {
   auto& residency = backend.device().residencyManager();
@@ -155,6 +156,18 @@ void checkTransparencyBudget(Z3DRendererVulkanBackend& backend,
                                      .scope = ZVulkanResidencyManager::ReclaimScope::RequestedClassOnly});
       pressure = residency.allocationPressureFor(incoming);
     }
+  }
+  // Tiles can subdivide. For a whole view, try the scratch pool's host
+  // backup as a last resort, keeping every input to this pass protected.
+  if (pressure.needsReclaim() && allowHostBackup && !backend.hasInFlightFrames() &&
+      scratch.hotTotalBytes + additionalBytes <= pressure.budgetBytes) {
+    std::vector<ZVulkanTexture*> protectedTextures;
+    protectedTextures.reserve(uses.size());
+    for (const auto& use : uses) {
+      protectedTextures.push_back(use.texture);
+    }
+    (void)backend.scratchPool().reclaimColdVulkanScratchBacking(protectedTextures, stage, pressure.reclaimBytes);
+    pressure = residency.allocationPressureFor(incoming);
   }
   VLOG(1) << fmt::format("VK transparency budget: pass={} resident={}B missing={}B additional={}B budget={}B",
                          stage,
@@ -4817,7 +4830,13 @@ void Z3DCompositor::renderTransparentDDPVulkan(
         ? depthAttachmentHandle
         : AttachmentHandle{reinterpret_cast<uint64_t>(targetLease.colorAttachment(0)), 0, RenderBackend::Vulkan};
     try {
-      checkTransparencyBudget(*vulkanBackend, "dual depth peeling", ddpLease, source, imageLayers, 0);
+      checkTransparencyBudget(*vulkanBackend,
+                              "dual depth peeling",
+                              ddpLease,
+                              source,
+                              imageLayers,
+                              0,
+                              !m_globalParameters.renderingTile);
     }
     catch (const Z3DExportCapacityError&) {
       if (depthAttachmentHandle.valid() && imageLayers.empty()) {
@@ -5407,6 +5426,7 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
                             depthAttachmentHandle,
                             imageLayers,
                             countStorage.deviceBytes(),
+                            !m_globalParameters.renderingTile,
                             pendingOutput);
   }
   CHECK(m_rendererBase.frameState().viewport.z == targetSize.x &&
@@ -5614,6 +5634,7 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
                             depthAttachmentHandle,
                             imageLayers,
                             reused ? 0u : storage.fragmentBytes() - countStorage.fragmentBytes(),
+                            !m_globalParameters.renderingTile,
                             pendingOutput);
   }
   CHECK(totalFragments64 <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))

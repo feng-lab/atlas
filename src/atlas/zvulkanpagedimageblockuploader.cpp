@@ -204,7 +204,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   CHECK(channel <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) << "Channel index too large";
   const auto channelIndex = static_cast<uint32_t>(channel);
   auto& residency = m_device.residencyManager();
-  const auto cacheSize = image.imageCacheSize();
+  const auto cacheSize = image.imageCacheSize(channel);
   ZVulkanTexture* imageCacheTexture = residency.pagedImageCacheTexture(image, channelIndex, cacheSize);
 
   CHECK(imageCacheTexture) << "Vulkan image cache texture missing for channel " << channel;
@@ -714,7 +714,7 @@ ZVulkanTexture* ZVulkanPagedImageBlockUploader::imageCacheTexture(Z3DImg& image,
   }
 
   CHECK(channel <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) << "Channel index too large";
-  const glm::uvec3 cacheSize = image.imageCacheSize();
+  const glm::uvec3 cacheSize = image.imageCacheSize(channel);
   ZVulkanTexture* tex =
     m_device.residencyManager().pagedImageCacheTexture(image, static_cast<uint32_t>(channel), cacheSize);
   if (auto* backend = Z3DRendererVulkanBackend::current()) {

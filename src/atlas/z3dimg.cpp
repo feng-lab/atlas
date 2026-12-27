@@ -332,10 +332,12 @@ void Z3DImg::addDestructionCallback(std::function<void()> callback)
 
 glm::uvec3 Z3DImg::imageCacheSize() const
 {
-  const glm::uvec3 blockExtent = m_imageBlockSize + m_imageBlockSizePad;
-  return glm::uvec3(m_imageCacheNumBlocks.x * blockExtent.x,
-                    m_imageCacheNumBlocks.y * blockExtent.y,
-                    m_imageCacheNumBlocks.z * blockExtent.z);
+  return m_imageCacheNumBlocks * imageBlockExtent();
+}
+
+glm::uvec3 Z3DImg::imageCacheSize(size_t c) const
+{
+  return m_channelCacheLayouts[c].grid * imageBlockExtent();
 }
 
 size_t Z3DImg::imageBlockByteSize() const
@@ -817,9 +819,9 @@ uint32_t Z3DImg::maxPagedBlockID() const
   return m_maxPagedBlockID;
 }
 
-glm::vec4 Z3DImg::pagedSamplingParameters() const
+glm::vec4 Z3DImg::pagedSamplingParameters(size_t c) const
 {
-  const glm::uvec3 extent = imageCacheSize();
+  const glm::uvec3 extent = imageCacheSize(c);
   CHECK(glm::all(glm::greaterThan(extent, glm::uvec3(0u)))) << "Invalid image cache size " << extent;
   const float steps = Z3DPagedInterpolation::stepsPerVoxel(extent, m_highPrecisionPagedInterpolation);
   VLOG(1) << "Paged interpolation: cache=" << extent << " highPrecision=" << m_highPrecisionPagedInterpolation
@@ -830,7 +832,7 @@ glm::vec4 Z3DImg::pagedSamplingParameters() const
 Z3DShaderProgram& Z3DImg::bindFullResRenderShader(Z3DPagedShader& variants, size_t c)
 {
   ensureGLPagingTexturesForChannel(c);
-  return variants.bind(pagedSamplingParameters());
+  return variants.bind(pagedSamplingParameters(c));
 }
 
 void Z3DImg::bindFullResRenderTextures(Z3DShaderProgram& shader, size_t c) const
@@ -853,6 +855,47 @@ void Z3DImg::bindFullResRenderTextures(Z3DShaderProgram& shader, size_t c) const
   Z3DTexture* texture = channelTexture(c);
   CHECK(texture != nullptr) << "Missing channel texture for channel " << c;
   shader.bindTexture("volume", texture);
+}
+
+glm::uvec4 Z3DImg::pageTableEntryKeyForBlock(uint32_t blockID) const
+{
+  size_t level = 0;
+  while (level + 1 < m_numLevels && blockID >= m_posToBlockIDs[level + 1].x) {
+    ++level;
+  }
+  CHECK(level + 1 < m_numLevels);
+
+  glm::uvec4 pageTableEntryKey(blockID, 0, 0, level);
+  pageTableEntryKey.x -= m_posToBlockIDs[level].x;
+  pageTableEntryKey.z = pageTableEntryKey.x / m_posToBlockIDs[level].z;
+  pageTableEntryKey.x -= pageTableEntryKey.z * m_posToBlockIDs[level].z;
+  pageTableEntryKey.y = pageTableEntryKey.x / m_posToBlockIDs[level].y;
+  pageTableEntryKey.x -= pageTableEntryKey.y * m_posToBlockIDs[level].y;
+  CHECK(glm::all(glm::lessThan(pageTableEntryKey.xyz(), m_pageTableDimensions[level])))
+    << blockID << " " << pageTableEntryKey << " " << m_pageTableDimensions[level];
+  return pageTableEntryKey;
+}
+
+void Z3DImg::preferResidentMipBlocks(std::span<uint32_t> ids, size_t channel) const
+{
+  const auto capacity = maxCachedImages();
+  if (!m_hasSufficientPageTableCacheSpace || numCachedImages(channel) != capacity || ids.size() <= capacity ||
+      ids.size() - capacity > capacity) {
+    return;
+  }
+
+  // A missing table defers its requests until after mapped tables. Only
+  // change the first window when later fills can honor either sorted end.
+  const auto& tables = *m_channelPageTableCacheManagers[channel];
+  if (!std::ranges::all_of(ids, [&](uint32_t id) {
+        return tables.exists(pageTableEntryKeyForBlock(id) / glm::uvec4(m_pageTableBlockSize, 1));
+      })) {
+    return;
+  }
+  const auto& cache = *m_channelImageCacheManagers[channel];
+  std::stable_partition(ids.begin(), ids.end(), [&](uint32_t id) {
+    return cache.exists(pageTableEntryKeyForBlock(id));
+  });
 }
 
 Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& missingBlockIDs,
@@ -967,8 +1010,11 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
     }
   }
 
-  auto numBlocksToRead = m_channelImageCacheManagers[c]->size();
-  LOG(INFO) << "total " << m_channelImageCacheManagers[c]->size() << " need " << missingBlockIDs.size();
+  if (m_vulkanImageBlockUploader) {
+    prepareVulkanImageCache(c, missingBlockIDs.size());
+  }
+  const auto numBlocksToRead = numCachedImages(c);
+  LOG(INFO) << "total " << numBlocksToRead << " need " << missingBlockIDs.size();
 
   ZVulkanPageTableUpdate update;
   if (m_vulkanImageBlockUploader) {
@@ -1002,20 +1048,7 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
     if (rotating && alreadyMapped + pendingTasks.size() + pendingBlocks.size() >= numBlocksToRead) {
       break;
     }
-    size_t level = 0;
-    while (level + 1 < m_numLevels && blockID >= m_posToBlockIDs[level + 1].x) {
-      ++level;
-    }
-    CHECK(level + 1 < m_numLevels);
-
-    glm::uvec4 pageTableEntryKey(blockID, 0, 0, level);
-    pageTableEntryKey.x -= m_posToBlockIDs[level].x;
-    pageTableEntryKey.z = pageTableEntryKey.x / m_posToBlockIDs[level].z;
-    pageTableEntryKey.x -= pageTableEntryKey.z * m_posToBlockIDs[level].z;
-    pageTableEntryKey.y = pageTableEntryKey.x / m_posToBlockIDs[level].y;
-    pageTableEntryKey.x -= pageTableEntryKey.y * m_posToBlockIDs[level].y;
-    CHECK(glm::all(glm::lessThan(pageTableEntryKey.xyz(), m_pageTableDimensions[level])))
-      << blockID << " " << pageTableEntryKey << " " << m_pageTableDimensions[level];
+    const auto pageTableEntryKey = pageTableEntryKeyForBlock(blockID);
     auto pageDirectoryEntryKey = pageTableEntryKey / glm::uvec4(m_pageTableBlockSize, 1);
     auto pageDirectoryEntryCoord = m_pageDirectoryBases[pageDirectoryEntryKey.w] + pageDirectoryEntryKey.xyz();
 #ifdef ATLAS_CHECK_CACHE
@@ -1459,45 +1492,50 @@ void Z3DImg::insertImageBlockToCache(size_t c,
   // VLOG(1) << blockKey << " " << erasedKey << " " << m_posToBlockIDs[level] << " " << blockID << " " <<
   // level;
   if (erasedKey.x != std::numeric_limits<uint32_t>::max()) { // valid
-    glm::uvec4 erasedKeyPageDirectoryEntryKey = erasedKey / glm::uvec4(m_pageTableBlockSize, 1);
-    glm::uvec3 erasedKeyPageDirectoryEntryCoord =
-      m_pageDirectoryBases[erasedKeyPageDirectoryEntryKey.w] + erasedKeyPageDirectoryEntryKey.xyz();
-    glm::uvec4& erasedKeyPageDirectoryEntry =
-      m_channelPageDirectories[c][erasedKeyPageDirectoryEntryCoord.z * m_pageDirectorySize.y * m_pageDirectorySize.x +
-                                  erasedKeyPageDirectoryEntryCoord.y * m_pageDirectorySize.x +
-                                  erasedKeyPageDirectoryEntryCoord.x];
+    unmapImageBlock(c, erasedKey, update);
+  }
+}
+
+void Z3DImg::unmapImageBlock(size_t c, const glm::uvec4& erasedKey, /*nullable*/ ZVulkanPageTableUpdate* update)
+{
+  glm::uvec4 erasedKeyPageDirectoryEntryKey = erasedKey / glm::uvec4(m_pageTableBlockSize, 1);
+  glm::uvec3 erasedKeyPageDirectoryEntryCoord =
+    m_pageDirectoryBases[erasedKeyPageDirectoryEntryKey.w] + erasedKeyPageDirectoryEntryKey.xyz();
+  glm::uvec4& erasedKeyPageDirectoryEntry =
+    m_channelPageDirectories[c][erasedKeyPageDirectoryEntryCoord.z * m_pageDirectorySize.y * m_pageDirectorySize.x +
+                                erasedKeyPageDirectoryEntryCoord.y * m_pageDirectorySize.x +
+                                erasedKeyPageDirectoryEntryCoord.x];
 
 #ifdef ATLAS_CHECK_CACHE
-    CHECK(erasedKeyPageDirectoryEntry.w != m_emptyFlag) << erasedKeyPageDirectoryEntry;
+  CHECK(erasedKeyPageDirectoryEntry.w != m_emptyFlag) << erasedKeyPageDirectoryEntry;
+  if (m_hasSufficientPageTableCacheSpace) {
+    CHECK(erasedKeyPageDirectoryEntry.w > 1)
+      << erasedKeyPageDirectoryEntry; // should be mapped and has at least one image block so > 1
+  }
+#endif
+  if (erasedKeyPageDirectoryEntry.w > 0) {
+    glm::uvec3 erasedKeyPageTableEntryCoord =
+      erasedKeyPageDirectoryEntry.xyz() + erasedKey.xyz() % m_pageTableBlockSize;
+    glm::uvec4& erasedKeyPageTableEntry =
+      m_channelPageTableCaches[c][erasedKeyPageTableEntryCoord.z * m_pageTableCacheSize.y * m_pageTableCacheSize.x +
+                                  erasedKeyPageTableEntryCoord.y * m_pageTableCacheSize.x +
+                                  erasedKeyPageTableEntryCoord.x];
+#ifdef ATLAS_CHECK_CACHE
+    CHECK(erasedKeyPageTableEntry.w != m_emptyFlag) << erasedKeyPageTableEntry;
     if (m_hasSufficientPageTableCacheSpace) {
-      CHECK(erasedKeyPageDirectoryEntry.w > 1)
-        << erasedKeyPageDirectoryEntry; // should be mapped and has at least one image block so > 1
+      CHECK(erasedKeyPageTableEntry.w > 0) << erasedKeyPageTableEntry;
     }
 #endif
-    if (erasedKeyPageDirectoryEntry.w > 0) {
-      glm::uvec3 erasedKeyPageTableEntryCoord =
-        erasedKeyPageDirectoryEntry.xyz() + erasedKey.xyz() % m_pageTableBlockSize;
-      glm::uvec4& erasedKeyPageTableEntry =
-        m_channelPageTableCaches[c][erasedKeyPageTableEntryCoord.z * m_pageTableCacheSize.y * m_pageTableCacheSize.x +
-                                    erasedKeyPageTableEntryCoord.y * m_pageTableCacheSize.x +
-                                    erasedKeyPageTableEntryCoord.x];
+    if (erasedKeyPageTableEntry.w > 0) {
 #ifdef ATLAS_CHECK_CACHE
-      CHECK(erasedKeyPageTableEntry.w != m_emptyFlag) << erasedKeyPageTableEntry;
-      if (m_hasSufficientPageTableCacheSpace) {
-        CHECK(erasedKeyPageTableEntry.w > 0) << erasedKeyPageTableEntry;
-      }
+      CHECK(erasedKeyPageTableEntry.w == 1) << erasedKeyPageTableEntry;
 #endif
-      if (erasedKeyPageTableEntry.w > 0) {
-#ifdef ATLAS_CHECK_CACHE
-        CHECK(erasedKeyPageTableEntry.w == 1) << erasedKeyPageTableEntry;
-#endif
-        if (update) {
-          update->mark(erasedKeyPageTableEntryCoord);
-        }
-        erasedKeyPageTableEntry.w = 0;
-        --erasedKeyPageDirectoryEntry.w;
-        CHECK(erasedKeyPageDirectoryEntry.w >= 1);
+      if (update) {
+        update->mark(erasedKeyPageTableEntryCoord);
       }
+      erasedKeyPageTableEntry.w = 0;
+      --erasedKeyPageDirectoryEntry.w;
+      CHECK(erasedKeyPageDirectoryEntry.w >= 1);
     }
   }
 }
@@ -2028,17 +2066,49 @@ void Z3DImg::setVulkanImageBlockUploader(ZVulkanImageBlockUploader* uploader)
   }
 }
 
-void Z3DImg::invalidateVulkanPagedImageCache(size_t c)
+void Z3DImg::prepareVulkanImageCache(size_t c, size_t demand)
+{
+  auto& layout = m_channelCacheLayouts[c];
+  layout.peakDemand = std::max(layout.peakDemand, demand);
+  if (demand <= numCachedImages(c) || layout.grid == m_imageCacheNumBlocks) {
+    return;
+  }
+
+  // Discovery has completed and the fill has not taken any page pointers yet.
+  // Drop physical slots only. Discovery skipped known-empty pages, so clearing
+  // them here could leave holes in an otherwise complete draw.
+  auto replacement =
+    std::make_unique<Z3DBlockCache<glm::uvec4>>(imageBlockExtent(), m_imageCacheNumBlocks, m_invalidKey);
+  m_channelImageCacheManagers[c]->forEachKey([&](const auto& key) {
+    unmapImageBlock(c, key, nullptr);
+  });
+  m_channelImageCacheManagers[c] = std::move(replacement);
+  layout.grid = m_imageCacheNumBlocks;
+  bumpPageCacheGeneration(c);
+  m_vulkanImageBlockUploader->invalidatePageCaches(*this, c);
+  // Even a fill containing only known-empty pages can trigger growth.
+  // Replace the old backing before the pending draw protects it.
+  (void)m_vulkanImageBlockUploader->imageCacheTexture(*this, c);
+  VLOG(1) << "Restored Vulkan image cache for channel " << c << " to " << layout.grid << " for " << demand << " blocks";
+}
+
+void Z3DImg::invalidateVulkanPagedImageCache(size_t c, size_t shadowBlocks)
 {
   CHECK(m_isVolumeDownsampled) << "Vulkan paged image-cache invalidation requires paged image state";
   CHECK_LT(c, m_nChannels) << "Vulkan paged image-cache invalidation channel out of range";
 
+  // Only reconsider the allocation when its backing is already being
+  // reclaimed. Include distinct uploads across views as well as peak demand.
+  auto& layout = m_channelCacheLayouts[c];
+  layout.peakDemand = std::max(layout.peakDemand, shadowBlocks);
+  layout.grid =
+    Z3DPagingCacheBudget::imageGridAfterEviction(m_imageCacheNumBlocks, imageBlockExtent(), layout.peakDemand);
   resetCacheSystem(c);
   if (m_vulkanImageBlockUploader) {
     m_vulkanImageBlockUploader->invalidatePageCaches(*this, c);
   }
 
-  VLOG(1) << "Invalidated Vulkan paged image-cache mappings for channel " << c;
+  VLOG(1) << "Invalidated Vulkan paged image-cache mappings for channel " << c << " next grid=" << layout.grid;
 }
 
 void Z3DImg::clearPendingPagingWarnings()
@@ -2134,7 +2204,7 @@ void Z3DImg::checkPageSystemError(size_t c, bool strict)
               // Use CPU-known cache dimensions instead of GL texture dims to avoid
               // dereferencing GL textures in Vulkan mode.
               {
-                const glm::uvec3 cacheDims = m_imageCacheNumBlocks * (m_imageBlockSize + m_imageBlockSizePad);
+                const glm::uvec3 cacheDims = imageCacheSize(c);
                 CHECK(glm::all(glm::lessThanEqual(pageTableEntry.xyz() + imageBlockSize, cacheDims)));
               }
 #ifdef ATLAS_CHECK_CACHE
@@ -2182,6 +2252,7 @@ void Z3DImg::rebuildPagingCaches()
   m_channelPageTableCaches.resize(m_nChannels);
   m_channelPageTableCacheManagers.resize(m_nChannels);
   m_channelImageCacheManagers.resize(m_nChannels);
+  m_channelCacheLayouts.assign(m_nChannels, ChannelCacheLayout{m_imageCacheNumBlocks});
   m_glPagingTexturesDirty.resize(m_nChannels);
 #ifdef ATLAS_CHECK_CACHE
   m_usedPageTableEntry.clear();
@@ -2200,9 +2271,8 @@ void Z3DImg::resetCacheSystem(size_t c)
 {
   m_channelPageTableCacheManagers[c] =
     std::make_unique<Z3DBlockCache<glm::uvec4>>(m_pageTableBlockSize, m_pageTableCacheNumBlocks, m_invalidKey);
-  m_channelImageCacheManagers[c] = std::make_unique<Z3DBlockCache<glm::uvec4>>(m_imageBlockSize + m_imageBlockSizePad,
-                                                                               m_imageCacheNumBlocks,
-                                                                               m_invalidKey);
+  m_channelImageCacheManagers[c] =
+    std::make_unique<Z3DBlockCache<glm::uvec4>>(imageBlockExtent(), m_channelCacheLayouts[c].grid, m_invalidKey);
   m_channelPageDirectories[c].assign(size_t(m_pageDirectorySize.x) * m_pageDirectorySize.y * m_pageDirectorySize.z,
                                      glm::uvec4(0));
   m_channelPageTableCaches[c].assign(size_t(m_pageTableCacheSize.x) * m_pageTableCacheSize.y * m_pageTableCacheSize.z,

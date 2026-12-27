@@ -167,8 +167,9 @@ struct BlockIdDiscoveryPushConstants
   uint32_t height;
   uint32_t max_block_id;
   uint32_t ids_per_ray;
+  uint32_t first_round;
 };
-static_assert(sizeof(BlockIdDiscoveryPushConstants) == 20u);
+static_assert(sizeof(BlockIdDiscoveryPushConstants) == 24u);
 
 struct RaycasterProgressivePushConstants
 {
@@ -187,10 +188,11 @@ struct RaycasterProgressivePushConstants
   uint32_t last_ray_depth_tex = 0u;
   uint32_t last_color_tex = 0u;
   uint32_t final_round = 0u;
+  uint32_t first_round = 0u;
 };
 
-static_assert(sizeof(RaycasterProgressivePushConstants) == 56u,
-              "Raycaster progressive push constants must match GLSL packing (5 floats + 9 uints)");
+static_assert(sizeof(RaycasterProgressivePushConstants) == 60u,
+              "Raycaster progressive push constants must match GLSL packing (5 floats + 10 uints)");
 
 struct ImageCopyPushConstants
 {

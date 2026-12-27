@@ -16,6 +16,7 @@ layout(push_constant) uniform DiscoveryParams {
   uint height;
   uint max_block_id;
   uint ids_per_ray;
+  uint first_round;
 } rp;
 
 #define ATLAS_COMPUTE_DISCOVERY
@@ -66,7 +67,7 @@ void main()
   // Out-of-bounds lanes still participate in both workgroup barriers.
   uvec2 pixel = gl_GlobalInvocationID.xy;
   if (all(lessThan(pixel, uvec2(rp.width, rp.height)))) {
-    float currentRayLength = texelFetch(lastRayDepth, ivec2(pixel), 0).x;
+    float currentRayLength = rp.first_round != 0u ? 0.0 : texelFetch(lastRayDepth, ivec2(pixel), 0).x;
     atlasDiscoverBlockIDs(vec2(pixel) + vec2(0.5), currentRayLength, int(rp.ids_per_ray));
   }
   if (rayBands != 0u) atomicOr(occupiedBands, rayBands);

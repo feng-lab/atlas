@@ -16,10 +16,12 @@ void main()
     discard;
   }
 
-  vec2 last =
-    texelFetch(atlas_bindlessSampler2DNearest(rp.last_ray_depth_tex), ivec2(gl_FragCoord.xy), 0).xy;
-  vec4 result =
-    texelFetch(atlas_bindlessSampler2DNearest(rp.last_color_tex), ivec2(gl_FragCoord.xy), 0);
+  vec2 last = vec2(0.0);
+  vec4 result = vec4(0.0);
+  if (rp.first_round == 0u) {
+    last = texelFetch(atlas_bindlessSampler2DNearest(rp.last_ray_depth_tex), ivec2(gl_FragCoord.xy), 0).xy;
+    result = texelFetch(atlas_bindlessSampler2DNearest(rp.last_color_tex), ivec2(gl_FragCoord.xy), 0);
+  }
   float currentRayLength = last.x;
   float rayDepth = last.y;
   if (currentRayLength > 1.0) { FragData0 = result; FragData1.xy = last; return; }

@@ -214,5 +214,20 @@ TEST(Z3DPagingCacheBudgetTest, ChoosesSmallestCoveringGridWithinTextureEdges)
   EXPECT_EQ(budget.imageGrid(glm::uvec3(64u, 128u, 256u), kExcessBlocks), glm::uvec3(32u, 16u, 8u));
 }
 
+TEST(Z3DPagingCacheBudgetTest, EvictionKeepsDemandMinimumTierAndInterpolationGrid)
+{
+  const glm::uvec3 regular(32, 32, 2);
+  const glm::uvec3 irregular(31, 31, 2);
+  const glm::uvec3 block(64);
+  const auto reduced = Z3DPagingCacheBudget::imageGridAfterEviction;
+  EXPECT_EQ(reduced(regular, block, 1), glm::uvec3(32, 16, 1));
+  EXPECT_EQ(reduced(regular, block, 512), glm::uvec3(32, 16, 1));
+  EXPECT_EQ(reduced(regular, block, 513), glm::uvec3(32, 32, 1));
+  EXPECT_EQ(reduced(regular, block, 1025), regular);
+  EXPECT_EQ(reduced(regular, block, kExcessBlocks), regular);
+  EXPECT_EQ(reduced(irregular, block, 1), irregular);
+  EXPECT_EQ(reduced(glm::uvec3(4, 1, 1), glm::uvec3(512), 1), glm::uvec3(1));
+}
+
 } // namespace
 } // namespace nim

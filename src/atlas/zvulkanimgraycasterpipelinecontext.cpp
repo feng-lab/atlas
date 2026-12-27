@@ -333,7 +333,7 @@ std::vector<uint8_t> buildPageDataBuffer(const glm::vec4& sampling,
     }
     const auto ptb = image.pageTableBlockSize();
     const auto ibs = image.imageBlockSize();
-    const auto cacheSize = image.imageCacheSize();
+    const auto cacheSize = image.imageCacheSize(channel);
     VLOG(2) << fmt::format("Page UBO summary: pageTableBlockSize=({}, {}, {}) imageBlockSize=({}, {}, {}) "
                            "cacheSize=({}, {}, {}) addrNorm=({}, {}, {}) stepsPerVoxel={} ze2px={:.6f}",
                            ptb.x,
@@ -621,8 +621,8 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
     CHECK(payload.entryExitLease && payload.entryExitLease->hasVulkanImage())
       << "Vulkan raycaster progressive path missing entry/exit lease.";
   }
-  CHECK(payload.lastAccumLease && payload.currentAccumLease)
-    << "Vulkan raycaster progressive path missing accum leases.";
+  CHECK(payload.currentAccumLease);
+  CHECK_EQ(static_cast<bool>(payload.lastAccumLease), payload.roundIndexRaw > 0);
 
   ZVulkanImageBlockUploader& imageBlockUploader = m_backend.sharedImageBlockUploader();
   imageBlockUploader.bindToImage(*payload.image);
@@ -659,12 +659,12 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
   prep.raySetupDynOffset = static_cast<uint32_t>(raySetupSlice.offset);
 
   prep.entryTexture = payload.entryExitLease ? payload.entryExitLease->colorAttachment(0) : nullptr;
-  prep.lastColor = payload.lastAccumLease->colorAttachment(0);
-  prep.lastDepth = payload.lastAccumLease->colorAttachment(1);
+  prep.lastColor = payload.lastAccumLease ? payload.lastAccumLease->colorAttachment(0) : nullptr;
+  prep.lastDepth = payload.lastAccumLease ? payload.lastAccumLease->colorAttachment(1) : nullptr;
+  CHECK(!payload.lastAccumLease || (prep.lastColor && prep.lastDepth));
   prep.currentColor = payload.currentAccumLease->colorAttachment(0);
   prep.currentDepth = payload.currentAccumLease->colorAttachment(1);
-  CHECK((payload.analyticRaySetup.enabled || prep.entryTexture != nullptr) && prep.lastColor && prep.lastDepth &&
-        prep.currentColor && prep.currentDepth)
+  CHECK((payload.analyticRaySetup.enabled || prep.entryTexture != nullptr) && prep.currentColor && prep.currentDepth)
     << "Vulkan raycaster progressive path missing required textures.";
 
   prep.imageCache = imageBlockUploader.imageCacheTexture(*payload.image, prep.channelIndex);
@@ -674,9 +674,6 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
     << "Raycaster progressive path missing paging textures for channel " << prep.channelIndex;
 
   // NOTE: Keep barriers out of dynamic rendering.
-  // - Round-0 clear of last accum is emitted by the linear-script stage recorder
-  //   (Z3DImgRaycasterRenderer::recordVulkanStagesToScript) as a commands() node
-  //   that runs outside vkCmdBeginRendering.
   // - Sampling layouts for entry/exit + last accum are ensured via batch metadata
   //   (BackendPassDesc::externalImageUses + AttachmentDesc::finalUse).
 
@@ -720,7 +717,7 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
   resources.levelCount = levelCount;
 
   // Keep the pipeline choice with the same PageData used for every stage of this round.
-  const auto sampling = payload.image->pagedSamplingParameters();
+  const auto sampling = payload.image->pagedSamplingParameters(prep.channelIndex);
   prep.hardwareInterpolation = sampling.w > 0.f;
   prep.guardRayProgress = volume_refinement::needsRayProgressGuard(payload.image->dimensions(), payload.samplingRate);
   const std::vector<uint8_t> pageData =
@@ -763,7 +760,7 @@ ZVulkanImgRaycasterPipelineContext::preparePlanarPagedInputs(Z3DRendererBase& re
   const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
   inputs.levelCount = levelCount;
 
-  const auto sampling = payload.image->pagedSamplingParameters();
+  const auto sampling = payload.image->pagedSamplingParameters(channelIndex);
   inputs.hardwareInterpolation = sampling.w > 0.f;
   const std::vector<uint8_t> pageData =
     buildPageDataBuffer(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
@@ -1597,9 +1594,11 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveBlockId(Z3DRender
     prep.entryTexture
       ? m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.entryTexture, "ray_prog_blockid_entry_exit")
       : 0u;
-  pc.last_ray_depth_tex =
-    m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.lastDepth, "ray_prog_blockid_last_depth");
-  pc.last_color_tex = m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.lastColor, "ray_prog_blockid_last_color");
+  pc.first_round = payload.roundIndexRaw == 0;
+  if (!pc.first_round) {
+    pc.last_ray_depth_tex =
+      m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.lastDepth, "ray_prog_blockid_last_depth");
+  }
 
   if (absl::GetFlag(FLAGS_atlas_vk_debug_raycaster_dump)) {
     if (!m_lastDebugDumpBlockIdKey || !(*m_lastDebugDumpBlockIdKey == prep.key)) {
@@ -1751,9 +1750,12 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRender
     prep.entryTexture
       ? m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.entryTexture, "ray_prog_raycast_entry_exit")
       : 0u;
-  pc.last_ray_depth_tex =
-    m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.lastDepth, "ray_prog_raycast_last_depth");
-  pc.last_color_tex = m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.lastColor, "ray_prog_raycast_last_color");
+  pc.first_round = payload.roundIndexRaw == 0;
+  if (!pc.first_round) {
+    pc.last_ray_depth_tex =
+      m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.lastDepth, "ray_prog_raycast_last_depth");
+    pc.last_color_tex = m_backend.bindlessLookupSampledImageAutoOrCrash(*prep.lastColor, "ray_prog_raycast_last_color");
+  }
 
   ZVulkanPipelineCommandRecorder recorder(cmd);
   ZVulkanGraphicsDrawSpec drawSpec{};
@@ -2486,8 +2488,9 @@ void ZVulkanImgRaycasterPipelineContext::prepareComputeDiscovery(const ImgRaycas
   uploader.bindToImage(*payload.image);
   auto* directory = uploader.pageDirectoryTexture(*payload.image, channel);
   auto* table = uploader.pageTableTexture(*payload.image, channel);
-  CHECK(payload.lastAccumLease);
-  auto* depth = payload.lastAccumLease->colorAttachment(1);
+  CHECK_EQ(static_cast<bool>(payload.lastAccumLease), payload.roundIndexRaw > 0);
+  auto* depth = payload.lastAccumLease ? payload.lastAccumLease->colorAttachment(1)
+                                       : &m_backend.device().defaultBindlessPlaceholderTexture2D();
   CHECK(payload.analyticRaySetup.enabled || payload.entryExitLease);
   auto* entry = payload.analyticRaySetup.enabled ? &m_backend.device().defaultBindlessPlaceholderTexture2DArray()
                                                  : payload.entryExitLease->colorAttachment(0);
@@ -2658,7 +2661,8 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
                                              imgW,
                                              imgH,
                                              maxBlockId,
-                                             4u * effectiveAttachmentCount};
+                                             4u * effectiveAttachmentCount,
+                                             payload.roundIndexRaw == 0};
       spec.descriptorSets = sets;
       spec.dynamicOffsets = offsets;
       spec.pushConstantsStages = vk::ShaderStageFlagBits::eCompute;
@@ -2822,6 +2826,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     VulkanBlockIdCompactionMethod productionMethod;
     bool benchmarkCompaction;
     bool computeDiscovery;
+    uint32_t mipRoundsRemaining;
     folly::CancellationToken cancellationToken;
     uint32_t imgW;
     uint32_t imgH;
@@ -2968,7 +2973,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
           }
         }
 
-        const size_t cacheCapacity = image.numCachedImages(channelIndex);
+        const size_t cacheCapacity = image.maxCachedImages();
         const bool hasEnoughMissingIDs = result.blockIds.size() > cacheCapacity;
         if ((roundIndex % 2u == 1u) && hasEnoughMissingIDs) {
           std::ranges::sort(result.blockIds, std::ranges::greater{});
@@ -3023,7 +3028,11 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
       // A cache-size estimate cannot establish that upload succeeded. Page
       // table capacity and read failures can also leave requested pages absent.
       auto& missingBlocks = productionIt->blockIds;
-      volume_refinement::prioritizeBlockIds(missingBlocks, image.numCachedImages(channelIndex), roundIndex);
+      const auto counts = std::span(productionIt->counts).first(attCount);
+      if (roundIndex == 0 && volume_refinement::canSpendFirstMipRound(counts, mipRoundsRemaining)) {
+        image.preferResidentMipBlocks(missingBlocks, channelIndex);
+      }
+      volume_refinement::prioritizeBlockIds(missingBlocks, image.maxCachedImages(), roundIndex);
       maybeCancel(cancellationToken);
       Z3DImg::PageFillResult result{.filled = true};
       if (!missingBlocks.empty()) {
@@ -3038,7 +3047,6 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
       }
 
       // Only the matching volume draw and merge may advance the channel.
-      const auto counts = std::span(productionIt->counts).first(attCount);
       const bool anyZeroAttachment = std::ranges::find(counts, 0u) != counts.end();
       if (!planarGeometry && result.finishVolumeAfterDraw(anyZeroAttachment)) {
         finalDiscovery = FinalDiscovery{key, image.pageCacheGeneration(channelIndex)};
@@ -3056,22 +3064,24 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     }
   };
 
-  ZVulkanRaycasterDiscovery completion{.finalDiscovery = m_finalDiscovery[batch.eye],
-                                       .key = ProgressivePrepKey::from(batch.eye, payload),
-                                       .tickets = std::move(headerTickets),
-                                       .recordedCompactions = std::move(recordedCompactions),
-                                       .productionMethod = productionMethod,
-                                       .benchmarkCompaction = benchmarkCompaction,
-                                       .computeDiscovery = discovery != nullptr,
-                                       .cancellationToken = cancellationToken,
-                                       .imgW = imgW,
-                                       .imgH = imgH,
-                                       .maxBlockId = maxBlockId,
-                                       .planarGeometry = payload.planarGeometry,
-                                       .attCount = effectiveAttachmentCount,
-                                       .channelIndex =
-                                         payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)],
-                                       .image = *payload.image};
+  ZVulkanRaycasterDiscovery completion{
+    .finalDiscovery = m_finalDiscovery[batch.eye],
+    .key = ProgressivePrepKey::from(batch.eye, payload),
+    .tickets = std::move(headerTickets),
+    .recordedCompactions = std::move(recordedCompactions),
+    .productionMethod = productionMethod,
+    .benchmarkCompaction = benchmarkCompaction,
+    .computeDiscovery = discovery != nullptr,
+    .mipRoundsRemaining =
+      !payload.planarGeometry && requiresMaxProjectionMerge(payload.compositingMode) ? payload.roundsRemaining : 0u,
+    .cancellationToken = cancellationToken,
+    .imgW = imgW,
+    .imgH = imgH,
+    .maxBlockId = maxBlockId,
+    .planarGeometry = payload.planarGeometry,
+    .attCount = effectiveAttachmentCount,
+    .channelIndex = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)],
+    .image = *payload.image};
   const std::string_view debugLabel = "VK raycaster compaction output parse";
   m_backend.registerAfterCurrentFrameCompletionHook(currentRenderThreadExecutorKeepAlive(debugLabel),
                                                     std::move(completion),

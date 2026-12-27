@@ -55,7 +55,7 @@ void atlasRecordBlockID(int index, uint blockID)
 void main()
 {
   for (int i = 0; i < IDS_PER_RAY; ++i) missBlockIDs[i] = 0u;
-  float currentRayLength =
+  float currentRayLength = rp.first_round != 0u ? 0.0 :
     texelFetch(atlas_bindlessSampler2DNearest(rp.last_ray_depth_tex), ivec2(gl_FragCoord.xy), 0).x;
   if (!atlasDiscoverBlockIDs(gl_FragCoord.xy, currentRayLength, IDS_PER_RAY)) {
     discard;

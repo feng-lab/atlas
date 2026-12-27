@@ -440,7 +440,12 @@ Block pushBlock(std::string_view block, std::string_view file)
     using Host = BlockIdDiscoveryPushConstants;
     return {
       .bytes = sizeof(Host),
-      .fields = {FIELD(sampling_rate), FIELD(width), FIELD(height), FIELD(max_block_id), FIELD(ids_per_ray)}
+      .fields = {FIELD(sampling_rate),
+                 FIELD(width),
+                 FIELD(height),
+                 FIELD(max_block_id),
+                 FIELD(ids_per_ray),
+                 FIELD(first_round)}
     };
   }
   if (block == "RayParams") {
@@ -474,7 +479,8 @@ Block pushBlock(std::string_view block, std::string_view file)
                  FIELD(ray_entry_exit_tex_coord),
                  FIELD(last_ray_depth_tex),
                  FIELD(last_color_tex),
-                 FIELD(final_round)}
+                 FIELD(final_round),
+                 FIELD(first_round)}
     };
   }
   if (block == "Probe") {

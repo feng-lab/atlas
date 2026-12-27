@@ -176,7 +176,15 @@ public:
     return m_pageTableCacheSize;
   }
 
+  // Preflight and discovery use the configured ceiling. Uploads and draws
+  // use the physical grid of the channel they bind.
+  [[nodiscard]] size_t maxCachedImages() const
+  {
+    return size_t{m_imageCacheNumBlocks.x} * m_imageCacheNumBlocks.y * m_imageCacheNumBlocks.z;
+  }
+
   [[nodiscard]] glm::uvec3 imageCacheSize() const;
+  [[nodiscard]] glm::uvec3 imageCacheSize(size_t c) const;
 
   [[nodiscard]] glm::uvec3 imageBlockSize() const
   {
@@ -243,7 +251,7 @@ public:
     return m_highPrecisionPagedInterpolation;
   }
 
-  [[nodiscard]] glm::vec4 pagedSamplingParameters() const;
+  [[nodiscard]] glm::vec4 pagedSamplingParameters(size_t c) const;
 
   [[nodiscard]] std::span<const glm::uvec4> pageDirectoryView(size_t c) const
   {
@@ -274,7 +282,7 @@ public:
     insertImageBlockToCache(channel, pageTableEntryKey, pageTableEntryRef, &update);
   }
 
-  void invalidateVulkanPagedImageCache(size_t c);
+  void invalidateVulkanPagedImageCache(size_t c, size_t shadowBlocks);
 
   template<typename QueueType>
   folly::coro::Task<void>
@@ -316,6 +324,8 @@ public:
     }
   };
 
+  void preferResidentMipBlocks(std::span<uint32_t> ids, size_t channel) const;
+
   [[nodiscard]] PageFillResult updateAndUploadPageDirectoryCaches(const std::vector<uint32_t>& missingBlockIDs,
                                                                   size_t c,
                                                                   const folly::CancellationToken& cancellationToken,
@@ -353,6 +363,8 @@ public:
 protected:
   void readVolumes();
 
+  [[nodiscard]] glm::uvec4 pageTableEntryKeyForBlock(uint32_t blockID) const;
+
   __forceinline bool isImageBlockEmpty(size_t c, const glm::uvec4& pageTableEntryKey, const glm::uvec3& imageBlockSize)
   {
     glm::uvec4 blockImagePos = pageTableEntryKey * glm::uvec4(m_imageBlockSize, 1);
@@ -376,6 +388,8 @@ protected:
                                const glm::uvec4& pageTableEntryKey,
                                glm::uvec4& pageTableEntryRef,
                                /*nullable*/ ZVulkanPageTableUpdate* update = nullptr);
+  void unmapImageBlock(size_t c, const glm::uvec4& key, /*nullable*/ ZVulkanPageTableUpdate* update);
+  void prepareVulkanImageCache(size_t c, size_t demand);
   void ensurePageCacheGenerations();
   void bumpPageCacheGeneration(size_t c);
 
@@ -419,6 +433,12 @@ protected:
   // glm::ivec3 m_imageBlockReadSize;
   bool m_highPrecisionPagedInterpolation = false;
   glm::uvec3 m_imageCacheNumBlocks;
+  struct ChannelCacheLayout
+  {
+    glm::uvec3 grid;
+    size_t peakDemand = 0;
+  };
+  std::vector<ChannelCacheLayout> m_channelCacheLayouts;
   // const uint32_t m_unmappedFlag = 0;
   const uint32_t m_emptyFlag = 40000;
   // for page directory entry, 0 means page table block is not mapped,

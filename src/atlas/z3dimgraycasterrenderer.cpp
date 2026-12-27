@@ -101,7 +101,7 @@ void checkVolumeRefinementCapacity(const ImgRaycasterPayload& payload,
     return;
   }
 
-  CHECK(payload.lastAccumLease && payload.currentAccumLease && payload.channelLayerLease && payload.blockIdDiscovery);
+  CHECK(payload.currentAccumLease && payload.channelLayerLease && payload.blockIdDiscovery);
   const auto layer = static_cast<size_t>(payload.channelIndexRaw);
   CHECK_LT(layer, payload.visibleChannels.size());
   const auto texels = [](glm::uvec3 size) {
@@ -113,14 +113,13 @@ void checkVolumeRefinementCapacity(const ImgRaycasterPayload& payload,
     (texels(image.channelDimensions(channel)) + texels(image.imageCacheSize())) * sizeof(uint8_t);
   const uint64_t metadata =
     (texels(image.pageDirectorySize()) + texels(image.pageTableCacheSize())) * sizeof(glm::uvec4);
-  // The raster targets can be reclaimed before drawing. Allow for the larger
-  // of discovery and the refinement cycle, which keeps both accumulators,
-  // the channel layers and the merged output across submissions.
+  // Later rounds need two equally sized accumulators even though the first
+  // starts from zero. Raster discovery targets can be reclaimed before drawing.
   const auto& target = payload.blockIdDiscovery->target;
   const uint64_t discovery = target ? target->estimatedBytes() : 0u;
   const uint64_t draw =
     payload.currentAccumLease->estimatedBytes() + payload.channelLayerLease->estimatedBytes() + output.estimatedBytes();
-  const uint64_t estimate = samples + metadata + payload.lastAccumLease->estimatedBytes() +
+  const uint64_t estimate = samples + metadata + payload.currentAccumLease->estimatedBytes() +
                             (payload.entryExitLease ? payload.entryExitLease->estimatedBytes() : 0u) +
                             std::max(discovery, draw);
   const auto budget = residency.effectiveBrokerBudgetBytes();
@@ -455,10 +454,12 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     if (!planarGeometry && common.channelIndexRaw >= 0) {
       ensureRaycastAccumulators(eye);
 
-      CHECK(m_lastRaycastAccum[eye]) << "Vulkan progressive raycaster missing last accum lease.";
+      if (common.roundIndexRaw > 0) {
+        CHECK(m_lastRaycastAccum[eye].hasVulkanImage() && m_lastRaycastAccum[eye].descriptor.size == m_outputSize);
+        common.lastAccumLease =
+          std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(m_lastRaycastAccum[eye].borrowedView());
+      }
       CHECK(m_currentRaycastAccum[eye]) << "Vulkan progressive raycaster missing current accum lease.";
-      common.lastAccumLease =
-        std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(m_lastRaycastAccum[eye].borrowedView());
       common.currentAccumLease =
         std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(m_currentRaycastAccum[eye].borrowedView());
     }
@@ -737,58 +738,10 @@ Z3DImgRaycasterRenderer::recordVulkanStagesToScript(ZVulkanLinearScript& script,
     const std::string_view label = labelForStage(stagePayload);
     const bool writesOutput = stageWritesOutput(stage);
 
-    if (stage == ImgRaycasterPayload::Stage::ProgressiveBlockId && stagePayload.roundIndexRaw == 0 &&
-        stagePayload.channelIndexRaw >= 0) {
-      if (!interactiveProgressivePaging) {
-        const auto& residency = m_rendererBase.scratchPool().ensureVulkanDevice().residencyManager();
-        checkVolumeRefinementCapacity(stagePayload, outputLease, residency);
-      }
-      // GL parity: clear the "last" raycast accumulators at the start of a channel (round 0)
-      // before any block-ID or raycast shaders sample them.
-      //
-      // This must run outside dynamic rendering. The scratch-use declaration
-      // tells the linear script that these accumulators are fully overwritten
-      // before later stages sample them, so residency prep must not restore
-      // stale contents after cold reclaim.
-      std::array<Z3DScratchResourcePool::VulkanScratchTextureUse, 2> scratchWrites{};
-      size_t scratchWriteCount = 0;
-      if (stagePayload.lastAccumLease && stagePayload.lastAccumLease->hasVulkanImage()) {
-        if (auto* lastColor = stagePayload.lastAccumLease->colorAttachment(0)) {
-          scratchWrites[scratchWriteCount++] =
-            Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = lastColor, .contentsRequired = false};
-        }
-        if (auto* lastDepth = stagePayload.lastAccumLease->colorAttachment(1)) {
-          scratchWrites[scratchWriteCount++] =
-            Z3DScratchResourcePool::VulkanScratchTextureUse{.texture = lastDepth, .contentsRequired = false};
-        }
-      }
-
-      auto recordClear = [lastAccumLease = stagePayload.lastAccumLease](Z3DRendererVulkanBackend& backend) {
-        if (!lastAccumLease || !lastAccumLease->hasVulkanImage()) {
-          return;
-        }
-        ZVulkanTexture* lastColor = lastAccumLease->colorAttachment(0);
-        ZVulkanTexture* lastDepth = lastAccumLease->colorAttachment(1);
-        if (!lastColor || !lastDepth) {
-          return;
-        }
-
-        const vk::ClearColorValue clear = vk::ClearColorValue(std::array<float, 4>{0.f, 0.f, 0.f, 0.f});
-        const auto range = vk::ImageSubresourceRange{vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
-
-        backend.clearColorTextureToShaderReadOnly(*lastColor, clear, range, "ray_clear_last_accum");
-        backend.clearColorTextureToShaderReadOnly(*lastDepth, clear, range, "ray_clear_last_accum");
-      };
-
-      const std::span<const Z3DScratchResourcePool::VulkanScratchTextureUse> scratchWriteSpan(scratchWrites.data(),
-                                                                                              scratchWriteCount);
-      prevStage =
-        prevStage
-          ? script.commandsInSubmissionWithScratchUses("ray_clear_last_accum",
-                                                       {prevStage},
-                                                       scratchWriteSpan,
-                                                       recordClear)
-          : script.commandsInSubmissionWithScratchUses("ray_clear_last_accum", {}, scratchWriteSpan, recordClear);
+    if (!interactiveProgressivePaging && stage == ImgRaycasterPayload::Stage::ProgressiveBlockId &&
+        stagePayload.roundIndexRaw == 0 && stagePayload.channelIndexRaw >= 0) {
+      const auto& residency = m_rendererBase.scratchPool().ensureVulkanDevice().residencyManager();
+      checkVolumeRefinementCapacity(stagePayload, outputLease, residency);
     }
 
     auto recordStage = [&]() {
@@ -1134,16 +1087,16 @@ void Z3DImgRaycasterRenderer::ensureRaycastAccumulators(Z3DEye eye)
 
   if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
     auto& pool = m_rendererBase.scratchPool();
-    auto ensureLease = [&](Z3DScratchResourcePool::RenderTargetLease& lease) {
-      const bool sizeMismatch = lease.descriptor.size != m_outputSize;
-      if (!lease.hasVulkanImage() || sizeMismatch) {
-        lease.release();
-        lease =
-          pool.acquireRaycastAccumulatorRenderTarget(m_outputSize, std::optional<RenderBackend>(RenderBackend::Vulkan));
-      }
-    };
-    ensureLease(m_lastRaycastAccum[eye]);
-    ensureLease(m_currentRaycastAccum[eye]);
+    // The first round starts from zero in the shaders. Subsequent rounds
+    // read the previous output retained by finalizeProgressiveRound().
+    if (m_round[eye] == 0) {
+      m_lastRaycastAccum[eye].release();
+    }
+    auto& current = m_currentRaycastAccum[eye];
+    if (!current.hasVulkanImage() || current.descriptor.size != m_outputSize) {
+      current.release();
+      current = pool.acquireRaycastAccumulatorRenderTarget(m_outputSize, RenderBackend::Vulkan);
+    }
     return;
   }
 

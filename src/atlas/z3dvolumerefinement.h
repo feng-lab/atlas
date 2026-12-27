@@ -26,6 +26,15 @@ inline bool needsRayProgressGuard(glm::uvec3 dimensions, float samplingRate)
 // Reaching the limit is successful. Only CLI exports warn when it ends refinement early.
 [[nodiscard]] bool finishChannelAfterDraw(bool pagingComplete, bool atRoundLimit);
 
+// An empty attachment bounds each ray by four requests per preceding group.
+// For at most two cache loads, alternating ends cover every remaining ID in
+// two draws as demand shrinks. Allow a first draw that makes no progress.
+inline bool canSpendFirstMipRound(std::span<const uint32_t> counts, uint32_t roundsRemaining)
+{
+  const auto empty = std::ranges::find(counts, 0u);
+  return empty != counts.end() && roundsRemaining > 8u * static_cast<size_t>(empty - counts.begin());
+}
+
 inline bool needsRotatingWindow(size_t count, size_t capacity, uint32_t round)
 {
   CHECK_GT(capacity, 0u);

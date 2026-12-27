@@ -98,6 +98,14 @@ public:
     return m_size;
   }
 
+  template<typename Visitor>
+  void forEachKey(Visitor&& visit) const
+  {
+    for (const auto& item : m_cacheItemsMap) {
+      visit(item.first);
+    }
+  }
+
 private:
   std::list<KeyValuePairType> m_cacheItemsList;
   boost::unordered_flat_map<KeyType, ListIteratorType> m_cacheItemsMap;

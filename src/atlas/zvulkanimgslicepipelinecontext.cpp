@@ -500,7 +500,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
 
       const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
 
-      const auto sampling = payload.image->pagedSamplingParameters();
+      const auto sampling = payload.image->pagedSamplingParameters(channelIndex);
       const std::vector<uint8_t> pageData =
         ImgPageDataUBOStd140::pack(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
       const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
@@ -825,7 +825,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       const uint32_t levelCount = m_backend.imgPageDataLevelCount(*payload.image);
       resources.levelCount = levelCount;
 
-      const auto sampling = payload.image->pagedSamplingParameters();
+      const auto sampling = payload.image->pagedSamplingParameters(channelIndex);
       const std::vector<uint8_t> pageData =
         ImgPageDataUBOStd140::pack(sampling, *payload.image, channelIndex, zeToScreenPixelVoxelSize, levelCount);
       const auto pageSlice = m_backend.suballocateUniformFor(payload, pageData.size());
