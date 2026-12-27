@@ -1711,41 +1711,34 @@ ZImg ZImg::resized(size_t desWidth,
                                                                    highwayResizeBudget));
 
     for (size_t t = 0; t < numTimes(); ++t) {
-      for (size_t c = 0; c < numChannels(); ++c) {
-        if (resizePlaneByPlane) {
-          for (size_t z = 0; z < depth(); ++z) {
-            // ZBenchTimer bt;
-            // bt.start();
-            if (useHighwayResize) {
-              image2DResizeHighway(planeData<TVoxel>(z, c, t),
+      if (resizePlaneByPlane && useHighwayResize) {
+        // Each time point stores contiguous Z planes for all channels.
+        image2DResizePlanesHighway(timeData<TVoxel>(t),
                                    width(),
                                    height(),
-                                   res.planeData<TVoxel>(z, c, t),
+                                   depth() * numChannels(),
+                                   res.timeData<TVoxel>(t),
                                    res.width(),
                                    res.height(),
                                    interpolant,
                                    antialiasing,
                                    antialiasingForNearest,
                                    useMultithreading);
-            } else {
-              image2DResize(planeData<TVoxel>(z, c, t),
-                            width(),
-                            height(),
-                            res.planeData<TVoxel>(z, c, t),
-                            res.width(),
-                            res.height(),
-                            interpolant,
-                            antialiasing,
-                            antialiasingForNearest,
-                            useMultithreading);
-            }
-            // bt.stopAndPrint();
-            //           bt.reset();
-            //           bt.start();
-            //           image2DResize_Old(planeData<TVoxel>(z,c,t), width(), height(),
-            //                             res.planeData<TVoxel>(z,c,t), res.width(), res.height(),
-            //                             interpolant);
-            //           bt.stopAndPrint();
+        continue;
+      }
+      for (size_t c = 0; c < numChannels(); ++c) {
+        if (resizePlaneByPlane) {
+          for (size_t z = 0; z < depth(); ++z) {
+            image2DResize(planeData<TVoxel>(z, c, t),
+                          width(),
+                          height(),
+                          res.planeData<TVoxel>(z, c, t),
+                          res.width(),
+                          res.height(),
+                          interpolant,
+                          antialiasing,
+                          antialiasingForNearest,
+                          useMultithreading);
           }
         } else {
           if (useHighwayResize) {

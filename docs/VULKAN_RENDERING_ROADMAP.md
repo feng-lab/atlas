@@ -2276,6 +2276,26 @@ Changing from automatic to either budget switched the mixed scene from an irregu
 to a power-of-two cache. On both builds 1,617 pixels changed at 4K, nine by more
 than one level. High precision produced identical output across budgets in the new build.
 
+### Reuse resize work across preview planes
+
+For the first 4K view with an empty Atlas disk cache, the mixed scene assembled its
+overview in 128 ms and resized 297 XY planes in 406 ms. Sharing filter weights and
+reusing the X-pass buffer brought the resize to 184 ms. The overview level, cubic
+filter and per-pixel accumulation order stayed the same.
+
+Median times on the M5 Pro in opposite execution orders, from the first render request
+after scene loading. Each Vulkan configuration ran four times and OpenGL twice.
+
+| Scene and backend | First preview, before → after (ms) | Full detail, before → after (ms) |
+| --- | ---: | ---: |
+| `testscene1.scene`, Vulkan | 751 → 529 | 1,023 → 793 |
+| `testscene1.scene`, OpenGL | 735 → 502 | 1,107 → 885 |
+| `testscene6.scene`, Vulkan | 183 → 135 | 1,764 → 1,699 |
+
+Reopening a cached preview bypasses resizing. All 20 cache builds produced identical
+preview data within each workload. The 40 initial and reopened renders formed 20
+before/after pairs. All pairs matched at both preview and full resolution.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

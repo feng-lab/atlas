@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <type_traits>
 #include <utility>
@@ -334,6 +335,7 @@ template<typename T>
 void resize2DToOutput(const T* HWY_RESTRICT img,
                       size_t width,
                       size_t height,
+                      size_t planeCount,
                       T* HWY_RESTRICT imgOut,
                       size_t outWidth,
                       size_t outHeight,
@@ -345,38 +347,48 @@ void resize2DToOutput(const T* HWY_RESTRICT img,
                       size_t yKernelWidth,
                       bool useMultithreading)
 {
+  const size_t sourcePlaneSize = checkedMulOrDie(width, height);
+  const size_t targetPlaneSize = checkedMulOrDie(outWidth, outHeight);
+  checkedMulOrDie(sourcePlaneSize, planeCount);
+  checkedMulOrDie(targetPlaneSize, planeCount);
   const size_t xTmpElements = checkedMulOrDie(height, outWidth);
   const size_t xTmpBytes = checkedMulOrDie(xTmpElements, sizeof(double));
   if (xTmpBytes <= kFullScratchLimitBytes) {
-    std::vector<double> xTmp(xTmpElements);
-    resizePlaneToOutput(img,
-                        width,
-                        height,
-                        xWeights,
-                        xIndices,
-                        xKernelWidth,
-                        yWeights,
-                        yIndices,
-                        yKernelWidth,
-                        imgOut,
-                        outWidth,
-                        outHeight,
-                        xTmp.data(),
-                        useMultithreading);
+    // Each X pass writes the entire buffer before the Y pass starts. Finish
+    // both passes before reusing the same scratch for the next plane.
+    auto xTmp = std::make_unique_for_overwrite<double[]>(xTmpElements);
+    for (size_t plane = 0; plane < planeCount; ++plane) {
+      resizePlaneToOutput(img + plane * sourcePlaneSize,
+                          width,
+                          height,
+                          xWeights,
+                          xIndices,
+                          xKernelWidth,
+                          yWeights,
+                          yIndices,
+                          yKernelWidth,
+                          imgOut + plane * targetPlaneSize,
+                          outWidth,
+                          outHeight,
+                          xTmp.get(),
+                          useMultithreading);
+    }
   } else {
-    resize2DToOutputBlocked(img,
-                            width,
-                            height,
-                            imgOut,
-                            outWidth,
-                            outHeight,
-                            xWeights,
-                            xIndices,
-                            xKernelWidth,
-                            yWeights,
-                            yIndices,
-                            yKernelWidth,
-                            useMultithreading);
+    for (size_t plane = 0; plane < planeCount; ++plane) {
+      resize2DToOutputBlocked(img + plane * sourcePlaneSize,
+                              width,
+                              height,
+                              imgOut + plane * targetPlaneSize,
+                              outWidth,
+                              outHeight,
+                              xWeights,
+                              xIndices,
+                              xKernelWidth,
+                              yWeights,
+                              yIndices,
+                              yKernelWidth,
+                              useMultithreading);
+    }
   }
 }
 
@@ -608,6 +620,7 @@ void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
   void resize2D##Suffix##ToOutput(const Type* HWY_RESTRICT img,        \
                                   size_t width,                        \
                                   size_t height,                       \
+                                  size_t planeCount,                   \
                                   Type* HWY_RESTRICT imgOut,           \
                                   size_t outWidth,                     \
                                   size_t outHeight,                    \
@@ -622,6 +635,7 @@ void resize3DToOutputWindowed(const T* HWY_RESTRICT img,
     detail::resize2DToOutput(img,                                      \
                              width,                                    \
                              height,                                   \
+                             planeCount,                               \
                              imgOut,                                   \
                              outWidth,                                 \
                              outHeight,                                \
@@ -990,6 +1004,7 @@ template<typename T>
 void dispatchResize2DToOutput(const T* img,
                               size_t width,
                               size_t height,
+                              size_t planeCount,
                               T* imgOut,
                               size_t outWidth,
                               size_t outHeight,
@@ -1002,6 +1017,7 @@ void dispatchResize2DToOutput(const T* img,
     HWY_DYNAMIC_DISPATCH(Function)(img,                           \
                                    width,                         \
                                    height,                        \
+                                   planeCount,                    \
                                    imgOut,                        \
                                    outWidth,                      \
                                    outHeight,                     \
@@ -1182,39 +1198,6 @@ void dispatchResize3DToOutputWindowed(const T* img,
 }
 
 template<typename T>
-void image2DResizeHighwayImpl(const T* img,
-                              size_t width,
-                              size_t height,
-                              T* imgOut,
-                              size_t outWidth,
-                              size_t outHeight,
-                              Interpolant interpolant,
-                              bool antialiasing,
-                              bool antialiasingForNearest,
-                              bool useMultithreading)
-{
-  CHECK(img != nullptr);
-  CHECK(imgOut != nullptr);
-  CHECK(width > 0);
-  CHECK(height > 0);
-  CHECK(outWidth > 0);
-  CHECK(outHeight > 0);
-
-  const auto xContributions = resizeContributions(width, outWidth, interpolant, antialiasing, antialiasingForNearest);
-  const auto yContributions = resizeContributions(height, outHeight, interpolant, antialiasing, antialiasingForNearest);
-
-  dispatchResize2DToOutput(img,
-                           width,
-                           height,
-                           imgOut,
-                           outWidth,
-                           outHeight,
-                           xContributions,
-                           yContributions,
-                           useMultithreading);
-}
-
-template<typename T>
 void image3DResizeHighwayImpl(const T* img,
                               size_t width,
                               size_t height,
@@ -1389,6 +1372,42 @@ bool image3DResizeHighwayFitsBudget(size_t height,
 }
 
 template<typename T>
+void image2DResizePlanesHighway(const T* img,
+                                size_t width,
+                                size_t height,
+                                size_t planeCount,
+                                T* imgOut,
+                                size_t outWidth,
+                                size_t outHeight,
+                                Interpolant interpolant,
+                                bool antialiasing,
+                                bool antialiasingForNearest,
+                                bool useMultithreading)
+{
+  CHECK(img != nullptr);
+  CHECK(imgOut != nullptr);
+  CHECK(width > 0);
+  CHECK(height > 0);
+  CHECK(planeCount > 0);
+  CHECK(outWidth > 0);
+  CHECK(outHeight > 0);
+
+  const auto xContributions = resizeContributions(width, outWidth, interpolant, antialiasing, antialiasingForNearest);
+  const auto yContributions = resizeContributions(height, outHeight, interpolant, antialiasing, antialiasingForNearest);
+
+  dispatchResize2DToOutput(img,
+                           width,
+                           height,
+                           planeCount,
+                           imgOut,
+                           outWidth,
+                           outHeight,
+                           xContributions,
+                           yContributions,
+                           useMultithreading);
+}
+
+template<typename T>
 void image2DResizeHighway(const T* img,
                           size_t width,
                           size_t height,
@@ -1400,16 +1419,17 @@ void image2DResizeHighway(const T* img,
                           bool antialiasingForNearest,
                           bool useMultithreading)
 {
-  image2DResizeHighwayImpl(img,
-                           width,
-                           height,
-                           imgOut,
-                           outWidth,
-                           outHeight,
-                           interpolant,
-                           antialiasing,
-                           antialiasingForNearest,
-                           useMultithreading);
+  image2DResizePlanesHighway(img,
+                             width,
+                             height,
+                             1,
+                             imgOut,
+                             outWidth,
+                             outHeight,
+                             interpolant,
+                             antialiasing,
+                             antialiasingForNearest,
+                             useMultithreading);
 }
 
 template<typename T>
@@ -1445,6 +1465,8 @@ void image3DResizeHighway(const T* img,
   image3DResizeHighwayFitsBudget<Type>(size_t, size_t, size_t, size_t, size_t, Interpolant, bool, bool, uint64_t); \
   template void                                                                                                    \
   image2DResizeHighway<Type>(const Type*, size_t, size_t, Type*, size_t, size_t, Interpolant, bool, bool, bool);   \
+  template void image2DResizePlanesHighway<                                                                        \
+    Type>(const Type*, size_t, size_t, size_t, Type*, size_t, size_t, Interpolant, bool, bool, bool);              \
   template void image3DResizeHighway<                                                                              \
     Type>(const Type*, size_t, size_t, size_t, Type*, size_t, size_t, size_t, Interpolant, bool, bool, bool);
 

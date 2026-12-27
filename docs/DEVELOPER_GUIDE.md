@@ -399,6 +399,10 @@ Neuroglancer Precomputed (HTTP)
     dataset fingerprint across reopens. When the original is already in RAM, share only
     downsampled previews of that loaded snapshot, in memory. Replacing the file must not
     change an open image. Skip previews larger than a cache segment.
+  - When resizing only X and Y, `ZImg::resized` passes the contiguous planes of each time
+    point to Highway together. They share filter weights and finish one plane at a time
+    so the temporary memory budget still covers just one plane. Time points can have
+    separate allocations.
   - The persistent caches store compressed regions in `imgregion.sqlite` and raw previews in
     `imgpreview.sqlite`. Only `ZImgPreviewDiskCache` persists previews. Neuroglancer regions
     remain memory-only. Reads are synchronous and writes are best effort on a bounded queue.

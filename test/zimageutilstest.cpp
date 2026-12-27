@@ -868,6 +868,69 @@ TEST(ZImageUtils, HighwayResize2DMatchesReferenceForMultipleInterpolants)
   expectResizeMatchesReference<uint16_t>(img, 23, 19, img.depth(), Interpolant::Nearest, false, true);
 }
 
+TEST(ZImageUtils, HighwayResizeXYKeepsPlanesChannelsAndTimesIndependent)
+{
+  using namespace nim;
+  ZImg img(ZImgInfo(37, 53, 5, 3, 2, 2));
+  for (size_t t = 0; t < img.numTimes(); ++t) {
+    for (size_t i = 0; i < img.timeVoxelNumber(); ++i) {
+      img.timeData<uint16_t>(t)[i] = static_cast<uint16_t>(i * 173 + t * 71);
+    }
+  }
+
+  constexpr size_t w = 19, h = 11;
+  for (const auto kernel : {Interpolant::Nearest, Interpolant::Linear, Interpolant::Cubic, Interpolant::Lanczos3}) {
+    const auto result = img.resized(w, h, img.depth(), kernel, true, false, true);
+    std::vector<uint16_t> plane(w * h);
+    for (size_t t = 0; t < img.numTimes(); ++t) {
+      for (size_t c = 0; c < img.numChannels(); ++c) {
+        for (size_t z = 0; z < img.depth(); ++z) {
+          image2DResizeHighway(img.planeData<uint16_t>(z, c, t),
+                               img.width(),
+                               img.height(),
+                               plane.data(),
+                               w,
+                               h,
+                               kernel,
+                               true,
+                               false,
+                               false);
+          EXPECT_TRUE(std::equal(plane.begin(), plane.end(), result.planeData<uint16_t>(z, c, t)))
+            << "time " << t << ", channel " << c << ", plane " << z;
+        }
+      }
+    }
+  }
+}
+
+TEST(ZImageUtils, HighwayResizeXYBlockedScratchKeepsPlanesIndependent)
+{
+  using namespace nim;
+  // The X pass would need more than 16 MiB per plane, forcing output-row blocks.
+  constexpr size_t w = 13, h = 2049, outW = 1025, outH = 65;
+  std::vector<uint8_t> input(w * h * 2, 17);
+  std::fill_n(input.data() + w * h, w * h, 193);
+  std::vector<uint8_t> result(outW * outH * 2);
+  image2DResizePlanesHighway(input.data(),
+                             w,
+                             h,
+                             2,
+                             result.data(),
+                             outW,
+                             outH,
+                             Interpolant::Nearest,
+                             false,
+                             false,
+                             true);
+  const auto middle = result.begin() + outW * outH;
+  EXPECT_TRUE(std::all_of(result.begin(), middle, [](auto value) {
+    return value == 17;
+  }));
+  EXPECT_TRUE(std::all_of(middle, result.end(), [](auto value) {
+    return value == 193;
+  }));
+}
+
 TEST(ZImageUtils, HighwayResize3DMatchesReferenceForMultipleInterpolants)
 {
   using namespace nim;

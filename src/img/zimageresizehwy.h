@@ -38,6 +38,20 @@ void image2DResizeHighway(const T* img,
                           bool antialiasingForNearest,
                           bool useMultithreading);
 
+// Resize consecutive, tightly packed XY planes independently with one set of filter weights.
+template<typename T>
+void image2DResizePlanesHighway(const T* img,
+                                size_t width,
+                                size_t height,
+                                size_t planeCount,
+                                T* imgOut,
+                                size_t outWidth,
+                                size_t outHeight,
+                                Interpolant interpolant,
+                                bool antialiasing,
+                                bool antialiasingForNearest,
+                                bool useMultithreading);
+
 template<typename T>
 void image3DResizeHighway(const T* img,
                           size_t width,
