@@ -192,6 +192,26 @@ double cappedAxisScale(size_t dim, uint32_t maxDim)
   return dim <= maxDim ? 1.0 : static_cast<double>(maxDim) / static_cast<double>(dim);
 }
 
+std::shared_ptr<const ZImg> sharedR8Channel(const std::shared_ptr<const ZImg>& source, size_t channel)
+{
+  CHECK(source);
+  if (source->numChannels() == 1) {
+    return source;
+  }
+
+  // createView borrows its pixels. Histogram and upload consumers can outlive
+  // both the cache entry and the volume that requested this channel.
+  struct ChannelView
+  {
+    std::shared_ptr<const ZImg> owner;
+    ZImg view;
+  };
+  auto storage = std::make_shared<ChannelView>(source, source->createView(static_cast<index_t>(channel), 0));
+  // Match convertTo<uint8_t>() without changing the source's valid bit count.
+  storage->view.infoRef().setVoxelFormat<uint8_t>();
+  return {storage, &storage->view};
+}
+
 } // namespace
 
 Z3DImg::Z3DImg(const ZImgPack& imgPack,
@@ -1383,13 +1403,18 @@ void Z3DImg::readVolumes()
   }
   CHECK(img);
 
+  // Even one shared view would keep the whole source alive alongside converted
+  // channels, so share only when every channel can use the original pixels.
+  const bool sharePixels = img->isType<uint8_t>() && img->numChannels() == m_nChannels &&
+                           std::ranges::all_of(m_channelDisplayRanges, [](const glm::dvec2& range) {
+                             return range == glm::dvec2(0., 255.);
+                           });
   for (size_t c = 0; c < m_nChannels; ++c) {
     auto& channel = m_channelResources[c];
-    const auto range = m_channelDisplayRanges[c];
-    // The cached source is immutable. Only the full R8 range needs no mapping.
-    if (img->numChannels() == 1 && img->isType<uint8_t>() && range == glm::dvec2(0., 255.)) {
-      channel.image = img;
+    if (sharePixels) {
+      channel.image = sharedR8Channel(img, c);
     } else {
+      const auto range = m_channelDisplayRanges[c];
       const auto view = img->createView(static_cast<index_t>(c), 0);
       channel.image = std::make_shared<ZImg>(view.convertTo<uint8_t>(range.x, range.y));
     }

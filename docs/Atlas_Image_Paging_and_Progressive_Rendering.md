@@ -177,8 +177,9 @@ Image Management
   - Effective preview volume dimensions and spacing are recorded as `m_volumeDimension` and `m_volumeSpacing`. Downsampled status governs fast vs. progressive path.
 - Channels and textures
   - `Z3DImg::readVolumes()` maps each channel's display range to R8 for both the resident
-    volume and the paged preview. A single 8-bit channel at 0–255 can share the source
-    pixels directly. An edit always starts from the original intensities.
+    volume and the paged preview. For 8-bit images the renderer shares the original
+    pixels when all source channels are available and use the full range. Otherwise it
+    builds separate channel images from the original intensities.
   - Array layer limits cap the channel count. `Z3DImg::channelTexture()` creates each
     OpenGL texture on demand and refreshes it when the channel's generation changes.
   - `Z3DImg::switchRendererBackend` drops the old uploader and context-bound textures. Even when both

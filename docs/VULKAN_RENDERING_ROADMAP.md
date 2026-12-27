@@ -2296,6 +2296,36 @@ Reopening a cached preview bypasses resizing. All 20 cache builds produced ident
 preview data within each workload. The 40 initial and reopened renders formed 20
 before/after pairs. All pairs matched at both preview and full resolution.
 
+### Share full-range 8-bit channels
+
+Three views of the same paged image in `testscene1.scene` made nine copies of
+512 × 512 × 99 bytes each. Sharing the cached preview removed 222.75 MiB of
+copies. Peak process memory fell by 223 MiB on Vulkan and 222 MiB on OpenGL.
+On a single resident image from `testscene4.scene`, peak memory barely changed.
+
+Median time from the first render request to a 4K preview after scene loading on
+the M5 Pro, with a warm disk cache and four runs per build in alternating orders.
+The resident image reached full detail on the first render.
+
+| Workload | Vulkan, before → after (ms) | OpenGL, before → after (ms) |
+| --- | ---: | ---: |
+| Mixed paged scene | 247 → 234 | 258 → 241 |
+| Resident image | 127 → 104 | 227 → 203 |
+
+### Investigate retaining unrelated channels during display-range edits
+
+Changing one range currently resets every channel's page cache. An isolated
+experiment kept the other two channels mapped on one image from `testscene1.scene`
+with all three channels visible. Changing the first range from 0–255 to 20–180
+reduced uploads from 1,027 bricks to 313, saving 178.5 MiB of voxel transfers.
+Median time to full detail at 4K fell from 85 to 68 ms on Vulkan and from 344 to
+223 ms on OpenGL on the M5 Pro, with four warm runs per build in opposite orders.
+
+Preview and final images matched through editing, hiding, restoring the range
+and showing the channel again. Before adopting this, check cancelled edits,
+incomplete preview retries and cache reclamation. A cancelled edit must leave
+the previous ranges associated with any retained mappings.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at
