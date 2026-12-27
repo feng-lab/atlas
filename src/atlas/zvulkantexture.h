@@ -1,6 +1,7 @@
 #pragma once
 
 #include "zvulkan.h"
+#include "zvulkanframeexecutor.h"
 #include <memory>
 #include <optional>
 #include <span>
@@ -16,6 +17,7 @@ class QString;
 namespace nim {
 
 class ZVulkanDevice;
+class ZVulkanBuffer;
 struct ZVulkanPageTableUpdate;
 
 class ZVulkanTexture
@@ -139,7 +141,24 @@ public:
     vk::Offset3D offset;
     std::span<const uint8_t> data;
   };
-  void uploadR8Blocks(vk::Extent3D extent, std::span<const R8BlockUpload> blocks);
+  // Keep the texture resident until the final transfer completes. Pack the
+  // next batch into free space in the staging buffer while the GPU copies.
+  class R8Uploads
+  {
+  public:
+    explicit R8Uploads(ZVulkanTexture& texture);
+    ~R8Uploads();
+    void upload(vk::Extent3D extent, std::span<const R8BlockUpload> blocks);
+    void wait();
+
+  private:
+    ZVulkanTexture& m_texture;
+    bool m_pinned;
+    ZVulkanBuffer* m_staging = nullptr;
+    size_t m_pendingBegin = 0;
+    size_t m_pendingEnd = 0;
+    ZVulkanFrameExecutor::ImmediateSubmission m_submission;
+  };
   // Pack disjoint RGBA32UI boxes directly into a single staging allocation.
   size_t uploadPageTableRegions(const void* data, size_t size, const ZVulkanPageTableUpdate& update);
   void downloadData(void* data, size_t size);
@@ -317,7 +336,8 @@ private:
   void createSampler();
   vk::Extent3D mipExtent(uint32_t mipLevel) const;
   void uploadInternal(const void* data, size_t size, const UploadRegion& region);
-  void submitStagedUpload(vk::Buffer staging,
+  void submitStagedUpload(ZVulkanFrameExecutor::ImmediateSubmission& submission,
+                          vk::Buffer staging,
                           size_t bytes,
                           std::span<const vk::BufferImageCopy> regions,
                           vk::ImageLayout finalLayout);

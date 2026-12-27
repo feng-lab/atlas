@@ -521,14 +521,34 @@ void ZVulkanFrameExecutor::discardCompletionCallbacks(Frame& frame) noexcept
 void ZVulkanFrameExecutor::executeImmediate(const std::function<void(vk::raii::CommandBuffer&)>& record,
                                             std::string_view debugLabel)
 {
-  checkOwnerThread("execute immediate Vulkan commands");
+  ImmediateSubmission submission(*this);
+  submission.submit(record, debugLabel);
+}
+
+ZVulkanFrameExecutor::ImmediateSubmission::ImmediateSubmission(ZVulkanFrameExecutor& executor)
+  : m_executor(executor)
+  , m_device(executor.m_device)
+{}
+
+ZVulkanFrameExecutor::ImmediateSubmission::~ImmediateSubmission()
+{
+  wait();
+}
+
+void ZVulkanFrameExecutor::ImmediateSubmission::submit(const std::function<void(vk::raii::CommandBuffer&)>& record,
+                                                       std::string_view debugLabel)
+{
+  m_executor.checkOwnerThread("execute immediate Vulkan commands");
+  wait();
   if (!record) {
     return;
   }
   m_device.ensureSubmissionUsable();
-  const bool collectTiming = Z3DPerfCollector::enabled();
-  const bool logTiming = collectTiming || VLOG_IS_ON(1);
-  const auto beginTime = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  m_logTiming = Z3DPerfCollector::enabled() || VLOG_IS_ON(1);
+  if (m_logTiming) {
+    m_label = debugLabel;
+  }
+  const auto beginTime = m_logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   // Use a transient command buffer and fence to avoid interfering with any
   // actively-recording frame command buffer. This prevents mid-frame resets
@@ -599,11 +619,24 @@ void ZVulkanFrameExecutor::executeImmediate(const std::function<void(vk::raii::C
       << "Immediate Vulkan queue submission failed with a non-standard exception; submission ownership is uncertain";
   }
 
-  // Immediate submissions are synchronous and return only after fence completion.
-  const auto waitBeginTime = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  m_commandBuffer = std::move(cmd);
+  m_fence = std::move(fence);
+  if (m_logTiming) {
+    m_submitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - beginTime).count();
+  }
+}
+
+void ZVulkanFrameExecutor::ImmediateSubmission::wait() noexcept
+{
+  if (!*m_fence) {
+    return;
+  }
+  m_executor.checkOwnerThread("wait for immediate Vulkan commands");
+  auto& device = m_device.context().device();
+  const auto waitBeginTime = m_logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   vk::Result waitResult2 = vk::Result::eErrorUnknown;
   try {
-    waitResult2 = device.waitForFences({*fence}, true, kFenceTimeoutNs);
+    waitResult2 = device.waitForFences({*m_fence}, true, kFenceTimeoutNs);
   }
   catch (const std::exception& e) {
     LOG(FATAL) << "Immediate Vulkan fence wait failed; physical submission failures are fatal: " << e.what();
@@ -614,18 +647,21 @@ void ZVulkanFrameExecutor::executeImmediate(const std::function<void(vk::raii::C
   }
   CHECK(waitResult2 == vk::Result::eSuccess)
     << "Immediate Vulkan fence wait returned " << enumOrUnderlying(waitResult2, 16);
-  if (logTiming) {
-    const auto endTime = std::chrono::steady_clock::now();
-    const double totalMs = std::chrono::duration<double, std::milli>(endTime - beginTime).count();
-    const double waitMs = std::chrono::duration<double, std::milli>(endTime - waitBeginTime).count();
-    if (collectTiming) {
+  if (m_logTiming) {
+    // Work done by the caller between submission and wait is timed separately.
+    const double waitMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitBeginTime).count();
+    const double totalMs = m_submitMs + waitMs;
+    if (Z3DPerfCollector::enabled()) {
       Z3DPerfCollector::instance().noteImmediate(totalMs, waitMs);
     }
     VLOG(1) << fmt::format("VK immediate submission: label='{}' submissions=1 waits=1 total_ms={:.3f} wait_ms={:.3f}",
-                           debugLabel.empty() ? std::string_view("<unlabeled>") : debugLabel,
+                           m_label.empty() ? "<unlabeled>" : m_label,
                            totalMs,
                            waitMs);
   }
+  m_fence.clear();
+  m_commandBuffer.clear();
 }
 
 } // namespace nim

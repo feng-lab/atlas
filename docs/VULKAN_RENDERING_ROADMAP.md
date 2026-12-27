@@ -271,6 +271,24 @@ the five methods on the same attachments. Disable this check for timing runs bec
   time. Reversed destinations stayed separate. The original grouping patch helped the Radeon but
   slowed this transfer on UHD 630. Retest the shorter row copies there. Across 50 4K frames, M5 Pro
   copy regions fell from 14,994 to 1,684 with identical frames, transfer bytes and waits.
+- [x] **Group neighboring transfers after slot assignment.** Sort only disjoint copy
+  descriptors within a submission. Keep request order, slot replacement and the barrier
+  between repeated writes to one slot. On the M5 Pro at 2,048 MiB, 11 warm 4K camera
+  moves across the 30 GiB volume needed 3,863 copy regions instead of 19,954. Median
+  refinement fell from 193.7 to 163.6 ms and from 190.8 to 162.5 ms in opposite orders.
+  At 1,680 MiB the region count stayed at 3,704 and timings were similar. All 96 preview
+  and full-resolution comparisons matched. Upload bytes and waits were unchanged.
+- [x] **Overlap brick packing with the preceding transfer.** Reuse disjoint space in the
+  existing staging buffer when available. On the M5 Pro, after grouping transfers, the
+  mean of two opposite-order run medians for 11 warm 4K moves across the 30 GiB volume
+  fell from 199.3 to 163.9 ms at 2,048 MiB and 236.0 to 201.0 ms at 1,680 MiB. These
+  times include preview and refinement through offscreen readback. Preview alone,
+  automatic residency and the mixed scene changed little. All 240 preview and refined
+  frames matched, as did staging sizes and 390 paging records excluding timings.
+  At 1,680 MiB, two opposite-order pairs of 50-frame 4K exports averaged 14.19 → 13.92 s
+  in rendering. Both pairs matched every frame and paging record. In the mixed scene at
+  2,048 MiB, two 12 MiB batches fit in 24.75 MiB of staging, saving about 3 ms per move
+  but increasing waits from 264 to 330. Keep the 16 MiB target.
 - [x] **Overlap reads and transfers within a fill.** The existing parallel readers continue on the CPU executor
   while the rendering lane transfers completed groups. The lane joins the reader before leaving the fill.
   `ZVulkanImagePagingTest.BatchesPreserveBrickOrderAcrossEmptyPagesAndEviction` checks GPU bytes, empty pages,
@@ -1162,6 +1180,20 @@ changes.
   With a 1,680 MiB cap on the M5 Pro, the 3,200 × 1,800 SWC and mesh view exceeded the budget.
   Resizing to 1,280 × 720 displayed the new view and all 12 subsequent drag updates. The old
   window stayed blank. Both automatic and capped exports reproduced their own previous 4K PNGs.
+- [x] **Reclaim idle brick caches before refusing transparency.** Once image layers are
+  complete and submissions have retired, the compositor can release unpinned brick caches
+  if they can cover the remaining shortfall. Keep the hard budget and recheck it before
+  submitting. On the M5 Pro, the 4K PPLL version of `testscene1.scene` previously failed
+  at 1,680 MiB during store and at 2,048 and 2,400 MiB during count. All 36 previews and
+  36 refinements matched the original renderer with more headroom and the same sampling
+  grid. Automatic and constrained layouts used different grids. With high precision,
+  the 1,680 and 2,048 MiB runs also matched automatic rendering.
+- [x] **Return interactive transparency targets to the pool under strict budgets.**
+  A completed depth peel left its targets leased. At 4K and 1,680 MiB the next camera
+  move failed during volume refinement, and switching to PPLL failed during count.
+  Returning the targets after submission fixed both. The pool can reuse the backing
+  until another pass needs the space. All 12 ordinary 4K exports matched, including
+  the mixed scene with three transparency methods and the 30 GiB volume.
 - [x] **Preserve saved camera poses at interior keys and during stationary Center segments.**
   Reconstructing the eye from the rotation and distance shifted a held 4K view even without subdivision.
   Restoring the key directly kept repeated poses identical for depth peeling and within one level for
@@ -1238,8 +1270,14 @@ changes.
 - [ ] **Reduce repeated cache restores in mixed scenes.** A private 128 MiB per-channel
   image cache eliminated 3,979 host restores at 2,048 MiB in the camera test but saved
   none at 1,680 MiB. At 1,680 MiB it increased submissions from 148 to 238 across two
-  4K captures of the 30 GiB volume. All images matched. Check which temporary targets
-  must remain live when several volumes refine before considering a smaller cache tier.
+  4K captures of the 30 GiB volume. All images matched. Releasing completed image layers
+  and weighted-average targets earlier saved no restores at 3,200 × 1,800 or 4K.
+  On the M5 Pro, 11 subsequent 4K camera moves in `testscene1.scene` evicted 33 whole
+  caches and restored 11,781 bricks at either cap. The 30 GiB volume evicted no whole
+  caches but restored 66,109 and 64,104 bricks at 1,680 and 2,048 MiB respectively as
+  individual slots turned over. Neither scene needed restores with automatic residency.
+  Keep the cache tiers. Investigate how to retain more channels without reducing capacity
+  for single volumes.
 - [x] **Wake tile workers on GPU completion.** Export tiles and interactive regions share one
   bounded wait for any submitted fence. In a private M5 Pro test, the median time for eight
   1,080-pixel tiles in a 4K capture of 69 meshes from `testsene7.scene` fell from 44.46 to

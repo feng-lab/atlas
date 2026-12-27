@@ -965,7 +965,8 @@ Vulkan Notes
   - Static geometry promotion is optional. With the default advisory budget, Atlas can reclaim cold resources before growing the static arena. Under a strict budget, reuse space in resident segments first. Grow the vertex and index arenas independently and charge the full size of each new segment, including the first. Optional promotion can reclaim other static geometry only. If it cannot fit, draw from the upload buffers.
   - By default, the broker budget comes from `VK_EXT_memory_budget` (queried via VMA) when available; otherwise eviction is driven by allocation failures. Pre-allocation reclaim targets the projected over-budget bytes plus a small bounded hysteresis margin. Managed textures only pre-reclaim when a residency transition will actually allocate/recreate a `VkImage`; lookup of an already-resident texture must not perturb the broker. Host-visible readback/staging and transient-upload allocations remain broker-accounted and reclaimable, but normal pre-allocation budget walks skip them so small transfer buffers do not evict sampled images before every upload/download; allocation-failure retry still invokes the broker.
   - Upload and readback staging use separate VMA pools because their CPU access patterns differ. Upload staging uses host-visible coherent memory for CPU writes into GPU transfer sources. Readback staging prefers host-visible coherent cached memory for CPU reads after the submission fence signals, and falls back to coherent-only memory on devices that do not expose a cached coherent host type.
-  - Immediate texture uploads reuse a device-owned upload staging buffer. `executeImmediate()` waits for its transfer fence before returning, so dense texture restores can copy through one grow-only staging allocation instead of creating a large VMA buffer for every restored channel.
+  - Immediate texture uploads share one device-owned staging buffer. `executeImmediate()`, dense restores
+    and metadata uploads remain synchronous. Only paged R8 fills can defer a wait across batches.
   - The automatic Vulkan budget guides reclamation. An explicit [device memory limit](USER_GUIDE.md#122-command-line-flags)
     applies to Atlas-managed device-local resources. Driver-private allocations and host staging are outside this
     accounting. Strict mode also disables GPU timestamp queries. Check the working set before submission when
@@ -1815,14 +1816,16 @@ Notes
     invalidates mappings for the current GPU allocation. Host shadows can outlive that allocation.
   - Vulkan fills matching host shadows first. `ZVulkanResidencyManager::findPagedImageCacheBlockShadow`
     checks the display range, source scale and padded extent under the residency lock. It returns a shared
-    handle to the converted R8 brick. Each ready batch holds the immutable pixels through the upload fence,
-    so the uploader can copy them directly to staging even if the shadow is replaced. A failed lookup
+    handle to the converted R8 brick. Each ready batch holds the immutable pixels until they are copied
+    into staging, even if the shadow is replaced. A failed lookup
     requires a source request. CPU workers read remaining bricks in parallel while the render thread
     consumes the ready prefix in request order. This preserves LRU assignment across different worker schedules.
     Round `--atlas_vk_paging_upload_batch_bytes` down to whole padded bricks with a minimum of one.
-    Each batch pins the R8 image, maps staging once and copies disjoint regions with one transition
-    pair and fence wait. Consecutive X slots in the same row and slice share a copy region.
-    Count committed bricks separately from regions. Slot reuse starts a new batch.
+    A fill pins the R8 image and keeps at most one transfer pending. Pack the next batch into a
+    disjoint range if it already fits in staging. Wait before reusing a busy range, resizing the
+    buffer or submitting the next copy. Drain the final copy before publishing metadata or leaving
+    the fill, including cancellation. Within each submission, sort disjoint destinations to combine
+    adjacent X slots in the same row and slice. Slot reuse starts a new submission.
   - Vulkan limits concurrent local brick reads to the CPU pool width. Each brick can still read tiles in
     parallel. Cancellation wakes the uploader immediately. Join all readers before releasing the queue and
     retain completed slots. Neuroglancer keeps its own request limits.

@@ -1696,12 +1696,47 @@ TEST(ZVulkanImagePagingTest, R8UploadsJoinAdjacentBricksWithinEachRowAndSlice)
   }
   auto& perf = Z3DPerfCollector::instance();
   const auto before = perf.immediateStats();
-  texture->uploadR8Blocks(brick, blocks);
+  ZVulkanTexture::R8Uploads(*texture).upload(brick, blocks);
   const auto transfers = perf.immediateStats().since(before);
   EXPECT_EQ(transfers.submissions, 1u);
   EXPECT_EQ(transfers.uploads, 1u);
   EXPECT_EQ(transfers.uploadRegions, 4u);
   EXPECT_EQ(transfers.uploadBytes, blocks.size() * brickBytes);
+  texture->downloadData(pixels.data(), pixels.size());
+  EXPECT_EQ(pixels, expected);
+
+  // Pack past the end of the staging buffer, changing each destination
+  // on every pass. The last writes must survive wrapping to offset zero.
+  const auto capacity = device->immediateUploadStagingBufferSize();
+  ASSERT_EQ(capacity, pixels.size());
+  {
+    ZVulkanTexture::R8Uploads uploads(*texture);
+    for (size_t i = 0; i < capacity / brickBytes + 2; ++i) {
+      const size_t index = i % 2;
+      ++data[index][0];
+      uploads.upload(brick, std::span(blocks).subspan(index, 1));
+    }
+    ++data[2][0];
+    uploads.upload(brick, std::span(blocks).subspan(2));
+  }
+  for (size_t i = 0; i < 3; ++i) {
+    expected[i * brick.width] = data[i][0];
+  }
+  texture->downloadData(pixels.data(), pixels.size());
+  EXPECT_EQ(pixels, expected);
+
+  // A full-buffer transfer must wait before the next pack can reuse it.
+  {
+    ZVulkanTexture::R8Uploads uploads(*texture);
+    const ZVulkanTexture::R8BlockUpload whole{
+      {0, 0, 0},
+      expected
+    };
+    uploads.upload(volume, std::span(&whole, 1));
+    ++expected.back();
+    uploads.upload(volume, std::span(&whole, 1));
+  }
+  EXPECT_EQ(device->immediateUploadStagingBufferSize(), capacity);
   texture->downloadData(pixels.data(), pixels.size());
   EXPECT_EQ(pixels, expected);
 }
@@ -1866,12 +1901,14 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   ZBenchTimer timer;
   const auto directoryBytes = image.pageDirectoryView(0).size_bytes();
   const std::vector<uint32_t> away{base + 6, base + 7, base + 8, base + 9, base + 10, base + 11};
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(away.size() * brickBytes)));
   const auto beforePan = perf.immediateStats();
   ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(away, 0, {}, timer).filled);
   const auto pan = perf.immediateStats().since(beforePan);
-  // The first pair wraps from slot 5 to 0. The next two pairs are contiguous.
-  EXPECT_EQ(pan.submissions, 3u + 2u);
-  EXPECT_EQ(pan.uploadRegions, 4u + 2u);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(2 * brickBytes)));
+  // The LRU wraps from slot 5 to 0. All six destinations form one X run.
+  EXPECT_EQ(pan.submissions, 1u + 2u);
+  EXPECT_EQ(pan.uploadRegions, 1u + 2u);
   // Old entries 0–5 and new entries 6–11 fit in one 12-texel box.
   EXPECT_EQ(pan.uploadBytes, away.size() * brickBytes + directoryBytes + 12u * sizeof(glm::uvec4));
   verifyMetadata();
@@ -1880,6 +1917,14 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   EXPECT_EQ(panned.shadowBytes, (uploads + away.size()) * brickBytes);
   const std::vector<uint32_t> back{base + 4, base + 5, base, base + 12};
   const auto table = image.pageTableCacheView(0);
+  std::vector<uint8_t> pixels(order.size() * brickBytes);
+  uploader.imageCacheTexture(image, 0)->downloadData(pixels.data(), pixels.size());
+  for (size_t i = 0; i < away.size(); ++i) {
+    const auto x = away[i] - base;
+    const auto slot = (uploads + i) % order.size();
+    ASSERT_EQ(table[x], glm::uvec4(slot * edge, 0, 0, 1));
+    EXPECT_EQ(pixels[markerOffset(table[x].x)], 17u + x);
+  }
   for (auto id : back) {
     ASSERT_EQ(table[id - base].w, 0u);
   }
@@ -1960,7 +2005,6 @@ TEST(ZVulkanImagePagingTest, BatchesPreserveBrickOrderAcrossEmptyPagesAndEvictio
   EXPECT_EQ(retry.uploadRegions, 1u + 2u);
   EXPECT_EQ(retry.uploadBytes, 2u * brickBytes + directoryBytes + 13u * sizeof(glm::uvec4));
   verifyMetadata();
-  std::vector<uint8_t> pixels(order.size() * brickBytes);
   uploader.imageCacheTexture(image, 0)->downloadData(pixels.data(), pixels.size());
   for (auto id : back) {
     const auto x = id - base;
@@ -6699,6 +6743,57 @@ TEST(Z3DGeometryTest, VulkanPeelsTranslucentSwc)
   runTranslucentSwcPeelingSmoke(RenderBackend::Vulkan);
 }
 
+// Use the same translucent stack as the recovery test, with a cold volume
+// competing for memory after its image layer has finished rendering.
+void checkPpllBrickReclaim(Z3DRenderingEngine& engine)
+{
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(engine.compositor().rendererBase().backend());
+  ASSERT_NE(backend, nullptr);
+  auto& residency = backend->device().residencyManager();
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("volume.tif"));
+  const auto width = std::max(16385u, Z3DGpuInfo::instance().max3DTextureSize() + 1u);
+  ZImg source(ZImgInfo(width, 8, 8));
+  source.fill(127);
+  source.save(path, FileFormat::Tiff);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+  constexpr uint64_t mib = 1024 * 1024;
+  const std::vector<glm::dvec2> ranges{
+    {0., 255.}
+  };
+  Z3DImg image(pack, glm::vec3(1.f), ranges, {64 * mib, mib});
+  ASSERT_TRUE(image.isVolumeDownsampled());
+  image.attachVulkanImageBlockUploader(&backend->sharedImageBlockUploader());
+  image.setChannelDisplayRanges(ranges);
+  const uint32_t block = image.posToBlockIDsLevels().front().x;
+  ZBenchTimer timer;
+  ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches({block}, 0, {}, timer).filled);
+  const auto generation = image.pageCacheGeneration(0);
+  const auto used = residency.allocationPressureFor(0).usageBytes;
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(used + 32 * mib)));
+  QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+
+  // Even releasing the 64 MiB cache cannot make room for 270 MiB of records.
+  engine.setOutputSize({256, 192});
+  engine.renderFast();
+  ASSERT_EQ(errors.size(), 1);
+  EXPECT_EQ(image.pageCacheGeneration(0), generation);
+  errors.clear();
+
+  // At half the extent the records need 67.5 MiB. The cache can now
+  // bridge the gap, and the next volume pass can reuse the host brick.
+  engine.setOutputSize({128, 96});
+  engine.renderFast();
+  ASSERT_TRUE(errors.isEmpty());
+  QImage frame;
+  ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, RenderBackend::Vulkan, frame));
+  EXPECT_EQ(frame.pixelColor(64, 48).alpha(), 255);
+  EXPECT_GT(image.pageCacheGeneration(0), generation);
+  EXPECT_TRUE(residency.findPagedImageCacheBlockShadow(image, 0, glm::uvec4(0), image.imageBlockExtent()));
+}
+
 void checkInteractivePpllRecovery(bool strictBudget)
 {
   if (!vulkanSmokeEnabled()) {
@@ -6759,6 +6854,27 @@ void checkInteractivePpllRecovery(bool strictBudget)
   QImage frame;
   ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, RenderBackend::Vulkan, frame));
   EXPECT_EQ(frame.pixelColor(32, 24).alpha(), 255);
+  if (strictBudget) {
+    // A completed transparency pass must not reserve its scratch targets
+    // against a later volume refinement or a switch back to PPLL.
+    for (const auto& method : {QStringLiteral("Dual Depth Peeling"),
+                               QStringLiteral("Weighted Average"),
+                               QStringLiteral("Weighted Blended")}) {
+      engine.globalParas().transparencyMethod.select(method);
+      engine.clearNewRenderingFlag();
+      engine.renderFast();
+      ASSERT_TRUE(errors.isEmpty());
+      ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, RenderBackend::Vulkan, frame));
+      for (const auto& slot : engine.globalParas().scratchPool().vulkanScratchBackingCandidates(true)) {
+        if (slot.usage == ScratchImageUsage::DualDepthPeel || slot.usage == ScratchImageUsage::WeightedAverage ||
+            slot.usage == ScratchImageUsage::WeightedBlended) {
+          EXPECT_FALSE(slot.inUse) << slot.label;
+        }
+      }
+    }
+    engine.globalParas().transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
+    checkPpllBrickReclaim(engine);
+  }
 }
 
 TEST(Z3DGeometryTest, VulkanPpllRecoversAfterInteractiveBufferLimit)

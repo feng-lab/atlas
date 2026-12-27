@@ -1201,8 +1201,17 @@ std::unique_ptr<ZVulkanBuffer> ZVulkanDevice::createBufferInPool(size_t size,
   }
 }
 
+void ZVulkanDevice::setImmediateUploadPending(bool pending)
+{
+  checkOwnerThread("change immediate staging ownership");
+  CHECK_NE(pending, m_immediateUploadPending);
+  m_immediateUploadPending = pending;
+}
+
 ZVulkanBuffer& ZVulkanDevice::immediateUploadStagingBuffer(size_t size)
 {
+  checkOwnerThread("access immediate upload staging");
+  CHECK(!m_immediateUploadPending) << "Cannot overwrite or resize staging while a GPU copy is pending";
   CHECK(size > 0u) << "Immediate upload staging buffer requires a non-empty request";
   if (m_immediateUploadStagingBuffer == nullptr || m_immediateUploadStagingBufferSize < size) {
     m_immediateUploadStagingBuffer =

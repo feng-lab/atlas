@@ -137,19 +137,20 @@ uint64_t sampleCount(vk::SampleCountFlagBits samples)
   return 1u;
 }
 
+bool pinForTransfer(ZVulkanDevice& device, ZVulkanTexture& texture)
+{
+  // Restore and eviction may already hold the residency lock during allocation recovery.
+  return !device.allocationRecoveryScopeActive() && device.residencyManager().pinIfManaged(&texture);
+}
+
 class ScopedManagedTexturePin
 {
 public:
   ScopedManagedTexturePin(ZVulkanDevice& device, ZVulkanTexture& texture)
     : m_device(&device)
     , m_texture(&texture)
-  {
-    // Residency-manager restore/evict paths already run inside allocation recovery,
-    // where broker recursion is disabled and the manager mutex may already be held.
-    if (!device.allocationRecoveryScopeActive()) {
-      m_pinned = device.residencyManager().pinIfManaged(&texture);
-    }
-  }
+    , m_pinned(pinForTransfer(device, texture))
+  {}
 
   ScopedManagedTexturePin(const ScopedManagedTexturePin&) = delete;
   ScopedManagedTexturePin& operator=(const ScopedManagedTexturePin&) = delete;
@@ -1716,36 +1717,69 @@ void ZVulkanTexture::uploadInternal(const void* data, size_t size, const UploadR
     vk::ImageSubresourceLayers{m_aspectMask, region.mipLevel, region.baseArrayLayer, region.layerCount};
   copy.imageOffset = region.offset;
   copy.imageExtent = region.extent;
-  submitStagedUpload(stagingBuffer.buffer(), size, std::span(&copy, 1), region.finalLayout);
+  ZVulkanFrameExecutor::ImmediateSubmission submission(m_device.frameExecutor());
+  submitStagedUpload(submission, stagingBuffer.buffer(), size, std::span(&copy, 1), region.finalLayout);
 }
 
-void ZVulkanTexture::uploadR8Blocks(vk::Extent3D extent, std::span<const R8BlockUpload> blocks)
+ZVulkanTexture::R8Uploads::R8Uploads(ZVulkanTexture& texture)
+  : m_texture(texture)
+  , m_pinned(pinForTransfer(texture.m_device, texture))
+  , m_submission(texture.m_device.frameExecutor())
+{}
+
+ZVulkanTexture::R8Uploads::~R8Uploads()
 {
-  CHECK(m_createInfo.imageType == vk::ImageType::e3D && m_format == vk::Format::eR8Unorm);
-  CHECK(m_image && !blocks.empty());
+  wait();
+  if (m_pinned) {
+    m_texture.m_device.residencyManager().unpinIfManaged(&m_texture);
+  }
+}
+
+void ZVulkanTexture::R8Uploads::wait()
+{
+  m_submission.wait();
+  if (m_staging) {
+    m_texture.m_device.setImmediateUploadPending(false);
+    m_staging = nullptr;
+  }
+}
+
+void ZVulkanTexture::R8Uploads::upload(vk::Extent3D extent, std::span<const R8BlockUpload> blocks)
+{
+  CHECK(m_texture.m_createInfo.imageType == vk::ImageType::e3D && m_texture.m_format == vk::Format::eR8Unorm);
+  CHECK(m_texture.m_image && !blocks.empty());
   CHECK(extent.width && extent.height && extent.depth);
-  CHECK(extent.width <= m_extent.width && extent.height <= m_extent.height && extent.depth <= m_extent.depth);
+  CHECK(extent.width <= m_texture.m_extent.width && extent.height <= m_texture.m_extent.height &&
+        extent.depth <= m_texture.m_extent.depth);
   const size_t blockBytes = static_cast<size_t>(extent.width) * extent.height * extent.depth;
   CHECK_EQ(blockBytes % 4u, 0u) << "Padded R8 brick offsets must be four-byte aligned";
   CHECK_LE(blocks.size(), std::numeric_limits<size_t>::max() / blockBytes);
   const size_t bytes = blocks.size() * blockBytes;
 
-  // Growing the staging allocation can trigger a residency reclaim. Keep this
-  // backing pinned from allocation through the synchronous transfer fence.
-  ScopedManagedTexturePin residencyPin(m_device, *this);
-  auto& staging = m_device.immediateUploadStagingBuffer(bytes);
+  // Use a disjoint range after the pending copy or wrap to the start.
+  // If neither fits, wait before reusing or growing the shared buffer.
+  auto& device = m_texture.m_device;
+  size_t stagingOffset = 0;
+  if (m_staging) {
+    if (bytes <= m_staging->size() - m_pendingEnd) {
+      stagingOffset = m_pendingEnd;
+    } else if (bytes > m_pendingBegin) {
+      wait();
+    }
+  }
+  auto& staging = m_staging ? *m_staging : device.immediateUploadStagingBuffer(bytes);
   std::vector<vk::BufferImageCopy> regions;
   regions.reserve(blocks.size());
   {
-    auto mapped = staging.mapRange(0, bytes);
+    auto mapped = staging.mapRange(stagingOffset, bytes);
     CHECK(mapped.data());
     for (const auto& block : blocks) {
       CHECK_EQ(block.data.size(), blockBytes);
       const auto& pos = block.offset;
       CHECK(pos.x >= 0 && pos.y >= 0 && pos.z >= 0);
-      CHECK(static_cast<uint32_t>(pos.x) <= m_extent.width - extent.width &&
-            static_cast<uint32_t>(pos.y) <= m_extent.height - extent.height &&
-            static_cast<uint32_t>(pos.z) <= m_extent.depth - extent.depth);
+      CHECK(static_cast<uint32_t>(pos.x) <= m_texture.m_extent.width - extent.width &&
+            static_cast<uint32_t>(pos.y) <= m_texture.m_extent.height - extent.height &&
+            static_cast<uint32_t>(pos.z) <= m_texture.m_extent.depth - extent.depth);
     }
 
     // Adjacent cache slots along X can share a wide transfer. Interleave their
@@ -1782,15 +1816,22 @@ void ZVulkanTexture::uploadR8Blocks(vk::Extent3D extent, std::span<const R8Block
         }
       }
       regions.push_back(vk::BufferImageCopy{
-        .bufferOffset = offset,
-        .imageSubresource = {m_aspectMask, 0u, 0u, 1u},
+        .bufferOffset = stagingOffset + offset,
+        .imageSubresource = {m_texture.m_aspectMask, 0u, 0u, 1u},
         .imageOffset = pos,
         .imageExtent = regionExtent
       });
       first = end;
     }
   }
-  submitStagedUpload(staging.buffer(), bytes, regions, vk::ImageLayout::eShaderReadOnlyOptimal);
+  m_texture.submitStagedUpload(m_submission, staging.buffer(), bytes, regions, vk::ImageLayout::eShaderReadOnlyOptimal);
+  // submit() waits for the previous copy after packing this batch.
+  if (!m_staging) {
+    device.setImmediateUploadPending(true);
+    m_staging = &staging;
+  }
+  m_pendingBegin = stagingOffset;
+  m_pendingEnd = stagingOffset + bytes;
 }
 
 size_t ZVulkanTexture::uploadPageTableRegions(const void* data, size_t size, const ZVulkanPageTableUpdate& update)
@@ -1848,18 +1889,20 @@ size_t ZVulkanTexture::uploadPageTableRegions(const void* data, size_t size, con
       }
     }
   }
-  submitStagedUpload(staging.buffer(), bytes, copies, vk::ImageLayout::eShaderReadOnlyOptimal);
+  ZVulkanFrameExecutor::ImmediateSubmission submission(m_device.frameExecutor());
+  submitStagedUpload(submission, staging.buffer(), bytes, copies, vk::ImageLayout::eShaderReadOnlyOptimal);
   return bytes;
 }
 
-void ZVulkanTexture::submitStagedUpload(vk::Buffer staging,
+void ZVulkanTexture::submitStagedUpload(ZVulkanFrameExecutor::ImmediateSubmission& submission,
+                                        vk::Buffer staging,
                                         size_t bytes,
                                         std::span<const vk::BufferImageCopy> regions,
                                         vk::ImageLayout finalLayout)
 {
   CHECK(finalLayout != vk::ImageLayout::eUndefined) << "UploadRegion finalLayout must be specified";
   CHECK_LE(regions.size(), std::numeric_limits<uint32_t>::max());
-  m_device.frameExecutor().executeImmediate(
+  submission.submit(
     [&](vk::raii::CommandBuffer& cmdBuffer) {
       transitionLayout(cmdBuffer, m_currentLayout, vk::ImageLayout::eTransferDstOptimal, m_aspectMask);
       cmdBuffer.copyBufferToImage(staging, m_image, vk::ImageLayout::eTransferDstOptimal, regions);

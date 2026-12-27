@@ -103,7 +103,7 @@ void checkTransparencyBudget(Z3DRendererVulkanBackend& backend,
                              uint64_t additionalBytes,
                              Z3DScratchResourcePool::RenderTargetLease* pendingOutput = nullptr)
 {
-  const auto& residency = backend.device().residencyManager();
+  auto& residency = backend.device().residencyManager();
   if (!residency.strictBudgetActive()) {
     return;
   }
@@ -140,6 +140,21 @@ void checkTransparencyBudget(Z3DRendererVulkanBackend& backend,
   }
   if (pressure.needsReclaim() && backend.discardIdlePPLLFragments() > 0) {
     pressure = residency.allocationPressureFor(incoming);
+  }
+  // Transparency reads the finished image layers. Once submissions have
+  // retired, the brick caches can be rebuilt from their host shadows. Keep
+  // them for subdivision if even dropping all of them would be insufficient.
+  if (pressure.needsReclaim() && !backend.hasInFlightFrames()) {
+    constexpr auto bricks = ZVulkanResidencyManager::ResourceClass::PagedImageCacheR8;
+    if (std::ranges::any_of(residency.memoryReports(), [&](const auto& report) {
+          return report.resourceClass == bricks && report.residentBytes >= pressure.reclaimBytes;
+        })) {
+      (void)residency.reclaimMemory({.requestClass = bricks,
+                                     .requestedBytes = pressure.reclaimBytes,
+                                     .reason = stage,
+                                     .scope = ZVulkanResidencyManager::ReclaimScope::RequestedClassOnly});
+      pressure = residency.allocationPressureFor(incoming);
+    }
   }
   VLOG(1) << fmt::format("VK transparency budget: pass={} resident={}B missing={}B additional={}B budget={}B",
                          stage,
@@ -2144,6 +2159,15 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
 
   // Declare the script after compositor scratch targets so its destructor flush
   // (submission) runs before those move-only leases release their scratch slots.
+  auto releaseTransparencyTargets = folly::makeGuard([this, vulkanBackend] {
+    // A later preview or a different transparency method may need this space.
+    // Returning a lease allows reuse until the pool actually needs to reclaim it.
+    if (m_progressiveRendering && vulkanBackend->device().residencyManager().strictBudgetActive()) {
+      m_ddpRTLease.release();
+      m_waRTLease.release();
+      m_wbRTLease.release();
+    }
+  });
   auto& lightingExtent = m_rendererBase.frameState().geometryLightingExtent;
   const auto previousExtent = std::exchange(lightingExtent, sceneOutLease->descriptor.size);
   auto restoreLightingExtent = folly::makeGuard([&] {

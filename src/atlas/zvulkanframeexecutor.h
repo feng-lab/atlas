@@ -4,6 +4,7 @@
 #include <chrono>
 #include <exception>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -104,6 +105,29 @@ public:
   // whether the executor believes there are outstanding GPU submissions.
   [[nodiscard]] bool hasInFlightFrames();
   [[nodiscard]] uint32_t inFlightCount();
+
+  // At most one submission can be pending. Callers keep resources alive
+  // until wait(), the next submit(), or scope exit, including cancellation.
+  class ImmediateSubmission
+  {
+  public:
+    explicit ImmediateSubmission(ZVulkanFrameExecutor& executor);
+    ImmediateSubmission(const ImmediateSubmission&) = delete;
+    ImmediateSubmission& operator=(const ImmediateSubmission&) = delete;
+    ~ImmediateSubmission();
+
+    void submit(const std::function<void(vk::raii::CommandBuffer&)>& record, std::string_view debugLabel);
+    void wait() noexcept;
+
+  private:
+    ZVulkanFrameExecutor& m_executor;
+    ZVulkanDevice& m_device;
+    vk::raii::CommandBuffer m_commandBuffer{nullptr};
+    vk::raii::Fence m_fence{nullptr};
+    std::string m_label;
+    double m_submitMs = 0.;
+    bool m_logTiming = false;
+  };
 
   void executeImmediate(const std::function<void(vk::raii::CommandBuffer&)>& record, std::string_view debugLabel = {});
 

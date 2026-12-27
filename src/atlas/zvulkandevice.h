@@ -183,11 +183,10 @@ public:
   std::unique_ptr<class ZVulkanBuffer>
   createBufferInPool(size_t size, vk::BufferUsageFlags usage, vk::MemoryPropertyFlags properties, VmaPool poolOverride);
 
-  // Reusable host-visible transfer source for immediate texture uploads. Upload
-  // commands currently wait for completion before returning, so one device-owned
-  // staging buffer can be safely reused across dense texture restores without
-  // reallocating a large VMA buffer per channel.
+  // Dense and metadata uploads finish synchronously. A paged fill must
+  // release the shared staging buffer after its fence and before reuse.
   ZVulkanBuffer& immediateUploadStagingBuffer(size_t size);
+  void setImmediateUploadPending(bool pending);
 
   [[nodiscard]] size_t immediateUploadStagingBufferSize() const
   {
@@ -226,6 +225,7 @@ private:
   VmaPool m_deviceLocalPool = nullptr;
   std::unique_ptr<ZVulkanBuffer> m_immediateUploadStagingBuffer;
   size_t m_immediateUploadStagingBufferSize = 0;
+  bool m_immediateUploadPending = false;
 
   uint64_t m_updateAfterBindDescriptorsReserved = 0u;
   const void* m_descriptorSetRecordingOwner = nullptr;

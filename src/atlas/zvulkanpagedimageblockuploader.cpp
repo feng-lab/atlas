@@ -27,6 +27,7 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 ABSL_DECLARE_FLAG(bool, atlas_vk_partial_page_table);
@@ -216,8 +217,9 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   const size_t bytesPerBlock = image.imageBlockByteSize();
   const ZImgInfo resInfo(extent.x, extent.y, extent.z, 1);
 
-  // Only the render thread assigns LRU slots. Keep the backing data alive
-  // until the fence signals, including the tail of a partially filled batch.
+  // All copies finish before the caller publishes metadata, even when
+  // cancellation or a read error unwinds this fill.
+  ZVulkanTexture::R8Uploads uploads(*imageCacheTexture);
   struct ReadyBlock
   {
     glm::uvec4 key;
@@ -245,7 +247,13 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
     maybeCancel(cancellationToken);
     const auto submit = [&]() {
       const auto start = update.measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      imageCacheTexture->uploadR8Blocks({extent.x, extent.y, extent.z}, copies);
+      // Slot assignment follows LRU order. Only reorder the disjoint copies
+      // so adjacent X slots can share a transfer even after eviction.
+      std::ranges::sort(copies, {}, [](const auto& copy) {
+        const auto& p = copy.offset;
+        return std::tuple(p.z, p.y, p.x);
+      });
+      uploads.upload({extent.x, extent.y, extent.z}, copies);
       if (update.measure) {
         update.brickMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       }
@@ -285,6 +293,15 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
     }
     uploadedBlockCount += batch.size();
     batch.clear();
+  };
+  const auto finishUploads = [&]() {
+    flushBatch();
+    const auto start = update.measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    uploads.wait();
+    if (update.measure) {
+      update.brickMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
+    timer.recordEvent("image blocks uploading");
   };
   const auto enqueue = [&](ReadyBlock block) {
     batch.push_back(std::move(block));
@@ -327,8 +344,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
     restoreDeferred();
   }
   if (sourcePendingTasks.empty()) {
-    flushBatch();
-    timer.recordEvent("image blocks uploading");
+    finishUploads();
     return 0;
   }
 
@@ -447,8 +463,7 @@ size_t ZVulkanPagedImageBlockUploader::readAndUploadImageBlocks(
   processReadyPrefix();
   CHECK_EQ(processedReads, sourcePendingTasks.size()) << "Vulkan block reader ended before delivering all blocks";
 
-  flushBatch();
-  timer.recordEvent("image blocks uploading");
+  finishUploads();
   VLOG(2) << "Uploaded " << uploadedBlockCount << " image blocks to Vulkan image cache.";
   return emptyBlockCount;
 }
