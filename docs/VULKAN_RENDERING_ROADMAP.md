@@ -1709,12 +1709,38 @@ changes.
   tiles and regions gave 1.63 / 1.48 / 1.47 s. All 599 preview and refined
   image pairs matched within each backend, view and range across the study.
   Keep converted entries by default.
-- [ ] **Reuse decoded data during range edits.** In separate 4K Vulkan
-  experiments on the same fixture, retaining the 32 MiB source preview reduced
-  repeat preview time from 53 to 30 ms. Copying disjoint cached tiles directly
-  reduced new-range refinement from 234 to 204 ms. Test bounded preview reuse
-  across aliases and cancellation. Preserve clipping and ordering for overlapping
-  tiles. Reusing the conversion lookup table alone showed no clear benefit.
+- [x] **Reuse decoded data during range edits.** Share raw local previews within
+  the region budget and copy cached tile spans directly where ordering permits.
+  A separate bug left ordinary 8-bit previews at full range after a range edit.
+  Apply the selected interval to each channel, including fully resident volumes.
+
+  M5 Pro offscreen 3840 × 2160 runs used the live display control in opposite
+  build orders. Means exclude the initial view and include returns to prior
+  ranges. Time to full detail includes the preview. Each process started with
+  an empty Atlas disk cache.
+
+  | Dataset and backend | Preview before → after | Full detail before → after |
+  | --- | ---: | ---: |
+  | 16-bit fixture, Vulkan | 55 → 29 ms | 279 → 233 ms |
+  | 12-bit fixture, OpenGL | 74 → 53 ms | 622 → 572 ms |
+  | 30 GiB 8-bit volume, Vulkan | 65 → 51 ms | 686 → 524 ms |
+  | 30 GiB 8-bit volume, OpenGL | 113 → 95 ms | 1,077 → 923 ms |
+
+  All 42 paired full-detail images matched. Only the six previews with edited
+  8-bit ranges changed. Both backends reproduced the original preview at 0–255.
+  With all 22,464 fixture regions on disk, Vulkan made zero source reads.
+  Preview time fell from 53 to 30 ms and refinement stayed near 172 ms.
+  The preview gain largely disappeared under frequent memory eviction.
+  All 100 paired 4K animation frames and 788 Vulkan paging records matched
+  across automatic and 1,680 MiB residency.
+- [ ] **Measure how much work the region writer can persist during rapid edits.**
+  Two runs per build on the 30 GiB volume left about 12,595 → 9,300 regions
+  on disk after the four-view Vulkan sequence. Reopening those caches required
+  11,999 → 13,858 tile decodes. A separate trace confirmed that the queue
+  declined 5,601 → 7,989 writes at its byte limit. Replaying identical copies
+  of each partial cache gave equal tile reads and reduced total rendering time
+  from 2.25 to 1.99 s and from 2.63 to 2.20 s. Measure write throughput and
+  reopening together. Keep writes bounded and off the rendering thread.
 - [ ] **Compare compute discovery on additional drivers.** Check first-frame cost, refinement,
   exact requests and scratch usage under both budgets. Include simultaneous tile workers
   on the Intel Mac and a native discrete GPU driver.

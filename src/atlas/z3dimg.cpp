@@ -1350,53 +1350,20 @@ void Z3DImg::readVolumes()
   }
   CHECK(img);
 
-  if (m_nChannels == 1) {
-    if (img->isType<uint8_t>() &&
-        (img->validBitCount() == 0 || img->validBitCount() == 8 || img->validBitCount() == 16)) {
-      auto& channel = m_channelResources[0];
+  for (size_t c = 0; c < m_nChannels; ++c) {
+    auto& channel = m_channelResources[c];
+    const auto range = m_channelDisplayRanges[c];
+    // The cached source is immutable. Only the full R8 range needs no mapping.
+    if (img->numChannels() == 1 && img->isType<uint8_t>() && range == glm::dvec2(0., 255.)) {
       channel.image = img;
-      channel.dimensions = glm::uvec3(static_cast<uint32_t>(channel.image->width()),
-                                      static_cast<uint32_t>(channel.image->height()),
-                                      static_cast<uint32_t>(channel.image->depth()));
-      ++m_volumeGenerations[0];
-      return;
+    } else {
+      const auto view = img->createView(static_cast<index_t>(c), 0);
+      channel.image = std::make_shared<ZImg>(view.convertTo<uint8_t>(range.x, range.y));
     }
-
-    ZImg mutableImg = *img;
-    if (!mutableImg.isType<uint8_t>()) {
-      mutableImg = mutableImg.convertTo<uint8_t>(m_channelDisplayRanges[0].x, m_channelDisplayRanges[0].y);
-    } else if (mutableImg.validBitCount() != 0 && mutableImg.validBitCount() != 8 && mutableImg.validBitCount() != 16) {
-      mutableImg.normalize(m_channelDisplayRanges[0].x, m_channelDisplayRanges[0].y);
-    }
-
-    auto mutableImage = std::make_shared<ZImg>(std::move(mutableImg));
-    auto& channel = m_channelResources[0];
-    channel.image = std::shared_ptr<const ZImg>(std::move(mutableImage));
     channel.dimensions = glm::uvec3(static_cast<uint32_t>(channel.image->width()),
                                     static_cast<uint32_t>(channel.image->height()),
                                     static_cast<uint32_t>(channel.image->depth()));
-    ++m_volumeGenerations[0];
-  } else {
-    for (size_t i = 0; i < m_nChannels; ++i) {
-      const ZImg channelView = img->createView(static_cast<index_t>(i), 0);
-      ZImg cImg;
-      if (!channelView.isType<uint8_t>()) {
-        cImg = channelView.convertTo<uint8_t>(m_channelDisplayRanges[i].x, m_channelDisplayRanges[i].y);
-      } else {
-        cImg = channelView;
-        if (cImg.validBitCount() != 0 && cImg.validBitCount() != 8 && cImg.validBitCount() != 16) {
-          cImg.normalize(m_channelDisplayRanges[i].x, m_channelDisplayRanges[i].y);
-        }
-      }
-
-      auto mutableImage = std::make_shared<ZImg>(std::move(cImg));
-      auto& channel = m_channelResources[i];
-      channel.image = std::shared_ptr<const ZImg>(std::move(mutableImage));
-      channel.dimensions = glm::uvec3(static_cast<uint32_t>(channel.image->width()),
-                                      static_cast<uint32_t>(channel.image->height()),
-                                      static_cast<uint32_t>(channel.image->depth()));
-      ++m_volumeGenerations[i];
-    }
+    ++m_volumeGenerations[c];
   }
 }
 

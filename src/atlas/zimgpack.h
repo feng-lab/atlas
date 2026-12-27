@@ -295,7 +295,8 @@ public:
 
   ZImg resizedImg(size_t width, size_t height, size_t depth, size_t t) const;
 
-  // Like resizedImg(), but uses the persistent preview-volume disk cache when available.
+  // Reuse source pixels from memory or disk. Read spacing, timestamps and channel
+  // descriptions from the pack, since the preview cache stores only voxel data and layout.
   //
   // This is intended for the fast 3D preview volume built by Z3DImg::readVolumes().
   // Best-effort: cache failures degrade to the regular resizedImg() path.
@@ -434,7 +435,7 @@ protected:
 
   ZImg assembleImg(std::array<size_t, 3> ratio) const;
 
-  ZImg assembleImg(std::array<size_t, 3> ratio, size_t t) const;
+  ZImg assembleImg(std::array<size_t, 3> ratio, size_t t, const folly::CancellationToken& token = {}) const;
 
   ZImg assembleImg(std::array<size_t, 3> ratio, size_t c, size_t t) const;
 
@@ -451,6 +452,9 @@ protected:
   void ensureImgMetadataLoaded() const;
 
 private:
+  std::shared_ptr<const ZImg>
+  filePreview(size_t width, size_t height, size_t depth, size_t t, const folly::CancellationToken& token) const;
+
   std::array<size_t, 3> ratioForScale(double xScale, double yScale, double zScale) const;
 
   std::array<size_t, 3> readRatioOf(size_t xRatio, size_t yRatio, size_t zRatio) const;

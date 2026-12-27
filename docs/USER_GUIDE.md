@@ -1140,9 +1140,11 @@ Atlas uses a classical **trackball/orbit** camera controller centered on the cam
 
 #### Image channels and transfer functions
 
-For an image object, **Show Channel N** toggles a channel without modifying its data, and **Channel N Display Range**
-sets the intensity interval used for display. Click the preview beside **Transfer Function N** to open the transfer
-function editor.
+For an image object, **Show Channel N** toggles a channel. **Channel N Display Range** sets the intensity
+interval for both the preview and the full-resolution view. Narrow the interval to see more contrast in dim
+structures. The source data stays unchanged.
+
+Click the preview beside **Transfer Function N** to open the transfer function editor.
 
 A transfer function is a piecewise-linear mapping from image intensity (horizontal axis) to color and opacity
 (vertical axis). Its keys are the circular handles on the plot; the histogram behind them shows where the image

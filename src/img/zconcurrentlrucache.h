@@ -352,6 +352,12 @@ public:
     return totalSize;
   }
 
+  // An entry must fit in one segment to survive insertion.
+  [[nodiscard]] size_t maxEntrySize() const
+  {
+    return m_maxSizePerSegment;
+  }
+
   // Temporarily lower the resident capacity without changing the configured
   // ceiling or the disk cache. Concurrent inserts can refill a visited segment.
   void trimMemoryTo(size_t targetBytes)

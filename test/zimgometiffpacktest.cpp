@@ -5,6 +5,7 @@
 #include "zimg.h"
 #include "zimgcache.h"
 #include "zimgpack.h"
+#include "zimgregioncache.h"
 #include "ztiff.h"
 
 #include <folly/coro/BlockingWait.h>
@@ -262,6 +263,50 @@ TEST(ZImgOmeTiffPack, ReopeningClippedRegionRestoresItsSourceMaximum)
   EXPECT_FALSE(reopened.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 32, 16, 1, peak));
 }
 
+TEST(ZImgOmeTiffPack, FilePreviewsShareSourcePixelsUntilEvicted)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("preview.tif"));
+  ZImg original(ZImgInfo(32, 16, 1, 1, 1, 2, VoxelFormat::Unsigned));
+  original.fill(1234);
+  *original.data<uint16_t>(7, 9) = 4095;
+  original.save(path, FileFormat::Tiff);
+  ZImgSource source(path, ZImgRegion(), 0, FileFormat::Tiff);
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgPack pack(source);
+  ZImgPack reopened(source);
+  auto& cache = ZImgRegionCache::instance();
+  const auto before = cache.size();
+  auto read = [](const ZImgPack& image) {
+    return image.resizedImgCachedAsync(32, 16, 1, 0);
+  };
+  const auto first = folly::coro::blockingWait(read(pack)).image;
+  ASSERT_TRUE(first);
+  EXPECT_EQ(*first, original);
+  EXPECT_EQ(cache.size(), before + original.byteNumber());
+  EXPECT_EQ(reopened.resizedImgCached(32, 16, 1, 0), first);
+  EXPECT_EQ(folly::coro::blockingWait(read(reopened)).image, first);
+  const auto half = pack.resizedImgCached(16, 8, 1, 0);
+  ASSERT_TRUE(half);
+  EXPECT_EQ(*half, pack.resizedImg(16, 8, 1, 0));
+  EXPECT_EQ(cache.size(), before + original.byteNumber() + half->byteNumber());
+
+  folly::CancellationSource cancellation;
+  cancellation.requestCancellation();
+  auto cancelled = folly::coro::co_withCancellation(cancellation.getToken(), read(pack));
+  EXPECT_THROW((void)folly::coro::blockingWait(std::move(cancelled)), ZCancellationException);
+  EXPECT_EQ(pack.resizedImgCached(32, 16, 1, 0), first);
+
+  // Eviction releases the cache's reference while the existing consumer keeps its pixels.
+  cache.trimMemoryTo(0);
+  const auto rebuilt = folly::coro::blockingWait(read(pack)).image;
+  ASSERT_TRUE(rebuilt);
+  EXPECT_NE(rebuilt, first);
+  EXPECT_EQ(*rebuilt, *first);
+  EXPECT_EQ(*first->data<uint16_t>(7, 9), 4095);
+}
+
 TEST(ZImgOmeTiffPack, CacheIdentityFollowsThePyramidBuiltAtOpen)
 {
   QTemporaryDir directory;
@@ -363,27 +408,26 @@ TEST(ZImgOmeTiffPack, OverlappingNativeTilesCopyWholeVoxelsAcrossCroppedRowsAndP
     add(4, 3, 4, 3, 0x2222);
     add(4, 3, 4, 3, 0x3333);
   }
+  const auto background = tiles.front();
   ZImgPack pack(source, &info, &tiles);
   const auto reference = pack.crop(ZImgRegion(2, 14, 1, 11, 0, 2));
   EXPECT_EQ(*reference.data<uint16_t>(0, 0), 0x00ff);
   EXPECT_EQ(*reference.data<uint16_t>(5, 0), 0xff00);
   EXPECT_EQ(*reference.data<uint16_t>(5, 3), 0x3333);
   EXPECT_EQ(*reference.data<uint16_t>(10, 4, 1), 0x1617);
-  auto actual = folly::coro::blockingWait(pack.readRegionToImgAsync(1,
-                                                                    1,
-                                                                    2,
-                                                                    1,
-                                                                    0,
-                                                                    0,
-                                                                    0,
-                                                                    reference.info(),
-                                                                    0.,
-                                                                    65535.,
-                                                                    nullptr,
-                                                                    {},
-                                                                    ZImgPack::ReadRegionCachePolicy::Bypass));
-  ASSERT_TRUE(actual);
-  EXPECT_EQ(*actual, reference);
+  constexpr auto bypass = ZImgPack::ReadRegionCachePolicy::Bypass;
+  for (bool cached : {false, true}) {
+    SCOPED_TRACE(cached);
+    // A late background decode must respect the masks of already copied foreground tiles.
+    if (!cached) {
+      ZImgCache::instance().remove(background);
+    }
+    ASSERT_EQ(ZImgCache::instance().contains(background), cached);
+    const auto actual = folly::coro::blockingWait(
+      pack.readRegionToImgAsync(1, 1, 2, 1, 0, 0, 0, reference.info(), 0., 65535., nullptr, {}, bypass));
+    ASSERT_TRUE(actual);
+    EXPECT_EQ(*actual, reference);
+  }
   EXPECT_EQ(pack.wholeImg(), pack.crop({}));
 }
 

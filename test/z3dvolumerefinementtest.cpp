@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <QTemporaryDir>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -22,6 +23,43 @@ using glm::vec3;
 #define ATLAS_GUARD_RAY_PROGRESS
 #include "Resources/shader/paged_ray_traversal.glslinc"
 #undef ATLAS_GUARD_RAY_PROGRESS
+
+TEST(Z3DVolumeRefinementTest, EightBitVolumesApplyPerChannelRangesWithoutChangingTheSource)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  for (size_t channels : {1u, 2u}) {
+    SCOPED_TRACE(channels);
+    const auto path = directory.filePath(QStringLiteral("channels%1.nim").arg(channels));
+    ZImg source(ZImgInfo(16, 8, 3, channels));
+    source.fill(100);
+    *source.data<uint8_t>(1, 0) = 40;
+    *source.data<uint8_t>(2, 0) = 180;
+    source.save(path, FileFormat::HDF5Img);
+    ZImgSource file(path, ZImgRegion(), 0, FileFormat::HDF5Img);
+    file.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+    ZImgPack pack(file);
+    const std::vector<glm::dvec2> full(channels, glm::dvec2(0., 255.));
+    Z3DImg volume(pack, glm::vec3(1.f), full, {});
+    volume.setChannelDisplayRanges(full);
+    const auto initial = volume.channelImageShared(0);
+    ASSERT_EQ(*initial, source.createView(0, 0));
+    auto edited = full;
+    edited[0] = glm::dvec2(60., 160.);
+    volume.setChannelDisplayRanges(edited);
+    const auto mapped = volume.channelImageShared(0);
+    EXPECT_EQ(*mapped, source.createView(0, 0).normalized(60., 160.));
+    EXPECT_EQ(*mapped->data<uint8_t>(1, 0), 0);
+    EXPECT_EQ(*mapped->data<uint8_t>(2, 0), 255);
+    if (channels == 2) {
+      EXPECT_EQ(*volume.channelImageShared(1), source.createView(1, 0));
+    }
+    volume.setChannelDisplayRanges(full);
+    EXPECT_EQ(*volume.channelImageShared(0), *initial);
+    EXPECT_EQ(*initial, source.createView(0, 0));
+    EXPECT_EQ(*pack.resizedImgCached(16, 8, 3, 0), source);
+  }
+}
 
 TEST(Z3DVolumeRefinementTest, RayProgressGuardDependsOnLongestAxisAndSamplingRate)
 {

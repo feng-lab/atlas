@@ -17,7 +17,7 @@ class ZImg;
 // - Unlike paging bricks (ZImgRegionCache), the preview volume is a whole-volume read.
 //
 // Design:
-// - Disk-only cache (no global RAM LRU): Z3DImg already holds the preview in memory for rendering.
+// - ZImgPack shares source previews in the region LRU before consulting this database.
 // - Stable keys based on ZImgPack::datasetFingerprintForCache() + target dimensions + time index.
 // - Best-effort: failures degrade to cache misses / skipped writes.
 class ZImgPreviewDiskCache

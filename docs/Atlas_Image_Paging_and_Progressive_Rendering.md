@@ -123,7 +123,9 @@ readRegionToImgAsync — Semantics and Contract
   - Returns `nullptr` when: no tiles intersect the query box, or the block is empty under the provided threshold.
   - Honors `folly::CancellationToken` at multiple checkpoints (before/after potentially long operations).
   - Local paging reads run on the global CPU executor. Bricks that need the same source tile
-    at the same time share its decode. Each brick copies its own visible portion.
+    at the same time share its decode. Copy cached pixels directly when the destination
+    is disjoint, including clipped mosaic spans. Where writes overlap, a cache miss and
+    subsequent hits in the same group must be copied in source order.
   - The returned image exactly matches `resInfo` dimensions and type; the pipeline passes `(W,H,D)=imageBlockExtent()` and `sx,sy,sz` offset by half padding so the atlas receives padded bricks.
   - Region and tile caches (`ZImgRegionCache`, `ZImgCache`) avoid redundant IO and assembly across frames.
 
@@ -174,8 +176,11 @@ Image Management
   - For paged 3D volumes, the fast preview volume uses a separate preview-cap policy instead of reusing the GPU-fit scale so `Z3DImg::readVolumes()` stays cheap to build. This preview cap is controlled by `--atlas_3d_preview_max_dimension` (default `512`) and does not affect `Z3DImg::isVolumeDownsampled()`.
   - Effective preview volume dimensions and spacing are recorded as `m_volumeDimension` and `m_volumeSpacing`. Downsampled status governs fast vs. progressive path.
 - Channels and textures
-  - Channels are capped by hardware limits (array layers). Per‑channel GL textures are created lazily in `channelTexture(...)` and use R8/R16/R32F to match source type.
-    - See `Z3DImg::channelTexture` in `src/atlas/z3dimg.cpp`.
+  - `Z3DImg::readVolumes()` maps each channel's display range to R8 for both the resident
+    volume and the paged preview. A single 8-bit channel at 0–255 can share the source
+    pixels directly. An edit always starts from the original intensities.
+  - Array layer limits cap the channel count. `Z3DImg::channelTexture()` creates each
+    OpenGL texture on demand and refreshes it when the channel's generation changes.
   - `Z3DImg::switchRendererBackend` drops the old uploader and context-bound textures. Even when both
     backends use the same grid, the new textures start empty and require fresh page mappings.
 - Paging caches

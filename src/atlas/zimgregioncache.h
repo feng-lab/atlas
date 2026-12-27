@@ -14,6 +14,7 @@ enum class ZImgRegionCacheSourceKind : uint8_t
 {
   File = 0,
   Neuroglancer = 1,
+  FilePreview = 2, // Shares the memory budget. Only the preview database persists it.
 };
 
 // NOTE: We use a stable dataset fingerprint (not a ZImgPack pointer) so that

@@ -2058,14 +2058,61 @@ std::shared_ptr<const ZImg> ZImgPack::resizedImgCached(size_t width, size_t heig
     return std::shared_ptr<const ZImg>(img);
   }
 
+  return filePreview(width, height, depth, t, {});
+}
+
+std::shared_ptr<const ZImg>
+ZImgPack::filePreview(size_t width, size_t height, size_t depth, size_t t, const folly::CancellationToken& token) const
+{
+  CHECK(m_diskCached && !m_ngVolume);
+  CHECK_LT(t, m_imgInfo.numTimes);
   const auto fingerprint = datasetFingerprintForCache();
-  if (auto hit = ZImgPreviewDiskCache::instance().tryGetFilePreview(fingerprint, width, height, depth, t); hit) {
-    return std::shared_ptr<const ZImg>(std::move(hit));
+  // The whole preview is shared in source units across channels and display ranges.
+  const ImageRegionCacheHashKeyType key{fingerprint,
+                                        ZImgRegionCacheSourceKind::FilePreview,
+                                        1,
+                                        1,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        t,
+                                        width,
+                                        height,
+                                        depth,
+                                        m_imgInfo.numChannels,
+                                        1,
+                                        0,
+                                        0,
+                                        0,
+                                        0.,
+                                        0.};
+  auto& regions = ZImgRegionCache::instance();
+  if (auto hit = regions.find(key)) {
+    maybeCancel(token);
+    CHECK(hit->image);
+    return hit->image;
   }
 
-  auto img = std::make_shared<ZImg>(resizedImg(width, height, depth, t));
-  ZImgPreviewDiskCache::instance().tryPutFilePreview(fingerprint, width, height, depth, t, img);
-  return std::shared_ptr<const ZImg>(img);
+  auto& disk = ZImgPreviewDiskCache::instance();
+  auto img = disk.tryGetFilePreview(fingerprint, width, height, depth, t);
+  maybeCancel(token);
+  if (!img) {
+    const auto ratio = readRatioOf(m_imgInfo.width / width, m_imgInfo.height / height, m_imgInfo.depth / depth);
+    img = std::make_shared<ZImg>(assembleImg(ratio, t, token));
+    maybeCancel(token);
+    if (img->width() != width || img->height() != height || img->depth() != depth) {
+      img->resize(width, height, depth);
+    }
+    maybeCancel(token);
+    disk.tryPutFilePreview(fingerprint, width, height, depth, t, img);
+  }
+
+  // An oversized preview would displace every brick in its segment and then itself.
+  if (img->byteNumber() > regions.maxEntrySize()) {
+    return img;
+  }
+  return regions.insertOrGet(key, {std::move(img), std::nullopt});
 }
 
 folly::coro::Task<ZImgPack::PreviewBuildResult>
@@ -2077,61 +2124,13 @@ ZImgPack::resizedImgCachedAsync(size_t width, size_t height, size_t depth, size_
   CHECK(width <= m_imgInfo.width && height <= m_imgInfo.height && depth <= m_imgInfo.depth && width > 0 && height > 0 &&
         depth > 0);
 
-  // For file-backed sources, preserve the existing preview-disk-cache behavior while making the
-  // build path cancellation-aware (see below).
   if (!m_ngVolume) {
+    if (m_diskCached) {
+      co_return PreviewBuildResult{filePreview(width, height, depth, t, cancellationToken), std::nullopt};
+    }
+    auto img = std::make_shared<ZImg>(resizedImg(width, height, depth, t));
     maybeCancel(cancellationToken);
-
-    // The coroutine wrapper makes Neuroglancer (network-backed) preview builds cancellable because the call-stack
-    // naturally suspends while awaiting HTTP reads. For file-backed (local) sources, however, the old path called
-    // the fully synchronous resizedImgCached() implementation, which does not suspend and therefore could not observe
-    // cancellation once work had started.
-    //
-    // Make the local path cancellation-aware by explicitly polling the coroutine cancellation token while assembling
-    // tiles into the preview volume. This preserves output equivalence with the synchronous path when not cancelled.
-    if (!m_diskCached) {
-      maybeCancel(cancellationToken);
-      auto img = std::make_shared<ZImg>(resizedImg(width, height, depth, t));
-      maybeCancel(cancellationToken);
-      co_return PreviewBuildResult{std::shared_ptr<const ZImg>(std::move(img)), std::nullopt};
-    }
-
-    const auto fingerprint = datasetFingerprintForCache();
-    if (auto hit = ZImgPreviewDiskCache::instance().tryGetFilePreview(fingerprint, width, height, depth, t); hit) {
-      maybeCancel(cancellationToken);
-      co_return PreviewBuildResult{std::shared_ptr<const ZImg>(std::move(hit)), std::nullopt};
-    }
-
-    maybeCancel(cancellationToken);
-
-    const std::array<size_t, 3> ratio =
-      readRatioOf(std::max<size_t>(1, static_cast<size_t>(std::floor(static_cast<double>(m_imgInfo.width) / width))),
-                  std::max<size_t>(1, static_cast<size_t>(std::floor(static_cast<double>(m_imgInfo.height) / height))),
-                  std::max<size_t>(1, static_cast<size_t>(std::floor(static_cast<double>(m_imgInfo.depth) / depth))));
-
-    ZImgInfo info = m_imgInfo;
-    info.width = (m_imgInfo.width + ratio[0] - 1) / ratio[0];
-    info.height = (m_imgInfo.height + ratio[1] - 1) / ratio[1];
-    info.depth = (m_imgInfo.depth + ratio[2] - 1) / ratio[2];
-    info.numTimes = 1;
-
-    ZImg res(info);
-
-    auto tiit = m_rtToTileIndice.find(std::make_tuple(ratio[0], ratio[1], ratio[2], t));
-    if (tiit != m_rtToTileIndice.end()) {
-      assembleLocalTiles(res, m_allTiles, tiit->second, ratio, 0, 0, {}, cancellationToken);
-    }
-
-    maybeCancel(cancellationToken);
-
-    if (res.width() != width || res.height() != height || res.depth() != depth) {
-      maybeCancel(cancellationToken);
-      res.resize(width, height, depth);
-    }
-
-    auto img = std::make_shared<ZImg>(std::move(res));
-    ZImgPreviewDiskCache::instance().tryPutFilePreview(fingerprint, width, height, depth, t, img);
-    co_return PreviewBuildResult{std::shared_ptr<const ZImg>(std::move(img)), std::nullopt};
+    co_return PreviewBuildResult{std::move(img), std::nullopt};
   }
 
   // Neuroglancer precomputed (network-backed): build the preview volume via coroutines so cancellation
@@ -2986,15 +2985,16 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
   while (!remaining.empty()) {
     maybeCancel(cancellationToken);
     const auto& tile = m_allTiles[remaining.front()];
-    if (!independent) {
-      // A worker can paste a cached prefix directly. Once a tile misses, the
-      // same reader must own all later overlapping writes, including hits.
-      if (auto cached = ZImgCache::instance().get(tile)) {
-        res->pasteImg(*cached, regionTileOffset(*tile, xyRatio, zRatio, sx, sy, sz, sc, readRatio));
-        remaining = remaining.subspan(1);
-        continue;
-      }
+    const QRegion* clip = visible.empty() ? nullptr : &visible[queryResult.size() - remaining.size()];
+    // A hit needs no scheduled task. Clipping keeps mosaic writes disjoint
+    // even when an earlier tile is still waiting to be decoded.
+    if (auto cached = ZImgCache::instance().get(tile)) {
+      pasteTile(*res, *cached, regionTileOffset(*tile, xyRatio, zRatio, sx, sy, sz, sc, readRatio), clip);
+      remaining = remaining.subspan(1);
+      continue;
     }
+    // For overlapping writes without masks, the first miss owns the rest
+    // of its ordered group, including any later cache hits.
     size_t count = 1;
     if (!planar) {
       count = remaining.size();
@@ -3003,7 +3003,6 @@ folly::coro::Task<std::shared_ptr<ZImg>> ZImgPack::readRegionToImgAsync(index_t 
         ++count;
       }
     }
-    const QRegion* clip = visible.empty() ? nullptr : &visible[queryResult.size() - remaining.size()];
     auto task = count == 1 ? read(remaining.front(), clip) : readTilesInOrder(remaining.first(count), read);
     reads.push_back(folly::coro::co_withExecutor(folly::getGlobalCPUExecutor(), std::move(task)));
     remaining = remaining.subspan(count);
@@ -3688,7 +3687,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio) const
   return res;
 }
 
-ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t t) const
+ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t t, const folly::CancellationToken& token) const
 {
   CHECK(m_pyramidalRatios.contains(ratio));
   if (m_ngVolume) {
@@ -3749,7 +3748,7 @@ ZImg ZImgPack::assembleImg(std::array<size_t, 3> ratio, size_t t) const
 
   auto tiit = m_rtToTileIndice.find(std::make_tuple(ratio[0], ratio[1], ratio[2], t));
   if (tiit != m_rtToTileIndice.end()) {
-    assembleLocalTiles(res, m_allTiles, tiit->second, ratio, 0, 0);
+    assembleLocalTiles(res, m_allTiles, tiit->second, ratio, 0, 0, {}, token);
   }
 
   // VLOG(1) << "end assemble level " << level;
