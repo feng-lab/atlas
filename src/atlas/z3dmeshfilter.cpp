@@ -1,6 +1,7 @@
 #include "z3dmeshfilter.h"
 
 #include "z3dmeshrenderer.h"
+#include "z3dperspectivebounds.h"
 #include "z3dtextureglowrenderer.h"
 #include "zcancellation.h"
 #include "zexception.h"
@@ -15,6 +16,7 @@
 
 #include <QFileInfo>
 
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <folly/OperationCancelled.h>
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/Collect.h>
@@ -348,6 +350,8 @@ Z3DMeshFilter::Z3DMeshFilter(Z3DGlobalParameters& globalParas,
     std::make_pair("With Wireframe", static_cast<int>(Z3DMeshRenderer::WireframeMode::WithWireframe)),
     std::make_pair("Only Wireframe", static_cast<int>(Z3DMeshRenderer::WireframeMode::OnlyWireframe)));
   m_wireframeMode.select("No Wireframe");
+  connect(&m_wireframeMode, &ZParameter::valueChanged, this, &Z3DMeshFilter::boundBoxChanged);
+  connect(&m_boundBoxMode, &ZParameter::valueChanged, this, &Z3DMeshFilter::boundBoxChanged);
   m_wireframeColor.setStyle("COLOR");
   updateWireframeMode();
   updateWireframeColor();
@@ -366,6 +370,7 @@ Z3DMeshFilter::Z3DMeshFilter(Z3DGlobalParameters& globalParas,
   m_wireframeColor.setDescription(QStringLiteral("Wireframe line color (applies when wireframe is visible)."));
 
   connect(&m_glow, &ZBoolParameter::valueChanged, this, &Z3DMeshFilter::adjustWidgets);
+  connect(&m_glow, &ZBoolParameter::valueChanged, this, &Z3DMeshFilter::boundBoxChanged);
   addParameter(m_glow);
   // Initialize glow parameter defaults to match previous behavior
   m_glowMode.clearOptions();
@@ -713,6 +718,7 @@ void Z3DMeshFilter::setData(std::vector<ZMesh*>* meshList)
 {
   cancelMouseGesture();
 
+  m_clippingGroups.clear();
   m_origMeshList.clear();
   if (meshList) {
     m_origMeshList = *meshList;
@@ -763,6 +769,7 @@ void Z3DMeshFilter::setExternalSourceState(json::value sourceJson,
     }
   }
   applyRuntimeNeuroglancerVoxelAspectScale(*keyOpt);
+  Q_EMIT boundBoxChanged();
   startRuntimeNeuroglancerOpen();
 }
 
@@ -1043,6 +1050,93 @@ void Z3DMeshFilter::expandCutRange()
   restore(m_yCut, 1);
   restore(m_zCut, 2);
   setClipPlanes();
+}
+
+bool Z3DMeshFilter::prepareClippingGroups()
+{
+  // Keep only local boxes. Aliases share mutable geometry and can receive
+  // replacement notifications at different points during a clipping update.
+  // Grid resolution affects the tightness of the bound, never coverage.
+  constexpr int groupsPerAxis = 8;
+  constexpr int cellsPerGroupAxis = 16;
+  constexpr int side = groupsPerAxis * cellsPerGroupAxis;
+  const auto& bounds = notTransformedBoundBox();
+  const auto extent = bounds.size();
+  std::vector<boost::unordered_flat_map<int, ZBBox<glm::vec3>>> bins(groupsPerAxis * groupsPerAxis * groupsPerAxis);
+  for (const ZMesh* mesh : m_origMeshList) {
+    const auto& vertices = mesh->vertices();
+    const auto count = mesh->numTriangles();
+    for (size_t i = 0; i < count; ++i) {
+      const auto indices = mesh->triangleIndices(i);
+      ZBBox<glm::vec3> box;
+      for (const auto index : {indices.x, indices.y, indices.z}) {
+        if (index >= vertices.size() || !std::isfinite(vertices[index].x) || !std::isfinite(vertices[index].y) ||
+            !std::isfinite(vertices[index].z)) {
+          LOG(WARNING) << "Cannot tighten clipping for a mesh with invalid triangle data";
+          return false;
+        }
+        box.expand(vertices[index]);
+      }
+
+      // The center just selects a cell. Enclose the whole triangle, even if
+      // all three vertices lie outside the view on different sides.
+      const auto center = (glm::dvec3(box.minCorner) + glm::dvec3(box.maxCorner)) * 0.5 - bounds.minCorner;
+      int group = 0;
+      int cell = 0;
+      for (int axis = 0; axis < 3; ++axis) {
+        const double t = extent[axis] > 0. ? center[axis] / extent[axis] : 0.;
+        const int coord = static_cast<int>(std::clamp(t * side, 0., double(side - 1)));
+        group = group * groupsPerAxis + coord / cellsPerGroupAxis;
+        cell = cell * cellsPerGroupAxis + coord % cellsPerGroupAxis;
+      }
+      bins[group][cell].expand(box);
+    }
+  }
+  for (const auto& bin : bins) {
+    if (!bin.empty()) {
+      auto& group = m_clippingGroups.emplace_back();
+      group.cells.reserve(bin.size());
+      for (const auto& [cell, box] : bin) {
+        group.bounds.expand(box);
+        group.cells.push_back(box);
+      }
+    }
+  }
+  return true;
+}
+
+double Z3DMeshFilter::limitNearDepth(const Z3DPerspectiveBounds& view, double nearest)
+{
+  // Streamed geometry can change during rendering. Handles, outlines and
+  // glow can contribute pixels beyond the projected triangles.
+  if (isSelected() || hasRuntimeMeshSource() || m_glow.get() || !m_boundBoxMode.isSelected("No Bound Box") ||
+      !m_wireframeMode.isSelected("No Wireframe")) {
+    return 0.;
+  }
+  const auto transform = coordTransform();
+  const auto depth = [&](const auto& box) {
+    return view.nearestDepth(
+      Z3DPerspectiveBounds::transformedBound(transform, {glm::dvec3(box.minCorner), glm::dvec3(box.maxCorner)}));
+  };
+  const auto& bounds = notTransformedBoundBox();
+  if (bounds.empty() || depth(bounds) >= nearest) {
+    return nearest;
+  }
+  if (m_clippingGroups.empty() && !prepareClippingGroups()) {
+    return 0.;
+  }
+  for (const auto& group : m_clippingGroups) {
+    if (depth(group.bounds) >= nearest) {
+      continue;
+    }
+    for (const auto& cell : group.cells) {
+      nearest = std::min(nearest, depth(cell));
+      if (nearest == 0.) {
+        return 0.;
+      }
+    }
+  }
+  return nearest;
 }
 
 void Z3DMeshFilter::prepareColor()

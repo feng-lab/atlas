@@ -35,6 +35,27 @@ public:
 
   bool operator==(const Z3DPerspectiveBounds&) const = default;
 
+  [[nodiscard]] static ZBBox<glm::dvec3>
+  transformedBound(const glm::mat4& transform, const ZBBox<glm::dvec3>& box, double radius = 0.)
+  {
+    glm::dvec3 lo(transform[3]);
+    glm::dvec3 hi = lo;
+    glm::dvec3 magnitude = glm::abs(lo);
+    for (int i = 0; i < 3; ++i) {
+      const glm::dvec3 column(transform[i]);
+      const auto a = column * box.minCorner[i];
+      const auto b = column * box.maxCorner[i];
+      lo += glm::min(a, b);
+      hi += glm::max(a, b);
+      magnitude += glm::max(glm::abs(a), glm::abs(b));
+    }
+    // Bound the error of a float affine transform even when large terms cancel.
+    // CPU and shader compilers can group or contract the four products differently.
+    constexpr double transformError = 8. * std::numeric_limits<float>::epsilon();
+    const auto padding = magnitude * transformError + radius;
+    return {lo - padding, hi + padding};
+  }
+
   // The full-frame lens maps NDC to eye XY at unit depth, including the stereo shift.
   // Over the box's depth interval each side of the guarded tile is linear in depth.
   // Reject only when the entire box is strictly beyond the same side.

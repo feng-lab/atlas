@@ -2070,10 +2070,50 @@ peeling with Vulkan PPLL.
   with weighted average. Just 29 exceeded that threshold between Vulkan DDP and PPLL.
   Rendering the trees alone with the mixed scene's near and far planes reproduced 24,346
   of those 24,351 differences. The normal tree-only depth range gave 868 differences.
-- [ ] **Evaluate conservative near planes for mixed scenes.** In a diagnostic build, using
-  only the tree-derived near plane reduced the mixed scene count to 744. Applying both
-  tree-derived planes lost mesh coverage at over 4.7 million pixels. Keep the current
-  range until the nearer limit can be proved safe for every visible object and eye.
+- [x] **Constrain the tree near plane with static mesh bounds.** A diagnostic build that set
+  both planes from the trees alone lost mesh coverage at over 4.7 million pixels. Keeping the
+  scene far plane and bounding complete triangles reduced cross-API differences above eight RGB
+  levels over nine 4K views of `testscene2.scene` from 219,310 to 8,231 with weighted average
+  and from 219,727 to 8,247 with OpenGL peeling versus Vulkan PPLL. All 32 return images
+  matched their first visits. Rendering the meshes alone with both ranges gave 18 identical
+  image pairs. Eight additional orbit views preserved alpha on both APIs.
+  On the M5 Pro the mesh bounds added 0.16 ms per camera move and occupied an estimated 2.2 MiB.
+  Across opposite run orders, Vulkan PPLL took 22.56 → 22.59 ms per frame including readback.
+  OpenGL peeling took 98.85 → 104.40 ms. Changing just the near plane in one executable
+  reproduced the increase from 642 to 682 peeling passes across 34 frames.
+
+### Native 4K direct volume rendering and slices
+
+On the M5 Pro, median / p95 milliseconds to the completed frame including readback over 32 warm
+camera moves per backend, in opposite orders. Weighted average, transparent background, no AA or
+overlays. The 30 GiB NIM close-ups used full resolution at one fifth of the original camera
+distance. The overview had Full Resolution Rendering off. The resident image was the first LSM
+in `testscene4.scene`. Times exclude initialization, disk output and Qt presentation.
+
+| Workload | OpenGL | Vulkan |
+| --- | ---: | ---: |
+| Resident DVR | 44.4 / 45.4 | 40.3 / 41.0 |
+| Resident Z slice | 7.8 / 9.1 | 2.5 / 5.0 |
+| Overview DVR | 46.9 / 47.8 | 42.6 / 43.7 |
+| Overview Z slice | 6.4 / 8.5 | 2.0 / 4.8 |
+| Paged DVR close-up | 253.6 / 322.2 | 255.3 / 261.0 |
+| Paged Z slice | 26.1 / 35.0 | 6.5 / 12.2 |
+| Paged oblique slice | 25.1 / 36.4 | 6.9 / 11.5 |
+| Paged DVR with green Z slice | 258.6 / 289.0 | 265.0 / 268.8 |
+
+The paged DVR preview took 52.6 vs 47.0 ms. Returning to poses with all bricks mapped took
+243.0 vs 251.0 ms through completion. Both APIs read the same total number of bricks for each
+workload. Oblique slice demand differed by one brick at one pose. No capacity fallback occurred.
+
+All 256 camera returns and 272 repeat comparisons matched within each API. Across APIs the largest
+RGB difference was two levels. Four black pixels on the overview slice had different coverage.
+Their centers were within 0.00031 pixel of the projected right edge in a double-precision model.
+Every other alpha difference was at most one level.
+
+An isolated Vulkan test accumulated premultiplied DVR color inside each ray pass to avoid repeated
+division. Across opposite orders the close-up median went from 257.5 to 259.2 ms, and the mixed
+slice from 266.8 to 264.3 ms. Both other DVR medians moved by less than 0.1 ms. Some RGB values
+changed by one level. Keep the existing shaders.
 
 ## Release checks
 

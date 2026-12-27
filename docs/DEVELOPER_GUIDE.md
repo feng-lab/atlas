@@ -2141,12 +2141,19 @@ Stereo and Screenshots
 - Perspective stereo converges at the camera target. Changes to clipping planes must leave both eye
   positions unchanged. Orthographic views use parallel rays with an offset based on the current frustum.
   Keep the legacy eye separation angle in scene and animation data for compatibility.
-- The canonical engine may tighten the perspective near plane for Normal-mode SWCs. Bound the full
-  frame and both eyes together, then use the same range for drawing, picking and all tiles. Keep the
-  scene range for mixed geometry, selection overlays, bounding boxes and other SWC modes. Reuse
-  object-space groups across transforms, but invalidate their projected depths on any bounds change.
-  Apply the object transform to centers and the size scale to world-space radii. The perspective
-  clipping range must contain those radii even when the transform contracts an axis.
+- The canonical engine may tighten the perspective near plane for Normal-mode SWCs with or without
+  static filled meshes. Keep the full scene far plane. Bound the full frame and both eyes together
+  and use the same range for drawing, picking and every tile. Keep the scene range for streamed meshes,
+  wireframes, glow, selection overlays, bounding boxes, other object types and other SWC modes.
+- Group whole triangles for clipping. A triangle lies inside the box of its vertices even when every
+  vertex is offscreen. Use the triangle's box center only to choose a group. Reuse local bounds across
+  affine transforms, rebuild them on geometry changes and invalidate cached depths on bounds changes.
+  Transform SWC centers with the object and apply size scale to world-space radii.
+- Advance the near plane only with a lower bound on the depth of every potentially visible point.
+  For a box centered at `c` with half extents `h`, the minimum along a direction `v` is
+  `dot(v, c) - dot(abs(v), h)`. The maximum uses addition. Reject a box only if one plane excludes
+  the entire box, or its minimum depth cannot lower the current limit. This protects geometry inside
+  the original clipping range. The scene's existing minimum near distance still applies.
 - For playback and export, resolve requested clipping changes once after the frame's tracks run on
   the engine thread. Keep bounds and cut planes current throughout. Queue engine-bound tracks together
   in backend, camera and object order. Discard an update if its original binding no longer exists.

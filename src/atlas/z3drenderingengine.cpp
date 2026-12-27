@@ -35,6 +35,7 @@
 #include "z3dfilter.h"
 #include "z3dimgfilter.h"
 #include "z3dmeshfilter.h"
+#include "z3dperspectivebounds.h"
 #include "zparameter.h"
 #include "zcancellation.h"
 #include "zcpuinfo.h"
@@ -1521,6 +1522,7 @@ void Z3DRenderingEngine::resetCameraCenter()
 double Z3DRenderingEngine::adjustPerspectiveClippingBounds(ZBBox<glm::dvec3>& bounds) const
 {
   const Z3DSwcView* swcs = nullptr;
+  const Z3DMeshView* meshes = nullptr;
   bool canTighten = true;
   for (const auto& view : m_3dObjViews) {
     if (auto* swcView = dynamic_cast<const Z3DSwcView*>(view.get())) {
@@ -1530,8 +1532,15 @@ double Z3DRenderingEngine::adjustPerspectiveClippingBounds(ZBBox<glm::dvec3>& bo
           bounds.expand(filter->perspectiveClippingBounds());
         }
       }
+    } else if (auto* meshView = dynamic_cast<const Z3DMeshView*>(view.get())) {
+      meshes = meshView;
+      // A filter can become visible before the document updates the view bounds.
+      for (const auto& [id, filter] : meshes->idToFilter()) {
+        if (filter->isVisible() || filter->isSelected()) {
+          bounds.expand(filter->axisAlignedBoundBox());
+        }
+      }
     } else if (!view->boundBox().empty()) {
-      // Visible volumes and multiscale meshes can change geometry mid-frame.
       canTighten = false;
     } else {
       // View-driven visibility changes can precede the queued document update.
@@ -1546,7 +1555,23 @@ double Z3DRenderingEngine::adjustPerspectiveClippingBounds(ZBBox<glm::dvec3>& bo
       }
     }
   }
-  return canTighten && swcs ? swcs->nearestVisibleDepth(m_globalParas->camera.get()) : 0.;
+  if (!canTighten || !swcs) {
+    return 0.;
+  }
+  const auto& camera = m_globalParas->camera.get();
+  double nearest = swcs->nearestVisibleDepth(camera);
+  if (meshes && nearest > 0. && std::isfinite(nearest)) {
+    const Z3DPerspectiveBounds view(camera);
+    for (const auto& [id, filter] : meshes->idToFilter()) {
+      if (filter->isVisible() || filter->isSelected()) {
+        nearest = filter->limitNearDepth(view, nearest);
+        if (nearest == 0.) {
+          break;
+        }
+      }
+    }
+  }
+  return nearest;
 }
 
 void Z3DRenderingEngine::resetCameraClippingRange()

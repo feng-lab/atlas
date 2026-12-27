@@ -440,33 +440,13 @@ namespace {
 // This is a search granularity, never a limit on how many primitives can be visited.
 constexpr size_t kClippingGroupSize = 256;
 
-ZBBox<glm::dvec3> transformedBound(const glm::mat4& transform, const ZBBox<glm::dvec3>& box, double radius = 0.)
-{
-  glm::dvec3 lo(transform[3]);
-  glm::dvec3 hi = lo;
-  glm::dvec3 magnitude = glm::abs(lo);
-  for (int i = 0; i < 3; ++i) {
-    const glm::dvec3 column(transform[i]);
-    const auto a = column * box.minCorner[i];
-    const auto b = column * box.maxCorner[i];
-    lo += glm::min(a, b);
-    hi += glm::max(a, b);
-    magnitude += glm::max(glm::abs(a), glm::abs(b));
-  }
-  // Bound the error of a float affine transform even when large terms cancel.
-  // CPU and shader compilers can group or contract the four products differently.
-  constexpr double transformError = 8. * std::numeric_limits<float>::epsilon();
-  const auto padding = magnitude * transformError + radius;
-  return {lo - padding, hi + padding};
-}
-
 // Sphere centers and segment endpoints use the object's affine transform. Radii
 // are world-space distances scaled independently, including on reflected axes.
 ZBBox<glm::dvec3> worldBound(const glm::mat4& transform, float scale, const ZBBox<glm::vec4>& local)
 {
-  return transformedBound(transform,
-                          {glm::dvec3(local.minCorner), glm::dvec3(local.maxCorner)},
-                          double(scale * local.maxCorner.w));
+  return Z3DPerspectiveBounds::transformedBound(transform,
+                                                {glm::dvec3(local.minCorner), glm::dvec3(local.maxCorner)},
+                                                double(scale * local.maxCorner.w));
 }
 
 } // namespace
@@ -515,7 +495,7 @@ bool Z3DSwcFilter::outsideTile(Z3DEye eye)
     return false;
   }
   const auto world = worldBound(coordTransform(), sizeScale(), m_clippingBounds);
-  const auto eyeBox = transformedBound(camera.viewMatrix, world);
+  const auto eyeBox = Z3DPerspectiveBounds::transformedBound(camera.viewMatrix, world);
   return Z3DPerspectiveBounds::outsideTile(eyeBox, *view.tile, camera.geometryProjection, view.nearClip);
 }
 

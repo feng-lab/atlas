@@ -28,6 +28,7 @@
 namespace nim {
 
 struct RegionNode;
+class Z3DPerspectiveBounds;
 
 class Z3DMeshFilter : public Z3DGeometryFilter
 {
@@ -66,6 +67,7 @@ public:
   void setProgressiveRenderingMode(bool v) override;
 
   void setData(std::vector<ZMesh*>* meshList);
+  [[nodiscard]] double limitNearDepth(const Z3DPerspectiveBounds& view, double nearest);
   void setExternalSourceJson(json::value sourceJson);
   void setExternalSourceState(json::value sourceJson, std::shared_ptr<const ZNeuroglancerRemoteContext> remoteContext);
   void setViewport(glm::uvec2 viewport) override;
@@ -291,6 +293,13 @@ private:
   bool m_dataIsInvalid;
 
   std::vector<ZMesh*> m_origMeshList;
+  struct ClippingGroup
+  {
+    ZBBox<glm::vec3> bounds;
+    std::vector<ZBBox<glm::vec3>> cells;
+  };
+  [[nodiscard]] bool prepareClippingGroups();
+  std::vector<ClippingGroup> m_clippingGroups;
 
   json::value m_externalSourceJson;
   std::shared_ptr<const ZNeuroglancerRemoteContext> m_runtimeNgRemoteContext;

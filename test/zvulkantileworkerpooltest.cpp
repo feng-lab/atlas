@@ -3714,21 +3714,78 @@ void runSwcClippingSmoke(RenderBackend backend)
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, stereo, 65, 4));
   EXPECT_EQ(QImage(tiled), reference);
 
-  // Switching a mesh on and off must restore the scene range and then the SWC range.
+  // The first triangle covers the center even though its vertices and box
+  // center are offscreen. The closer triangle makes a single mesh box too
+  // broad to advance the near plane, but lies entirely beyond the right eye.
   engine.camera().set(camera);
   ZMesh mesh;
   mesh.setVertices(std::vector<glm::vec3>{
-    {19.f, -1.f, 597.f},
-    {21.f, -1.f, 597.f},
-    {20.f, 1.f,  597.f}
+    {16.f,  -4.f, 597.f  },
+    {24.f,  -4.f, 597.f  },
+    {20.f,  16.f, 597.f  },
+    {98.f,  -1.f, 599.75f},
+    {102.f, -1.f, 599.75f},
+    {100.f, 1.f,  599.75f}
   });
-  mesh.setIndices({0, 1, 2});
+  mesh.setIndices({0, 1, 2, 3, 4, 5});
   mesh.generateNormals();
   const auto meshId = doc.meshDoc().addMeshFromExternalSource(mesh, QStringLiteral("near mesh"), {}, json::object{});
+  const float meshNear = engine.camera().get().nearDist();
+  EXPECT_GT(meshNear, camera.nearDist());
+  EXPECT_LT(meshNear, 3.f);
+  EXPECT_FLOAT_EQ(engine.camera().get().farDist(), camera.farDist());
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+  EXPECT_EQ(engine.globalParas().pickingManager.pickingObjectAtWidgetPos({center, center}).objectId, meshId);
+
+  // The mesh now covers only the left eye. Reusing a mono-only near plane
+  // would leave that eye looking through the mesh at the distant sphere.
+  json::object meshState;
+  engine.write(meshId, meshState);
+  auto& meshTransform = meshState.at("Coord Transform 3DTransform").as_object();
+  meshTransform["Translation Vec3"] = json::value_from(glm::vec3(-10.f, 0.f, 0.f));
+  engine.read(meshId, meshState);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), meshNear);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size, stereo));
+  const QImage stereoMesh(output);
+  EXPECT_GT(qAlpha(stereoMesh.pixel(center + 20, center)), 0);
+  EXPECT_EQ(qAlpha(stereoMesh.pixel(size + center + 20, center)), 0);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, stereo, 65, 4));
+  EXPECT_EQ(QImage(tiled), stereoMesh);
+
+  meshTransform["Translation Vec3"] = json::value_from(glm::vec3(-40.f, 0.f, 0.f));
+  engine.read(meshId, meshState);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+  meshState["Wireframe Option StringIntOption"] = "With Wireframe";
+  engine.read(meshId, meshState);
   EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), camera.nearDist());
+  meshState["Wireframe Option StringIntOption"] = "No Wireframe";
+  engine.read(meshId, meshState);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+  meshState["Glow Bool"] = true;
+  engine.read(meshId, meshState);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), camera.nearDist());
+  meshState["Glow Bool"] = false;
+  engine.read(meshId, meshState);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+
+  // Aliases have independent transforms. Replacing two triangles with one
+  // changes both filters, which receive their notifications in sequence.
+  const auto alias = doc.meshDoc().makeAlias(meshId);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), meshNear);
+  ZMesh replacement;
+  replacement.setVertices(std::vector<glm::vec3>{
+    {56, -4, 597},
+    {64, -4, 597},
+    {60, 4,  597}
+  });
+  replacement.generateNormals();
+  doc.meshDoc().replaceMeshGeometry(meshId, replacement);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), meshNear);
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
   EXPECT_EQ(engine.globalParas().pickingManager.pickingObjectAtWidgetPos({center, center}).objectId, meshId);
   doc.setObjVisible(meshId, false);
+  EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
+  doc.setObjVisible(alias, false);
   checkPicking(592.f);
   EXPECT_FLOAT_EQ(engine.camera().get().nearDist(), tightened);
 }
