@@ -1,17 +1,22 @@
 #include "zimgdiskcacheentry.h"
 
+#include "zcommandlineflags.h"
 #include "zimg.h"
+#include "zimgregioncache.h"
 #include "zstructutils.h"
 
 #include <gtest/gtest.h>
 
+#include <QTemporaryDir>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <random>
 #include <span>
+#include <thread>
 
 namespace nim {
 namespace {
@@ -105,6 +110,55 @@ TEST(ZImgDiskCacheEntry, HeaderBytesMatchesCompactStructSize)
 {
   EXPECT_GT(zimgDiskCacheEntryHeaderBytes(), 0u);
   EXPECT_EQ(zimgDiskCacheEntryHeaderBytes(), compactSize(ZImgDiskCacheEntryHeaderForTest{}));
+}
+
+TEST(ZImgDiskCacheEntry, ParallelEncodingPreservesRegionWriteOrder)
+{
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  absl::FlagSaver flags;
+  ASSERT_TRUE(setCommandLineOption("atlas_disk_cache_dir", dir.path().toStdString()));
+  ASSERT_TRUE(setCommandLineOption("atlas_disk_cache_imgregion_max_bytes", "67108864"));
+  ZImgRegionCache cache;
+  const auto key = [](uint8_t id) {
+    ImageRegionCacheHashKeyType k{};
+    std::get<0>(k)[0] = id;
+    return k;
+  };
+  auto noisy = std::make_shared<ZImg>(ZImgInfo(128, 128, 128, 1));
+  fillWithDeterministicRandomBytes(*noisy, 42);
+  auto replacement = std::make_shared<ZImg>(ZImgInfo(64, 64, 64, 1));
+  replacement->fill(31);
+  // A slow encode must not undo a later erase or replace a newer value.
+  for (uint8_t id : {1, 2, 3}) {
+    ASSERT_EQ(cache.insertOrGet(key(id), {noisy, 255.}), noisy);
+    cache.remove(key(id));
+  }
+  ASSERT_EQ(cache.insertOrGet(key(2), {replacement, 31.}), replacement);
+  ASSERT_EQ(cache.insertOrGet(key(3), {nullptr, 0.}), nullptr);
+  ASSERT_EQ(cache.insertOrGet(key(4), {noisy, 255.}), noisy);
+  cache.trimMemoryTo(0);
+
+  // The final key is visible to the reader only after all earlier writes commit.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto last = cache.findWithSource(key(4));
+  while (!last && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    last = cache.findWithSource(key(4));
+  }
+  ASSERT_TRUE(last);
+  ASSERT_EQ(last->source, ZImgRegionCache::FindSource::Disk);
+  ASSERT_TRUE(last->value.image);
+  expectSameImgBytesAndType(*noisy, *last->value.image);
+  EXPECT_FALSE(cache.find(key(1)));
+  const auto updated = cache.find(key(2));
+  ASSERT_TRUE(updated && updated->image);
+  EXPECT_EQ(updated->sourceMaximum, 31.);
+  expectSameImgBytesAndType(*replacement, *updated->image);
+  const auto empty = cache.find(key(3));
+  ASSERT_TRUE(empty);
+  EXPECT_FALSE(empty->image);
+  EXPECT_EQ(empty->sourceMaximum, 0.);
 }
 
 TEST(ZImgDiskCacheEntry, RoundTripCompressedZeros_UInt16_MultiTimeMultiChannel)

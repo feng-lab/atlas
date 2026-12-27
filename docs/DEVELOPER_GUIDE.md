@@ -388,12 +388,17 @@ Neuroglancer Precomputed (HTTP)
     [user cache limits](USER_GUIDE.md#image-cache-memory).
   - For local files, `ZImgRegionCache` shares its [memory budget](USER_GUIDE.md#image-cache-memory)
     between converted bricks and raw previews. Bricks depend on display range. A preview keeps
-    all channels in source units and is identified by dataset fingerprint, dimensions and time
-    point. Reuse it across display edits and reopens. Skip memory admission when the preview
-    exceeds a cache segment.
+    all channels in source units for a given size and time point. Disk-backed previews use the
+    dataset fingerprint across reopens. When the original is already in RAM, share only
+    downsampled previews of that loaded snapshot, in memory. Replacing the file must not
+    change an open image. Skip previews larger than a cache segment.
   - The persistent caches store compressed regions in `imgregion.sqlite` and raw previews in
     `imgpreview.sqlite`. Only `ZImgPreviewDiskCache` persists previews. Neuroglancer regions
     remain memory-only. Reads are synchronous and writes are best effort on a bounded queue.
+  - Reserve space for an image region before starting compression. Encoders run independently
+    of paging. The SQLite writer consumes results in queue order so an older brick cannot
+    overwrite a later replacement or undo an erase. Only the writer waits for compression.
+    If the database closes permanently, stop admitting work and release the writer at shutdown.
 - Dataset parsing + chunk addressing lives in `src/atlas/zneuroglancerprecomputed.h` and `src/atlas/zneuroglancerprecomputed.cpp` (reads `.../info`, then fetches chunks on demand).
   - Shared dataset/root URL normalization for Neuroglancer sources lives in `src/atlas/zneuroglancerurl.h` and `src/atlas/zneuroglancerurl.cpp`.
   - The lowest-level transport seam for remote reads lives in `src/atlas/zremoteobjectstore.h` and `src/atlas/zremoteobjectstore.cpp`. `ZHttpRemoteObjectStore` is the default implementation and adapts the runtime-selected HTTP backend behind `ZHttpClient`. Top-level entry points can still accept an injected store for tests or alternate remote backends, but reader internals should not thread raw stores around.

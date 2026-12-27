@@ -16,6 +16,7 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <thread>
 
 #include <vtksqlite/sqlite3.h>
 
@@ -282,6 +283,73 @@ TEST(ZSqliteLRUCache, LeavesNewerCacheGenerationIntact)
   const auto hit = reader.tryGetNoTouch(key);
   ASSERT_TRUE(hit);
   EXPECT_EQ(hit->value, pixels);
+}
+
+TEST(ZSqliteAsyncWriteQueue, PermanentFailureStopsAdmissionBeforePreparingMoreValues)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const auto path = tmp.filePath(QStringLiteral("queue.sqlite"));
+  auto cache = std::make_unique<ZSqliteLRUCache>(path, 1024);
+  ASSERT_TRUE(cache->isOpen());
+  sqlite3* db = openDb(path, SQLITE_OPEN_READWRITE);
+  ASSERT_NE(db, nullptr);
+  const int rc = sqlite3_exec(db, "DROP TABLE entries", nullptr, nullptr, nullptr);
+  EXPECT_EQ(sqlite3_close(db), SQLITE_OK);
+  ASSERT_EQ(rc, SQLITE_OK);
+
+  ZSqliteAsyncWriteQueue queue(std::move(cache), 1024, QStringLiteral("test"));
+  ASSERT_TRUE(queue.tryEnqueue(
+    [](ZSqliteLRUCache& writer) {
+      const ZSqliteLRUCache::Blob value{1};
+      for (int n = 0; n < 16 && writer.isOpen(); ++n) {
+        writer.put(value, value);
+      }
+    },
+    1));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (queue.isEnabled() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_FALSE(queue.isEnabled());
+  bool prepared = false;
+  EXPECT_FALSE(queue.tryEnqueueWithFactory(1, [&] {
+    prepared = true;
+    return [](ZSqliteLRUCache&) {};
+  }));
+  EXPECT_FALSE(prepared);
+  queue.stop();
+}
+
+TEST(ZSqliteAsyncWriteQueue, HoldsBudgetUntilWriteCompletes)
+{
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  folly::Baton<> started;
+  folly::Baton<> release;
+  auto cache = std::make_unique<ZSqliteLRUCache>(tmp.filePath(QStringLiteral("queue.sqlite")), 1024);
+  ZSqliteAsyncWriteQueue queue(std::move(cache), 1024, QStringLiteral("test"));
+  ASSERT_TRUE(queue.tryEnqueue(
+    [&](ZSqliteLRUCache&) {
+      started.post();
+      release.wait();
+    },
+    1024));
+  EXPECT_TRUE(started.try_wait_for(std::chrono::seconds(5)));
+
+  // A rejected region must never start compression, even once the writer
+  // has dequeued the previous entry.
+  int prepared = 0;
+  const auto prepare = [&] {
+    ++prepared;
+    return [](ZSqliteLRUCache&) {};
+  };
+  EXPECT_FALSE(queue.tryEnqueueWithFactory(1, prepare));
+  EXPECT_EQ(prepared, 0);
+  release.post();
+  ASSERT_TRUE(queue.drain(std::chrono::seconds(5)));
+  EXPECT_TRUE(queue.tryEnqueueWithFactory(1024, prepare));
+  EXPECT_EQ(prepared, 1);
 }
 
 TEST(ZSqliteAsyncWriteQueue, DrainTimeoutAllowsLateCompletion)

@@ -826,6 +826,10 @@ ZImgPack::ZImgPack(ZImgSource imgSource, ZImgInfo* pInfo, std::vector<std::share
     VLOG(1) << "read all";
     m_diskCached = false;
     m_img = ZImg::readImgPixelsOnly(m_imgSource);
+    // A file can be replaced after this snapshot is loaded, before the first
+    // preview. Its current fingerprint would then describe different pixels.
+    static std::atomic<uint64_t> nextResidentId{1};
+    m_residentPreviewId = nextResidentId.fetch_add(1, std::memory_order_relaxed);
     m_img.computeMinMax(m_minIntensity, m_maxIntensity);
     m_minMaxState = MinMaxState::Complete;
     buildFastReadIndex(sceneSubBlock);
@@ -2051,11 +2055,8 @@ std::shared_ptr<const ZImg> ZImgPack::resizedImgCached(size_t width, size_t heig
   CHECK(width <= m_imgInfo.width && height <= m_imgInfo.height && depth <= m_imgInfo.depth && width > 0 && height > 0 &&
         depth > 0);
 
-  // Cache is intended for disk-backed, file-based datasets. For in-memory images (already loaded) and
-  // network-backed sources, fall back to the regular resizedImg path.
-  if (!m_diskCached || m_ngVolume) {
-    auto img = std::make_shared<ZImg>(resizedImg(width, height, depth, t));
-    return std::shared_ptr<const ZImg>(img);
+  if (m_ngVolume) {
+    return std::make_shared<ZImg>(resizedImg(width, height, depth, t));
   }
 
   return filePreview(width, height, depth, t, {});
@@ -2064,12 +2065,24 @@ std::shared_ptr<const ZImg> ZImgPack::resizedImgCached(size_t width, size_t heig
 std::shared_ptr<const ZImg>
 ZImgPack::filePreview(size_t width, size_t height, size_t depth, size_t t, const folly::CancellationToken& token) const
 {
-  CHECK(m_diskCached && !m_ngVolume);
+  CHECK(!m_ngVolume);
   CHECK_LT(t, m_imgInfo.numTimes);
-  const auto fingerprint = datasetFingerprintForCache();
+  // Avoid caching a second full-size copy of an image already in RAM.
+  if (!m_diskCached && width == m_imgInfo.width && height == m_imgInfo.height && depth == m_imgInfo.depth) {
+    auto img = std::make_shared<ZImg>(resizedImg(width, height, depth, t));
+    maybeCancel(token);
+    return img;
+  }
+  std::array<uint8_t, 32> fingerprint{};
+  if (m_diskCached) {
+    fingerprint = datasetFingerprintForCache();
+  } else {
+    std::memcpy(fingerprint.data(), &m_residentPreviewId, sizeof(m_residentPreviewId));
+  }
   // The whole preview is shared in source units across channels and display ranges.
   const ImageRegionCacheHashKeyType key{fingerprint,
-                                        ZImgRegionCacheSourceKind::FilePreview,
+                                        m_diskCached ? ZImgRegionCacheSourceKind::FilePreview
+                                                     : ZImgRegionCacheSourceKind::ResidentPreview,
                                         1,
                                         1,
                                         0,
@@ -2094,18 +2107,24 @@ ZImgPack::filePreview(size_t width, size_t height, size_t depth, size_t t, const
     return hit->image;
   }
 
-  auto& disk = ZImgPreviewDiskCache::instance();
-  auto img = disk.tryGetFilePreview(fingerprint, width, height, depth, t);
-  maybeCancel(token);
-  if (!img) {
-    const auto ratio = readRatioOf(m_imgInfo.width / width, m_imgInfo.height / height, m_imgInfo.depth / depth);
-    img = std::make_shared<ZImg>(assembleImg(ratio, t, token));
+  std::shared_ptr<ZImg> img;
+  if (!m_diskCached) {
+    img = std::make_shared<ZImg>(resizedImg(width, height, depth, t));
     maybeCancel(token);
-    if (img->width() != width || img->height() != height || img->depth() != depth) {
-      img->resize(width, height, depth);
+  } else {
+    auto& disk = ZImgPreviewDiskCache::instance();
+    img = disk.tryGetFilePreview(fingerprint, width, height, depth, t);
+    maybeCancel(token);
+    if (!img) {
+      const auto ratio = readRatioOf(m_imgInfo.width / width, m_imgInfo.height / height, m_imgInfo.depth / depth);
+      img = std::make_shared<ZImg>(assembleImg(ratio, t, token));
+      maybeCancel(token);
+      if (img->width() != width || img->height() != height || img->depth() != depth) {
+        img->resize(width, height, depth);
+      }
+      maybeCancel(token);
+      disk.tryPutFilePreview(fingerprint, width, height, depth, t, img);
     }
-    maybeCancel(token);
-    disk.tryPutFilePreview(fingerprint, width, height, depth, t, img);
   }
 
   // An oversized preview would displace every brick in its segment and then itself.
@@ -2125,12 +2144,7 @@ ZImgPack::resizedImgCachedAsync(size_t width, size_t height, size_t depth, size_
         depth > 0);
 
   if (!m_ngVolume) {
-    if (m_diskCached) {
-      co_return PreviewBuildResult{filePreview(width, height, depth, t, cancellationToken), std::nullopt};
-    }
-    auto img = std::make_shared<ZImg>(resizedImg(width, height, depth, t));
-    maybeCancel(cancellationToken);
-    co_return PreviewBuildResult{std::move(img), std::nullopt};
+    co_return PreviewBuildResult{filePreview(width, height, depth, t, cancellationToken), std::nullopt};
   }
 
   // Neuroglancer precomputed (network-backed): build the preview volume via coroutines so cancellation

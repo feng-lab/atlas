@@ -1733,14 +1733,106 @@ changes.
   The preview gain largely disappeared under frequent memory eviction.
   All 100 paired 4K animation frames and 788 Vulkan paging records matched
   across automatic and 1,680 MiB residency.
-- [ ] **Measure how much work the region writer can persist during rapid edits.**
+- [x] **Measure how much work the region writer can persist during rapid edits.**
   Two runs per build on the 30 GiB volume left about 12,595 → 9,300 regions
   on disk after the four-view Vulkan sequence. Reopening those caches required
   11,999 → 13,858 tile decodes. A separate trace confirmed that the queue
   declined 5,601 → 7,989 writes at its byte limit. Replaying identical copies
   of each partial cache gave equal tile reads and reduced total rendering time
-  from 2.25 to 1.99 s and from 2.63 to 2.20 s. Measure write throughput and
-  reopening together. Keep writes bounded and off the rendering thread.
+  from 2.25 to 1.99 s and from 2.63 to 2.20 s.
+- [x] **Overlap region compression and ordered disk writes.** In two M5 Pro
+  profiles, serialization took 57–59% of the combined encoding and SQLite
+  time. Keep Zstd level 1 and the original queue byte limit. Compression runs
+  ahead of the writer only after a region has reserved space.
+
+  The 4K Vulkan sequence used the 30 GiB image at 0–255, 120–250, 4–128 and
+  0–255. Each of two runs per build started with an empty Atlas cache and
+  repeated the sequence in a fresh process. Times include previews and
+  refinement, excluding application startup and image hashing.
+
+  | Compression | Regions saved on first pass | First pass | Reopen, first view | Reopen, all four views |
+  | --- | ---: | ---: | ---: | ---: |
+  | On SQLite writer | 9,245 | 3.29 s | 1.08 s | 2.22 s |
+  | One separate worker | 13,248 | 3.22 s | 0.92 s | 1.90 s |
+  | Two separate workers | 14,570 | 3.30 s | 0.50 s | 1.80 s |
+
+  With two workers the first two reopened views needed no source reads. The
+  4–128 edit then decoded 11,999 tiles and took 0.92 s, up from 0.64 s with
+  tiles already decoded by the first view. The whole reopen decoded 11,999
+  tiles, down from 13,858. In isolated trials a third worker and changing
+  SQLite page size added little. A prototype grouping up to 16 puts per
+  transaction saved about 750 additional regions with two workers. Defer
+  the extra ordering and rollback logic until a workload shows a clear benefit.
+
+  OpenGL repeated the three-view 0–255, 120–250, 0–255 sequence twice per
+  build. Reopen time fell from 2.95 to 2.34 s with two workers. Both APIs
+  reproduced every preview and refined image. Both 50-frame 4K Vulkan exports
+  matched the serial writer across automatic and 1,680 MiB residency, including
+  all 788 paging records.
+
+  The 16-bit fixture with synthetic low bits exposed a trade-off. Across four
+  runs per configuration in opposite orders, the eight-view Vulkan sequence
+  saved 7,581 / 9,079 / 10,355 regions on average in table order. First passes
+  averaged 2.57 / 2.55 / 2.81 s, with the two-worker runs ranging from 2.52
+  to 3.37 s. The first view on reopen improved from 602 to 446 ms with two
+  workers, but all three configurations still decoded 1,632 source tiles.
+  The full reopen averaged 2.25 / 2.28 / 2.33 s. Previews after the initial
+  view stayed near 30 ms.
+
+  Replaying copies of two partially populated 16-bit caches in both orders
+  gave identical disk hits, source reads and Vulkan paging records within each pair.
+  Four runs per configuration averaged 2.81 / 2.89 / 2.94 s. More cached
+  regions alone do not explain the additional time.
+- [x] **Check contention during active range edits.** On the M5 Pro, repeat
+  runs with the same partial 16-bit cache and identical reads did not show
+  a consistent two-worker penalty. With access-time updates due, the serial
+  and parallel writers averaged 2.92 and 2.86 s. With updates suppressed
+  they averaged 2.66 and 2.60 s. In separate instrumented runs, lowering
+  encoder priority helped some sequences and hurt others. The SQLite writer
+  sometimes waited about 100 ms for one low-priority encode. Keep normal
+  scheduling and start the encoders on demand.
+
+  A larger SQLite mapping gave mixed results. Moving timestamps to a separate
+  table also failed to speed up stale hits (2.80 → 3.00 s). Keep the current
+  schema, mapping window and eviction policy.
+
+  A second 4K study isolated the writer before the preview change below.
+  It used the same 30 GiB volume and a native 16-bit crop
+  of the [DELiVR example dataset](https://doi.org/10.5281/zenodo.10892730)
+  (Negwer, Al-Maskari and Kaltenecker, 2024, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+  The NIM pyramid preserved the original values of the central 4096 × 4096
+  pixels in planes 346–369. Eight views covered six display ranges and two
+  returns. Each process used the default cache settings.
+
+  | Workload | Runs per writer | First pass | First view on reopen | Whole reopen |
+  | --- | ---: | ---: | ---: | ---: |
+  | 30 GiB Vulkan | 6 | 3.72 → 3.52 s | 882 → 498 ms | 2.14 → 1.81 s |
+  | DELiVR Vulkan | 4 | 1.66 → 1.80 s | 292 → 270 ms | 1.54 → 1.53 s |
+  | DELiVR OpenGL | 4 | 2.69 → 2.71 s | 417 → 357 ms | 2.52 → 2.47 s |
+
+  Means compare the serial writer with two workers, including repeats after
+  switching to on-demand thread creation. The first source read varied most.
+  After the initial view, DELiVR Vulkan edits on the first pass averaged
+  183 → 188 ms. Keep the two workers for faster reopens of large volumes.
+  Individual edits and first passes can still cost more.
+- [x] **Reuse downsampled previews of images loaded in RAM.** Resizing the
+  DELiVR crop for each display-range edit took about 89 ms on the M5 Pro.
+  Keeping the 12 MiB raw preview in the existing memory cache avoids this
+  work until eviction. The first preview still costs about the same.
+
+  | 3840 × 2160 | Preview per edit | Through full refinement per edit |
+  | --- | ---: | ---: |
+  | Vulkan | 104 → 16 ms | 184 → 96 ms |
+  | OpenGL | 117 → 30 ms | 314 → 225 ms |
+
+  Means cover 28 edits per build and backend in both execution orders,
+  including reopens. Both builds used the same two-worker writer. All
+  preview and refined image hashes matched, including returns to prior ranges.
+- [ ] **Reduce the cost of updating disk-cache access times.** In paired
+  profiles with two encoders, 14,541 hits in an older cache nearly doubled
+  aggregate lookup time across reader threads compared with suppressing
+  timestamps. Check whether grouping updates can reduce contention without
+  delaying inserts, changing eviction order or increasing the queue budget.
 - [ ] **Compare compute discovery on additional drivers.** Check first-frame cost, refinement,
   exact requests and scratch usage under both budgets. Include simultaneous tile workers
   on the Intel Mac and a native discrete GPU driver.

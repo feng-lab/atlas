@@ -263,6 +263,49 @@ TEST(ZImgOmeTiffPack, ReopeningClippedRegionRestoresItsSourceMaximum)
   EXPECT_FALSE(reopened.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 32, 16, 1, peak));
 }
 
+TEST(ZImgOmeTiffPack, ResidentPreviewReusesOnlyTheLoadedSnapshot)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("resident.tif"));
+  ZImg image(ZImgInfo(32, 16, 1, 1, 1, 2, VoxelFormat::Unsigned));
+  image.fill(1000);
+  image.save(path, FileFormat::Tiff);
+  const ZImgSource source(path, ZImgRegion(), 0, FileFormat::Tiff);
+  ZImgPack first(source);
+  ASSERT_FALSE(first.isDiskCached());
+
+  // Replace the file before either pack requests a preview.
+  image.fill(3500);
+  image.save(path, FileFormat::Tiff);
+  ZImgPack second(source);
+  ASSERT_FALSE(second.isDiskCached());
+  auto& cache = ZImgRegionCache::instance();
+  const auto before = cache.size();
+  const auto full = first.resizedImgCached(32, 16, 1, 0);
+  ASSERT_TRUE(full);
+  EXPECT_EQ(*full, first.img());
+  EXPECT_EQ(cache.size(), before);
+
+  const auto preview = first.resizedImgCached(16, 8, 1, 0);
+  ASSERT_TRUE(preview);
+  EXPECT_EQ(*preview, first.resizedImg(16, 8, 1, 0));
+  EXPECT_EQ(folly::coro::blockingWait(first.resizedImgCachedAsync(16, 8, 1, 0)).image, preview);
+  EXPECT_EQ(cache.size(), before + preview->byteNumber());
+  const auto other = folly::coro::blockingWait(second.resizedImgCachedAsync(16, 8, 1, 0)).image;
+  ASSERT_TRUE(other);
+  EXPECT_NE(other, preview);
+  EXPECT_EQ(*other, second.resizedImg(16, 8, 1, 0));
+  EXPECT_EQ(*preview->data<uint16_t>(0), 1000);
+  EXPECT_EQ(*other->data<uint16_t>(0), 3500);
+
+  cache.trimMemoryTo(0);
+  const auto reloaded = first.resizedImgCached(16, 8, 1, 0);
+  ASSERT_TRUE(reloaded);
+  EXPECT_NE(reloaded, preview);
+  EXPECT_EQ(*reloaded, *preview);
+}
+
 TEST(ZImgOmeTiffPack, FilePreviewsShareSourcePixelsUntilEvicted)
 {
   QTemporaryDir directory;

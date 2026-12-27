@@ -15,10 +15,11 @@ enum class ZImgRegionCacheSourceKind : uint8_t
   File = 0,
   Neuroglancer = 1,
   FilePreview = 2, // Shares the memory budget. Only the preview database persists it.
+  ResidentPreview = 3, // In-memory resize of one loaded pack, independent of file pyramid levels.
 };
 
-// NOTE: We use a stable dataset fingerprint (not a ZImgPack pointer) so that
-// in-memory and disk cache keys match across Atlas processes and sessions.
+// Persistent entries use a stable dataset fingerprint across processes.
+// Resident previews use a process-local identity in the same field.
 using ImageRegionCacheHashKeyType = std::tuple<std::array<uint8_t, 32>,
                                                ZImgRegionCacheSourceKind,
                                                index_t,

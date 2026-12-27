@@ -61,16 +61,16 @@ void ZSqliteAsyncWriteQueue::stop()
   std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
   {
     std::scoped_lock lock(m_mu);
-    if (!m_enabled.exchange(false, std::memory_order_acq_rel)) {
+    // A permanent database error can disable admission before shutdown.
+    if (!m_executor) {
       return;
     }
+    m_enabled.store(false, std::memory_order_release);
     executor = std::move(m_executor);
   }
 
-  if (executor) {
-    executor->stop();
-    executor->join();
-  }
+  executor->stop();
+  executor->join();
 
   std::scoped_lock lock(m_mu);
   m_cache.reset();
@@ -164,11 +164,6 @@ bool ZSqliteAsyncWriteQueue::scheduleReserved(TaskFn fn, uint64_t bytes)
       return;
     }
 
-    if (!cachePtr->isOpen()) {
-      release();
-      return;
-    }
-
     try {
       fn(*cachePtr);
     } catch (...) {
@@ -186,6 +181,11 @@ bool ZSqliteAsyncWriteQueue::scheduleReserved(TaskFn fn, uint64_t bytes)
       }
     }
 
+    // A closed database never reopens. Stop admitting factories before
+    // releasing their budgets, since they may launch compression work.
+    if (!cachePtr->isOpen()) {
+      m_enabled.store(false, std::memory_order_release);
+    }
     release();
   });
 

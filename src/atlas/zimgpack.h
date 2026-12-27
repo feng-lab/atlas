@@ -510,6 +510,7 @@ private:
   mutable std::shared_ptr<const ZNeuroglancerPrecomputedAnnotationsSource> m_ngAnnotationsSourceOverride;
 
   bool m_diskCached;
+  uint64_t m_residentPreviewId = 0;
   ZImg m_img;
   mutable ZImg m_maximumProjectedAlongZImg;
   mutable size_t m_mipZStart;

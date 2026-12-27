@@ -3,6 +3,7 @@
 #include "zcpuinfo.h"
 #include "zpagingmemory.h"
 #include "zdiskcacheutils.h"
+#include "zfolly.h"
 #include "zimgdiskcacheentry.h"
 #include "zimgreadstatsscope.h"
 #include "zlog.h"
@@ -18,6 +19,7 @@
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <span>
 #include <vector>
@@ -35,6 +37,9 @@ namespace nim {
 namespace {
 
 constexpr char kImgRegionDiskCacheDbName[] = "imgregion.sqlite";
+
+// Two encoders can keep the single SQLite writer busy during rapid range edits.
+constexpr size_t kRegionCompressionThreads = 2;
 
 constexpr uint32_t kImgRegionDiskCacheEntryVersion = 1;
 constexpr std::array<char, 8> kImgRegionDiskCacheMagic = {'A', 'T', 'L', 'S', 'I', 'R', 'C', '1'};
@@ -250,14 +255,32 @@ public:
     }
     const uint64_t estimatedBytes = overhead + static_cast<uint64_t>(objSize);
 
-    m_bucket->tryEnqueuePutValueWithFactory(keyHash, estimatedBytes, [value] {
-      if (!value.image) {
-        return serializeEmptyImgRegion(*value.sourceMaximum);
-      }
-      return serializeZImgDiskCacheEntry(*value.image,
-                                         kImgRegionDiskCacheMagic,
-                                         kImgRegionDiskCacheEntryVersion,
-                                         value.sourceMaximum);
+    if (!value.image) {
+      m_bucket->tryEnqueuePutValueWithFactory(keyHash, estimatedBytes, [maximum = *value.sourceMaximum] {
+        return serializeEmptyImgRegion(maximum);
+      });
+      return;
+    }
+
+    // The factory runs only after the queue reserves the raw bytes. Keep the
+    // reservation and the FIFO position until the writer finishes the put.
+    m_bucket->tryEnqueueTaskWithFactory(keyHash, estimatedBytes, [this, value](auto key) {
+      // Submit directly so shutdown can discard queued encodes when their
+      // writes have been dropped. Only the SQLite thread waits for a result.
+      std::packaged_task<Blob()> encode([value] {
+        return serializeZImgDiskCacheEntry(*value.image,
+                                           kImgRegionDiskCacheMagic,
+                                           kImgRegionDiskCacheEntryVersion,
+                                           value.sourceMaximum);
+      });
+      auto encoded = encode.get_future();
+      m_encoders.add(std::move(encode));
+      return [key, encoded = std::move(encoded)](ZSqliteLRUCache& cache) mutable {
+        const auto bytes = encoded.get();
+        if (!bytes.empty()) {
+          cache.put(key, bytes);
+        }
+      };
     });
   }
 
@@ -277,6 +300,11 @@ private:
   QString m_rootDir;
 
   uint64_t m_maxBytes = 0;
+
+  // Use Folly's on-demand workers, independent of paging. Destroy the bucket
+  // first because its writer may still be waiting for a compressed brick.
+  folly::CPUThreadPoolExecutor m_encoders{kRegionCompressionThreads,
+                                          std::make_shared<folly::NamedThreadFactory>("RegionEncoder")};
   std::unique_ptr<ZSqliteDiskCacheBucket> m_bucket;
 };
 
