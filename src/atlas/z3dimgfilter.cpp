@@ -538,9 +538,6 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
 
       auto transferPara = std::make_unique<Z3DTransferFunctionParameter>(QString("Transfer Function %1").arg(c + 1));
       transferPara->setMinMaxIntensity(m_3dImg->displayRange(c).x, m_3dImg->displayRange(c).y);
-      connect(transferPara.get(), &Z3DTransferFunctionParameter::valueChanged, this, [this]() {
-        invalidateResult();
-      });
       transferFunctions.push_back(&transferPara->get());
 
       auto& transferFunction = transferPara->get();
@@ -1265,9 +1262,8 @@ double Z3DImgFilter::process(Z3DEye eye)
         Q_EMIT deferredRenderingWarning(tr("Some preview data could not be read. See the log for details."));
       }
       for (size_t i = 0; i < m_transferFuncParas.size() && i < m_3dImg->numChannels(); ++i) {
-        auto channelImage = m_3dImg->channelImageShared(i);
-        m_transferFuncParas[i]->setImage(std::move(channelImage));
         m_transferFuncParas[i]->setMinMaxIntensity(m_3dImg->displayRange(i).x, m_3dImg->displayRange(i).y);
+        m_transferFuncParas[i]->setImage(m_3dImg->channelImageShared(i));
       }
     }
 

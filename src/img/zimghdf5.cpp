@@ -56,7 +56,8 @@ size_t cacheSize()
 
 H5::FileAccPropList accPropList()
 {
-  H5::FileAccPropList accPropList = H5::FileAccPropList::DEFAULT;
+  // A copy of DEFAULT shares the underlying HDF5 property list.
+  H5::FileAccPropList accPropList;
   accPropList.setCache(1000000, cacheSize() / chunkSize() / chunkSize() * 100, cacheSize(), 0.75);
   return accPropList;
 }
@@ -806,10 +807,9 @@ HDF5ChunkDiscovery parseHDF5Chunks(const QString& filename)
     std::scoped_lock lock(hdf5GlobalMutex());
     H5::Exception::dontPrint();
 
-    H5::H5File file(QFile::encodeName(filename).constData(),
-                    H5F_ACC_RDONLY,
-                    H5::FileCreatPropList::DEFAULT,
-                    accPropList());
+    // Discovery reads chunk addresses only. Avoid creating the large pixel
+    // cache's hash table for every dataset we visit.
+    H5::H5File file(QFile::encodeName(filename).constData(), H5F_ACC_RDONLY);
 
     HDF5ApiVisitState visitState;
     visitState.file = &file;

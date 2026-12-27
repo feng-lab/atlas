@@ -148,11 +148,12 @@ public:
   [[nodiscard]] bool fileExtensionWriteSupported(const QString& filename) const;
 
 protected:
-  [[nodiscard]] std::vector<ZImgFormat*> getSupportedReader(const QString& filename) const;
-
   [[nodiscard]] std::vector<ZImgFormat*> getSupportedWriter(const QString& filename) const;
 
 private:
+  template<typename Read>
+  void readWithFormat(const QString& filename, FileFormat format, const Read& read) const;
+
   std::map<FileFormat, std::unique_ptr<ZImgFormat>> m_ioFormats;
 };
 

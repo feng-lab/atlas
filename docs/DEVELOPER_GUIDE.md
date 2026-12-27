@@ -268,6 +268,8 @@ Testing
 
 Native Atlas HDF5 images
 
+- Use the library defaults to discover chunk addresses. Configure the pixel cache on a fresh
+  file access property list. Copying the default list shares its underlying HDF5 handle.
 - Paged and full-image reads share the [direct chunk decoder](../src/img/zimghdf5.cpp). Each DEFLATE
   chunk must contain one complete zlib stream that expands to the full padded chunk size. Propagate
   corrupt-stream errors to the caller. Retrying through HDF5 can silently accept malformed data.
@@ -310,7 +312,9 @@ Native TIFF And OME-TIFF
   On macOS the runtime home is `Contents/Home` inside that directory.
 - On macOS the TurboJPEG JNI wrapper needs JDK headers. If the dependency build cannot find them,
   check `JAVA_HOME` or the JDK selected by `/usr/libexec/java_home`.
-- Reader selection keeps native C++ readers first. `ZImgBioFormats` is registered as the fallback reader after native formats and can also probe extensionless or uncommon Bio-Formats files by content.
+- Automatic reads try native readers in priority order and stop at the first successful read.
+  Probing the `ZImgBioFormats` fallback can launch Java. Keep its content probe available for
+  extensionless or uncommon files and when a native reader cannot decode the file.
 - Subblocks created by the Bio-Formats reader use `FileFormat::BioFormats` explicitly. This avoids repeatedly rediscovering the reader during tiled 2D/3D paging and prevents native extension matches from stealing Bio-Formats-managed tile reads.
 - Bio-Formats sub-resolutions are exposed in the bridge metadata. Atlas keeps resolution 0 as the canonical image geometry and adds compatible integer-ratio Bio-Formats pyramid levels directly to the `ZImgPack` tile index, so large pyramidal files can serve overview tiles from Bio-Formats instead of forcing Atlas to synthesize every pyramid level from full-resolution reads.
 - Bio-Formats thumbnails are read through a dedicated streamed bridge command. Thumbnail support is best-effort because not every Bio-Formats reader provides useful thumbnail planes.
@@ -1965,7 +1969,8 @@ Notes
     already reached full opacity.
   - Cache transfer functions and slice colormaps by lookup-table width and generation. Compare generations
     for equality. Loading scene colors or switching animation keys must refresh a changed table even when
-    the channel and image remain the same.
+    the channel and image remain the same. The image supplied to the histogram editor during rendering
+    has its own change signal so attaching it does not cancel an otherwise valid preview.
   - Both backends call `volume_refinement::finishChannelAfterDraw` with the paging result and round-limit
     condition separately. A CLI export warns once per process only if the limit ends refinement before
     discovery can confirm completion. A full discovery buffer can leave completion uncertain even when

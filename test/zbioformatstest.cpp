@@ -1835,6 +1835,11 @@ TEST(ZBioFormatsTest, FakeReaderMetadataCreatesDeterministicInfoAndSubBlocks)
     ZImgIO::instance().readInfos(path, infos, &subBlocks, FileFormat::BioFormats);
 
     ASSERT_EQ(1u, infos.size());
+    std::vector<ZImgInfo> autoInfos;
+    ZImgIO::instance().readInfos(path, autoInfos, nullptr, FileFormat::Unknown);
+    ASSERT_EQ(autoInfos.size(), infos.size());
+    EXPECT_EQ(autoInfos.front().width, infos.front().width);
+    EXPECT_EQ(autoInfos.front().height, infos.front().height);
     const ZImgInfo& info = infos.front();
     EXPECT_EQ(7u, info.width);
     EXPECT_EQ(5u, info.height);

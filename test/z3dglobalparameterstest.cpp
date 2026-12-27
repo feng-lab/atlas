@@ -4,6 +4,7 @@
 #include "z3dshadergroup.h"
 #include "z3dtransferfunction.h"
 #include "zcolormap.h"
+#include "zimg.h"
 #include "zparameteranimation.h"
 
 #include <gtest/gtest.h>
@@ -52,6 +53,32 @@ TEST(Z3DColorLookupTest, SliceMapRefreshesOnSceneReadAndAnimation)
 TEST(Z3DColorLookupTest, TransferFunctionRefreshesOnSceneReadAndAnimation)
 {
   checkLookupUpdates<Z3DTransferFunctionParameter>();
+}
+
+TEST(Z3DColorLookupTest, HistogramSourceDoesNotInvalidateUnchangedLookup)
+{
+  Z3DTransferFunctionParameter transfer(QStringLiteral("Lookup"));
+  int edits = 0;
+  int images = 0;
+  QObject::connect(&transfer, &ZParameter::valueChanged, [&]() {
+    ++edits;
+  });
+  QObject::connect(&transfer, &Z3DTransferFunctionParameter::histogramImageChanged, [&]() {
+    ++images;
+  });
+  const auto generation = transfer.get().generation();
+  const ZImgInfo info(4, 4, 1, 1, 1, 1, VoxelFormat::Unsigned);
+  auto first = std::make_shared<ZImg>(info);
+  transfer.setImage(first);
+  transfer.setImage(first);
+  transfer.setImage(std::make_shared<ZImg>(info));
+  EXPECT_EQ(images, 2);
+  EXPECT_EQ(edits, 0);
+  EXPECT_EQ(transfer.get().generation(), generation);
+
+  transfer.setImage(std::make_shared<ZImg>(ZImgInfo(4, 4, 1, 1, 1, 2, VoxelFormat::Unsigned)));
+  EXPECT_EQ(images, 3);
+  EXPECT_EQ(edits, 1);
 }
 
 TEST(Z3DColorLookupTest, MovedMapStillTracksEdits)

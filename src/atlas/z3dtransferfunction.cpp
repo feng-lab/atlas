@@ -182,7 +182,9 @@ void Z3DTransferFunctionParameter::setImage(std::shared_ptr<const ZImg> image)
     m_bitsStored = 0;
   }
 
-  Q_EMIT valueChanged();
+  // The filter supplies this image during rendering. Only a change to the
+  // lookup table itself (including resize above) should invalidate that pass.
+  Q_EMIT histogramImageChanged();
 }
 
 QWidget* Z3DTransferFunctionParameter::actualCreateWidget(QWidget* parent)

@@ -5,6 +5,7 @@
 #include <H5Cpp.h>
 #include <QTemporaryDir>
 #include <cstddef>
+#include <tuple>
 #include <vector>
 #include <zlib.h>
 
@@ -48,6 +49,31 @@ H5Z_filter_t mainDataFilter(const QString& filename)
 }
 
 } // namespace
+
+TEST(ImgHDF5, NativeReadsAndWritesLeaveLibraryCacheDefaultsAlone)
+{
+  using namespace nim;
+  const auto cacheSettings = [](const H5::FileAccPropList& access) {
+    int metadata;
+    size_t slots, bytes;
+    double weight;
+    access.getCache(metadata, slots, bytes, weight);
+    return std::tuple{slots, bytes, weight};
+  };
+  const auto defaults = cacheSettings(H5::FileAccPropList());
+  QTemporaryDir tmp;
+  ASSERT_TRUE(tmp.isValid());
+  const auto path = tmp.filePath("cache.nim");
+  const auto image = createCompressibleImage<uint8_t>(64, 64);
+  image.save(path, FileFormat::HDF5Img);
+  EXPECT_EQ(cacheSettings(H5::FileAccPropList::DEFAULT), defaults);
+  std::vector<std::vector<std::shared_ptr<ZImgSubBlock>>> blocks;
+  const auto infos = ZImg::readImgInfos(path, &blocks);
+  ASSERT_EQ(infos.size(), 1u);
+  expectSameInfo(image.info(), infos.front());
+  EXPECT_EQ(image, ZImg(path));
+  EXPECT_EQ(cacheSettings(H5::FileAccPropList::DEFAULT), defaults);
+}
 
 TEST(ImgHDF5Deflate, RoundTripsPaddedEdgeChunks)
 {

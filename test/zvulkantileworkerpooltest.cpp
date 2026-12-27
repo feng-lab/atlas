@@ -4904,11 +4904,7 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
     engine.clearNewRenderingFlag();
     QCoreApplication::removePostedEvents(&engine, QEvent::UpdateRequest);
     engine.renderFast();
-    // Initial display-range setup can invalidate a cold preview. Deliver
-    // the replacement requested by the engine before checking its output.
-    if (!engine.hasNewRenderingFlag()) {
-      QCoreApplication::sendPostedEvents(&engine, QEvent::UpdateRequest);
-    }
+    // Attaching the histogram image must not cancel the first preview.
     ASSERT_TRUE(engine.hasNewRenderingFlag());
     ASSERT_TRUE(errors.isEmpty());
     ASSERT_FALSE(progress.isEmpty());
@@ -5066,10 +5062,6 @@ void checkPagedStereoRefinement(RenderBackend backend)
     QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
     QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
     engine.renderFast(true);
-    // A cold display range can cancel and requeue the first preview.
-    if (!engine.hasNewRenderingFlag()) {
-      QCoreApplication::sendPostedEvents(&engine, QEvent::UpdateRequest);
-    }
     ASSERT_TRUE(engine.hasNewRenderingFlag());
     ASSERT_FALSE(progress.isEmpty());
     ASSERT_LT(progress.last().at(0).toInt(), 100);

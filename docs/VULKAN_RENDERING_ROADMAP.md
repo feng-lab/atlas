@@ -2247,6 +2247,35 @@ macOS `time -l` and includes initialization. The first three rows used weighted 
   the images hidden. Hiding the geometry reduced the maximum difference to one level.
   All 136 frame pairs across the two execution orders matched within each configuration.
 
+### First preview after opening a scene
+
+On the M5 Pro, two runs per build in opposing orders measured the time from engine setup
+to the first ready 3840 × 2160 buffer, then to full refinement. Times include scene loading
+and exclude Qt presentation. Each process reopened a populated Atlas disk cache. The
+Bio-Formats bridge was started on demand unless marked prewarmed.
+
+| Scene and backend | First preview, before → after (ms) | Full detail, before → after (ms) |
+| --- | ---: | ---: |
+| `testscene1.scene`, Vulkan | 1,951 → 426 | 2,003 → 601 |
+| `testscene1.scene`, OpenGL | 2,604 → 1,028 | 2,704 → 1,311 |
+| `testscene1.scene`, Vulkan, prewarmed | 1,576 → 442 | 1,636 → 623 |
+| `testscene6.scene`, Vulkan, prewarmed | 1,250 → 385 | 1,775 → 739 |
+
+Opening native images accounted for most of the gain. With only the reader changes,
+the mixed scene took 553 ms to first preview on Vulkan. Separating histogram updates
+removed three cancellations. Previously some layers refined during those retries.
+The new first preview matched the return preview in all eight scene/backend checks.
+All 24 refined frames and 100 4K animation frames matched the earlier build within
+each backend.
+
+For the mixed Vulkan scene the first view used 383 MiB more peak process memory.
+After eight camera moves the peak difference was 130 MiB and both scratch pools
+reached 1,709 MiB. The 30 GiB volume showed no comparable increase. All six
+before/after checks at fixed budgets of 1,680 or 3,072 MiB matched at full detail.
+Changing from automatic to either budget switched the mixed scene from an irregular
+to a power-of-two cache. On both builds 1,617 pixels changed at 4K, nine by more
+than one level. High precision produced identical output across budgets in the new build.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

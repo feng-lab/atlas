@@ -166,6 +166,10 @@ Z3DTransferFunctionWidget::Z3DTransferFunctionWidget(Z3DTransferFunctionParamete
           &Z3DTransferFunctionParameter::valueChanged,
           this,
           qOverload<>(&Z3DTransferFunctionWidget::update));
+  connect(m_transferFunction,
+          &Z3DTransferFunctionParameter::histogramImageChanged,
+          this,
+          qOverload<>(&Z3DTransferFunctionWidget::update));
 
   setSizePolicy(QSizePolicy(QSizePolicy::MinimumExpanding, QSizePolicy::MinimumExpanding));
 }
@@ -1080,6 +1084,10 @@ void Z3DTransferFunctionEditor::createConnections()
 {
   connect(m_transferFunction,
           &Z3DTransferFunctionParameter::valueChanged,
+          this,
+          &Z3DTransferFunctionEditor::updateFromTransferFunction);
+  connect(m_transferFunction,
+          &Z3DTransferFunctionParameter::histogramImageChanged,
           this,
           &Z3DTransferFunctionEditor::updateFromTransferFunction);
 

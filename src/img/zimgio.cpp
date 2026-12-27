@@ -58,69 +58,70 @@ ZImgIO::ZImgIO()
   m_ioFormats[FileFormat::BioFormats] = std::make_unique<ZImgBioFormats>();
 }
 
+template<typename Read>
+void ZImgIO::readWithFormat(const QString& filename, FileFormat format, const Read& read) const
+{
+  if (format != FileFormat::Unknown) {
+    const auto it = m_ioFormats.find(format);
+    if (it == m_ioFormats.end()) {
+      throw ZException(fmt::format("Read format '{}' is not supported", static_cast<int>(format)));
+    }
+    CHECK(it->second);
+    auto& reader = *it->second;
+    if (!reader.supportRead()) {
+      throw ZException(fmt::format("Read format '{}' is not supported", reader.fullName()));
+    }
+    try {
+      read(reader);
+      return;
+    }
+    catch (const ZException& e) {
+      throw ZException(
+        fmt::format("Try read file {} as '{}' format, failed: {}", filename, reader.fullName(), e.what()));
+    }
+  }
+
+  // Probe in priority order. Even canRead() can start the Bio-Formats bridge.
+  std::string error;
+  for (const auto& [id, reader] : m_ioFormats) {
+    if (!reader->canRead(filename)) {
+      continue;
+    }
+    try {
+      read(*reader);
+      return;
+    }
+    catch (const ZException& e) {
+      fmt::format_to(std::back_inserter(error),
+                     "\nTry read file {} as '{}' format, failed: {}",
+                     filename,
+                     reader->fullName(),
+                     e.what());
+    }
+  }
+  if (error.empty()) {
+    throw ZException(fmt::format("File {} is not supported", filename));
+  }
+  throw ZException(error);
+}
+
 void ZImgIO::readInfos(const QString& filename,
                        std::vector<ZImgInfo>& res,
                        std::vector<std::vector<std::shared_ptr<ZImgSubBlock>>>* subBlocks,
                        FileFormat format)
 {
   res.clear();
-
-  if (format == FileFormat::Unknown) {
-    std::vector<ZImgFormat*> readers = getSupportedReader(filename);
-    if (readers.empty()) {
-      throw ZException(fmt::format("File {} is not supported", filename));
-    } else {
-      std::string error;
-      for (auto reader : readers) {
-        try {
-          std::vector<ZImgInfo> tmpInfo;
-          if (subBlocks) {
-            subBlocks->clear();
-          }
-          reader->readInfo(filename, tmpInfo, subBlocks);
-          if (!tmpInfo.empty()) {
-            tmpInfo.swap(res);
-            return;
-          } else {
-            throw ZException("empty image");
-          }
-        }
-        catch (const ZException& e) {
-          fmt::format_to(std::back_inserter(error),
-                         "\nTry read file {} as '{}' format, failed: {}",
-                         filename,
-                         reader->fullName(),
-                         e.what());
-        }
-      }
-      throw ZException(error);
+  readWithFormat(filename, format, [&](ZImgFormat& reader) {
+    std::vector<ZImgInfo> tmpInfo;
+    if (subBlocks) {
+      subBlocks->clear();
     }
-  } else {
-    auto it = m_ioFormats.find(format);
-    if (it == m_ioFormats.end()) {
-      throw ZException(fmt::format("Read format '{}' is not supported", static_cast<int>(format)));
-    }
-    CHECK(it->second);
-    if (!it->second->supportRead()) {
-      throw ZException(fmt::format("Read format '{}' is not supported", it->second->fullName()));
-    }
-    try {
-      std::vector<ZImgInfo> tmpInfo;
-      if (subBlocks) {
-        subBlocks->clear();
-      }
-      it->second->readInfo(filename, tmpInfo, subBlocks);
-      if (!tmpInfo.empty()) {
-        tmpInfo.swap(res);
-        return;
-      }
+    reader.readInfo(filename, tmpInfo, subBlocks);
+    if (tmpInfo.empty()) {
       throw ZException("empty image");
     }
-    catch (const ZException& e) {
-      throw ZException(
-        fmt::format("Try read file {} as '{}' format, failed: {}", filename, it->second->fullName(), e.what()));
-    }
-  }
+    tmpInfo.swap(res);
+  });
 }
 
 folly::coro::Task<std::tuple<std::vector<ZImgInfo>, std::vector<std::vector<std::shared_ptr<ZImgSubBlock>>>>>
@@ -507,53 +508,13 @@ std::vector<std::vector<ZImgRegion>> ZImgIO::getInternalSubRegions(const QString
 void ZImgIO::readMetadata(const ZImgSource& imgSource, ZImgMetadata& meta)
 {
   meta.clear();
-
-  if (imgSource.format == FileFormat::Unknown) {
-    for (const auto& filename : imgSource.filenames) {
-      std::vector<ZImgFormat*> readers = getSupportedReader(filename);
-      if (readers.empty()) {
-        throw ZException(fmt::format("File {} is not supported", filename));
-      } else {
-        std::string error;
-        for (auto reader : readers) {
-          try {
-            ZImgMetadata tmpMeta;
-            reader->readMetadata(filename, tmpMeta, imgSource.catScenes ? 0 : imgSource.scene);
-            meta.merge(tmpMeta);
-            return;
-          }
-          catch (const ZException& e) {
-            fmt::format_to(std::back_inserter(error),
-                           "\nTry read file {} as '{}' format, failed: {}",
-                           filename,
-                           reader->fullName(),
-                           e.what());
-          }
-        }
-        throw ZException(error);
-      }
-    }
-  } else {
-    auto it = m_ioFormats.find(imgSource.format);
-    if (it == m_ioFormats.end()) {
-      throw ZException(fmt::format("Read format '{}' is not supported", static_cast<int>(imgSource.format)));
-    }
-    CHECK(it->second);
-    if (!it->second->supportRead()) {
-      throw ZException(fmt::format("Read format '{}' is not supported", it->second->fullName()));
-    }
-    for (const auto& filename : imgSource.filenames) {
-      try {
-        ZImgMetadata tmpMeta;
-        it->second->readMetadata(filename, tmpMeta, imgSource.catScenes ? 0 : imgSource.scene);
-        meta.merge(tmpMeta);
-        return;
-      }
-      catch (const ZException& e) {
-        throw ZException(
-          fmt::format("Try read file {} as '{}' format, failed: {}", filename, it->second->fullName(), e.what()));
-      }
-    }
+  if (!imgSource.filenames.empty()) {
+    const auto& filename = imgSource.filenames.front();
+    readWithFormat(filename, imgSource.format, [&](ZImgFormat& reader) {
+      ZImgMetadata tmpMeta;
+      reader.readMetadata(filename, tmpMeta, imgSource.catScenes ? 0 : imgSource.scene);
+      meta.merge(tmpMeta);
+    });
   }
 }
 
@@ -564,50 +525,11 @@ void ZImgIO::readThumbnail(const QString& filename,
                            FileFormat format)
 {
   thumbnail.clear();
-
-  if (format == FileFormat::Unknown) {
-    std::vector<ZImgFormat*> readers = getSupportedReader(filename);
-    if (readers.empty()) {
-      throw ZException(fmt::format("File {} is not supported", filename));
-    } else {
-      std::string error;
-      for (auto reader : readers) {
-        try {
-          ZImgThumbernail tmpThumbnail;
-          reader->readThumbnail(filename, tmpThumbnail, region, scene);
-          tmpThumbnail.swap(thumbnail);
-          return;
-        }
-        catch (const ZException& e) {
-          fmt::format_to(std::back_inserter(error),
-                         "\nTry read file {} as '{}' format, failed: {}",
-                         filename,
-                         reader->fullName(),
-                         e.what());
-        }
-      }
-      throw ZException(error);
-    }
-  } else {
-    auto it = m_ioFormats.find(format);
-    if (it == m_ioFormats.end()) {
-      throw ZException(fmt::format("Read format '{}' is not supported", static_cast<int>(format)));
-    }
-    CHECK(it->second);
-    if (!it->second->supportRead()) {
-      throw ZException(fmt::format("Read format '{}' is not supported", it->second->fullName()));
-    }
-    try {
-      ZImgThumbernail tmpThumbnail;
-      it->second->readThumbnail(filename, tmpThumbnail, region, scene);
-      tmpThumbnail.swap(thumbnail);
-      return;
-    }
-    catch (const ZException& e) {
-      throw ZException(
-        fmt::format("Try read file {} as '{}' format, failed: {}", filename, it->second->fullName(), e.what()));
-    }
-  }
+  readWithFormat(filename, format, [&](ZImgFormat& reader) {
+    ZImgThumbernail tmpThumbnail;
+    reader.readThumbnail(filename, tmpThumbnail, region, scene);
+    tmpThumbnail.swap(thumbnail);
+  });
 }
 
 void ZImgIO::readImg(const QString& filename,
@@ -621,50 +543,11 @@ void ZImgIO::readImg(const QString& filename,
                      const ZImgReadOptions& readOptions)
 {
   img.clear();
-
-  if (format == FileFormat::Unknown) {
-    std::vector<ZImgFormat*> readers = getSupportedReader(filename);
-    if (readers.empty()) {
-      throw ZException(fmt::format("File {} is not supported", filename));
-    } else {
-      std::string error;
-      for (auto reader : readers) {
-        try {
-          ZImg tmpImg;
-          reader->readImg(filename, tmpImg, region, scene, xRatio, yRatio, zRatio, readOptions);
-          tmpImg.swap(img);
-          return;
-        }
-        catch (const ZException& e) {
-          fmt::format_to(std::back_inserter(error),
-                         "\nTry read file {} as '{}' format, failed: {}",
-                         filename,
-                         reader->fullName(),
-                         e.what());
-        }
-      }
-      throw ZException(error);
-    }
-  } else {
-    auto it = m_ioFormats.find(format);
-    if (it == m_ioFormats.end()) {
-      throw ZException(fmt::format("Read format '{}' is not supported", static_cast<int>(format)));
-    }
-    CHECK(it->second);
-    if (!it->second->supportRead()) {
-      throw ZException(fmt::format("Read format '{}' is not supported", it->second->fullName()));
-    }
-    try {
-      ZImg tmpImg;
-      it->second->readImg(filename, tmpImg, region, scene, xRatio, yRatio, zRatio, readOptions);
-      tmpImg.swap(img);
-      return;
-    }
-    catch (const ZException& e) {
-      throw ZException(
-        fmt::format("Try read file {} as '{}' format, failed: {}", filename, it->second->fullName(), e.what()));
-    }
-  }
+  readWithFormat(filename, format, [&](ZImgFormat& reader) {
+    ZImg tmpImg;
+    reader.readImg(filename, tmpImg, region, scene, xRatio, yRatio, zRatio, readOptions);
+    tmpImg.swap(img);
+  });
 }
 
 void ZImgIO::readImgPixelsOnly(const QString& filename,
@@ -1253,17 +1136,6 @@ bool ZImgIO::fileExtensionWriteSupported(const QString& filename) const
     }
   }
   return false;
-}
-
-std::vector<ZImgFormat*> ZImgIO::getSupportedReader(const QString& filename) const
-{
-  std::vector<ZImgFormat*> res;
-  for (const auto& fmt : m_ioFormats) {
-    if (fmt.second->canRead(filename)) {
-      res.push_back(fmt.second.get());
-    }
-  }
-  return res;
 }
 
 std::vector<ZImgFormat*> ZImgIO::getSupportedWriter(const QString& filename) const

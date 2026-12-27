@@ -157,6 +157,9 @@ public:
     return arr;
   }
 
+Q_SIGNALS:
+  void histogramImageChanged();
+
 protected:
   QWidget* actualCreateWidget(QWidget* parent) override;
 
