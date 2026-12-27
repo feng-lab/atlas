@@ -1774,9 +1774,9 @@ Notes
 - Fast vs Full-Resolution
   - On load, Atlas first decides whether the source fits GPU-resident rendering by calling `Z3DGpuInfo::getDataScaleForTexture(...)`.
     `Z3DImg::isVolumeDownsampled()` reflects that GPU-fit decision only.
-  - When paging is required for a 3D volume, `Z3DImg::readVolumes()` uses a separate fast-preview cap policy instead of
-    reusing the GPU-fit scale. The preview cap is controlled by `--atlas_3d_preview_max_dimension` (default `512`) and
-    does not change whether the volume is treated as paged.
+  - Preview dimensions are independent of the paging decision. Finish cancellable preview
+    work before publishing display ranges. A cancelled edit must leave the previous ranges,
+    channel images and page mappings consistent. See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md).
   - The UI toggle “Full Resolution Rendering” switches the filter/renderer into a progressive mode that:
     1) Renders a fast result first (downsampled path) for instant feedback.
     2) Iteratively fills a GPU cache of full-res blocks and accumulates a refined image across rounds per channel.

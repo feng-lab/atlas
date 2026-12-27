@@ -173,13 +173,16 @@ Image Management
 - Source and scaling
   - `Z3DImg` wraps a `ZImgPack` source and first determines whether the full dataset fits GPU-resident rendering via `Z3DGpuInfo::getDataScaleForTexture(...)`. Inputs are treated as downsampled/paged only when they exceed the current GPU texture-size or memory constraints.
     - See `Z3DImg::Z3DImg` and `Z3DImg::setScale` in `src/atlas/z3dimg.cpp`.
-  - For paged 3D volumes, the fast preview volume uses a separate preview-cap policy instead of reusing the GPU-fit scale so `Z3DImg::readVolumes()` stays cheap to build. This preview cap is controlled by `--atlas_3d_preview_max_dimension` (default `512`) and does not affect `Z3DImg::isVolumeDownsampled()`.
+  - For paged 3D volumes, `--atlas_3d_preview_max_dimension` limits the fast preview independently of the GPU-fit scale. It does not affect `Z3DImg::isVolumeDownsampled()`.
   - Effective preview volume dimensions and spacing are recorded as `m_volumeDimension` and `m_volumeSpacing`. Downsampled status governs fast vs. progressive path.
 - Channels and textures
-  - `Z3DImg::readVolumes()` maps each channel's display range to R8 for both the resident
+  - `Z3DImg::setChannelDisplayRanges()` maps each channel's display range to R8 for both the resident
     volume and the paged preview. For 8-bit images the renderer shares the original
     pixels when all source channels are available and use the full range. Otherwise it
     builds separate channel images from the original intensities.
+  - For a local image, editing a range invalidates the preview texture and page mappings
+    only for the affected channels, even if a change of CPU storage replaces other views.
+    A Neuroglancer preview refreshes every channel because a missing chunk can become available.
   - Array layer limits cap the channel count. `Z3DImg::channelTexture()` creates each
     OpenGL texture on demand and refreshes it when the channel's generation changes.
   - `Z3DImg::switchRendererBackend` drops the old uploader and context-bound textures. Even when both

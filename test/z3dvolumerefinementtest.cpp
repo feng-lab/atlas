@@ -1,15 +1,21 @@
 #include "z3dvolumerefinement.h"
 #include "z3dimg.h"
+#include "z3drenderglobalstate.h"
+#include "zexception.h"
 #include "zglmutils.h"
 #include "zimgregioncache.h"
+#include "zneuroglancerprecomputed.h"
+#include "zremoteobjectstore.h"
 
 #include <gtest/gtest.h>
 
 #include <QTemporaryDir>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <string_view>
 #include <vector>
 
 namespace nim::volume_refinement {
@@ -52,6 +58,7 @@ TEST(Z3DVolumeRefinementTest, EightBitVolumesApplyPerChannelRangesWithoutChangin
     }
     const auto initial = volume.channelImageShared(0);
     ASSERT_EQ(*initial, source.createView(0, 0));
+    const auto secondGeneration = channels == 2 ? volume.volumeGeneration(1) : 0;
     auto edited = full;
     edited[0] = glm::dvec2(60., 160.);
     volume.setChannelDisplayRanges(edited);
@@ -62,15 +69,115 @@ TEST(Z3DVolumeRefinementTest, EightBitVolumesApplyPerChannelRangesWithoutChangin
     if (channels == 2) {
       EXPECT_EQ(*volume.channelImageShared(1), source.createView(1, 0));
       EXPECT_NE(volume.channelImageShared(1)->channelData<uint8_t>(0), cached->channelData<uint8_t>(1));
+      EXPECT_EQ(volume.volumeGeneration(1), secondGeneration);
     }
     volume.setChannelDisplayRanges(full);
     EXPECT_EQ(*volume.channelImageShared(0), *initial);
     EXPECT_EQ(*initial, source.createView(0, 0));
     EXPECT_EQ(*cached, source);
+    if (channels == 2) {
+      EXPECT_EQ(volume.volumeGeneration(1), secondGeneration);
+    }
     for (size_t c = 0; c < channels; ++c) {
       EXPECT_EQ(volume.channelImageShared(c)->channelData<uint8_t>(0), cached->channelData<uint8_t>(c));
     }
   }
+}
+
+TEST(Z3DVolumeRefinementTest, CancelledRangeEditLeavesMappingsValidForRetry)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("ranges.nim"));
+  ZImg source(ZImgInfo(2049, 9, 3, 3, 1, 2, VoxelFormat::Unsigned));
+  source.fill(1024);
+  source.save(path, FileFormat::HDF5Img);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::HDF5Img));
+  const std::vector<glm::dvec2> initial(3, glm::dvec2(0., 4095.));
+  constexpr Z3DPagingCacheBudget budget{64u * 64 * 64, 32u * 32 * 32 * sizeof(glm::uvec4)};
+  Z3DImg volume(pack, glm::vec3(1.f), initial, budget);
+  ASSERT_TRUE(volume.isVolumeDownsampled());
+  volume.setChannelDisplayRanges(initial);
+  const auto first = volume.channelImageShared(0);
+  const auto second = volume.channelImageShared(1);
+  const auto firstPages = volume.pageCacheGeneration(0);
+  const auto secondPages = volume.pageCacheGeneration(1);
+  const auto thirdPages = volume.pageCacheGeneration(2);
+  const auto secondVolume = volume.volumeGeneration(1);
+  auto edited = initial;
+  edited[0].y = 2047.;
+  edited[2].x = 512.;
+
+  auto& state = Z3DRenderGlobalState::instance();
+  const auto checkpoint = state.idleCancellationCheckpoint();
+  ASSERT_TRUE(checkpoint);
+  const auto cancellation = state.tryAcquireCancellationSource(*checkpoint);
+  ASSERT_TRUE(cancellation);
+  cancellation->requestCancellation();
+  EXPECT_THROW(volume.setChannelDisplayRanges(edited), ZCancellationException);
+  state.releaseCancellationSource(cancellation);
+  EXPECT_EQ(volume.displayRange(0), initial[0]);
+  EXPECT_EQ(volume.displayRange(2), initial[2]);
+  EXPECT_EQ(volume.channelImageShared(0), first);
+  EXPECT_EQ(volume.pageCacheGeneration(0), firstPages);
+  EXPECT_EQ(volume.pageCacheGeneration(2), thirdPages);
+
+  volume.setChannelDisplayRanges(edited);
+  EXPECT_EQ(volume.displayRange(0), edited[0]);
+  EXPECT_GT(*volume.channelImageShared(0)->data<uint8_t>(0), *first->data<uint8_t>(0));
+  EXPECT_GT(volume.pageCacheGeneration(0), firstPages);
+  EXPECT_GT(volume.pageCacheGeneration(2), thirdPages);
+  EXPECT_EQ(volume.pageCacheGeneration(1), secondPages);
+  EXPECT_EQ(volume.volumeGeneration(1), secondVolume);
+  EXPECT_EQ(volume.channelImageShared(1), second);
+
+  // Reclaiming the unchanged channel still invalidates its mappings independently.
+  volume.invalidateVulkanPagedImageCache(1, 0);
+  const auto reclaimed = volume.pageCacheGeneration(1);
+  EXPECT_GT(reclaimed, secondPages);
+  volume.setChannelDisplayRanges(initial);
+  EXPECT_EQ(volume.pageCacheGeneration(1), reclaimed);
+  EXPECT_EQ(volume.channelImageShared(1), second);
+  EXPECT_EQ(*volume.channelImageShared(0), *first);
+}
+
+TEST(Z3DVolumeRefinementTest, SameRangesRetryIncompleteRemotePreview)
+{
+  struct Store final : ZRemoteObjectStore
+  {
+    bool available = false;
+
+    folly::coro::Task<std::optional<ZHttpGetBytesResult>> getBytes(ZHttpGetRequest request) const override
+    {
+      ZHttpGetBytesResult response;
+      response.status = 200;
+      if (request.url.ends_with("/info")) {
+        constexpr std::string_view info =
+          R"({"type":"image","data_type":"uint8","num_channels":2,"scales":[{"key":"0","encoding":"raw",)"
+          R"("resolution":[1,1,1],"size":[8,8,4],"voxel_offset":[0,0,0],"chunk_sizes":[[8,8,4]]}]})";
+        response.body.assign(info.begin(), info.end());
+      } else if (available) {
+        response.body.assign(8 * 8 * 4 * 2, 123);
+      } else {
+        response.status = 503;
+      }
+      co_return response;
+    }
+  };
+  auto store = std::make_shared<Store>();
+  ZImgPack pack(ZNeuroglancerPrecomputedVolume::open(QStringLiteral("https://example.invalid/ranges/"),
+                                                     std::chrono::seconds(1),
+                                                     store));
+  const std::vector<glm::dvec2> full(2, glm::dvec2(0., 255.));
+  Z3DImg volume(pack, glm::vec3(1.f), full, {});
+  volume.setChannelDisplayRanges(full);
+  ASSERT_TRUE(volume.previewWarning());
+  const auto generation = volume.volumeGeneration(1);
+  store->available = true;
+  volume.setChannelDisplayRanges(full);
+  EXPECT_FALSE(volume.previewWarning());
+  EXPECT_GT(volume.volumeGeneration(1), generation);
+  EXPECT_EQ(*volume.channelImageShared(1)->data<uint8_t>(0), 123);
 }
 
 TEST(Z3DVolumeRefinementTest, SharedChannelOutlivesPreviewEvictionAndVolume)

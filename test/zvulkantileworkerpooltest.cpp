@@ -5561,6 +5561,79 @@ TEST(Z3DImagePagingTest, OpenGLCameraReturnPreservesPagedMipAndSliceAfterSlotReu
   runPagedCameraReturnSmoke(RenderBackend::OpenGL);
 }
 
+void checkPagedChannelRangeEdits(RenderBackend backend)
+{
+  auto application = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  ASSERT_TRUE(setCommandLineOption("atlas_log_3d_paging_frame_stats", "true"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("ranges.nim"));
+  // Exceed the resident texture limit but keep the view inside a single
+  // brick per channel. Both channels remain nonempty after the range edit.
+  ZImg volume(ZImgInfo(2049, 16, 16, 2));
+  volume.fill(96);
+  volume.save(path, FileFormat::HDF5Img);
+  ZDoc doc;
+  QString error;
+  const auto id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 0, 0));
+  doc.imgDoc().setImgChannelColor(id, 1, col4(0, 255, 0));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+  engine.camera().setCamera({30.f, 8.f, -72.f}, {30.f, 8.f, 8.f}, {0.f, -1.f, 0.f});
+  engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 1000.f);
+  json::object state;
+  engine.write(id, state);
+  state["Full Resolution Rendering Bool"] = true;
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  const auto output = directory.filePath(QStringLiteral("range.png"));
+  const auto capture = [&](double maximum, bool visible, int expectedBlocks) {
+    state["Channel 1 Display Range DoubleSpan"] = json::array{0., maximum};
+    state["Show Channel 1 Bool"] = visible;
+    engine.read(id, state);
+    const ScopedLogCapture uploads("  GPU uploads:", absl::LogSeverity::kInfo);
+    const ScopedLogCapture blocks(" blocks=" + std::to_string(expectedBlocks) + " page_directory=",
+                                  absl::LogSeverity::kInfo);
+    EXPECT_TRUE(engine.takeFixedSizeScreenShot(output, 64, 64));
+    EXPECT_EQ(uploads.count(), expectedBlocks == 0 ? 0u : 1u);
+    EXPECT_EQ(blocks.count(), uploads.count());
+    return QImage(output);
+  };
+  const auto initial = capture(255., true, 2);
+  const auto edited = capture(128., true, 1);
+  ASSERT_EQ(initial.size(), QSize(64, 64));
+  ASSERT_EQ(edited.size(), initial.size());
+  EXPECT_GT(qRed(edited.pixel(32, 32)), qRed(initial.pixel(32, 32)));
+  EXPECT_GT(qGreen(edited.pixel(32, 32)), 0);
+  const auto hidden = capture(128., false, 0);
+  EXPECT_NE(hidden, edited);
+  EXPECT_EQ(capture(255., false, 0), hidden);
+  EXPECT_EQ(capture(255., true, 1), initial);
+}
+
+TEST(ZVulkanImagePagingTest, RangeEditsPreserveOtherChannels)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test paged range edits";
+  }
+  checkPagedChannelRangeEdits(RenderBackend::Vulkan);
+}
+
+TEST(Z3DImagePagingTest, OpenGLRangeEditsPreserveOtherChannels)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test paged range edits";
+  }
+  checkPagedChannelRangeEdits(RenderBackend::OpenGL);
+}
+
 void runVolumeCapacitySmoke(bool compute, int size)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded();

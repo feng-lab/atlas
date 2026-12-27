@@ -12,7 +12,7 @@ class ZImg;
 // Dedicated persistent on-disk cache for raw downsampled preview volumes.
 //
 // Motivation:
-// - Z3DImg::readVolumes() builds a downsampled "fast preview" volume for rendering.
+// - Z3DImg builds a downsampled preview for rendering.
 // - This operation can be expensive for tiled/disk-backed datasets.
 // - Unlike paging bricks (ZImgRegionCache), the preview volume is a whole-volume read.
 //

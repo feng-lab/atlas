@@ -298,8 +298,7 @@ public:
   // Reuse source pixels from memory or disk. Read spacing, timestamps and channel
   // descriptions from the pack, since the preview cache stores only voxel data and layout.
   //
-  // This is intended for the fast 3D preview volume built by Z3DImg::readVolumes().
-  // Best-effort: cache failures degrade to the regular resizedImg() path.
+  // If the cache fails, build the preview from the source.
   std::shared_ptr<const ZImg> resizedImgCached(size_t width, size_t height, size_t depth, size_t t) const;
 
   // Coroutine-based variant of resizedImgCached() for cancellation-aware call sites.

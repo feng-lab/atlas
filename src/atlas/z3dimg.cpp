@@ -795,23 +795,6 @@ void Z3DImg::setScale(const glm::vec3& scale)
   }
 }
 
-void Z3DImg::setChannelDisplayRanges(const std::vector<glm::dvec2>& displayRanges)
-{
-  m_channelDisplayRanges = displayRanges;
-  for (const auto& dr : m_channelDisplayRanges) {
-    VLOG(1) << dr;
-  }
-  CHECK(m_imgPack.imgInfo().numChannels == m_channelDisplayRanges.size())
-    << m_imgPack.imgInfo().numChannels << " " << m_channelDisplayRanges.size();
-  readVolumes();
-
-  if (m_isVolumeDownsampled) {
-    for (size_t c = 0; c < m_nChannels; ++c) {
-      resetCacheSystem(c);
-    }
-  }
-}
-
 void Z3DImg::setBlockIDGeometryUniforms(Z3DShaderProgram& shader) const
 {
   shader.setUniformArray("image_dimensions", m_imageDimensions.data(), m_numLevels);
@@ -1373,56 +1356,78 @@ Z3DImg::PageFillResult Z3DImg::fillSlicePages(const std::vector<uint32_t>& block
 
 // #define ATLAS_uploadImageCache_USE_MPMCQueue
 
-void Z3DImg::readVolumes()
+void Z3DImg::setChannelDisplayRanges(const std::vector<glm::dvec2>& displayRanges)
 {
-  if (m_channelResources.size() != m_nChannels) {
-    m_channelResources.resize(m_nChannels);
+  CHECK_EQ(m_imgPack.imgInfo().numChannels, displayRanges.size());
+  // A local pack represents one snapshot. Remote chunks can become available
+  // between reads, including after a sparse miss or an incomplete preview.
+  const bool refreshAll = m_channelResources.empty() || m_imgPack.isNeuroglancerPrecomputed();
+  if (!refreshAll && displayRanges == m_channelDisplayRanges) {
+    return;
   }
 
-  if (m_volumeGenerations.size() != m_nChannels) {
-    m_volumeGenerations.assign(m_nChannels, 0);
-  }
-  ensurePageCacheGenerations();
-
-  const folly::CancellationToken cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
-  std::shared_ptr<const ZImg> img;
+  const auto cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
+  ZImgPack::PreviewBuildResult preview;
   try {
-    auto cpuExecutor = folly::getGlobalCPUExecutor();
     auto task = folly::coro::co_withCancellation(
       cancellationToken,
       m_imgPack.resizedImgCachedAsync(m_volumeDimension.x, m_volumeDimension.y, m_volumeDimension.z, 0));
-    ZImgPack::PreviewBuildResult previewResult =
-      folly::coro::blockingWait(folly::coro::co_withExecutor(cpuExecutor, std::move(task)));
-    img = std::move(previewResult.image);
-    m_previewWarning = std::move(previewResult.warning);
+    preview = folly::coro::blockingWait(folly::coro::co_withExecutor(folly::getGlobalCPUExecutor(), std::move(task)));
   }
   catch (const folly::OperationCancelled&) {
-    // co_withCancellation reports cancellation via folly::OperationCancelled.
-    // Translate to Atlas' cancellation type so the renderer can unwind.
     throw ZCancellationException();
   }
+  const auto& img = preview.image;
   CHECK(img);
 
-  // Even one shared view would keep the whole source alive alongside converted
-  // channels, so share only when every channel can use the original pixels.
-  const bool sharePixels = img->isType<uint8_t>() && img->numChannels() == m_nChannels &&
-                           std::ranges::all_of(m_channelDisplayRanges, [](const glm::dvec2& range) {
-                             return range == glm::dvec2(0., 255.);
-                           });
+  // Switching between shared and converted storage replaces every CPU view.
+  // Otherwise one unchanged channel would keep the whole source alive.
+  const auto canShare = [&](const auto& ranges) {
+    return img->isType<uint8_t>() && img->numChannels() == m_nChannels &&
+           std::ranges::all_of(ranges, [](const glm::dvec2& range) {
+             return range == glm::dvec2(0., 255.);
+           });
+  };
+  const bool sharePixels = canShare(displayRanges);
+  const bool storageChanged = sharePixels != canShare(m_channelDisplayRanges);
+  const auto pixelsChanged = [&](size_t c) {
+    return refreshAll || displayRanges[c] != m_channelDisplayRanges[c];
+  };
+
+  // Finish cancellable work before publishing any ranges or invalidating mappings.
+  std::vector<std::shared_ptr<const ZImg>> replacements(m_nChannels);
   for (size_t c = 0; c < m_nChannels; ++c) {
-    auto& channel = m_channelResources[c];
-    if (sharePixels) {
-      channel.image = sharedR8Channel(img, c);
-    } else {
-      const auto range = m_channelDisplayRanges[c];
-      const auto view = img->createView(static_cast<index_t>(c), 0);
-      channel.image = std::make_shared<ZImg>(view.convertTo<uint8_t>(range.x, range.y));
+    if (!storageChanged && !pixelsChanged(c)) {
+      continue;
     }
-    channel.dimensions = glm::uvec3(static_cast<uint32_t>(channel.image->width()),
-                                    static_cast<uint32_t>(channel.image->height()),
-                                    static_cast<uint32_t>(channel.image->depth()));
-    ++m_volumeGenerations[c];
+    maybeCancel(cancellationToken);
+    if (sharePixels) {
+      replacements[c] = sharedR8Channel(img, c);
+    } else {
+      const auto range = displayRanges[c];
+      const auto view = img->createView(static_cast<index_t>(c), 0);
+      replacements[c] = std::make_shared<ZImg>(view.convertTo<uint8_t>(range.x, range.y));
+    }
   }
+  maybeCancel(cancellationToken);
+
+  m_channelResources.resize(m_nChannels);
+  for (size_t c = 0; c < m_nChannels; ++c) {
+    if (replacements[c]) {
+      auto& channel = m_channelResources[c];
+      channel.image = std::move(replacements[c]);
+      channel.dimensions = glm::uvec3(img->width(), img->height(), img->depth());
+    }
+    // GPU generations describe pixel contents, independent of CPU ownership.
+    if (pixelsChanged(c)) {
+      ++m_volumeGenerations[c];
+      if (m_isVolumeDownsampled) {
+        resetCacheSystem(c);
+      }
+    }
+  }
+  m_channelDisplayRanges = displayRanges;
+  m_previewWarning = std::move(preview.warning);
 }
 
 bool Z3DImg::insertPageTableBlockToCache(size_t c,

@@ -2312,19 +2312,35 @@ The resident image reached full detail on the first render.
 | Mixed paged scene | 247 → 234 | 258 → 241 |
 | Resident image | 127 → 104 | 227 → 203 |
 
-### Investigate retaining unrelated channels during display-range edits
+### Keep unchanged local channels resident during range edits
 
-Changing one range currently resets every channel's page cache. An isolated
-experiment kept the other two channels mapped on one image from `testscene1.scene`
-with all three channels visible. Changing the first range from 0–255 to 20–180
-reduced uploads from 1,027 bricks to 313, saving 178.5 MiB of voxel transfers.
-Median time to full detail at 4K fell from 85 to 68 ms on Vulkan and from 344 to
-223 ms on OpenGL on the M5 Pro, with four warm runs per build in opposite orders.
+The M5 Pro comparison used one three-channel image from `testscene1.scene` with
+all channels visible, a copy scaled by 16 into a 12-bit range in a 16-bit
+container, and a resident LSM from `testscene4.scene`. The copy exercises
+conversion using the same source intensities. Times are medians to full detail
+at 4K after editing the first channel, with four warm runs per build in opposite
+orders.
 
-Preview and final images matched through editing, hiding, restoring the range
-and showing the channel again. Before adopting this, check cancelled edits,
-incomplete preview retries and cache reclamation. A cancelled edit must leave
-the previous ranges associated with any retained mappings.
+| Workload | Vulkan, before → after (ms) | OpenGL, before → after (ms) |
+| --- | ---: | ---: |
+| Paged 8-bit | 84.8 → 64.7 | 335.6 → 198.9 |
+| Paged 12-bit fixture | 101.2 → 57.8 | 361.0 → 196.1 |
+| Resident 8-bit | 97.2 → 87.7 | 237.0 → 140.4 |
+
+Both paged cases uploaded 313 bricks instead of 1,027 on the first edit.
+Restoring the range while hidden saved another 714 uploads. Each change avoided
+178.5 MiB of voxel transfers. Across the eight-state sequence, OpenGL peak process
+memory rose by 40 and 31 MiB respectively. Vulkan peaks were flat or lower.
+In a longer OpenGL check on the 12-bit fixture, sampled memory peaked at
+8,548 MiB versus 8,469 MiB previously. The new build's peak changed by only
+4 MiB from the second to the ninth cycle. The cause of the extra memory is open.
+
+All 384 measured states matched the previous build at preview and full detail.
+A 12-frame 4K animation with range and visibility keys reduced uploads from
+83,366 to 30,602 bricks per backend with identical frames. The standard 50-frame
+export also matched on both backends. Under a 1,680 MiB Vulkan residency limit,
+one unchanged channel lost its backing. Atlas restored its 357 bricks and kept
+the other unchanged channel mapped. All ten states matched.
 
 ## Release checks
 
