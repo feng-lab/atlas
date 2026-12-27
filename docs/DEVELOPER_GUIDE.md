@@ -441,6 +441,8 @@ Neuroglancer Precomputed (HTTP)
     - Runtime LOD selection uses the stable engine output size (propagated to filters via `updateSize()`) as its screen-space input. It must not depend on the filter's transient per-pass viewport, because compositor passes temporarily override that state (and the Vulkan path restores it after recording), which can otherwise stall async refinement until another camera move re-dirties the filter.
     - The runtime LOD scheduler keeps the current desired row frontier separate from async dispatch. Selection updates the stored frontier, and row completion only frees capacity plus re-pumps that frontier; cancellation never chooses retry rows on its own. This prevents backend switches or rapid view changes from leaving desired rows stranded in a "not loaded, not in flight" gap once cancelled work drains.
     - Interaction is intentionally biased toward responsiveness: while the camera is moving, Atlas uses a looser detail cutoff; after a short idle debounce it requests finer visible chunks. Non-multiscale mesh sources stay on the static import path.
+    - A deferred mesh has no usable cut limits until its manifest arrives. Preserve local cuts during
+      loading, then constrain the latest values to the mesh bounds. Untouched endpoints follow the bounds.
     - Resolve all visible mesh manifests before selecting export detail or sharing the camera with tile workers.
       Each engine shares one loading window across visible meshes. Group small selections within the idle
       row and byte budgets. A larger selection keeps its own rolling row window. Workers load immutable

@@ -2060,6 +2060,11 @@ peeling with Vulkan PPLL.
   Over four drags per version in opposite orders, median press-to-first-changed-paint time
   fell from 109 to 76 ms with PPLL and 102 to 69 ms with weighted average. OpenGL showed
   no clear timing change. The final camera positions matched.
+- [x] **Restore cuts independently of mesh arrival order.** With 69 streamed meshes from
+  `testsene7.scene`, empty and warm HTTP caches yielded 204 different local cut settings
+  and 61 coverage differences. Both APIs now restore all 207 saved spans and reproduce
+  their respective 4K images across load orders. Reapplying the saved cuts after loading
+  changed no pixels. Coverage agrees across APIs.
 - [x] **Separate depth precision from transparency in mixed geometry.** At one shifted pose
   in the tree scene, 24,351 pixels differed by more than eight RGB levels across APIs
   with weighted average. Just 29 exceeded that threshold between Vulkan DDP and PPLL.

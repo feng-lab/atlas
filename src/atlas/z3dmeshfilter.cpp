@@ -753,6 +753,15 @@ void Z3DMeshFilter::setExternalSourceState(json::value sourceJson,
   resetRuntimeNeuroglancerLodState();
   m_runtimeNgRemoteContext = std::move(remoteContext);
   m_runtimeNgSourceKey = *keyOpt;
+  if (notTransformedBoundBox().empty()) {
+    // The placeholder has no bounds. Keep scene, animation and worker edits
+    // in the actual parameters until the manifest supplies the slider limits.
+    m_waitingForCutBounds = true;
+    for (auto* cut : {&m_xCut, &m_yCut, &m_zCut}) {
+      cut->setVisible(false);
+      cut->setRangeKeepIfMinMax(std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max());
+    }
+  }
   applyRuntimeNeuroglancerVoxelAspectScale(*keyOpt);
   startRuntimeNeuroglancerOpen();
 }
@@ -1009,6 +1018,31 @@ void Z3DMeshFilter::updateNotTransformedBoundBoxImpl()
   for (auto& mesh : m_origMeshList) {
     m_notTransformedBoundBox.expand(mesh->boundBox());
   }
+}
+
+void Z3DMeshFilter::expandCutRange()
+{
+  if (!m_waitingForCutBounds) {
+    Z3DBoundedFilter::expandCutRange();
+    return;
+  }
+  const auto& bounds = notTransformedBoundBox();
+  if (bounds.empty() && m_runtimeNgSourceKey && !m_runtimeNgManifest) {
+    return;
+  }
+  // Replace the provisional limits with the same padded range a new filter
+  // would expand from zero. Only untouched endpoints follow the new bounds.
+  m_waitingForCutBounds = false;
+  const auto restore = [&](ZFloatSpanParameter& cut, int axis) {
+    const float low = bounds.empty() ? 0.f : std::min(0.f, float(std::floor(bounds.minCorner[axis]) - 1));
+    const float high = bounds.empty() ? 0.f : std::max(0.f, float(std::ceil(bounds.maxCorner[axis]) + 1));
+    cut.setRangeKeepIfMinMax(low, high);
+    cut.setVisible(true);
+  };
+  restore(m_xCut, 0);
+  restore(m_yCut, 1);
+  restore(m_zCut, 2);
+  setClipPlanes();
 }
 
 void Z3DMeshFilter::prepareColor()

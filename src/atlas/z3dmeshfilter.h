@@ -156,6 +156,8 @@ protected:
   // void updateAxisAlignedBoundBoxImpl() override;
   void updateNotTransformedBoundBoxImpl() override;
 
+  void expandCutRange() override;
+
   void updateMeshVisibleState();
 
 private:
@@ -317,6 +319,7 @@ private:
   QTimer m_runtimeNgIdleTimer;
   uint64_t m_runtimeNgEpoch = 0;
   bool m_runtimeNgBaseReady = false;
+  bool m_waitingForCutBounds = false;
   bool m_runtimeNgInteractionActive = false;
   bool m_runtimeNgSelectionDirty = false;
   bool m_runtimeNgStereo = false;

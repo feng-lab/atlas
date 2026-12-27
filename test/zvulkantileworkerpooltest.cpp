@@ -6468,13 +6468,36 @@ void runMeshLodExportSmoke(RenderBackend backend)
   });
   setOrthographicTestView(engine, -134.f);
   const QString output = directory.filePath("mesh.png");
+  // Scene cuts can arrive before the manifest, then change again while
+  // streaming. Saving at either point must preserve the latest values.
+  json::object defaults;
+  engine.write(id, defaults);
+  auto cuts = defaults;
+  cuts["X Cut FloatSpan"] = json::array{32., 64.};
+  engine.read(id, cuts);
+  cuts["X Cut FloatSpan"] = json::array{0., 96.};
+  cuts["Y Cut FloatSpan"] = json::array{12., 84.};
+  engine.read(id, cuts);
+  const auto checkCuts = [&] {
+    json::object saved;
+    engine.write(id, saved);
+    for (auto axis : {"X Cut FloatSpan", "Y Cut FloatSpan"}) {
+      EXPECT_EQ(saved.at(axis), cuts.at(axis));
+    }
+  };
+  checkCuts();
   EXPECT_FALSE(engine.takeFixedSizeScreenShot(output, 320, 240));
   EXPECT_FALSE(QFileInfo::exists(output));
   // A deferred manifest must contribute its full Z bounds to camera clipping
   // even before a fragment has been decoded or callbacks have run.
   EXPECT_GE(engine.camera().get().farDist(), 134.f + 96.f);
+  checkCuts();
+  engine.read(id, defaults);
   json::object state;
   engine.write(id, state);
+  EXPECT_EQ(state.at("X Cut FloatSpan"), (json::array{-1., 129.}));
+  EXPECT_EQ(state.at("Y Cut FloatSpan"), (json::array{-1., 97.}));
+  EXPECT_EQ(state.at("Z Cut FloatSpan"), (json::array{-1., 97.}));
   state["Visible Bool"] = false;
   engine.read(id, state);
   const QString hidden = directory.filePath("hidden.png");
