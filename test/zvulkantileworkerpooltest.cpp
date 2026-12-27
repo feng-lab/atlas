@@ -2453,6 +2453,24 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
     EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), 120, 1);
     if (capture) {
       (reverse ? capture->reverse : capture->forward) = pixels;
+    } else {
+      // Only the endpoint contributes. In the forward view the final brick
+      // has just one sample, which must be composited before returning.
+      Z3DTransferFunctionParameter red(QStringLiteral("Transfer Function 1"));
+      red.get().setKeys({ZColorMapKey(0., glm::col4(0, 0, 0, 0)),
+                         ZColorMapKey(0.1, glm::col4(0, 0, 0, 0)),
+                         ZColorMapKey(0.4, glm::col4(255, 0, 0, 255)),
+                         ZColorMapKey(1., glm::col4(255, 0, 0, 255))});
+      auto dvr = state;
+      dvr["Compositing StringIntOption"] = "Direct Volume Rendering";
+      dvr["Transfer Function 1 3DTransferFunction"] = red.jsonValue();
+      engine.read(id, dvr);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+      const auto color = QImage(output).pixelColor(size / 2, size / 2);
+      EXPECT_NEAR(color.red(), 255, 1);
+      EXPECT_NEAR(color.green(), 0, 1);
+      EXPECT_NEAR(color.blue(), 0, 1);
+      engine.read(id, state);
     }
   }
   if (capture && backend == RenderBackend::Vulkan) {

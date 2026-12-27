@@ -1459,7 +1459,8 @@ std::string Z3DImgRaycasterRenderer::prepareShaderHeader(const PagedShaderKey& k
 
   switch (m_compositingModeValue) {
     case ImgCompositingMode::DirectVolumeRendering:
-      header.append("#define COMPOSITING(result, color, currentRayLength, rayDepth) "
+      header.append("#define DVR\n"
+                    "#define COMPOSITING(result, color, currentRayLength, rayDepth) "
                     "compositeDVR(result, color, currentRayLength, rayDepth);\n");
       break;
     case ImgCompositingMode::IsoSurface:

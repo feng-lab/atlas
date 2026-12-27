@@ -78,6 +78,21 @@ vec4 compositeXRay(in vec4 curResult, in vec4 color, in float currentRayLength, 
   return curResult + color;
 }
 
+#ifndef MIP
+void compositeSample(float voxel, float t, inout vec4 result, inout float rayDepth, inout bool finished)
+{
+  vec4 color = textureLod(transfer_function, voxel, 0.0);
+  if (color.a > 0.0) {
+    color.a /= sampling_rate;
+    result = COMPOSITING(result, color, t, rayDepth);
+    if (result.a >= 1.0) {
+      result.a = 1.0;
+      finished = true;
+    }
+  }
+}
+#endif
+
 #ifdef MIP
 void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
   inout float currentRayLength, inout bool finished, inout float ch1V, inout float rayDepth)
@@ -108,17 +123,7 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
       finished = ch1V >= 1.0;
 #endif
 #else
-      vec4 color = texture(transfer_function, voxel);
-
-      if (color.a > 0.0) {
-        // Scale opacity by sampling rate to keep integration stable
-        color.a /= sampling_rate;
-        result = COMPOSITING(result, color, currentRayLength, rayDepth);
-        if (result.a >= 1.0) {
-          result.a = 1.0;
-          finished = true;
-        }
-      }
+      compositeSample(voxel, currentRayLength, result, rayDepth, finished);
 #endif // MIP
 
       currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
@@ -142,6 +147,10 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
   // The outer loop already selected this brick. Reuse its origin for bounds and addressing.
   uvec3 blockOrigin = pageTableCoord * image_block_size;
 
+#if defined(DVR) && defined(ATLAS_PAGED_HARDWARE)
+  float pendingT = -1.0;
+  float pendingVoxel = 0.0;
+#endif
   for (int sampleIndex = 0; sampleIndex < atlasSamplesPerBlockPass; ++sampleIndex) {
     uvec3 localVoxel = voxelCoord - blockOrigin;
     if (finished || currentRayLength > 1.0 ||
@@ -166,17 +175,16 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     }
     finished = ch1V >= 1.;
 #endif
-#else
-    vec4 color = texture(transfer_function, voxel);
-
-    if (color.a > 0.0) {
-      color.a /= sampling_rate;
-      result = COMPOSITING(result, color, currentRayLength, rayDepth);
-      if (result.a >= 1.0) {
-        result.a = 1.0;
-        finished = true;
-      }
+#elif defined(DVR) && defined(ATLAS_PAGED_HARDWARE)
+    // Overlap this voxel fetch with the previous sample's transfer lookup.
+    // Keep each voxel's original ray position for first-hit depth.
+    if (sampleIndex > 0) {
+      compositeSample(pendingVoxel, pendingT, result, rayDepth, finished);
     }
+    pendingVoxel = voxel;
+    pendingT = currentRayLength;
+#else
+    compositeSample(voxel, currentRayLength, result, rayDepth, finished);
 #endif // MIP
     currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
 #ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
@@ -188,6 +196,13 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
     voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
   }
+
+#if defined(DVR) && defined(ATLAS_PAGED_HARDWARE)
+  // Flush before any brick, level or pass boundary, unless the ray saturated.
+  if (!finished && pendingT >= 0.0) {
+    compositeSample(pendingVoxel, pendingT, result, rayDepth, finished);
+  }
+#endif
 }
 
 #define UNMAPPED 0U

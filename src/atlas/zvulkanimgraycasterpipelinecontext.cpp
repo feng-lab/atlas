@@ -3288,18 +3288,8 @@ ZVulkanImgRaycasterPipelineContext::ensureProgressivePipeline(const ProgressiveP
   instance.pipeline->setDepthTestEnable(false);
   instance.pipeline->setDepthWriteEnable(false);
 
-  vk::PipelineColorBlendAttachmentState colorBlend{};
-  colorBlend.blendEnable = true;
-  colorBlend.srcColorBlendFactor = vk::BlendFactor::eOne;
-  colorBlend.dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
-  colorBlend.colorBlendOp = vk::BlendOp::eAdd;
-  colorBlend.srcAlphaBlendFactor = vk::BlendFactor::eOne;
-  colorBlend.dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
-  colorBlend.alphaBlendOp = vk::BlendOp::eAdd;
-  colorBlend.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
-                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
-  std::vector<vk::PipelineColorBlendAttachmentState> blends(formats.colorFormats.size(), colorBlend);
-  instance.pipeline->setColorBlendAttachments(std::move(blends));
+  // Keep blending disabled. The shader resumes from the previous textures
+  // and replaces both color and ray progress in the cleared targets.
 
   // Fragment push constants: ray params + bindless texture indices.
   vk::PushConstantRange pcRange{.stageFlags = vk::ShaderStageFlagBits::eFragment,

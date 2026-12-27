@@ -2177,13 +2177,46 @@ run. All 160 repeat eye hashes matched within each configuration and pose.
 The volume used 20% of the original camera distance in `testscene6.scene`. At the same
 4K resolution in mono, DVR took 61.7 / 252.9 ms on OpenGL and 56.2 / 257.7 ms on Vulkan.
 Vulkan GPU times for block discovery and the DVR raycasting batch went from 30.1 and
-165.1 ms in mono to 60.2 and 330.6 ms for the pair. Investigate DVR refinement across
-both modes before changing backend defaults.
+165.1 ms in mono to 60.2 and 330.6 ms for the pair. These measurements precede the
+DVR changes below.
 
 At 1280 × 960 per eye, Vulkan MIP and PPLL geometry matched automatic budgeting at
 1,680 and 3,072 MiB. The mixed scene also matched at 3,072 MiB. At 1,680 MiB the slice
 needed 1,044 and 1,045 bricks for 1,024 slots. Interactive fallback affected the bottom
 nine rows. All five captures matched automatic budgeting with the same subdivisions.
+
+### Overlap paged DVR texture lookups
+
+The volume sample feeds a second texture lookup for color and opacity. Hardware-filtered
+DVR now fetches one voxel ahead within each resident brick. This preserves the original
+compositing order, sample positions and first-hit depth. Explicit interpolation showed
+no consistent benefit and keeps the original order of operations.
+
+The M5 Pro ran the same 30 GiB volume at 3840 × 2160 per eye, antialiasing off. Each
+median covers eight returns to already visited camera poses across opposite execution
+orders. Completion includes preview, refinement and readback. OpenGL draw queries ran
+separately. The Vulkan batch includes raycasting, copying and merging the layers.
+
+| Workload | GPU before / after (ms) | Completion before / after (ms) |
+| --- | ---: | ---: |
+| OpenGL DVR | 110.7 / 91.2 | 249.6 / 230.9 |
+| Vulkan DVR | 165.1 / 130.4 | 257.9 / 223.1 |
+| Vulkan DVR with slice 84 | 169.8 / 133.4 | 270.8 / 233.3 |
+| Vulkan DVR with colored transfer function, stereo pair | 338.5 / 267.9 | 518.6 / 449.2 |
+| Vulkan DVR at 7% camera distance | 107.1 / 98.9 | 195.0 / 187.8 |
+| Vulkan high-precision DVR | 280.4 / 278.3 | 373.1 / 371.0 |
+| Vulkan MIP | 109.5 / 110.3 | 185.7 / 186.5 |
+
+All 120 paired image hashes and 108 Vulkan paging records matched, including the
+separate OpenGL timer runs and a transfer function with a wide transparent range.
+One baseline run of the latter slowed down, so it is excluded from the timing table.
+The endpoint regression covers a ray whose only contributing sample is in its last brick.
+
+The rebuilt engine matched 138 reference images and 114 Vulkan paging records. Direct 4K
+exports matched the corresponding OpenGL and Vulkan engine images, with at most one level
+of difference between APIs. Repeating the original stereo DVR workload in opposite orders
+gave preview / completion medians of 115.5 / 445.6 ms on OpenGL and 103.0 / 442.3 ms on
+Vulkan. Treat stereo completion as comparable on this machine.
 
 ## Release checks
 

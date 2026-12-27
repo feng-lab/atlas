@@ -58,6 +58,18 @@ vec4 compositeXRay(in vec4 curResult, in vec4 color, in float currentRayLength, 
   return curResult + color;
 }
 
+void compositeSample(float voxel, float t, inout vec4 result, inout float rayDepth, inout bool finished)
+{
+  vec4 color = textureLod(atlas_bindlessSampler2DLinear(rp.transfer_function), vec2(voxel, 0.5), 0.0);
+  if (color.a > 0.0) {
+    color.a /= rp.sampling_rate;
+    if (RAY_MODE == 2) result = compositeISO(result, color, t, rayDepth);
+    else if (RAY_MODE == 3) result = compositeXRay(result, color, t, rayDepth);
+    else result = compositeDVR(result, color, t, rayDepth);
+    if (result.a >= 1.0) { result.a = 1.0; finished = true; }
+  }
+}
+
 // Sample across entire volume range (no paging), used when curLevel+1==LEVEL_COUNT
 #ifdef __cplusplus
 #error This file is GLSL-only
@@ -89,14 +101,7 @@ void sampleVolumeNoPaging(in vec3 startRayPosition, in vec3 exitRayPosition, in 
           finished = mipValue >= 1.0;
         }
       } else {
-        vec4 color = texture(atlas_bindlessSampler2DLinear(rp.transfer_function), vec2(voxel, 0.5));
-        if (color.a > 0.0) {
-          color.a /= rp.sampling_rate;
-          if (RAY_MODE == 2) result = compositeISO(result, color, currentRayLength, rayDepth);
-          else if (RAY_MODE == 3) result = compositeXRay(result, color, currentRayLength, rayDepth);
-          else result = compositeDVR(result, color, currentRayLength, rayDepth);
-          if (result.a >= 1.0) { result.a = 1.0; finished = true; }
-        }
+        compositeSample(voxel, currentRayLength, result, rayDepth, finished);
       }
 
       currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
@@ -123,6 +128,9 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
   float endT = min(nextLevelT, afterExit);
   bool blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength >= endT;
 
+  const bool pipelineDVR = RAY_MODE == 0 && PAGED_HARDWARE_INTERPOLATION;
+  float pendingT = -1.0;
+  float pendingVoxel = 0.0;
   for (int sampleIndex = 0; !blockFinished && sampleIndex < atlasSamplesPerBlockPass; ++sampleIndex) {
     float voxel = atlasSamplePagedVoxel(rp.image_cache, pageTableEntry.xyz, voxelCoord, local,
                                          samplePos * pg.levels[curLevel].image_dimensions.xyz);
@@ -135,15 +143,16 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
         if (voxel > mipValue) { mipValue = voxel; rayDepth = currentRayLength; }
         finished = mipValue >= 1.0;
       }
-    } else {
-      vec4 color = texture(atlas_bindlessSampler2DLinear(rp.transfer_function), vec2(voxel, 0.5));
-      if (color.a > 0.0) {
-        color.a /= rp.sampling_rate;
-        if (RAY_MODE == 2) result = compositeISO(result, color, currentRayLength, rayDepth);
-        else if (RAY_MODE == 3) result = compositeXRay(result, color, currentRayLength, rayDepth);
-        else result = compositeDVR(result, color, currentRayLength, rayDepth);
-        if (result.a >= 1.0) { result.a = 1.0; finished = true; }
+    } else if (pipelineDVR) {
+      // Overlap this voxel fetch with the previous sample's transfer lookup.
+      // Keep each voxel's original ray position for first-hit depth.
+      if (sampleIndex > 0) {
+        compositeSample(pendingVoxel, pendingT, result, rayDepth, finished);
       }
+      pendingVoxel = voxel;
+      pendingT = currentRayLength;
+    } else {
+      compositeSample(voxel, currentRayLength, result, rayDepth, finished);
     }
 
     currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
@@ -151,5 +160,11 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
     local = voxelCoord - blockOrigin;
     blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength >= endT;
+  }
+
+  // Flush the last sample before any brick, level or pass boundary.
+  // If the preceding sample saturated the ray, discard the prefetched voxel.
+  if (pipelineDVR && !finished && pendingT >= 0.0) {
+    compositeSample(pendingVoxel, pendingT, result, rayDepth, finished);
   }
 }
