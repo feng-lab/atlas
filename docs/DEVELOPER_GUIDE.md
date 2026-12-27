@@ -2180,8 +2180,12 @@ Stereo and Screenshots
 - Finish direct frame assembly and orientation on the rendering thread before handing the image
   to a CPU writer. Drain writes on every exit and check for errors before replacing an existing
   video or starting the encoder. Single screenshots remain synchronous.
-- Assemble both stereo views side by side before resizing half-width exports so interpolation at
-  tile edges and the eye boundary stays consistent.
+- Keep ray inputs, intermediate layers and accumulation state per eye across progressive passes.
+  Queued retries and refinement use the latest interactive mode. Mono and right share output storage,
+  so switching modes requires recomposition even at the same size. A stereo capture must leave the
+  canvas and its picking map at the interactive view.
+- Assemble all tiles for each eye before resizing it. For half side-by-side output, resize the eyes
+  independently so the filter cannot sample across the join. The right eye gets any odd column.
 - Screenshots: a single shot uses the current canvas size. `makeZ3DTileDescriptors()` produces the validated descriptors
   used by tiled still and animation export. Each descriptor stores the full output extent, a bottom-left-origin valid
   output rectangle, and guard width, and derives attachment geometry, normalized frustum bounds, and top-left assembly

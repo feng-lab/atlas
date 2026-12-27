@@ -277,7 +277,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   common.roundIndexRaw = m_round[eye];
   common.interactiveProgressivePaging = interactiveProgressivePaging;
   common.planarGeometry = planarGeometry;
-  common.analyticRaySetup = m_analyticRaySetup;
+  common.analyticRaySetup = m_analyticRaySetup[eye];
 
   // Progressive init parity with GL: if starting progressive (channelIdx < 0), bump
   // generation so the Vulkan path clears/refreshes progressive targets.
@@ -437,15 +437,15 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     } else {
       // Progressive rendering samples the same entry/exit image across multiple
       // frames in the progressive cycle, so it remains renderer-owned.
-      if (!m_entryExitLease.hasVulkanImage() || m_entryExitLease.descriptor.size != m_outputSize) {
-        m_entryExitLease.release();
-        m_entryExitLease = pool.acquireEntryExitRenderTarget(m_outputSize,
-                                                             2u,
-                                                             ScratchFormat::RGBA32F,
-                                                             std::optional<RenderBackend>(RenderBackend::Vulkan));
+      if (!m_entryExitLease[eye].hasVulkanImage() || m_entryExitLease[eye].descriptor.size != m_outputSize) {
+        m_entryExitLease[eye].release();
+        m_entryExitLease[eye] = pool.acquireEntryExitRenderTarget(m_outputSize,
+                                                                  2u,
+                                                                  ScratchFormat::RGBA32F,
+                                                                  std::optional<RenderBackend>(RenderBackend::Vulkan));
       }
       common.entryExitLease =
-        std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(m_entryExitLease.borrowedView());
+        std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(m_entryExitLease[eye].borrowedView());
     }
   }
 
@@ -465,9 +465,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     }
 
     // Persistent per-eye layer array used for preview + progressive merges.
-    // This mirrors the GL path's m_progressiveLayerLease behavior but is scoped
-    // per eye for Vulkan.
-    auto& layerLease = m_vulkanProgressiveLayerLease[eye];
+    auto& layerLease = m_progressiveLayerLease[eye];
     const uint32_t layerCount = static_cast<uint32_t>(visibleChannels.size());
     const bool needsReacquire = !layerLease.hasVulkanImage() || layerLease.descriptor.size != m_outputSize ||
                                 layerLease.descriptor.layers < layerCount;
@@ -1153,11 +1151,11 @@ void Z3DImgRaycasterRenderer::advanceChannel(Z3DEye eye, size_t channelCount)
 
 void Z3DImgRaycasterRenderer::releaseProgressiveTargets(Z3DEye eye, bool keepPreviewLayers)
 {
-  releaseEntryExit();
+  releaseEntryExit(eye);
   // Interactive previews seed every volume's layers together. Blocking captures
   // finish one volume at a time and can share the layer array immediately.
   if (!keepPreviewLayers) {
-    m_vulkanProgressiveLayerLease[eye].release();
+    m_progressiveLayerLease[eye].release();
   }
   // OpenGL can still read the accumulated MIP for a benchmark after rendering.
   if (m_lastRaycastAccum[eye].hasVulkanImage()) {
@@ -1196,20 +1194,10 @@ void Z3DImgRaycasterRenderer::resetProgress(Z3DEye eye)
   }
 
   releaseProgressiveTargets(eye, /*keepPreviewLayers=*/false);
-  if (m_progressiveLayerLease) {
-    m_progressiveLayerLease.release();
-  }
 }
 
 void Z3DImgRaycasterRenderer::releaseScratchResources()
 {
-  if (m_entryExitLease) {
-    m_entryExitLease.release();
-  }
-  if (m_progressiveLayerLease) {
-    m_progressiveLayerLease.release();
-  }
-
   releaseAllRaycastAccumulators();
   for (Z3DEye eye : {MonoEye, LeftEye, RightEye}) {
     resetProgress(eye);
@@ -1259,7 +1247,6 @@ void Z3DImgRaycasterRenderer::addQuad(const ZMesh& quad)
     return;
   }
   m_quads.push_back(quad);
-  m_entryExitLease.release();
 }
 
 void Z3DImgRaycasterRenderer::bindVolumesAndTransferFuncs(Z3DShaderProgram& shader) const
@@ -1393,38 +1380,38 @@ void Z3DImgRaycasterRenderer::prepareEntryExit(const ZMesh& clipped, bool flippe
 
   // Release any previous entry/exit lease before acquiring a new one to
   // avoid growing the scratch pool unnecessarily.
-  if (m_entryExitLease) {
-    m_entryExitLease.release();
+  if (m_entryExitLease[eye]) {
+    m_entryExitLease[eye].release();
   }
   m_quads.clear();
 
   // Acquire entry/exit RT from scratch pool (2-layer RGBA32F array)
-  m_rendererBase.acquirePersistentEntryExitRenderTarget(m_entryExitLease, size, 2);
+  m_rendererBase.acquirePersistentEntryExitRenderTarget(m_entryExitLease[eye], size, 2);
 
   glEnable(GL_CULL_FACE);
   const GLenum drawBuffers[] = {GL_COLOR_ATTACHMENT0};
 
   // Back faces to slice 1
-  m_entryExitLease.renderTarget->attachSlice(1);
-  m_entryExitLease.renderTarget->bind();
+  m_entryExitLease[eye].renderTarget->attachSlice(1);
+  m_entryExitLease[eye].renderTarget->bind();
   glDrawBuffers(1, drawBuffers);
   glClear(GL_COLOR_BUFFER_BIT);
   glCullFace(flipped ? GL_BACK : GL_FRONT);
   m_rendererBase.frameState().updateViewportData(size);
   m_textureAndEyeCoordinateRenderer.setTriangleList(&clipped);
   m_rendererBase.render(eye, m_textureAndEyeCoordinateRenderer);
-  m_entryExitLease.renderTarget->release();
+  m_entryExitLease[eye].renderTarget->release();
 
   // Front faces to slice 0
-  m_entryExitLease.renderTarget->attachSlice(0);
-  m_entryExitLease.renderTarget->bind();
+  m_entryExitLease[eye].renderTarget->attachSlice(0);
+  m_entryExitLease[eye].renderTarget->bind();
   glDrawBuffers(1, drawBuffers);
   glClear(GL_COLOR_BUFFER_BIT);
   glCullFace(flipped ? GL_FRONT : GL_BACK);
   m_rendererBase.frameState().updateViewportData(size);
   m_textureAndEyeCoordinateRenderer.setTriangleList(&clipped);
   m_rendererBase.render(eye, m_textureAndEyeCoordinateRenderer);
-  m_entryExitLease.renderTarget->release();
+  m_entryExitLease[eye].renderTarget->release();
 
   // restore
   glCullFace(GL_BACK);
@@ -1516,27 +1503,27 @@ std::string Z3DImgRaycasterRenderer::prepareShaderHeader(const PagedShaderKey& k
   return m_rendererBase.generateHeader() + header;
 }
 
-void Z3DImgRaycasterRenderer::bindAnalyticRaySetupGL(Z3DShaderProgram& shader) const
+void Z3DImgRaycasterRenderer::bindRaySetupGL(Z3DShaderProgram& shader, Z3DEye eye) const
 {
-  const bool prevLogSetting = shader.logUniformLocationError();
-  shader.setLogUniformLocationError(false);
+  const auto& setup = m_analyticRaySetup[eye];
   if (!absl::GetFlag(FLAGS_atlas_volume_rendering_analytic_ray_setup)) {
-    shader.setLogUniformLocationError(prevLogSetting);
+    const auto& entry = m_entryExitLease[eye];
+    CHECK(entry.hasGLRenderTarget());
+    shader.bindTexture("ray_entry_exit_tex_coord", entry.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
     return;
   }
-  CHECK(m_analyticRaySetup.enabled) << "Analytic GL raycaster shader was built without an analytic ray setup";
-
-  shader.setUniform("atlas_pixel_to_near", m_analyticRaySetup.pixelToNear);
-  shader.setUniform("atlas_pixel_to_far", m_analyticRaySetup.pixelToFar);
-  shader.setUniform("atlas_box_min_tex", m_analyticRaySetup.boxMinTex);
-  shader.setUniform("atlas_box_max_tex", m_analyticRaySetup.boxMaxTex);
-  shader.setUniform("atlas_pixel_scale_offset", m_analyticRaySetup.pixelScaleOffset);
-  shader.setUniform("atlas_clip_plane_count", static_cast<GLint>(m_analyticRaySetup.clipPlaneCount));
-  if (m_analyticRaySetup.clipPlaneCount > 0) {
+  CHECK(setup.enabled) << "Analytic GL raycaster shader was built without an analytic ray setup";
+  const bool prevLogSetting = shader.logUniformLocationError();
+  shader.setLogUniformLocationError(false);
+  shader.setUniform("atlas_pixel_to_near", setup.pixelToNear);
+  shader.setUniform("atlas_pixel_to_far", setup.pixelToFar);
+  shader.setUniform("atlas_box_min_tex", setup.boxMinTex);
+  shader.setUniform("atlas_box_max_tex", setup.boxMaxTex);
+  shader.setUniform("atlas_pixel_scale_offset", setup.pixelScaleOffset);
+  shader.setUniform("atlas_clip_plane_count", static_cast<GLint>(setup.clipPlaneCount));
+  if (setup.clipPlaneCount > 0) {
     // Z3DShaderProgram caches array uniforms under their base name.
-    shader.setUniformArray("atlas_clip_planes",
-                           m_analyticRaySetup.clipPlanes.data(),
-                           static_cast<int>(m_analyticRaySetup.clipPlaneCount));
+    shader.setUniformArray("atlas_clip_planes", setup.clipPlanes.data(), static_cast<int>(setup.clipPlaneCount));
   }
   shader.setLogUniformLocationError(prevLogSetting);
 }
@@ -1564,7 +1551,7 @@ double Z3DImgRaycasterRenderer::renderProgressively(Z3DEye eye)
   }
 
   if (m_quads.empty()) {
-    if (!hasAnalyticRaySetup() && !m_entryExitLease) {
+    if (!hasAnalyticRaySetup(eye) && !m_entryExitLease[eye]) {
       VLOG(1) << "no entry exit texture";
       return progress;
     }
@@ -1644,7 +1631,7 @@ void Z3DImgRaycasterRenderer::render(Z3DEye eye)
   });
 
   if (m_quads.empty()) {
-    if (!hasAnalyticRaySetup() && !m_entryExitLease) {
+    if (!hasAnalyticRaySetup(eye) && !m_entryExitLease[eye]) {
       return;
     }
   } else {
@@ -1956,15 +1943,16 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
 
   std::shared_ptr<Z3DImgPagingFrameStats> localStats;
 
+  auto& progressiveLayers = m_progressiveLayerLease[eye];
   Z3DScratchResourcePool::RenderTargetLease layerLease;
   if (progressive && m_channelIdx[eye] < 0) {
     // Start of a new progressive (paged full-res) cycle:
     // - Show a fast preview immediately (downsampled volume).
     // - Seed the persistent per-channel layer array with that preview so the first progressive
     //   merge does not start from black (matches Vulkan UX: preview -> refine).
-    if (m_progressiveLayerLease) {
+    if (progressiveLayers) {
       // Ensure previous lease is returned to the pool before re-acquiring
-      m_progressiveLayerLease.release();
+      progressiveLayers.release();
     }
     // Initialize progressive accumulation state
     m_channelIdx[eye] = 0;
@@ -1982,12 +1970,12 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
       m_img->setReadStatsSink(m_pagingFrameStats[eye].get());
     }
 
-    m_rendererBase.acquirePersistentLayerArrayRenderTarget(m_progressiveLayerLease,
+    m_rendererBase.acquirePersistentLayerArrayRenderTarget(progressiveLayers,
                                                            m_outputSize,
                                                            static_cast<uint32_t>(visibleIdxs.size()));
 
     if (m_rendererBase.activeBackend() == RenderBackend::OpenGL) {
-      CHECK(m_progressiveLayerLease.hasGLRenderTarget())
+      CHECK(progressiveLayers.hasGLRenderTarget())
         << "Progressive layer lease missing GL render target during fast preview seeding.";
       CHECK(m_scRaycasterShader != nullptr);
       CHECK(m_mergeChannelShader != nullptr);
@@ -2000,13 +1988,7 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
       const auto [a, b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
       m_scRaycasterShader->setUniform("ze_to_zw_b", b);
       m_scRaycasterShader->setUniform("ze_to_zw_a", a);
-      bindAnalyticRaySetupGL(*m_scRaycasterShader);
-      if (!hasAnalyticRaySetup()) {
-        CHECK(m_entryExitLease);
-        CHECK(m_entryExitLease.renderTarget != nullptr);
-        m_scRaycasterShader->bindTexture("ray_entry_exit_tex_coord",
-                                         m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
-      }
+      bindRaySetupGL(*m_scRaycasterShader, eye);
 
       if (m_compositingModeValue == ImgCompositingMode::IsoSurface) {
         m_scRaycasterShader->setUniform("iso_value", m_isoValue);
@@ -2020,14 +2002,14 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
       m_scRaycasterShader->setUniform("sampling_rate", m_samplingRateValue);
 
       for (size_t slice = 0; slice < visibleIdxs.size(); ++slice) {
-        m_progressiveLayerLease.renderTarget->attachSlice(slice);
-        m_progressiveLayerLease.renderTarget->bind();
-        m_progressiveLayerLease.renderTarget->clear();
+        progressiveLayers.renderTarget->attachSlice(slice);
+        progressiveLayers.renderTarget->bind();
+        progressiveLayers.renderTarget->clear();
 
         bindVolumeAndTransferFunc(*m_scRaycasterShader, visibleIdxs[slice]);
         renderScreenQuad(*m_VAO, *m_scRaycasterShader);
 
-        m_progressiveLayerLease.renderTarget->release();
+        progressiveLayers.renderTarget->release();
       }
 
       m_scRaycasterShader->release();
@@ -2035,9 +2017,9 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
       // Merge the seeded preview layers to the final framebuffer.
       m_mergeChannelShader->bind();
       m_mergeChannelShader->bindTexture("color_texture",
-                                        m_progressiveLayerLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
+                                        progressiveLayers.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
       m_mergeChannelShader->bindTexture("depth_texture",
-                                        m_progressiveLayerLease.renderTarget->attachment(GL_DEPTH_ATTACHMENT));
+                                        progressiveLayers.renderTarget->attachment(GL_DEPTH_ATTACHMENT));
       renderScreenQuad(*m_VAO, *m_mergeChannelShader);
       m_mergeChannelShader->release();
 
@@ -2052,7 +2034,7 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
 
   float n = viewState.nearClip;
   float f = viewState.farClip;
-  glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup, viewState, m_outputSize);
+  glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup[eye], viewState, m_outputSize);
   const auto [ze_to_zw_a, ze_to_zw_b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   float ze_to_screen_pixel_voxel_size =
     volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
@@ -2108,8 +2090,8 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
     CHECK(lastTarget);
     CHECK(lastTarget->size() == m_outputSize) << lastTarget->size();
 
-    m_progressiveLayerLease.renderTarget->attachSlice(m_channelIdx[eye]);
-    m_progressiveLayerLease.renderTarget->bind();
+    progressiveLayers.renderTarget->attachSlice(m_channelIdx[eye]);
+    progressiveLayers.renderTarget->bind();
     // Preserve the seeded preview (or previously refined pixels) for fragments
     // that the copy shader discards, so progressive full-res updates overlay the
     // stable fast preview instead of exposing cleared holes.
@@ -2124,7 +2106,7 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
     renderScreenQuad(*m_VAO, *m_copyTextureShader);
     m_copyTextureShader->release();
 
-    m_progressiveLayerLease.renderTarget->release();
+    progressiveLayers.renderTarget->release();
 
     if (lastRound) {
       advanceChannel(eye, visibleIdxs.size());
@@ -2184,9 +2166,10 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
             catch (const ZException& e) {
               LOG(WARNING) << "Failed to save debug ray depth: " << e.what();
             }
-            if (round == 0 && !hasAnalyticRaySetup() && m_entryExitLease && m_entryExitLease.renderTarget != nullptr) {
+            if (round == 0 && !hasAnalyticRaySetup(eye) && m_entryExitLease[eye] &&
+                m_entryExitLease[eye].renderTarget != nullptr) {
               filen = QString::fromStdString(fmt::format("/data/testoutput/tex_{}_ch{}_entry.tif", dummyidx, c));
-              m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0)->saveAsRGBAFloatImage(filen);
+              m_entryExitLease[eye].renderTarget->attachment(GL_COLOR_ATTACHMENT0)->saveAsRGBAFloatImage(filen);
             }
           }
         }
@@ -2228,8 +2211,8 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
     const Z3DTexture* mergeColor = nullptr;
     const Z3DTexture* mergeDepth = nullptr;
     if (progressive) {
-      mergeColor = m_progressiveLayerLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0);
-      mergeDepth = m_progressiveLayerLease.renderTarget->attachment(GL_DEPTH_ATTACHMENT);
+      mergeColor = progressiveLayers.renderTarget->attachment(GL_COLOR_ATTACHMENT0);
+      mergeDepth = progressiveLayers.renderTarget->attachment(GL_DEPTH_ATTACHMENT);
     } else {
       mergeColor = layerLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0);
       mergeDepth = layerLease.renderTarget->attachment(GL_DEPTH_ATTACHMENT);
@@ -2243,8 +2226,8 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
 
   // Now that we've displayed the merged result, release the progressive lease
   // at the very end of the frame when progressive is complete.
-  if (progressive && !renderingStarted(eye) && m_progressiveLayerLease) {
-    m_progressiveLayerLease.release();
+  if (progressive && !renderingStarted(eye) && progressiveLayers) {
+    progressiveLayers.release();
   }
 
   CHECK_GL_ERROR
@@ -2301,13 +2284,7 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   //          m_image3DRaycasterBlockIDsShader->setUniform("screen_dim_RCP",
   //                                                      1.f / glm::vec2(m_blockIDsRenderTarget->size()));
   m_image3DRaycasterBlockIDsShader->setUniform("ze_to_screen_pixel_voxel_size", ze_to_screen_pixel_voxel_size);
-  bindAnalyticRaySetupGL(*m_image3DRaycasterBlockIDsShader);
-  if (!hasAnalyticRaySetup()) {
-    CHECK(m_entryExitLease);
-    CHECK(m_entryExitLease.renderTarget != nullptr);
-    m_image3DRaycasterBlockIDsShader->bindTexture("ray_entry_exit_tex_coord",
-                                                  m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
-  }
+  bindRaySetupGL(*m_image3DRaycasterBlockIDsShader, eye);
 
   m_image3DRaycasterBlockIDsShader->setUniform("sampling_rate", m_samplingRateValue);
 
@@ -2459,13 +2436,7 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   raycasterShader.setUniform("ze_to_zw_a", ze_to_zw_a);
   raycasterShader.setUniform("ze_to_screen_pixel_voxel_size", ze_to_screen_pixel_voxel_size);
 
-  bindAnalyticRaySetupGL(raycasterShader);
-  if (!hasAnalyticRaySetup()) {
-    CHECK(m_entryExitLease);
-    CHECK(m_entryExitLease.renderTarget != nullptr);
-    raycasterShader.bindTexture("ray_entry_exit_tex_coord",
-                                m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
-  }
+  bindRaySetupGL(raycasterShader, eye);
 
   raycasterShader.bindTexture("last_color", lastTarget->attachment(GL_COLOR_ATTACHMENT0));
   raycasterShader.bindTexture("last_ray_depth", lastTarget->attachment(GL_COLOR_ATTACHMENT1));
@@ -2551,7 +2522,7 @@ bool finalizeImgRaycasterRoundByKey(Z3DRendererBase& rendererBase,
   return false;
 }
 
-void Z3DImgRaycasterRenderer::render3DImageFast(Z3DEye /*eye*/, const std::vector<size_t>& visibleIdxs)
+void Z3DImgRaycasterRenderer::render3DImageFast(Z3DEye eye, const std::vector<size_t>& visibleIdxs)
 {
   m_scRaycasterShader->bind();
 
@@ -2561,14 +2532,7 @@ void Z3DImgRaycasterRenderer::render3DImageFast(Z3DEye /*eye*/, const std::vecto
   const auto [a, b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   m_scRaycasterShader->setUniform("ze_to_zw_b", b);
   m_scRaycasterShader->setUniform("ze_to_zw_a", a);
-  bindAnalyticRaySetupGL(*m_scRaycasterShader);
-  if (!hasAnalyticRaySetup()) {
-    CHECK(m_entryExitLease);
-    CHECK(m_entryExitLease.renderTarget != nullptr);
-    m_scRaycasterShader->bindTexture("ray_entry_exit_tex_coord",
-                                     m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
-  }
-  // m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0)->saveAsRGBAFloatImage("~/Downloads/abcd_entryexit.tif");
+  bindRaySetupGL(*m_scRaycasterShader, eye);
 
   if (m_compositingModeValue == ImgCompositingMode::IsoSurface) {
     m_scRaycasterShader->setUniform("iso_value", m_isoValue);
@@ -2617,7 +2581,7 @@ void Z3DImgRaycasterRenderer::render3DImageFast(Z3DEye /*eye*/, const std::vecto
   CHECK_GL_ERROR
 }
 
-bool Z3DImgRaycasterRenderer::render3DImageFastRawMIP(Z3DEye /*eye*/,
+bool Z3DImgRaycasterRenderer::render3DImageFastRawMIP(Z3DEye eye,
                                                       const std::vector<size_t>& visibleIdxs,
                                                       const QString& path,
                                                       std::string& error)
@@ -2630,7 +2594,7 @@ bool Z3DImgRaycasterRenderer::render3DImageFastRawMIP(Z3DEye /*eye*/,
     error = "raw MIP export shader is not initialized";
     return false;
   }
-  if (!hasAnalyticRaySetup() && (!m_entryExitLease || m_entryExitLease.renderTarget == nullptr)) {
+  if (!hasAnalyticRaySetup(eye) && (!m_entryExitLease[eye] || m_entryExitLease[eye].renderTarget == nullptr)) {
     error = "raw MIP export requires prepared ray setup";
     return false;
   }
@@ -2654,13 +2618,7 @@ bool Z3DImgRaycasterRenderer::render3DImageFastRawMIP(Z3DEye /*eye*/,
   m_scBenchmarkRawMIPShader->bind();
   m_scBenchmarkRawMIPShader->setUniform("ze_to_zw_b", b);
   m_scBenchmarkRawMIPShader->setUniform("ze_to_zw_a", a);
-  bindAnalyticRaySetupGL(*m_scBenchmarkRawMIPShader);
-  if (!hasAnalyticRaySetup()) {
-    CHECK(m_entryExitLease);
-    CHECK(m_entryExitLease.renderTarget != nullptr);
-    m_scBenchmarkRawMIPShader->bindTexture("ray_entry_exit_tex_coord",
-                                           m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
-  }
+  bindRaySetupGL(*m_scBenchmarkRawMIPShader, eye);
 
   if (m_compositingModeValue == ImgCompositingMode::IsoSurface) {
     m_scBenchmarkRawMIPShader->setUniform("iso_value", m_isoValue);
@@ -2720,7 +2678,7 @@ float Z3DImgRaycasterRenderer::benchmarkSelectedVoxelWorldSize() const
   return value;
 }
 
-bool Z3DImgRaycasterRenderer::render3DImageFastScreenSpaceAudit(Z3DEye /*eye*/,
+bool Z3DImgRaycasterRenderer::render3DImageFastScreenSpaceAudit(Z3DEye eye,
                                                                 const std::vector<size_t>& visibleIdxs,
                                                                 ScreenSpaceSufficiencyAudit& audit,
                                                                 std::string& error)
@@ -2733,7 +2691,7 @@ bool Z3DImgRaycasterRenderer::render3DImageFastScreenSpaceAudit(Z3DEye /*eye*/,
     error = "screen-space audit shader is not initialized";
     return false;
   }
-  if (!hasAnalyticRaySetup() && (!m_entryExitLease || m_entryExitLease.renderTarget == nullptr)) {
+  if (!hasAnalyticRaySetup(eye) && (!m_entryExitLease[eye] || m_entryExitLease[eye].renderTarget == nullptr)) {
     error = "screen-space audit requires prepared ray setup";
     return false;
   }
@@ -2752,7 +2710,7 @@ bool Z3DImgRaycasterRenderer::render3DImageFastScreenSpaceAudit(Z3DEye /*eye*/,
   const auto& viewState = m_rendererBase.viewState();
   const float n = viewState.nearClip;
   const float f = viewState.farClip;
-  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup, viewState, m_outputSize);
+  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup[eye], viewState, m_outputSize);
   const auto [a, b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   const float zeToScreenPixelVoxelSize =
     volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
@@ -2762,13 +2720,7 @@ bool Z3DImgRaycasterRenderer::render3DImageFastScreenSpaceAudit(Z3DEye /*eye*/,
   m_scBenchmarkScreenSpaceAuditShader->setUniform("ze_to_zw_a", a);
   m_scBenchmarkScreenSpaceAuditShader->setUniform("ze_to_screen_pixel_voxel_size", zeToScreenPixelVoxelSize);
   m_scBenchmarkScreenSpaceAuditShader->setUniform("selected_voxel_world_size", benchmarkSelectedVoxelWorldSize());
-  bindAnalyticRaySetupGL(*m_scBenchmarkScreenSpaceAuditShader);
-  if (!hasAnalyticRaySetup()) {
-    CHECK(m_entryExitLease);
-    CHECK(m_entryExitLease.renderTarget != nullptr);
-    m_scBenchmarkScreenSpaceAuditShader->bindTexture("ray_entry_exit_tex_coord",
-                                                     m_entryExitLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
-  }
+  bindRaySetupGL(*m_scBenchmarkScreenSpaceAuditShader, eye);
 
   if (m_compositingModeValue == ImgCompositingMode::IsoSurface) {
     m_scBenchmarkScreenSpaceAuditShader->setUniform("iso_value", m_isoValue);
@@ -2829,7 +2781,7 @@ bool Z3DImgRaycasterRenderer::saveRawMIPImage(Z3DEye eye, const QString& path, s
   const auto& viewState = m_rendererBase.viewState();
   const float n = viewState.nearClip;
   const float f = viewState.farClip;
-  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup, viewState, m_outputSize);
+  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup[eye], viewState, m_outputSize);
   const auto [ze_to_zw_a, ze_to_zw_b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   const float ze_to_screen_pixel_voxel_size =
     volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
@@ -2901,7 +2853,7 @@ bool Z3DImgRaycasterRenderer::screenSpaceSufficiencyAudit(Z3DEye eye,
   const auto& viewState = m_rendererBase.viewState();
   const float n = viewState.nearClip;
   const float f = viewState.farClip;
-  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup, viewState, m_outputSize);
+  const glm::vec2 pixelEyeSpaceSize = rayPixelSize(m_analyticRaySetup[eye], viewState, m_outputSize);
   const auto [ze_to_zw_a, ze_to_zw_b] = volumeDepthCoefficients(n, f, viewState.eyes[MonoEye].isPerspective);
   const float ze_to_screen_pixel_voxel_size =
     volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);

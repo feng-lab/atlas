@@ -910,6 +910,25 @@ TEST(Z3DTileDescriptorTest, RenderedFrameAssemblyPlacesMonoAndStereoTilesInTopLe
   }
 }
 
+TEST(Z3DTileDescriptorTest, HalfStereoFiltersEachEyeIndependently)
+{
+  for (size_t width : {2u, 31u, 32u}) {
+    Z3DRenderedFrame pair({width, 4u}, true);
+    pair.primaryColor.fill(0);
+    pair.rightColor->fill(255);
+    const auto image = packZ3DStereoPair(std::move(pair.primaryColor),
+                                         std::move(*pair.rightColor),
+                                         Z3DScreenShotType::HalfSideBySideStereoView);
+    ASSERT_EQ(image.width(), width);
+    ASSERT_EQ(image.height(), 4u);
+    for (size_t c = 0; c < 4; ++c) {
+      for (size_t x = 0; x < width; ++x) {
+        EXPECT_EQ(*image.data(x, 1u, 0u, c), x < width / 2 ? 0 : 255);
+      }
+    }
+  }
+}
+
 TEST(Z3DTileDescriptorTest, SliceRetryPreservesGuardFullProjectionAndStereoRowOrder)
 {
   const Z3DTileDescriptor parent({19, 11}, {7, 3}, {5, 3}, 4);

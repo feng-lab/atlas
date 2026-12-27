@@ -259,19 +259,19 @@ public:
   // cleared and renderer switch to 3D mode
   void prepareEntryExit(const ZMesh& clipped, bool flipped, Z3DEye eye, const glm::uvec2& size);
 
-  void setAnalyticRaySetup(const Z3DAnalyticRaySetup& setup)
+  void setAnalyticRaySetup(Z3DEye eye, const Z3DAnalyticRaySetup& setup)
   {
-    m_analyticRaySetup = setup;
+    m_analyticRaySetup[eye] = setup;
   }
 
-  void clearAnalyticRaySetup()
+  void clearAnalyticRaySetup(Z3DEye eye)
   {
-    m_analyticRaySetup = {};
+    m_analyticRaySetup[eye] = {};
   }
 
-  [[nodiscard]] bool hasAnalyticRaySetup() const
+  [[nodiscard]] bool hasAnalyticRaySetup(Z3DEye eye) const
   {
-    return m_analyticRaySetup.enabled;
+    return m_analyticRaySetup[eye].enabled;
   }
 
   // Reset progressive accumulation state for an eye
@@ -281,11 +281,9 @@ public:
   void releaseProgressiveTargets(Z3DEye eye, bool keepPreviewLayers);
 
   // Release entry/exit lease so the scratch pool can reuse it
-  void releaseEntryExit()
+  void releaseEntryExit(Z3DEye eye)
   {
-    if (m_entryExitLease) {
-      m_entryExitLease.release();
-    }
+    m_entryExitLease[eye].release();
   }
 
   // Notify renderer that a progressive round has completed so internal
@@ -372,7 +370,7 @@ private:
                                                        std::string& error);
   [[nodiscard]] ScreenSpaceSufficiencyAudit aggregateScreenSpaceAudit(const Z3DTexture& texture) const;
   [[nodiscard]] float benchmarkSelectedVoxelWorldSize() const;
-  void bindAnalyticRaySetupGL(Z3DShaderProgram& shader) const;
+  void bindRaySetupGL(Z3DShaderProgram& shader, Z3DEye eye) const;
 
   void ensureRaycastAccumulators(Z3DEye eye);
   void releaseAllRaycastAccumulators();
@@ -405,9 +403,11 @@ protected:
   // Raycast accumulators are acquired from the scratch pool on demand
   std::array<Z3DScratchResourcePool::RenderTargetLease, 3> m_lastRaycastAccum;
   std::array<Z3DScratchResourcePool::RenderTargetLease, 3> m_currentRaycastAccum;
-  // Vulkan progressive layer-array targets (one per eye) used to accumulate and
-  // merge per-channel results across progressive rounds.
-  std::array<Z3DScratchResourcePool::RenderTargetLease, 3> m_vulkanProgressiveLayerLease;
+  // Progressive passes alternate eyes. Each eye keeps its own inputs and
+  // channel layers until its last pass, even when the other eye finishes first.
+  std::array<Z3DScratchResourcePool::RenderTargetLease, 3> m_progressiveLayerLease;
+  std::array<Z3DScratchResourcePool::RenderTargetLease, 3> m_entryExitLease;
+  std::array<Z3DAnalyticRaySetup, 3> m_analyticRaySetup{};
 
   float m_samplingRateValue = 1.f; // Sampling rate of the raycasting, specified relative to the size of one voxel
   float m_isoValue = 0.5f; // The used isovalue, when isosurface raycasting is enabled
@@ -467,13 +467,7 @@ private:
   mutable TransferGLCache m_transferCache;
 
   Z3DTexture* transferTextureGL(const Z3DTransferFunction& tf) const;
-  // Layer textures
-  // No per-renderer textures; entry/exit obtained from scratch pool
   Z3DTextureAndEyeCoordinateRenderer m_textureAndEyeCoordinateRenderer;
-  Z3DScratchResourcePool::RenderTargetLease
-    m_entryExitLease; // holds lifetime of entry/exit render target during a frame
-  Z3DScratchResourcePool::RenderTargetLease m_progressiveLayerLease; // persistent across progressive rounds
-  Z3DAnalyticRaySetup m_analyticRaySetup;
 };
 
 // Helper to finalize progressive rounds for ImgRaycaster by stream identity.

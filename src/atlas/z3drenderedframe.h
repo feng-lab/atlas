@@ -1,6 +1,7 @@
 #pragma once
 
 #include "z3drenderedtile.h"
+#include "z3dtypes.h"
 #include "zglmutils.h"
 
 #include <functional>
@@ -9,6 +10,9 @@
 namespace nim {
 
 class Z3DTileDescriptor;
+
+// Both inputs are complete views in the same row order.
+[[nodiscard]] ZImg packZ3DStereoPair(ZImg left, ZImg right, Z3DScreenShotType type);
 
 // RGBA output assembled from one complete tile batch.
 struct Z3DRenderedFrame

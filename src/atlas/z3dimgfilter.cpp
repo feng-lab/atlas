@@ -1771,8 +1771,8 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
   float zCoordEnd = glm::mix(coordLuf.z, coordRdb.z, zTexCoordEnd);
 
   if (m_3dImg->is2DData()) { // for 2d image
-    m_imgRaycasterRenderer.clearAnalyticRaySetup();
-    m_imgRaycasterRenderer.releaseEntryExit();
+    m_imgRaycasterRenderer.clearAnalyticRaySetup(eye);
+    m_imgRaycasterRenderer.releaseEntryExit(eye);
     ZMesh quad = ZMesh::createImageSlice(0,
                                          glm::vec2(xCoordStart, yCoordStart),
                                          glm::vec2(xCoordEnd, yCoordEnd),
@@ -1785,8 +1785,8 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
   }
 
   if (m_zCut.lowerValue() == m_zCut.upperValue()) { // slice of 3d image
-    m_imgRaycasterRenderer.clearAnalyticRaySetup();
-    m_imgRaycasterRenderer.releaseEntryExit();
+    m_imgRaycasterRenderer.clearAnalyticRaySetup(eye);
+    m_imgRaycasterRenderer.releaseEntryExit(eye);
     ZMesh quad = ZMesh::createCubeSlice(zCoordStart,
                                         zTexCoordStart,
                                         2,
@@ -1801,8 +1801,8 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
   }
 
   if (m_yCut.lowerValue() == m_yCut.upperValue()) { // slice of 3d image
-    m_imgRaycasterRenderer.clearAnalyticRaySetup();
-    m_imgRaycasterRenderer.releaseEntryExit();
+    m_imgRaycasterRenderer.clearAnalyticRaySetup(eye);
+    m_imgRaycasterRenderer.releaseEntryExit(eye);
     ZMesh quad = ZMesh::createCubeSlice(yCoordStart,
                                         yTexCoordStart,
                                         1,
@@ -1817,8 +1817,8 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
   }
 
   if (m_xCut.lowerValue() == m_xCut.upperValue()) { // slice of 3d image
-    m_imgRaycasterRenderer.clearAnalyticRaySetup();
-    m_imgRaycasterRenderer.releaseEntryExit();
+    m_imgRaycasterRenderer.clearAnalyticRaySetup(eye);
+    m_imgRaycasterRenderer.releaseEntryExit(eye);
     ZMesh quad = ZMesh::createCubeSlice(xCoordStart,
                                         xTexCoordStart,
                                         0,
@@ -1895,12 +1895,12 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
       setup.clipPlanes[setup.clipPlaneCount++] = glm::vec4(texPlane / normalLength);
     }
 
-    m_imgRaycasterRenderer.releaseEntryExit();
-    m_imgRaycasterRenderer.setAnalyticRaySetup(setup);
+    m_imgRaycasterRenderer.releaseEntryExit(eye);
+    m_imgRaycasterRenderer.setAnalyticRaySetup(eye, setup);
     return;
   }
 
-  m_imgRaycasterRenderer.clearAnalyticRaySetup();
+  m_imgRaycasterRenderer.clearAnalyticRaySetup(eye);
 
   // 3d volume raycasting: prepare clipped cube entry geometry (Vulkan uses
   // it directly; GL path also renders entry/exit textures inside prepareEntryExit()).
@@ -1987,7 +1987,7 @@ double Z3DImgFilter::renderImage(Z3DEye eye)
   // Entry/exit is only needed within a single frame for GL rendering when not
   // progressively accumulating. When progressive, keep it until completion.
   if (!m_progressiveRendering || !m_imgRaycasterRenderer.renderingStarted(eye)) {
-    m_imgRaycasterRenderer.releaseEntryExit();
+    m_imgRaycasterRenderer.releaseEntryExit(eye);
   }
 
   return progress;

@@ -2149,6 +2149,42 @@ fell from 63 to 48 ms and release to final paint rose from 16 to 21 ms. The pagi
 OpenGL controls showed little change in paint rate. All 20 paired keyboard gestures matched
 in final pose and image. These figures exclude an earlier PPLL pair that overlapped GPU tests.
 
+### Stereo refinement and capture
+
+On the M5 Pro, switching from mono to full side-by-side and back at 960 × 540 per eye
+left the right eye in the mono output of `testscene2.scene`. Revalidating shared outputs
+reduced the changed pixel count from 286,963 on OpenGL and 287,038 on Vulkan to zero.
+Filtering each eye separately for half-width exports changed only the four columns at the join.
+
+Interleaving previews and refinement of the 30 GiB volume crashed OpenGL and gave both
+Vulkan eyes the right eye's MIP. Blocking captures completed each eye separately. With
+independent ray inputs and layer lifetimes, all 28 refined eye images matched those captures
+within each API across MIP, MIP with a slice, DVR, slice only and preview rendering.
+
+The Release engine rendered 3840 × 2160 per eye with antialiasing off and picking enabled.
+Times include both eye readbacks and exclude Qt painting and file assembly. Each median
+covers eight camera changes across opposite run orders, excluding the initial pose of each
+run. All 160 repeat eye hashes matched within each configuration and pose.
+
+| Workload | OpenGL preview / complete (ms) | Vulkan preview / complete (ms) |
+| --- | ---: | ---: |
+| Paged MIP | 80.1 / 376.0 | 68.8 / 356.4 |
+| Paged MIP with Z slice 84 | 82.6 / 393.0 | 69.8 / 373.0 |
+| Paged DVR | 114.5 / 484.5 | 102.8 / 506.6 |
+| Trees and meshes, weighted average | 56.6 / 56.6 | 50.2 / 50.2 |
+| Trees and meshes, OpenGL DDP vs Vulkan PPLL | 224.2 / 224.2 | 58.1 / 58.1 |
+
+The volume used 20% of the original camera distance in `testscene6.scene`. At the same
+4K resolution in mono, DVR took 61.7 / 252.9 ms on OpenGL and 56.2 / 257.7 ms on Vulkan.
+Vulkan GPU times for block discovery and the DVR raycasting batch went from 30.1 and
+165.1 ms in mono to 60.2 and 330.6 ms for the pair. Investigate DVR refinement across
+both modes before changing backend defaults.
+
+At 1280 × 960 per eye, Vulkan MIP and PPLL geometry matched automatic budgeting at
+1,680 and 3,072 MiB. The mixed scene also matched at 3,072 MiB. At 1,680 MiB the slice
+needed 1,044 and 1,045 bricks for 1,024 slots. Interactive fallback affected the bottom
+nine rows. All five captures matched automatic budgeting with the same subdivisions.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

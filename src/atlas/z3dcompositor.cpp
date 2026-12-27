@@ -1159,6 +1159,9 @@ void Z3DCompositor::setProgressiveRenderingMode(bool v)
 
 double Z3DCompositor::process(Z3DEye eye)
 {
+  // Mono and right share the same output targets and readback buffers. A
+  // mode switch must redraw even when the camera and size are unchanged.
+  setFlag(m_state, eye == MonoEye ? State::StereoResultInvalid : State::MonoViewResultInvalid);
   m_notifyAfterCapacityError = false;
   if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
     try {
@@ -1866,8 +1869,12 @@ double Z3DCompositor::processGL(Z3DEye eye)
 #if defined(ATLAS_USE_OPENGLWIDGET)
   glFinish();
 #else
-  // glFinish();
-  // VLOG(1) << "start downloading texture";
+  // A queued mono paint can still reference the buffer about to receive
+  // the right eye. Retire it before GL writes outside the presentation lock.
+  if (eye == RightEye && m_rightCurrentLocalBuffer == m_monoReadyLocalBuffer) {
+    const std::scoped_lock lock(m_globalParameters.targetSwitchMutex);
+    m_globalParameters.hasNewRendering = false;
+  }
   downloadTextureToLocalColorBuffer((eye == MonoEye)   ? *m_monoCurrentTarget->renderTarget->colorTexture()
                                     : (eye == LeftEye) ? *m_leftCurrentTarget->renderTarget->colorTexture()
                                                        : *m_rightCurrentTarget->renderTarget->colorTexture(),
@@ -1876,9 +1883,8 @@ double Z3DCompositor::processGL(Z3DEye eye)
                                                        : *m_rightCurrentLocalBuffer);
 #endif
 
-  // Export regions are read back for assembly. The canvas must never present
-  // a partial image, including smaller regions from a retry.
-  const bool present = m_progressiveRendering || !m_globalParameters.renderingTile;
+  // Neither an export tile nor an eye of a stereo capture is a canvas frame.
+  const bool present = m_progressiveRendering || (eye == MonoEye && !m_globalParameters.renderingTile);
   if (eye == MonoEye) {
     {
       const std::scoped_lock lock(m_globalParameters.targetSwitchMutex);
@@ -3126,7 +3132,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     auto* scratchPool = &pool;
 
     // A completion can arrive after the engine has changed its region.
-    const bool present = m_progressiveRendering || !m_globalParameters.renderingTile;
+    const bool present = m_progressiveRendering || (eye == MonoEye && !m_globalParameters.renderingTile);
     auto publishFinalColorReadback = [scratchPool, present](ZVulkanFinalReadbackCompletion completion) {
       Z3DCompositor* owner = completion.owner.data();
       const uint64_t currentOwnerRevision = owner ? owner->m_vulkanFinalReadbackOwnerRevision : 0u;

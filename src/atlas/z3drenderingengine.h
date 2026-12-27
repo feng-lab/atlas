@@ -501,6 +501,7 @@ private:
   void handleVulkanTileWorkerNeedsRender();
   [[nodiscard]] bool shouldUseVulkanTileWorkersForInteractiveRendering(bool stereo) const;
   void renderVulkanInteractiveFrame(bool finishProgressiveRendering);
+  void prepareForCapture(Z3DScreenShotType type);
   void prepareCanonicalEngineForNonRegionalRendering();
   void restoreDirectRenderingConfiguration();
   void releaseVulkanTileWorkerPool();
@@ -702,6 +703,8 @@ private:
   ClippingUpdate m_clippingUpdate = ClippingUpdate::Immediate;
 
   double m_progress = 0;
+  // Queued retries and refinement must use the latest interactive view mode.
+  bool m_interactiveStereo = false;
   bool m_vulkanInteractivePresentationActive = false;
   QMetaObject::Connection m_vulkanInteractiveInvalidationConnection;
 

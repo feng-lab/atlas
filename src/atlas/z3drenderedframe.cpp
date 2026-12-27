@@ -2,9 +2,28 @@
 
 #include "z3dexportcapacityerror.h"
 #include "z3dtiledescriptor.h"
+#include "zexception.h"
 #include "zlog.h"
 
 namespace nim {
+
+ZImg packZ3DStereoPair(ZImg left, ZImg right, Z3DScreenShotType type)
+{
+  CHECK_EQ(left.width(), right.width());
+  CHECK_EQ(left.height(), right.height());
+  CHECK(type != Z3DScreenShotType::MonoView);
+  if (type == Z3DScreenShotType::HalfSideBySideStereoView) {
+    // Resampling across the join would blend opposite eyes. Keep the requested
+    // width for odd-sized stills by assigning the extra column to the right.
+    const size_t width = left.width();
+    if (width < 2) {
+      throw ZException("Half side-by-side stereo needs at least two output columns.");
+    }
+    left.resize(width / 2, left.height(), 1);
+    right.resize(width - width / 2, right.height(), 1);
+  }
+  return ZImg::cat(std::vector<const ZImg*>{&left, &right}, Dimension::X);
+}
 
 Z3DRenderedFrame::Z3DRenderedFrame(glm::uvec2 fullOutputExtent, bool stereoPair)
 {

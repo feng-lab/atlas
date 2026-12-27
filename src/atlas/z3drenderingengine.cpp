@@ -495,35 +495,40 @@ folly::coro::Task<void> composeAnimationFrameAsync(QDir tileDirectory,
   QString targetFilename = QString("%1%2.png").arg(namePrefix).arg(frameIndex, fieldWidth, 10, QChar('0'));
   const QString targetFilepath = frameDirectory.filePath(targetFilename);
 
-  // Paste both eyes into their final positions. Concatenating two temporary
-  // images would keep a second full stereo frame alive in each assembly task.
+  // Full stereo can paste straight into the final image. Half stereo must
+  // finish each eye before filtering, including across tile boundaries.
   const bool stereo = screenshotType != Z3DScreenShotType::MonoView;
+  const bool half = screenshotType == Z3DScreenShotType::HalfSideBySideStereoView;
   const auto eyeWidth = static_cast<size_t>(width);
-  ZImg img(ZImgInfo(stereo ? 2 * eyeWidth : eyeWidth, height, 1, 4));
+  ZImg img(ZImgInfo(stereo && !half ? 2 * eyeWidth : eyeWidth, height, 1, 4));
   img.infoRef().lastChannelIsAlphaChannel = true;
+  ZImg right;
+  if (half) {
+    right = ZImg(img.info());
+  }
 
   for (const Z3DTileDescriptor& tile : *tiles) {
     maybeCancel(cancellationToken);
 
     const auto pasteOrigin = saveAssemblyOrigin(tile, flipYForSave);
     const auto [filepath, rightFilepath] = animationTilePaths(tileDirectory, frameIndex, tile, screenshotType);
-    const auto pasteTile = [&](const QString& path, size_t xOffset) {
+    const auto pasteTile = [&](const QString& path, ZImg& target, size_t xOffset) {
       // A missing or unreadable tile must fail the frame before it is saved.
       const ZVoxelCoordinate pasteCoordinate(xOffset + pasteOrigin.x, pasteOrigin.y);
-      img.pasteImg(Z3DAnimationTile::read(path, tile.validOutputExtent()), pasteCoordinate);
+      target.pasteImg(Z3DAnimationTile::read(path, tile.validOutputExtent()), pasteCoordinate);
       if (!QFile::remove(path)) {
         LOG(WARNING) << "Failed to remove composed tile file: " << path;
       }
     };
-    pasteTile(filepath, 0);
+    pasteTile(filepath, img, 0);
     if (stereo) {
-      pasteTile(rightFilepath, eyeWidth);
+      pasteTile(rightFilepath, half ? right : img, half ? 0 : eyeWidth);
     }
   }
 
   maybeCancel(cancellationToken);
-  if (screenshotType == Z3DScreenShotType::HalfSideBySideStereoView) {
-    img.zoom(0.5, 1);
+  if (half) {
+    img = packZ3DStereoPair(std::move(img), std::move(right), screenshotType);
   }
   if (flipYForSave) {
     img.flip(Dimension::Y);
@@ -1629,10 +1634,7 @@ bool Z3DRenderingEngine::takeFixedSizeScreenShotImpl(const QString& filename,
   });
   try {
     Q_EMIT progressChanged(5);
-    prepareCanonicalEngineForNonRegionalRendering();
-    if (m_canvas && m_vulkanInteractivePresentationActive) {
-      QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
-    }
+    prepareForCapture(sst);
     const auto token = captureCancellationSource->getToken();
     takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(filename,
                                                          width,
@@ -1969,10 +1971,7 @@ void Z3DRenderingEngine::takeScreenShot(const QString& filename, Z3DScreenShotTy
   });
   try {
     Q_EMIT progressChanged(5);
-    prepareCanonicalEngineForNonRegionalRendering();
-    if (m_canvas && m_vulkanInteractivePresentationActive) {
-      QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
-    }
+    prepareForCapture(sst);
     const auto token = captureCancellationSource->getToken();
     saveRenderedImage(renderScreenShot(sst, true, token, kDefaultTileBorder), filename);
     Q_EMIT progressChanged(95);
@@ -2120,10 +2119,7 @@ void Z3DRenderingEngine::export3DAnimation(const ZAnimation* animation,
   }
 
   try {
-    prepareCanonicalEngineForNonRegionalRendering();
-    if (m_canvas && m_vulkanInteractivePresentationActive) {
-      QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
-    }
+    prepareForCapture(sst);
     auto captureCancellationSource = Z3DRenderGlobalState::instance().ensureCaptureCancellationSource();
     CHECK(captureCancellationSource);
     auto captureCancellationGuard = folly::makeGuard([]() {
@@ -3575,14 +3571,14 @@ bool Z3DRenderingEngine::event(QEvent* e)
   if (m_eventTypes.contains(e->type())) {
     if (e->type() == QEvent::UpdateRequest) {
       m_refinementPending = false;
-      renderFast();
+      renderFast(m_interactiveStereo);
       e->accept();
       return true;
     } else if (e->type() == QEvent::LayoutRequest) {
       // An older queued refinement may have been superseded by new input.
       if (!m_motionTimer || m_vulkanTileWorkerPool ||
           (!m_motionTimer->isActive() && std::exchange(m_refinementPending, false))) {
-        render();
+        render(m_interactiveStereo);
       }
       e->accept();
       return true;
@@ -3703,6 +3699,16 @@ void Z3DRenderingEngine::restoreDirectRenderingConfiguration()
     CHECK(queued) << "Failed to disable regional Vulkan presentation";
   }
   m_vulkanInteractivePresentationActive = false;
+}
+
+void Z3DRenderingEngine::prepareForCapture(Z3DScreenShotType type)
+{
+  prepareCanonicalEngineForNonRegionalRendering();
+  // Restore the canvas and its picking target after capture even when the
+  // output size is unchanged. The right eye shares the mono output buffers.
+  if (m_canvas && (m_vulkanInteractivePresentationActive || type != Z3DScreenShotType::MonoView)) {
+    QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
+  }
 }
 
 void Z3DRenderingEngine::prepareCanonicalEngineForNonRegionalRendering()
@@ -3848,6 +3854,7 @@ void Z3DRenderingEngine::renderVulkanInteractiveFrame(bool finishProgressiveRend
 
 void Z3DRenderingEngine::renderFast(bool stereo)
 {
+  m_interactiveStereo = stereo;
   if (m_vulkanTileWorkerPool != nullptr) {
     if (stereo && m_vulkanInteractivePresentationActive) {
       restoreDirectRenderingConfiguration();
@@ -3951,6 +3958,7 @@ void Z3DRenderingEngine::renderFast(bool stereo)
 
 void Z3DRenderingEngine::render(bool stereo)
 {
+  m_interactiveStereo = stereo;
   if (m_vulkanTileWorkerPool != nullptr) {
     if (stereo && m_vulkanInteractivePresentationActive) {
       restoreDirectRenderingConfiguration();
@@ -4240,10 +4248,7 @@ void Z3DRenderingEngine::takeFixedSizeScreenShotWithoutResetCanvasSizePrivate(
     const auto finalOutputStart =
       logVulkanTiledCapture ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (sst != Z3DScreenShotType::MonoView) {
-      img = ZImg::cat(std::vector<const ZImg*>{&img, &rightImg}, Dimension::X);
-      if (sst == Z3DScreenShotType::HalfSideBySideStereoView) {
-        img.zoom(0.5, 1);
-      }
+      img = packZ3DStereoPair(std::move(img), std::move(rightImg), sst);
     }
     if (flipYForSave) {
       img.flip(Dimension::Y);
@@ -4378,10 +4383,7 @@ ZImg Z3DRenderingEngine::renderScreenShot(Z3DScreenShotType sst,
   ZImg image = std::move(pixels.primaryColor);
   if (sst != Z3DScreenShotType::MonoView) {
     CHECK(pixels.rightColor);
-    image = ZImg::cat(std::vector<const ZImg*>{&image, &*pixels.rightColor}, Dimension::X);
-    if (sst == Z3DScreenShotType::HalfSideBySideStereoView) {
-      image.zoom(0.5, 1);
-    }
+    image = packZ3DStereoPair(std::move(image), std::move(*pixels.rightColor), sst);
   }
   if (flipYForSave) {
     image.flip(Dimension::Y);

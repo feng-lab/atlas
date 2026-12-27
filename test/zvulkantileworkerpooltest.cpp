@@ -4627,6 +4627,25 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
   ASSERT_TRUE(QTest::qWaitFor(complete, 10000));
   ASSERT_TRUE(errors.isEmpty());
 
+  // A window-size capture leaves the canvas dimensions unchanged. Neither
+  // eye may be published to the mono canvas, even if its ready buffer is reused.
+  if (mode == NavigationMode::Smooth) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QImage before, after;
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, before));
+    frames.clear();
+    const auto path = directory.filePath(QStringLiteral("window.png"));
+    engine.takeScreenShot(path, Z3DScreenShotType::FullSideBySideStereoView);
+    ASSERT_TRUE(errors.isEmpty());
+    ASSERT_EQ(QImage(path).size(), QSize(before.width() * 2, before.height()));
+    EXPECT_TRUE(frames.isEmpty());
+    progress.clear();
+    ASSERT_TRUE(QTest::qWaitFor(complete, 10000));
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, after));
+    EXPECT_EQ(before, after);
+  }
+
   const auto mouse = [&](QEvent::Type type, int x) {
     const QPoint position(x, 40);
     QMouseEvent event(type,
@@ -4955,6 +4974,83 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
       EXPECT_EQ(captured, refined);
     }
   }
+}
+
+void checkPagedStereoRefinement(RenderBackend backend)
+{
+  auto application = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("stereo.tif"));
+  const auto output = directory.filePath(QStringLiteral("pair.png"));
+  savePagedMipAndSliceFixture(path);
+  for (const auto* analytic : {"true", "false"}) {
+    SCOPED_TRACE(analytic);
+    ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", analytic));
+    ZDoc doc;
+    QString error;
+    const auto id = doc.imgDoc().loadFile(path, error);
+    ASSERT_NE(id, 0u) << error.toStdString();
+    Z3DRenderingEngine engine(doc);
+    engine.init();
+    engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+    engine.globalParas().transparencyMethod.select(QStringLiteral("Weighted Average"));
+    json::object state;
+    engine.write(id, state);
+    configureMipAndSlice(state);
+    engine.read(id, state);
+    engine.setOutputSize({768u, 96u});
+    engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 2000.f);
+    engine.camera().setCamera({630.f, 80.f, -768.f}, {630.f, 80.f, 32.f}, {0.f, -1.f, 0.f});
+    QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+    QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
+    engine.renderFast(true);
+    // A cold display range can cancel and requeue the first preview.
+    if (!engine.hasNewRenderingFlag()) {
+      QCoreApplication::sendPostedEvents(&engine, QEvent::UpdateRequest);
+    }
+    ASSERT_TRUE(engine.hasNewRenderingFlag());
+    ASSERT_FALSE(progress.isEmpty());
+    ASSERT_LT(progress.last().at(0).toInt(), 100);
+    progress.clear();
+    QCoreApplication::sendPostedEvents(&engine, QEvent::LayoutRequest);
+    ASSERT_TRUE(errors.isEmpty());
+    ASSERT_GE(progress.size(), 2);
+    ASSERT_EQ(progress.at(progress.size() - 2).at(0).toInt(), 100);
+    QImage left, right;
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, left, LeftEye));
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, right, RightEye));
+    ASSERT_NE(left, right);
+
+    // A blocking capture completes one eye before starting the other. Each
+    // refined eye must agree even when preview and refinement alternate eyes.
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 768, 96, Z3DScreenShotType::FullSideBySideStereoView));
+    QImage captured;
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, captured, LeftEye));
+    EXPECT_EQ(captured, left);
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, captured, RightEye));
+    EXPECT_EQ(captured, right);
+  }
+}
+
+TEST(Z3DImagePagingTest, OpenGLPagedStereoRefinement)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for stereo paging";
+  }
+  checkPagedStereoRefinement(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImagePagingTest, PagedStereoRefinement)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for stereo paging";
+  }
+  checkPagedStereoRefinement(RenderBackend::Vulkan);
 }
 
 TEST(Z3DImagePagingTest, OpenGLAnalyticInteractiveCameraMoveAndResize)
@@ -6806,6 +6902,17 @@ void runExportPickingSmoke(RenderBackend backend)
       EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).objectId, id);
       reference = image;
     }
+    // Keep the size, camera and all parameters fixed across view switches.
+    engine.clearNewRenderingFlag();
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, Z3DScreenShotType::FullSideBySideStereoView));
+    ASSERT_FALSE(engine.hasNewRenderingFlag());
+    const QImage pair(path);
+    ASSERT_NE(pair.copy(320, 0, 320, 240), image);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    EXPECT_EQ(QImage(path), image);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240, Z3DScreenShotType::FullSideBySideStereoView));
+    EXPECT_EQ(QImage(path), pair);
+
     if (backend == RenderBackend::Vulkan) {
       // The next export may reuse the same GPU target. Read back a changed
       // scene and both eyes, then verify the original mono frame again.
