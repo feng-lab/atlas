@@ -2,11 +2,13 @@
 
 #include "z3drendertarget.h"
 #include "zglmutils.h"
+#include <QScopeGuard>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <optional>
+#include <utility>
 #include <vector>
 #include <boost/container_hash/hash.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -93,6 +95,17 @@ public:
     return m_queryOverride != nullptr;
   }
 
+  // Listeners share a single color read during synchronous dispatch. A nested
+  // event can replace the target, so discard the outer sample on entry too.
+  [[nodiscard]] auto scopedInputEvent()
+  {
+    m_eventPixel.reset();
+    return qScopeGuard([this, previous = std::exchange(m_dispatchingInput, true)] {
+      m_eventPixel.reset();
+      m_dispatchingInput = previous;
+    });
+  }
+
   // Input render target should have color internal format GL_RGBA8.
   void setPickingTarget(Z3DRenderTarget& rt);
   void setPickingTarget(ZVulkanTexture& color, ZVulkanTexture& depth, const glm::uvec2& size);
@@ -165,6 +178,7 @@ public:
   void bindTarget()
   {
     CHECK(m_renderTarget != nullptr) << "Attempted to bind picking target before it was set";
+    m_eventPixel.reset();
     m_renderTarget->bind();
   }
 
@@ -185,6 +199,7 @@ private:
   void beginQueryOverride(const QueryOverride& queryOverride);
   void endQueryOverride(const QueryOverride& queryOverride);
   void checkVulkanAttachmentPixel(glm::ivec2 topLeftPixel) const;
+  [[nodiscard]] glm::col4 vulkanColorAt(glm::ivec2 topLeftPixel) const;
   [[nodiscard]] const uint8_t* currentCachedVulkanColorData() const noexcept;
   [[nodiscard]] std::optional<PickingObject> registeredObjectForColor(const glm::col4& color) const;
   void increaseColor();
@@ -196,6 +211,13 @@ private:
   glm::col4 m_currentColor{0, 0, 0, 128};
   double m_devicePixelRatio = 1.;
   const QueryOverride* m_queryOverride = nullptr;
+  struct EventPixel
+  {
+    glm::ivec2 position;
+    glm::col4 color;
+  };
+  std::optional<EventPixel> m_eventPixel;
+  bool m_dispatchingInput = false;
 
   // Vulkan attachments for picking (optional)
   ZVulkanTexture* m_vkColor = nullptr;
@@ -213,6 +235,7 @@ public:
   // data may be null to clear the cache
   void updateCachedVulkanPickingColor(/*nullable*/ const uint8_t* data, size_t bytes, glm::uvec2 size)
   {
+    m_eventPixel.reset();
     if (!data || size.x == 0u || size.y == 0u || bytes < static_cast<size_t>(size.x) * size.y * 4u) {
       m_cachedColorValid = false;
       m_cachedColor.clear();

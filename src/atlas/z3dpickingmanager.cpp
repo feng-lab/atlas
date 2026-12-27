@@ -147,6 +147,7 @@ void Z3DPickingManager::setPickingTarget(ZVulkanTexture& color,
                                          ZVulkanTexture& depth,
                                          const glm::uvec2& size)
 {
+  m_eventPixel.reset();
   m_renderTarget = nullptr;
 
   CHECK_GT(size.x, 0u);
@@ -202,6 +203,11 @@ Z3DPickingManager::registeredObjectForColor(const glm::col4& color) const
 
 Z3DPickingManager::PickingObject Z3DPickingManager::objectAtVulkanAttachmentPixel(glm::ivec2 topLeftPixel) const
 {
+  return pickingObjectOfColor(vulkanColorAt(topLeftPixel));
+}
+
+glm::col4 Z3DPickingManager::vulkanColorAt(glm::ivec2 topLeftPixel) const
+{
   checkVulkanAttachmentPixel(topLeftPixel);
 
   const int width = static_cast<int>(m_vkSize.x);
@@ -218,8 +224,7 @@ Z3DPickingManager::PickingObject Z3DPickingManager::objectAtVulkanAttachmentPixe
                                 vk::Extent3D{1u, 1u, 1u},
                                 vk::ImageAspectFlagBits::eColor);
   }
-  const std::optional<PickingObject> object = registeredObjectForColor(glm::col4{rgba[0], rgba[1], rgba[2], rgba[3]});
-  return object.value_or(PickingObject{});
+  return {rgba[0], rgba[1], rgba[2], rgba[3]};
 }
 
 GLfloat Z3DPickingManager::depthAtVulkanAttachmentPixel(glm::ivec2 topLeftPixel) const
@@ -328,29 +333,34 @@ Z3DPickingManager::PickingObject Z3DPickingManager::pickingObjectAtWidgetPos(glm
   pos[0] = pos[0] * m_devicePixelRatio;
   pos[1] = pos[1] * m_devicePixelRatio;
 
-  // Vulkan path
+  // Always resolve the token against the live registry. A listener can
+  // deregister an object before another listener asks about the same pixel.
+  if (m_eventPixel && m_eventPixel->position == pos) {
+    return pickingObjectOfColor(m_eventPixel->color);
+  }
+  glm::col4 color;
   if (m_vkColor) {
     const int w = static_cast<int>(m_vkSize.x);
     const int h = static_cast<int>(m_vkSize.y);
     if (w <= 0 || h <= 0) {
       return {};
     }
-    // Clamp inside bounds
-    pos.x = std::clamp(pos.x, 0, w - 1);
-    pos.y = std::clamp(pos.y, 0, h - 1);
     try {
-      return objectAtVulkanAttachmentPixel(pos);
+      color = vulkanColorAt(glm::clamp(pos, glm::ivec2(0), glm::ivec2(w - 1, h - 1)));
     }
     catch (const std::exception& e) {
       LOG(ERROR) << "Vulkan picking color download failed: " << e.what();
       return {};
     }
-  }
-
-  if (!m_renderTarget) {
+  } else if (m_renderTarget) {
+    color = m_renderTarget->colorAtPos(glPickingPixel(pos, m_renderTarget->size()));
+  } else {
     return {};
   }
-  return pickingObjectOfColor(m_renderTarget->colorAtPos(glPickingPixel(pos, m_renderTarget->size())));
+  if (m_dispatchingInput) {
+    m_eventPixel = EventPixel{pos, color};
+  }
+  return pickingObjectOfColor(color);
 }
 
 const void* Z3DPickingManager::objectAtWidgetPos(glm::ivec2 pos)
@@ -549,6 +559,7 @@ void Z3DPickingManager::resetRenderTarget()
 
 void Z3DPickingManager::clearVulkanState()
 {
+  m_eventPixel.reset();
   m_vkColor = nullptr;
   m_vkDepth = nullptr;
   m_vkSize = glm::uvec2(0u);

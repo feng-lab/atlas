@@ -3621,10 +3621,13 @@ bool Z3DRenderingEngine::event(QEvent* e)
       return true;
     }
 
-    for (auto listener : m_listeners) {
-      listener->onEvent(e, w, h);
-      if (e->isAccepted()) {
-        return true;
+    if (!m_listeners.empty()) {
+      const auto pickingScope = m_globalParas->pickingManager.scopedInputEvent();
+      for (auto listener : m_listeners) {
+        listener->onEvent(e, w, h);
+        if (e->isAccepted()) {
+          return true;
+        }
       }
     }
   }

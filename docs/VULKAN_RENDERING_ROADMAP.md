@@ -2032,6 +2032,44 @@ changes.
   One Vulkan render began before the last track finished and matched neither adjacent pose.
   Back-to-back seeks still evaluate every pose even when only the final one paints.
 
+### Native 4K comparison after refinement scratch reduction
+
+On the M5 Pro at `6bbdad68`, the table shows median / p95 milliseconds to a complete frame
+including readback, with automatic memory budgets and no supersampling. Each row uses 32 warm
+camera moves over two opposite backend orders. Repeated poses matched within each backend.
+The first four rows use weighted average on both APIs. The last two compare OpenGL dual depth
+peeling with Vulkan PPLL.
+
+| Workload | OpenGL | Vulkan |
+| --- | ---: | ---: |
+| 30 GiB paged MIP | 92.5 / 105.5 | 70.5 / 72.0 |
+| Three-channel image fitting on the GPU | 36.0 / 36.6 | 31.4 / 31.8 |
+| Three paged MIPs with geometry | 93.0 / 95.1 | 33.2 / 38.3 |
+| 201 neuron trees and three meshes | 31.3 / 45.6 | 29.7 / 40.2 |
+| Mixed MIPs and geometry, exact transparency | 104.7 / 106.6 | 37.0 / 43.4 |
+| Trees and meshes, exact transparency | 108.9 / 128.1 | 33.9 / 43.0 |
+
+- On a 3840 × 2160 Qt canvas at 2× device pixel ratio, median paint rates during four
+  drags of the 30 GiB volume were 30.2 vs 36.3 changed frames/s. Median time from release to
+  the last changed paint was 142 vs 49 ms. These are Qt paint completions, before display scanout.
+  Two 50-frame 4K PNG exports took 23.65 and 22.06 s on OpenGL, 17.22 and 17.30 s on Vulkan.
+  Each backend repeated all frames exactly. Every cross-API difference above one level involved
+  a colored pixel in at least one image.
+- [x] **Share point picking during input dispatch.** In the tree scene, one press triggered 201
+  synchronous Vulkan color reads at the same pixel. Reusing the color reduced that to one.
+  Over four drags per version in opposite orders, median press-to-first-changed-paint time
+  fell from 109 to 76 ms with PPLL and 102 to 69 ms with weighted average. OpenGL showed
+  no clear timing change. The final camera positions matched.
+- [x] **Separate depth precision from transparency in mixed geometry.** At one shifted pose
+  in the tree scene, 24,351 pixels differed by more than eight RGB levels across APIs
+  with weighted average. Just 29 exceeded that threshold between Vulkan DDP and PPLL.
+  Rendering the trees alone with the mixed scene's near and far planes reproduced 24,346
+  of those 24,351 differences. The normal tree-only depth range gave 868 differences.
+- [ ] **Evaluate conservative near planes for mixed scenes.** In a diagnostic build, using
+  only the tree-derived near plane reduced the mixed scene count to 744. Applying both
+  tree-derived planes lost mesh coverage at over 4.7 million pixels. Keep the current
+  range until the nearer limit can be proved safe for every visible object and eye.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

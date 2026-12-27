@@ -1,5 +1,6 @@
 #include "z3danimation.h"
 #include "z3dcanvas.h"
+#include "z3dcanvaseventlistener.h"
 #include "z3dcompositor.h"
 #include "z3dgpuinfo.h"
 #include "z3dimg.h"
@@ -2891,10 +2892,69 @@ TEST(Z3DGeometryTest, VulkanConeSpanningTileRemainsVisible)
   runTileSpanningConeSmoke(RenderBackend::Vulkan);
 }
 
+void checkSharedPointPick(Z3DRenderingEngine& engine, RenderBackend backend, glm::ivec2 hit, size_t id)
+{
+  struct Listener : Z3DCanvasEventListener
+  {
+    Listener(Z3DPickingManager& manager, bool accept)
+      : picking(manager)
+      , accepts(accept)
+    {}
+    Z3DPickingManager& picking;
+    bool accepts;
+    std::vector<Z3DPickingManager::PickingObject> results;
+    void onEvent(QEvent* event, int, int) override
+    {
+      ASSERT_EQ(event->type(), QEvent::MouseButtonPress);
+      const auto pos = static_cast<QMouseEvent*>(event)->pos();
+      results.push_back(picking.pickingObjectAtWidgetPos({pos.x(), pos.y()}));
+      event->setAccepted(accepts);
+    }
+  };
+  auto& picking = engine.globalParas().pickingManager;
+  Listener first(picking, false);
+  Listener second(picking, true);
+  engine.addEventListenerToFront(second);
+  engine.addEventListenerToFront(first);
+  auto& perf = Z3DPerfCollector::instance();
+  // An accepted event must release the sample. A second press at the
+  // same location gets a fresh read even when the first hit background.
+  for (const auto pixel : {hit, hit, hit - glm::ivec2(0, 1), hit - glm::ivec2(0, 1)}) {
+    const QPoint pos(pixel.x, pixel.y);
+    QMouseEvent press(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    const auto before = perf.immediateStats();
+    QCoreApplication::sendEvent(&engine, &press);
+    EXPECT_TRUE(press.isAccepted());
+    if (backend == RenderBackend::Vulkan) {
+      EXPECT_EQ(perf.immediateStats().since(before).submissions, 1u);
+    }
+  }
+  engine.removeEventListener(first);
+  engine.removeEventListener(second);
+  ASSERT_EQ(first.results.size(), 4u);
+  EXPECT_EQ(first.results, second.results);
+  EXPECT_EQ(first.results[0].objectId, id);
+  EXPECT_EQ(first.results[1], first.results[0]);
+  EXPECT_EQ(first.results[2].object, nullptr);
+  EXPECT_EQ(first.results[3].object, nullptr);
+
+  const auto miss = hit - glm::ivec2(0, 1);
+  const auto before = perf.immediateStats();
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos(miss).object, nullptr);
+  if (backend == RenderBackend::Vulkan) {
+    EXPECT_EQ(perf.immediateStats().since(before).submissions, 1u);
+  }
+  const auto scope = picking.scopedInputEvent();
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos(hit).objectId, id);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos(miss).object, nullptr);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos(hit).objectId, id);
+}
+
 void runSubpixelGeometrySmoke(RenderBackend backend)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
@@ -2944,6 +3004,7 @@ void runSubpixelGeometrySmoke(RenderBackend backend)
     EXPECT_GT(picking.depthAtWidgetPos(pixel), 0.f);
     EXPECT_LT(picking.depthAtWidgetPos(pixel), 1.f);
   }
+  checkSharedPointPick(engine, backend, {tile, center}, id);
   EXPECT_EQ(qAlpha(image.pixel(2 * tile - 1, tile)), 0);
   EXPECT_EQ(qAlpha(image.pixel(2 * tile, tile)), 0);
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, Z3DScreenShotType::MonoView, tile, 4));
