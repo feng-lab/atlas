@@ -3,6 +3,7 @@
 #include "zglmutils.h"
 #include "zlog.h"
 #include "zcolormapwidgetwitheditorwindow.h"
+#include <QSignalBlocker>
 #include <QWidget>
 #include <algorithm>
 #include <atomic>
@@ -384,7 +385,7 @@ bool ZColorMap::setDomainMin(double min, bool rescaleKeys)
     return true;
   }
   if (isValidDomainMin(min)) {
-    blockSignals(true);
+    QSignalBlocker blocker(this);
     if (rescaleKeys) {
       double prevDistToMax = domainMax() - domainMin();
       double distToMax = domainMax() - min;
@@ -393,7 +394,7 @@ bool ZColorMap::setDomainMin(double min, bool rescaleKeys)
       std::vector<std::pair<ZColorMapKey, bool>> newKeys;
       for (size_t i = 0; i < m_keys.size(); ++i) {
         double inten = keyIntensity(i);
-        double newInten = dmax - (dmax - inten) * scale;
+        double newInten = i == 0 ? min : dmax - (dmax - inten) * scale;
         if (isKeySplit(i)) {
           newKeys.emplace_back(ZColorMapKey(newInten, keyColorL(i), keyColorR(i)), m_keys[i].second);
         } else {
@@ -419,7 +420,7 @@ bool ZColorMap::setDomainMin(double min, bool rescaleKeys)
 
       addKey(ZColorMapKey(min, col));
     }
-    blockSignals(false);
+    blocker.unblock();
     Q_EMIT changed();
     return true;
   }
@@ -432,7 +433,7 @@ bool ZColorMap::setDomainMax(double max, bool rescaleKeys)
     return true;
   }
   if (isValidDomainMax(max)) {
-    blockSignals(true);
+    QSignalBlocker blocker(this);
     if (rescaleKeys) {
       double prevDistToMin = domainMax() - domainMin();
       double distToMin = max - domainMin();
@@ -441,7 +442,7 @@ bool ZColorMap::setDomainMax(double max, bool rescaleKeys)
       std::vector<std::pair<ZColorMapKey, bool>> newKeys;
       for (size_t i = 0; i < m_keys.size(); ++i) {
         double inten = keyIntensity(i);
-        double newInten = dmin + (inten - dmin) * scale;
+        double newInten = i == m_keys.size() - 1 ? max : dmin + (inten - dmin) * scale;
         if (isKeySplit(i)) {
           newKeys.emplace_back(ZColorMapKey(newInten, keyColorL(i), keyColorR(i)), m_keys[i].second);
         } else {
@@ -467,7 +468,7 @@ bool ZColorMap::setDomainMax(double max, bool rescaleKeys)
 
       addKey(ZColorMapKey(max, col));
     }
-    blockSignals(false);
+    blocker.unblock();
     Q_EMIT changed();
     return true;
   }
@@ -483,25 +484,18 @@ void ZColorMap::setDomain(double min, double max, bool rescaleKeys)
   if (min == domainMin() && max == domainMax()) {
     return;
   }
-  if (min < domainMax()) {
-    bool ok = false;
-    blockSignals(true);
-    ok &= setDomainMin(min, rescaleKeys);
-    ok &= setDomainMax(max, rescaleKeys);
-    blockSignals(false);
-    if (ok) {
-      Q_EMIT changed();
-    }
-  } else {
-    bool ok = false;
-    blockSignals(true);
-    ok &= setDomainMax(max, rescaleKeys);
-    ok &= setDomainMin(min, rescaleKeys);
-    blockSignals(false);
-    if (ok) {
-      Q_EMIT changed();
-    }
+  // Publish both endpoints together. A disjoint move to the right must extend
+  // the upper bound before the lower bound can pass validation.
+  auto previous = m_keys;
+  QSignalBlocker blocker(this);
+  const bool ok = min < domainMax() ? setDomainMin(min, rescaleKeys) && setDomainMax(max, rescaleKeys)
+                                    : setDomainMax(max, rescaleKeys) && setDomainMin(min, rescaleKeys);
+  if (!ok) {
+    m_keys.swap(previous);
+    return;
   }
+  blocker.unblock();
+  Q_EMIT changed();
 }
 
 void ZColorMap::setDomain(const glm::dvec2& domain, bool rescaleKeys)

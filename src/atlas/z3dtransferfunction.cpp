@@ -9,9 +9,7 @@
 
 namespace nim {
 
-namespace {
-
-int bitsStoredForImage(const ZImg& image)
+int Z3DTransferFunctionParameter::bitsStoredForImage(const ZImg& image)
 {
   const auto& info = image.info();
   const auto bitsFromFormat = static_cast<int>(info.bytesPerVoxel * 8);
@@ -23,6 +21,8 @@ int bitsStoredForImage(const ZImg& image)
   }
   return bitsFromFormat;
 }
+
+namespace {
 
 size_t histogramTextureWidthForBits(int bits)
 {
@@ -167,19 +167,19 @@ Z3DTransferFunctionParameter::Z3DTransferFunctionParameter(const QString& name,
 
 void Z3DTransferFunctionParameter::setImage(std::shared_ptr<const ZImg> image)
 {
-  if (m_image == image) {
-    return;
+  {
+    std::lock_guard lock(m_imageMutex);
+    if (m_image == image) {
+      return;
+    }
+    m_image = image;
   }
 
-  m_image = std::move(image);
-  if (m_image) {
-    m_bitsStored = bitsStoredForImage(*m_image);
-    const size_t desiredWidth = histogramTextureWidthForBits(m_bitsStored);
+  if (image) {
+    const size_t desiredWidth = histogramTextureWidthForBits(bitsStoredForImage(*image));
     if (desiredWidth != m_value.dimensions().x) {
       m_value.resize(static_cast<uint32_t>(desiredWidth));
     }
-  } else {
-    m_bitsStored = 0;
   }
 
   // The filter supplies this image during rendering. Only a change to the
@@ -196,11 +196,19 @@ void Z3DTransferFunctionParameter::setSameAs(const ZParameter& rhs)
 {
   CHECK(this->isSameType(rhs));
   const auto* src = static_cast<const Z3DTransferFunctionParameter*>(&rhs);
-  m_image = src->image();
-  m_bitsStored = src->bitsStored();
+  auto image = src->image();
+  bool imageChanged;
+  {
+    std::lock_guard lock(m_imageMutex);
+    imageChanged = m_image != image;
+    m_image.swap(image);
+  }
   if (m_value != src->get()) {
     m_value = src->get();
     Q_EMIT valueChanged();
+  }
+  if (imageChanged) {
+    Q_EMIT histogramImageChanged();
   }
   ZParameter::setSameAs(rhs);
 }

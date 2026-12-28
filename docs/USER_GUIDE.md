@@ -1150,6 +1150,8 @@ A transfer function is a piecewise-linear mapping from image intensity (horizont
 (vertical axis). Its keys are the circular handles on the plot; the histogram behind them shows where the image
 intensities are concentrated.
 
+- Choose **Fit to Data** to set **TF Start** and **TF End** to the intensity range in the current channel
+  preview. The button is unavailable while the histogram updates or when the preview has only one intensity.
 - Click an empty part of the plot to add a key at that intensity and opacity.
 - Drag a key horizontally to change its intensity and vertically to change its opacity. The two endpoint keys keep
   their endpoint intensities but can still move vertically.

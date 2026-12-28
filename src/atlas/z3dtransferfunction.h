@@ -4,6 +4,8 @@
 #include "zparameter.h"
 #include <QObject>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <vector>
 
 namespace nim {
@@ -87,29 +89,23 @@ public:
 
   [[nodiscard]] std::shared_ptr<const ZImg> image() const
   {
+    std::lock_guard lock(m_imageMutex);
     return m_image;
   }
 
-  [[nodiscard]] int bitsStored() const
-  {
-    return m_bitsStored;
-  }
+  [[nodiscard]] static int bitsStoredForImage(const ZImg& image);
 
   void setMinMaxIntensity(double minInten, double maxInten)
   {
     CHECK(maxInten > minInten);
-    m_minIntensity = minInten;
-    m_maxIntensity = maxInten;
+    std::lock_guard lock(m_imageMutex);
+    m_intensityRange.emplace(minInten, maxInten);
   }
 
-  [[nodiscard]] double minIntensity() const
+  [[nodiscard]] glm::dvec2 intensityRange() const
   {
-    return m_minIntensity != std::numeric_limits<double>::lowest() ? m_minIntensity : m_value.domainMin();
-  }
-
-  [[nodiscard]] double maxIntensity() const
-  {
-    return m_maxIntensity != std::numeric_limits<double>::lowest() ? m_maxIntensity : m_value.domainMax();
+    std::lock_guard lock(m_imageMutex);
+    return m_intensityRange ? *m_intensityRange : glm::dvec2(m_value.domainMin(), m_value.domainMax());
   }
 
   // ZParameter interface
@@ -163,11 +159,11 @@ Q_SIGNALS:
 protected:
   QWidget* actualCreateWidget(QWidget* parent) override;
 
-protected:
+private:
+  // Rendering publishes channel images while the editor reads them on the UI thread.
+  mutable std::mutex m_imageMutex;
   std::shared_ptr<const ZImg> m_image;
-  int m_bitsStored = 0;
-  double m_minIntensity = std::numeric_limits<double>::lowest();
-  double m_maxIntensity = std::numeric_limits<double>::lowest();
+  std::optional<glm::dvec2> m_intensityRange;
 };
 
 } // namespace nim

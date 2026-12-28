@@ -3,12 +3,20 @@
 #include "z3dscratchresourcepool.h"
 #include "z3dshadergroup.h"
 #include "z3dtransferfunction.h"
+#include "z3dtransferfunctioneditor.h"
 #include "zcolormap.h"
 #include "zimg.h"
 #include "zparameteranimation.h"
 
 #include <gtest/gtest.h>
+#include <QApplication>
+#include <QDoubleSpinBox>
+#include <QLabel>
+#include <QPushButton>
+#include <QThreadPool>
 #include <cstdint>
+#include <numeric>
+#include <thread>
 #include <utility>
 
 namespace nim {
@@ -79,6 +87,141 @@ TEST(Z3DColorLookupTest, HistogramSourceDoesNotInvalidateUnchangedLookup)
   transfer.setImage(std::make_shared<ZImg>(ZImgInfo(4, 4, 1, 1, 1, 2, VoxelFormat::Unsigned)));
   EXPECT_EQ(images, 3);
   EXPECT_EQ(edits, 1);
+}
+
+TEST(Z3DColorLookupTest, DomainEditsPublishOnlyCompleteRanges)
+{
+  for (bool rescale : {false, true}) {
+    Z3DTransferFunction tf;
+    std::vector<glm::dvec2> edits;
+    QObject::connect(&tf, &ZColorMap::changed, [&] {
+      edits.emplace_back(tf.domainMin(), tf.domainMax());
+    });
+    const auto initial = tf.generation();
+    tf.setDomain(0.1, 0.3, rescale);
+    EXPECT_NE(tf.generation(), initial);
+    tf.setDomain(0.7, 0.9, rescale);
+    const auto last = tf.generation();
+    tf.setDomain(0.7, 0.9, rescale);
+    tf.setDomain(0.2, 1.1, rescale);
+    EXPECT_EQ(tf.generation(), last);
+    EXPECT_EQ(tf.domainMin(), 0.7);
+    EXPECT_EQ(tf.domainMax(), 0.9);
+    ASSERT_EQ(edits.size(), 2u);
+    EXPECT_EQ(edits[0], glm::dvec2(0.1, 0.3));
+    EXPECT_EQ(edits[1], glm::dvec2(0.7, 0.9));
+  }
+}
+
+TEST(Z3DColorLookupTest, EditorPublishesLatestHistogramAndExactFit)
+{
+  int argc = 3;
+  char name[] = "lookup";
+  char platform[] = "-platform";
+  char offscreen[] = "offscreen";
+  char* argv[] = {name, platform, offscreen, nullptr};
+  std::unique_ptr<QApplication> app;
+  if (!QApplication::instance()) {
+    app = std::make_unique<QApplication>(argc, argv);
+  }
+  struct Editor : Z3DTransferFunctionEditor
+  {
+    using Z3DTransferFunctionEditor::Z3DTransferFunctionEditor;
+    using Z3DTransferFunctionEditor::m_dataMaxValueLabel;
+    using Z3DTransferFunctionEditor::m_dataMinValueLabel;
+    using Z3DTransferFunctionEditor::m_domainMinSpinBox;
+    using Z3DTransferFunctionEditor::m_domainMaxSpinBox;
+    using Z3DTransferFunctionEditor::m_fitDomainToDataButton;
+    using Z3DTransferFunctionEditor::m_transferFunctionWidget;
+  };
+  Z3DTransferFunctionParameter transfer(QStringLiteral("Lookup"));
+  Editor editor(&transfer);
+  auto* fit = editor.m_fitDomainToDataButton;
+  EXPECT_FALSE(fit->isEnabled());
+
+  auto first = std::make_shared<ZImg>(ZImgInfo(2, 1, 1));
+  first->fill(12);
+  transfer.setImage(first);
+  // Let the scan finish, but hold its completion event until two replacements arrive.
+  const auto waitForScan = [] {
+    return QThreadPool::globalInstance()->waitForDone(10000);
+  };
+  ASSERT_TRUE(waitForScan());
+  transfer.setImage(std::make_shared<ZImg>(ZImgInfo(2, 1, 1)));
+  const std::weak_ptr<const ZImg> superseded = transfer.image();
+  auto latest = std::make_shared<ZImg>(ZImgInfo(154, 1, 1));
+  std::iota(latest->channelData<uint8_t>(0), latest->channelData<uint8_t>(0) + 154, 51);
+  transfer.setImage(latest);
+  EXPECT_TRUE(superseded.expired());
+  QCoreApplication::sendPostedEvents();
+  EXPECT_FALSE(fit->isEnabled());
+  EXPECT_EQ(editor.m_dataMinValueLabel->text(), QStringLiteral("-"));
+  ASSERT_TRUE(waitForScan());
+  QCoreApplication::sendPostedEvents();
+  EXPECT_TRUE(fit->isEnabled());
+  EXPECT_EQ(editor.m_dataMinValueLabel->text(), QStringLiteral("0.2"));
+  EXPECT_EQ(editor.m_dataMaxValueLabel->text(), QStringLiteral("0.8"));
+  auto* plot = editor.m_transferFunctionWidget;
+  plot->resize(640, 360);
+  const auto drawn = plot->grab().toImage();
+  plot->setHistogramVisible(false);
+  EXPECT_NE(drawn, plot->grab().toImage());
+
+  // The renderer published a different channel, but its signal is still queued.
+  std::thread renderer([&] {
+    transfer.setImage(first);
+  });
+  renderer.join();
+  fit->click();
+  EXPECT_EQ(transfer.get().domainMin(), 0.);
+  EXPECT_EQ(transfer.get().domainMax(), 1.);
+  ASSERT_TRUE(waitForScan());
+  QCoreApplication::sendPostedEvents();
+  EXPECT_FALSE(fit->isEnabled());
+  EXPECT_EQ(editor.m_dataMinValueLabel->text(), editor.m_dataMaxValueLabel->text());
+
+  ZImgInfo info(2, 1, 1, 1, 1, 2, VoxelFormat::Unsigned);
+  info.validBitCount = 12;
+  auto reduced = std::make_shared<ZImg>(info);
+  reduced->channelData<uint16_t>(0)[0] = 111;
+  reduced->channelData<uint16_t>(0)[1] = 3123;
+  transfer.setImage(reduced);
+  EXPECT_FALSE(fit->isEnabled());
+  ASSERT_TRUE(waitForScan());
+  QCoreApplication::sendPostedEvents();
+  fit->click();
+  EXPECT_DOUBLE_EQ(transfer.get().domainMin(), 111. / 4095.);
+  EXPECT_DOUBLE_EQ(transfer.get().domainMax(), 3123. / 4095.);
+
+  info.validBitCount = 16;
+  auto narrow = std::make_shared<ZImg>(info);
+  narrow->channelData<uint16_t>(0)[0] = 65534;
+  narrow->channelData<uint16_t>(0)[1] = 65535;
+  transfer.setImage(narrow);
+  ASSERT_TRUE(waitForScan());
+  QCoreApplication::sendPostedEvents();
+  fit->click();
+  EXPECT_DOUBLE_EQ(transfer.get().domainMin(), 65534. / 65535.);
+  EXPECT_DOUBLE_EQ(transfer.get().domainMax(), 1.);
+  EXPECT_LT(editor.m_domainMinSpinBox->value(), editor.m_domainMaxSpinBox->value());
+
+  auto floats = std::make_shared<ZImg>(ZImgInfo(2, 1, 1, 1, 1, 4, VoxelFormat::Float));
+  auto* data = floats->channelData<float>(0);
+  data[0] = 0.1111111f;
+  data[1] = 0.9123456f;
+  transfer.setImage(floats);
+  ASSERT_TRUE(waitForScan());
+  QCoreApplication::sendPostedEvents();
+  fit->click();
+  EXPECT_DOUBLE_EQ(transfer.get().domainMin(), data[0]);
+  EXPECT_DOUBLE_EQ(transfer.get().domainMax(), data[1]);
+
+  transfer.setImage(latest);
+  transfer.setImage({});
+  ASSERT_TRUE(waitForScan());
+  QCoreApplication::sendPostedEvents();
+  EXPECT_FALSE(fit->isEnabled());
+  EXPECT_EQ(editor.m_dataMaxValueLabel->text(), QStringLiteral("-"));
 }
 
 TEST(Z3DColorLookupTest, MovedMapStillTracksEdits)

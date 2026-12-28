@@ -2342,6 +2342,26 @@ export also matched on both backends. Under a 1,680 MiB Vulkan residency limit,
 one unchanged channel lost its backing. Atlas restored its 357 bricks and kept
 the other unchanged channel mapped. All ten states matched.
 
+### Transfer function editor during range changes
+
+On the M5 Pro, an offscreen Qt editor alternated between two prebuilt 8-bit
+images 20 times before processing queued events. Medians below cover four
+runs per build in both execution orders against `80357fda`. UI time sums the
+image replacement calls. Elapsed time includes delivery of the final histogram.
+These measurements exclude volume conversion and GPU rendering.
+
+| Image dimensions | UI time, before → after (ms) | Elapsed time, before → after (ms) |
+| --- | ---: | ---: |
+| 512 × 512 × 99 | 239.9 → 0.027 | 258.6 → 28.2 |
+| 512 × 512 × 512 | 1,173.8 → 0.035 | 1,239.6 → 116.4 |
+
+When the first worker finished just before replacement and its notification
+was still queued, the old editor lost the plot in all 40 trials. The revised
+editor displayed the final histogram in all 40. With replacements spaced
+16 ms apart on the larger fixture, all six final plots matched independent
+renders. The last edit took 33–90 ms to reach the final plot because an
+active scan can finish before the latest one starts.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

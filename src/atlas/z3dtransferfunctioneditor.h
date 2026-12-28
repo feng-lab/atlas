@@ -24,7 +24,6 @@ class ZClickableTransferFunctionLabel;
 class Z3DTransferFunctionParameter;
 class Z3DTransferFunction;
 class ZImg;
-class ZImgHistogramThread;
 
 class Z3DTransferFunctionWidget : public QWidget
 {
@@ -59,7 +58,6 @@ public:
   void setHistogramVisible(bool v);
   void setHistogramData(std::vector<size_t> bins, size_t maxCount);
   void clearHistogram();
-  void setHistogramPending(bool pending);
 
 protected Q_SLOTS:
   void deleteKey();
@@ -124,7 +122,6 @@ protected:
 
   std::vector<size_t> m_histogramBins;
   size_t m_histogramMaxCount = 0;
-  bool m_histogramPending = false;
 
   std::vector<KeyHandle> m_keyHandles;
 };
@@ -135,7 +132,6 @@ class Z3DTransferFunctionEditor : public QWidget
 
 public:
   explicit Z3DTransferFunctionEditor(Z3DTransferFunctionParameter* para, QWidget* parent = nullptr);
-  ~Z3DTransferFunctionEditor() override;
 
   void createWidgets();
   void createConnections();
@@ -144,8 +140,6 @@ protected Q_SLOTS:
   void changeHistogramNormalizeMethod();
   void updateFromTransferFunction();
   void imageChanged();
-  void histogramComputationFinished();
-  void stopHistogramThread();
   void domainMinSpinBoxChanged(double min);
   void domainMaxSpinBoxChanged(double max);
   void fitDomainToData();
@@ -175,9 +169,10 @@ protected:
 
   double m_dataMinValue = 0.0;
   double m_dataMaxValue = 0.0;
-  bool m_hasDataMinMax = false;
 
-  std::unique_ptr<ZImgHistogramThread> m_histogramThread;
+private:
+  void startHistogram();
+  bool m_histogramRunning = false;
 };
 
 } // namespace nim

@@ -195,7 +195,7 @@ double cappedAxisScale(size_t dim, uint32_t maxDim)
 std::shared_ptr<const ZImg> sharedR8Channel(const std::shared_ptr<const ZImg>& source, size_t channel)
 {
   CHECK(source);
-  if (source->numChannels() == 1) {
+  if (source->numChannels() == 1 && source->validBitCount() == 0) {
     return source;
   }
 

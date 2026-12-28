@@ -9,6 +9,7 @@
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QDoubleSpinBox>
+#include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QKeyEvent>
@@ -17,7 +18,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
-#include <QThread>
+#include <QSignalBlocker>
 #include <QToolTip>
 #include <QVBoxLayout>
 
@@ -41,76 +42,45 @@ double normalizeIntensity(double value, int bitsStored)
   return value;
 }
 
-} // namespace
-
-class ZImgHistogramThread : public QThread
+struct Histogram
 {
-public:
-  ZImgHistogramThread(std::shared_ptr<const ZImg> image, int bitsStored, QObject* parent = nullptr)
-    : QThread(parent)
-    , m_image(std::move(image))
-    , m_bitsStored(bitsStored)
-  {}
-
-  [[nodiscard]] const std::vector<size_t>& histogram() const
-  {
-    return m_histogram;
-  }
-
-  [[nodiscard]] size_t maxCount() const
-  {
-    return m_maxCount;
-  }
-
-  [[nodiscard]] double minValue() const
-  {
-    return m_minValue;
-  }
-
-  [[nodiscard]] double maxValue() const
-  {
-    return m_maxValue;
-  }
-
-protected:
-  void run() override
-  {
-    if (!m_image) {
-      return;
-    }
-
-    double minRaw = 0.0;
-    double maxRaw = 0.0;
-    m_image->computeMinMax(minRaw, maxRaw);
-    m_minValue = minRaw;
-    m_maxValue = maxRaw;
-
-    size_t binCount = 0;
-    if (m_bitsStored > 0 && m_bitsStored <= 16) {
-      binCount = static_cast<size_t>(1) << m_bitsStored;
-    }
-
-    if (binCount == 0) {
-      m_histogram = m_image->histogram();
-    } else {
-      m_histogram = m_image->histogram(binCount);
-    }
-
-    if (!m_histogram.empty()) {
-      m_maxCount = *std::max_element(m_histogram.begin(), m_histogram.end());
-    } else {
-      m_maxCount = 0;
-    }
-  }
-
-private:
-  std::shared_ptr<const ZImg> m_image;
-  int m_bitsStored;
-  std::vector<size_t> m_histogram;
-  size_t m_maxCount = 0;
-  double m_minValue = 0.0;
-  double m_maxValue = 0.0;
+  std::vector<size_t> bins;
+  size_t maxCount = 0;
+  double min = 0.;
+  double max = 0.;
 };
+
+Histogram computeHistogram(const std::shared_ptr<const ZImg>& image)
+{
+  Histogram result;
+  const int bits = Z3DTransferFunctionParameter::bitsStoredForImage(*image);
+  const size_t binCount = bits > 0 && bits <= 16 ? size_t{1} << bits : 0;
+  if (image->voxelFormat() == VoxelFormat::Unsigned && image->bytesPerVoxel() <= 2) {
+    // Each physical code has its own bin, so the occupied endpoints are exact.
+    // Count the full storage range even if the declared valid bits are fewer.
+    const int codes = 1 << (8 * image->bytesPerVoxel());
+    auto& bins = result.bins;
+    bins = image->histogram(0, codes - 1, codes);
+    const auto occupied = [](size_t n) {
+      return n != 0;
+    };
+    result.min = std::find_if(bins.begin(), bins.end(), occupied) - bins.begin();
+    result.max = std::find_if(bins.rbegin(), bins.rend(), occupied).base() - bins.begin() - 1;
+    if (binCount > 0 && binCount < bins.size()) {
+      bins.resize(binCount);
+    }
+  } else {
+    // Grouped bins cannot recover the source extrema.
+    image->computeMinMax(result.min, result.max);
+    result.bins = image->histogram(binCount);
+  }
+  result.min = normalizeIntensity(result.min, bits);
+  result.max = normalizeIntensity(result.max, bits);
+  result.maxCount = *std::max_element(result.bins.begin(), result.bins.end());
+  return result;
+}
+
+} // namespace
 
 // -----------------------------------------------------------------------------//
 // Z3DTransferFunctionWidget
@@ -211,7 +181,7 @@ glm::dvec2 Z3DTransferFunctionWidget::pixelToRelativeCoordinates(const glm::dvec
 
 void Z3DTransferFunctionWidget::updateHistogram()
 {
-  if (!m_showHistogram || m_histogramPending) {
+  if (!m_showHistogram) {
     m_histogramCache.reset();
     return;
   }
@@ -353,8 +323,7 @@ void Z3DTransferFunctionWidget::paintEvent(QPaintEvent* event)
                    Qt::AlignRight | Qt::AlignBottom,
                    QStringLiteral("0.0"));
 
-  const double minIntensity = m_transferFunction->minIntensity();
-  const double maxIntensity = m_transferFunction->maxIntensity();
+  const auto [minIntensity, maxIntensity] = m_transferFunction->intensityRange();
 
   painter.drawText(QRectF(plot.left(),
                           height() - m_padding * 0.8,
@@ -729,32 +698,13 @@ void Z3DTransferFunctionWidget::setHistogramData(std::vector<size_t> bins, size_
 {
   m_histogramBins = std::move(bins);
   m_histogramMaxCount = maxCount;
-  m_histogramPending = false;
   m_histogramCache.reset();
   update();
 }
 
 void Z3DTransferFunctionWidget::clearHistogram()
 {
-  m_histogramBins.clear();
-  m_histogramMaxCount = 0;
-  m_histogramPending = false;
-  m_histogramCache.reset();
-  update();
-}
-
-void Z3DTransferFunctionWidget::setHistogramPending(bool pending)
-{
-  if (m_histogramPending == pending) {
-    return;
-  }
-  m_histogramPending = pending;
-  if (pending) {
-    m_histogramBins.clear();
-    m_histogramMaxCount = 0;
-    m_histogramCache.reset();
-  }
-  update();
+  setHistogramData({}, 0);
 }
 
 void Z3DTransferFunctionWidget::setTransFunc(Z3DTransferFunctionParameter* tf)
@@ -767,8 +717,7 @@ double Z3DTransferFunctionWidget::keyIntensityToRealIntensity(double keyInten) c
 {
   const double dmin = m_transferFunction->get().domainMin();
   const double dmax = m_transferFunction->get().domainMax();
-  const double minInten = m_transferFunction->minIntensity();
-  const double maxInten = m_transferFunction->maxIntensity();
+  const auto [minInten, maxInten] = m_transferFunction->intensityRange();
   return minInten + (keyInten - dmin) / (dmax - dmin) * (maxInten - minInten);
 }
 
@@ -776,8 +725,7 @@ double Z3DTransferFunctionWidget::realIntensityToKeyIntensity(double realInten) 
 {
   const double dmin = m_transferFunction->get().domainMin();
   const double dmax = m_transferFunction->get().domainMax();
-  const double minInten = m_transferFunction->minIntensity();
-  const double maxInten = m_transferFunction->maxIntensity();
+  const auto [minInten, maxInten] = m_transferFunction->intensityRange();
   return dmin + (realInten - minInten) / (maxInten - minInten) * (dmax - dmin);
 }
 
@@ -976,11 +924,7 @@ Z3DTransferFunctionEditor::Z3DTransferFunctionEditor(Z3DTransferFunctionParamete
   createWidgets();
   createConnections();
   updateFromTransferFunction();
-}
-
-Z3DTransferFunctionEditor::~Z3DTransferFunctionEditor()
-{
-  stopHistogramThread();
+  imageChanged();
 }
 
 QLayout* Z3DTransferFunctionEditor::createMappingLayout()
@@ -1003,8 +947,8 @@ QLayout* Z3DTransferFunctionEditor::createMappingLayout()
   m_dataMinNameLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
   m_dataMaxNameLabel = new QLabel(tr("Data Max: "), this);
   m_dataMaxNameLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  m_dataMinValueLabel = new QLabel(this);
-  m_dataMaxValueLabel = new QLabel(this);
+  m_dataMinValueLabel = new QLabel(QStringLiteral("-"), this);
+  m_dataMaxValueLabel = new QLabel(QStringLiteral("-"), this);
   m_dataMinValueLabel->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
   m_dataMaxValueLabel->setAlignment(Qt::AlignHCenter | Qt::AlignVCenter);
 
@@ -1022,17 +966,16 @@ QLayout* Z3DTransferFunctionEditor::createMappingLayout()
   m_domainMinSpinBox = new QDoubleSpinBox(this);
   m_domainMaxSpinBox = new QDoubleSpinBox(this);
 
-  m_domainMinSpinBox->setRange(0.0, 0.999);
-  m_domainMinSpinBox->setSingleStep(0.001);
-  m_domainMinSpinBox->setDecimals(3);
-  m_domainMinSpinBox->setKeyboardTracking(false);
-
-  m_domainMaxSpinBox->setRange(0.001, 1.0);
-  m_domainMaxSpinBox->setSingleStep(0.001);
-  m_domainMaxSpinBox->setDecimals(3);
-  m_domainMaxSpinBox->setKeyboardTracking(false);
+  for (auto* spin : {m_domainMinSpinBox, m_domainMaxSpinBox}) {
+    // Adjacent 16-bit codes differ by just over 0.00001.
+    spin->setDecimals(5);
+    spin->setRange(0., 1.);
+    spin->setSingleStep(0.001);
+    spin->setKeyboardTracking(false);
+  }
 
   m_fitDomainToDataButton = new QPushButton(tr("Fit to Data"), this);
+  m_fitDomainToDataButton->setEnabled(false);
 
   m_domainMinNameLabel = new QLabel(tr("TF Start: "), this);
   m_domainMaxNameLabel = new QLabel(tr("TF End: "), this);
@@ -1089,7 +1032,7 @@ void Z3DTransferFunctionEditor::createConnections()
   connect(m_transferFunction,
           &Z3DTransferFunctionParameter::histogramImageChanged,
           this,
-          &Z3DTransferFunctionEditor::updateFromTransferFunction);
+          &Z3DTransferFunctionEditor::imageChanged);
 
   connect(m_domainMinSpinBox,
           qOverload<double>(&QDoubleSpinBox::valueChanged),
@@ -1120,22 +1063,19 @@ void Z3DTransferFunctionEditor::updateFromTransferFunction()
 {
   CHECK(m_transferFunction);
 
-  auto newImage = m_transferFunction->image();
-  if (newImage != m_image) {
-    m_image = std::move(newImage);
-    imageChanged();
-  }
-
+  // Display precision must not round the actual transfer function on refresh.
+  const QSignalBlocker blockMin(m_domainMinSpinBox);
+  const QSignalBlocker blockMax(m_domainMaxSpinBox);
   m_domainMinSpinBox->setValue(m_transferFunction->get().domainMin());
   m_domainMaxSpinBox->setValue(m_transferFunction->get().domainMax());
 }
 
 void Z3DTransferFunctionEditor::fitDomainToData()
 {
-  if (m_hasDataMinMax && m_dataMaxValue > m_dataMinValue) {
-    const double minVal = m_dataMinValue;
-    const double maxVal = std::max(m_dataMaxValue, m_dataMinValue + 0.001);
-    m_transferFunction->get().setDomain(glm::dvec2(minVal, maxVal), m_rescaleKeys->isChecked());
+  // The render thread may have replaced the image before its queued signal arrives.
+  imageChanged();
+  if (m_fitDomainToDataButton->isEnabled()) {
+    m_transferFunction->get().setDomain(m_dataMinValue, m_dataMaxValue, m_rescaleKeys->isChecked());
   }
 }
 
@@ -1166,74 +1106,57 @@ void Z3DTransferFunctionEditor::domainMaxSpinBoxChanged(double max)
   }
 }
 
-void Z3DTransferFunctionEditor::stopHistogramThread()
-{
-  if (m_histogramThread) {
-    if (m_histogramThread->isRunning()) {
-      m_histogramThread->requestInterruption();
-      m_histogramThread->wait();
-    }
-    m_histogramThread.reset();
-  }
-}
-
 void Z3DTransferFunctionEditor::imageChanged()
 {
-  stopHistogramThread();
-
-  if (!m_image) {
-    m_dataMinValueLabel->setText(QStringLiteral("-"));
-    m_dataMaxValueLabel->setText(QStringLiteral("-"));
-    m_transferFunctionWidget->clearHistogram();
-    m_hasDataMinMax = false;
+  auto image = m_transferFunction->image();
+  if (image == m_image) {
     return;
   }
-
-  const int bits = m_transferFunction->bitsStored();
-  double minRaw = 0.0;
-  double maxRaw = 0.0;
-  m_image->computeMinMax(minRaw, maxRaw);
-
-  m_dataMinValue = normalizeIntensity(minRaw, bits);
-  m_dataMaxValue = normalizeIntensity(maxRaw, bits);
-  m_hasDataMinMax = std::isfinite(m_dataMinValue) && std::isfinite(m_dataMaxValue);
-
-  if (m_hasDataMinMax) {
-    m_dataMinValueLabel->setText(QString::number(m_dataMinValue));
-    m_dataMaxValueLabel->setText(QString::number(m_dataMaxValue));
-  } else {
-    m_dataMinValueLabel->setText(QStringLiteral("-"));
-    m_dataMaxValueLabel->setText(QStringLiteral("-"));
+  m_image = std::move(image);
+  m_transferFunctionWidget->clearHistogram();
+  m_dataMinValueLabel->setText(QStringLiteral("-"));
+  m_dataMaxValueLabel->setText(QStringLiteral("-"));
+  m_fitDomainToDataButton->setEnabled(false);
+  if (!m_histogramRunning && m_image && !m_image->isEmpty()) {
+    startHistogram();
   }
-
-  m_transferFunctionWidget->setHistogramPending(true);
-
-  m_histogramThread = std::make_unique<ZImgHistogramThread>(m_image, bits, this);
-  connect(m_histogramThread.get(),
-          &QThread::finished,
-          this,
-          &Z3DTransferFunctionEditor::histogramComputationFinished);
-  m_histogramThread->start();
 }
 
-void Z3DTransferFunctionEditor::histogramComputationFinished()
+void Z3DTransferFunctionEditor::startHistogram()
 {
-  if (!m_histogramThread) {
-    return;
-  }
+  CHECK(!m_histogramRunning && m_image && !m_image->isEmpty());
+  m_histogramRunning = true;
+  // The worker owns only immutable pixels. The editor owns the callback and
+  // keeps just the latest request until the previous completion is delivered.
+  auto* watcher = new QFutureWatcher<Histogram>(this);
+  connect(watcher, &QFutureWatcher<Histogram>::finished, this, [this, watcher, image = m_image] {
+    watcher->deleteLater();
+    m_histogramRunning = false;
+    if (image != m_image) {
+      if (m_image && !m_image->isEmpty()) {
+        startHistogram();
+      }
+      return;
+    }
 
-  const auto& binsRef = m_histogramThread->histogram();
-  std::vector<size_t> bins(binsRef.begin(), binsRef.end());
-  const size_t maxCount = m_histogramThread->maxCount();
-
-  stopHistogramThread();
-
-  if (bins.empty() || maxCount == 0) {
-    m_transferFunctionWidget->clearHistogram();
-    return;
-  }
-
-  m_transferFunctionWidget->setHistogramData(std::move(bins), maxCount);
+    Histogram result;
+    try {
+      result = watcher->future().takeResult();
+    }
+    catch (const std::exception& e) {
+      LOG(WARNING) << "Cannot compute transfer function histogram: " << e.what();
+      return;
+    }
+    m_dataMinValue = result.min;
+    m_dataMaxValue = result.max;
+    if (std::isfinite(result.min) && std::isfinite(result.max)) {
+      m_dataMinValueLabel->setText(QString::number(result.min));
+      m_dataMaxValueLabel->setText(QString::number(result.max));
+      m_fitDomainToDataButton->setEnabled(result.min >= 0. && result.max <= 1. && result.max > result.min);
+    }
+    m_transferFunctionWidget->setHistogramData(std::move(result.bins), result.maxCount);
+  });
+  watcher->setFuture(QtFuture::makeReadyValueFuture(m_image).then(QtFuture::Launch::Async, computeHistogram));
 }
 
 } // namespace nim

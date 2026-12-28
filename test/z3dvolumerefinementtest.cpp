@@ -182,41 +182,45 @@ TEST(Z3DVolumeRefinementTest, SameRangesRetryIncompleteRemotePreview)
 
 TEST(Z3DVolumeRefinementTest, SharedChannelOutlivesPreviewEvictionAndVolume)
 {
-  std::shared_ptr<const ZImg> retained;
-  std::weak_ptr<const ZImg> owner;
-  {
-    QTemporaryDir directory;
-    ASSERT_TRUE(directory.isValid());
-    const auto path = directory.filePath(QStringLiteral("channels.nim"));
-    // A small resident image wider than the 3D texture limit gets a cached preview.
-    ZImg source(ZImgInfo(2049, 9, 3, 3));
-    source.infoRef().validBitCount = 6;
-    for (size_t c = 0; c < source.numChannels(); ++c) {
-      std::fill_n(source.channelData<uint8_t>(c), source.channelVoxelNumber(), 10 + c);
+  for (size_t channels : {1u, 3u}) {
+    SCOPED_TRACE(channels);
+    const auto channel = channels - 1;
+    std::shared_ptr<const ZImg> retained;
+    std::weak_ptr<const ZImg> owner;
+    {
+      QTemporaryDir directory;
+      ASSERT_TRUE(directory.isValid());
+      const auto path = directory.filePath(QStringLiteral("channels.nim"));
+      // A small resident image wider than the 3D texture limit gets a cached preview.
+      ZImg source(ZImgInfo(2049, 9, 3, channels));
+      source.infoRef().validBitCount = 6;
+      for (size_t c = 0; c < source.numChannels(); ++c) {
+        std::fill_n(source.channelData<uint8_t>(c), source.channelVoxelNumber(), 10 + c);
+      }
+      source.save(path, FileFormat::HDF5Img);
+      ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::HDF5Img));
+      const std::vector<glm::dvec2> full(channels, glm::dvec2(0., 255.));
+      constexpr Z3DPagingCacheBudget budget{64u * 64 * 64, 32u * 32 * 32 * sizeof(glm::uvec4)};
+      Z3DImg volume(pack, glm::vec3(1.f), full, budget);
+      ASSERT_TRUE(volume.isVolumeDownsampled());
+      volume.setChannelDisplayRanges(full);
+      retained = volume.channelImageShared(channel);
+      const auto cached = pack.resizedImgCached(retained->width(), retained->height(), retained->depth(), 0);
+      owner = cached;
+      ASSERT_EQ(cached->validBitCount(), 6u);
+      EXPECT_EQ(retained->validBitCount(), 0u);
+      EXPECT_EQ(retained->channelData<uint8_t>(0), cached->channelData<uint8_t>(channel));
+      EXPECT_EQ(*retained, cached->createView(channel, 0).convertTo<uint8_t>(0., 255.));
+      ZImgRegionCache::instance().trimMemoryTo(0);
     }
-    source.save(path, FileFormat::HDF5Img);
-    ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::HDF5Img));
-    const std::vector<glm::dvec2> full(3, glm::dvec2(0., 255.));
-    constexpr Z3DPagingCacheBudget budget{64u * 64 * 64, 32u * 32 * 32 * sizeof(glm::uvec4)};
-    Z3DImg volume(pack, glm::vec3(1.f), full, budget);
-    ASSERT_TRUE(volume.isVolumeDownsampled());
-    volume.setChannelDisplayRanges(full);
-    retained = volume.channelImageShared(2);
-    const auto cached = pack.resizedImgCached(retained->width(), retained->height(), retained->depth(), 0);
-    owner = cached;
-    ASSERT_EQ(cached->validBitCount(), 6u);
-    EXPECT_EQ(retained->validBitCount(), 0u);
-    EXPECT_EQ(retained->channelData<uint8_t>(0), cached->channelData<uint8_t>(2));
-    EXPECT_EQ(*retained, cached->createView(2, 0).convertTo<uint8_t>(0., 255.));
-    ZImgRegionCache::instance().trimMemoryTo(0);
-  }
 
-  ASSERT_FALSE(owner.expired());
-  const auto histogram = retained->histogram();
-  ASSERT_EQ(histogram.size(), 256u);
-  EXPECT_EQ(histogram[12], retained->channelVoxelNumber());
-  retained.reset();
-  EXPECT_TRUE(owner.expired());
+    ASSERT_FALSE(owner.expired());
+    const auto histogram = retained->histogram();
+    ASSERT_EQ(histogram.size(), 256u);
+    EXPECT_EQ(histogram[10 + channel], retained->channelVoxelNumber());
+    retained.reset();
+    EXPECT_TRUE(owner.expired());
+  }
 }
 
 TEST(Z3DVolumeRefinementTest, RayProgressGuardDependsOnLongestAxisAndSamplingRate)
