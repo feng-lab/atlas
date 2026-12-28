@@ -309,6 +309,14 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
 - Volume discovery uses ray entry and exit positions and the previous accumulators to find requests
   on unfinished rays. Vulkan normally marks a global bitset directly in compute. OpenGL and the
   Vulkan raster path write IDs into RGBA32UI attachments.
+- OpenGL and Vulkan compute can share the sorted requests for the first round of one volume,
+  eye and refinement cycle. All channels start at the same ray positions. Both mapped and
+  unmapped pages generate requests. Only known-empty pages can change which IDs a ray emits.
+  Check each channel before its fill, since the fill itself can identify new empty pages.
+  Reuse requires no known-empty pages in either discovery, the same discovery extent and
+  request limit, an unused ID group and fewer requests than the cache capacity. Each channel
+  still fills its own pages and checks whether the draw can finish. Later rounds resume from
+  channel-specific depths and always discover their own requests.
 - Vulkan can also populate the bitset from raster targets, including slice and planar requests.
   Both paths emit the same unique ID list. Keep occupancy separate from the set of requested IDs
   when deciding whether another pass is needed. See the [developer guide](DEVELOPER_GUIDE.md)

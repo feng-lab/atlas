@@ -2156,6 +2156,7 @@ void Z3DImg::checkPageSystemError(size_t c, bool strict)
   auto imageBlockSize = m_imageBlockSize + m_imageBlockSizePad;
   VLOG(2) << "checkPageSystemError enter: strict=" << strict << ", channel=" << c << ", pdSize=" << m_pageDirectorySize
           << ", ptSize=" << m_pageTableCacheSize << ", ibSize=" << imageBlockSize;
+  bool hasKnownEmptyBlocks = false;
   for (size_t i = 0; i < m_channelPageDirectories[c].size(); ++i) {
     if (m_channelPageDirectories[c][i].w == 0) {
       continue;
@@ -2225,6 +2226,7 @@ void Z3DImg::checkPageSystemError(size_t c, bool strict)
         }
       }
     }
+    hasKnownEmptyBlocks |= numEmptyEntry != 0;
     if (strict) {
       CHECK(numValidEntry + 1 == m_channelPageDirectories[c][i].w)
         << numValidEntry << " " << m_channelPageDirectories[c][i].w << " " << i << " " << numEmptyEntry;
@@ -2237,6 +2239,7 @@ void Z3DImg::checkPageSystemError(size_t c, bool strict)
       }
     }
   }
+  m_channelCacheLayouts[c].hasKnownEmptyBlocks = hasKnownEmptyBlocks;
   VLOG(2) << "checkPageSystemError finished: channel=" << c;
 }
 
@@ -2276,6 +2279,7 @@ void Z3DImg::rebuildPagingCaches()
 
 void Z3DImg::resetCacheSystem(size_t c)
 {
+  m_channelCacheLayouts[c].hasKnownEmptyBlocks = false;
   m_channelPageTableCacheManagers[c] =
     std::make_unique<Z3DBlockCache<glm::uvec4>>(m_pageTableBlockSize, m_pageTableCacheNumBlocks, m_invalidKey);
   m_channelImageCacheManagers[c] =

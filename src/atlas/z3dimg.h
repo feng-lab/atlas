@@ -165,6 +165,11 @@ public:
     return m_channelImageCacheManagers[c]->size();
   }
 
+  [[nodiscard]] bool hasKnownEmptyBlocks(size_t c) const
+  {
+    return m_channelCacheLayouts[c].hasKnownEmptyBlocks;
+  }
+
   [[nodiscard]] glm::uvec3 pageDirectorySize() const
   {
     return m_pageDirectorySize;
@@ -434,6 +439,7 @@ protected:
   {
     glm::uvec3 grid;
     size_t peakDemand = 0;
+    bool hasKnownEmptyBlocks = false;
   };
   std::vector<ChannelCacheLayout> m_channelCacheLayouts;
   // const uint32_t m_unmappedFlag = 0;

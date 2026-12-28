@@ -25,6 +25,9 @@ class Z3DTransferFunction;
 class Z3DRendererBase;
 class Z3DTexture;
 struct RendererViewState;
+namespace volume_refinement {
+struct FirstRoundBlocks;
+}
 
 struct RendererParameterState
 {
@@ -854,6 +857,7 @@ struct ImgBlockIdDiscovery
   glm::uvec2 size;
   uint32_t attachments;
   std::optional<Z3DScratchResourcePool::RenderTargetLease> target;
+  std::shared_ptr<volume_refinement::FirstRoundBlocks> firstRound;
 };
 
 struct ImgRaycasterPayload

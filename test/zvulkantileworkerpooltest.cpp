@@ -1790,6 +1790,8 @@ TEST(ZVulkanImagePagingTest, EvictedChannelShrinksAndRegrowsWithoutLosingKnownEm
   ZBenchTimer timer;
   auto& perf = Z3DPerfCollector::instance();
   const auto checkResident = [&](size_t slots) {
+    EXPECT_TRUE(image.hasKnownEmptyBlocks(0));
+    EXPECT_FALSE(image.hasKnownEmptyBlocks(1));
     const auto size = image.imageCacheSize(0);
     const auto extent = uploader.imageCacheTexture(image, 0)->extent();
     EXPECT_EQ(glm::uvec3(extent.width, extent.height, extent.depth), size);
@@ -1809,9 +1811,11 @@ TEST(ZVulkanImagePagingTest, EvictedChannelShrinksAndRegrowsWithoutLosingKnownEm
                                                      .scope = Manager::ReclaimScope::RequestedClassOnly});
   };
 
+  EXPECT_FALSE(image.hasKnownEmptyBlocks(0));
   ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(narrow, 0, {}, timer).filled);
   checkResident(fullSlots);
   ASSERT_EQ(evict().resourcesReleased, 1u);
+  EXPECT_FALSE(image.hasKnownEmptyBlocks(0));
   const auto before = perf.immediateStats();
   ASSERT_TRUE(image.updateAndUploadPageDirectoryCaches(narrow, 0, {}, timer).filled);
   EXPECT_EQ(perf.immediateStats().since(before).hostRestores, 1u);
@@ -5972,6 +5976,12 @@ void checkPagedChannelRangeEdits(RenderBackend backend)
   // brick per channel. Both channels remain nonempty after the range edit.
   ZImg volume(ZImgInfo(2049, 16, 16, 2));
   volume.fill(96);
+  // Only the red channel has an empty second brick, including its halo.
+  for (size_t z = 0; z < volume.depth(); ++z) {
+    for (size_t y = 0; y < volume.height(); ++y) {
+      std::fill_n(volume.data<uint8_t>(58, y, z, 0), 64, 0);
+    }
+  }
   volume.save(path, FileFormat::HDF5Img);
   ZDoc doc;
   QString error;
@@ -6031,6 +6041,32 @@ void checkPagedChannelRangeEdits(RenderBackend backend)
   EXPECT_NE(hidden, edited);
   EXPECT_EQ(capture(255., false, 0), hidden);
   EXPECT_EQ(capture(255., true, 1), initial);
+
+  // Interrupt refinement after the first channel. The new view straddles
+  // two different bricks, so the previous request list cannot be reused.
+  engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+  engine.setOutputSize(glm::uvec2(64u));
+  engine.camera().setCamera({210.f, 8.f, -72.f}, {210.f, 8.f, 8.f}, {0.f, -1.f, 0.f});
+  QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
+  engine.renderFast();
+  engine.renderFast();
+  ASSERT_FALSE(progress.isEmpty());
+  EXPECT_LT(progress.last().at(0).toInt(), 100);
+  engine.camera().setCamera({120.f, 8.f, -72.f}, {120.f, 8.f, 8.f}, {0.f, -1.f, 0.f});
+  engine.render();
+  QImage refined, captured;
+  copyReadyFrame(engine, backend, refined);
+  const auto both = capture(255., true, 0);
+  copyReadyFrame(engine, backend, captured);
+  EXPECT_EQ(refined, captured);
+
+  // The red discovery now skips one known-empty brick. Invalidating
+  // green alone must reload both of its bricks, including that one.
+  state["Channel 2 Display Range DoubleSpan"] = json::array{0., 128.};
+  const auto green = capture(255., true, 2);
+  for (const int x : {8, 56}) {
+    EXPECT_GT(qGreen(green.pixel(x, 32)), qGreen(both.pixel(x, 32)));
+  }
 
   const auto constantPath = directory.filePath(QStringLiteral("constant.nim"));
   ZImg constant(ZImgInfo(16, 16, 16, 1, 1, 4, VoxelFormat::Float));

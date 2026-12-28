@@ -349,6 +349,13 @@ private:
 
   double render3DImage(Z3DEye eye, const std::vector<size_t>& visibleIdxs, bool progressive = false);
 
+  std::shared_ptr<volume_refinement::FirstRoundBlocks> firstRoundBlocks(Z3DEye eye,
+                                                                        size_t channel,
+                                                                        uint32_t round,
+                                                                        size_t channels,
+                                                                        glm::uvec2 extent,
+                                                                        uint32_t attachments);
+
   // Returns true if this is the last progressive round.
   bool render3DImageForOneRound(Z3DEye eye,
                                 size_t c,
@@ -439,6 +446,7 @@ private:
   int m_channelIdx[3] = {-1, -1, -1};
   int m_round[3] = {0, 0, 0};
   std::array<uint32_t, 3> m_progressiveGeneration{};
+  std::array<std::shared_ptr<volume_refinement::FirstRoundBlocks>, 3> m_firstRoundBlocks;
 
   enum class VulkanProgressivePhase : uint8_t
   {

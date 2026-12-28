@@ -2589,11 +2589,22 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
   CHECK(payload.image != nullptr);
   const auto it = m_preparedBlockIdCompactions.find(request.get());
   CHECK(it != m_preparedBlockIdCompactions.end() && !it->second.empty());
-  const auto& prepared = it->second;
+  std::span<const PreparedBlockIdCompaction> prepared = it->second;
   const VulkanBlockIdCompactionMethod productionMethod = prepared.front().method;
   const bool benchmarkCompaction = benchmarkVkBlockIdCompaction();
   const uint32_t maxBlockId = payload.image->maxPagedBlockID();
   const size_t headerBytes = static_cast<size_t>(kBlockIdCompactionHeaderWords) * sizeof(uint32_t);
+
+  // Take the empty-page decision before dispatch. Residency unpins at the
+  // completion safe point can invalidate a channel's page tables.
+  const size_t channel = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)];
+  const auto first =
+    request->firstRound && !payload.image->hasKnownEmptyBlocks(channel) ? request->firstRound : nullptr;
+  const bool reuse = first && !first->ids.empty() && first->ids.size() < payload.image->maxCachedImages();
+  if (reuse) {
+    VLOG(1) << "VK reusing first-round block IDs for channel " << channel;
+    prepared = {};
+  }
 
   struct RecordedCompaction
   {
@@ -2799,7 +2810,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
                                                      .payloadReadbackOffsetWords = plan.payloadOffsetWords,
                                                      .payloadReadbackCapacityWords = plan.capacity});
   }
-  CHECK(!recordedCompactions.empty()) << "No Vulkan block-ID compaction methods were recorded";
+  CHECK_EQ(recordedCompactions.empty(), reuse);
 
   // After submission completion: parse compacted buffer and update caches; determine if this round is complete.
   //
@@ -2845,10 +2856,47 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     uint32_t attCount;
     size_t channelIndex;
     Z3DImg& image;
+    std::shared_ptr<volume_refinement::FirstRoundBlocks> first;
+    bool reuse;
+
+    void fillPages(const std::vector<uint32_t>& missingBlocks, bool anyZeroAttachment)
+    {
+      const auto roundIndex = static_cast<uint32_t>(key.roundIndexRaw);
+      maybeCancel(cancellationToken);
+      Z3DImg::PageFillResult result{.filled = true};
+      if (!missingBlocks.empty()) {
+        ZBenchTimer timer("vulkan_raycaster_blockid_compaction");
+        if (planarGeometry) {
+          result = image.fillSlicePages(missingBlocks, channelIndex, cancellationToken, timer);
+        } else {
+          result =
+            image.updateAndUploadPageDirectoryCaches(missingBlocks, channelIndex, cancellationToken, timer, roundIndex);
+          maybeCancel(cancellationToken);
+        }
+      }
+
+      // Only the matching volume draw and merge may advance the channel.
+      if (!planarGeometry && result.finishVolumeAfterDraw(anyZeroAttachment)) {
+        finalDiscovery = FinalDiscovery{key, image.pageCacheGeneration(channelIndex)};
+      }
+      VLOG(2) << fmt::format(
+        "compaction discovery: channel={} round={} anyZero={} filled={} evictedPageTable={} blocks={} capacity={}",
+        channelIndex,
+        roundIndex,
+        anyZeroAttachment,
+        result.filled,
+        result.evictedPageTable,
+        missingBlocks.size(),
+        image.numCachedImages(channelIndex));
+    }
 
     folly::coro::Task<void> operator()(Z3DRendererVulkanBackend& backend)
     {
       const auto roundIndex = static_cast<uint32_t>(key.roundIndexRaw);
+      if (reuse) {
+        fillPages(first->ids, true);
+        co_return;
+      }
       CHECK_EQ(tickets.size(), recordedCompactions.size()) << "Compaction ticket/output count mismatch";
 
       struct ParsedCompaction
@@ -3035,41 +3083,17 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
           << " production_unique=" << productionIt->blockIds.size() << " candidate_unique=" << result.blockIds.size();
       }
 
-      // A cache-size estimate cannot establish that upload succeeded. Page
-      // table capacity and read failures can also leave requested pages absent.
       auto& missingBlocks = productionIt->blockIds;
       const auto counts = std::span(productionIt->counts).first(attCount);
+      const bool complete = std::ranges::find(counts, 0u) != counts.end();
+      if (first) {
+        first->remember(missingBlocks, complete, image.maxCachedImages());
+      }
       if (roundIndex == 0 && volume_refinement::canSpendFirstMipRound(counts, mipRoundsRemaining)) {
         image.preferResidentMipBlocks(missingBlocks, channelIndex);
       }
       volume_refinement::prioritizeBlockIds(missingBlocks, image.maxCachedImages(), roundIndex);
-      maybeCancel(cancellationToken);
-      Z3DImg::PageFillResult result{.filled = true};
-      if (!missingBlocks.empty()) {
-        ZBenchTimer timer("vulkan_raycaster_blockid_compaction");
-        if (planarGeometry) {
-          result = image.fillSlicePages(missingBlocks, channelIndex, cancellationToken, timer);
-        } else {
-          result =
-            image.updateAndUploadPageDirectoryCaches(missingBlocks, channelIndex, cancellationToken, timer, roundIndex);
-          maybeCancel(cancellationToken);
-        }
-      }
-
-      // Only the matching volume draw and merge may advance the channel.
-      const bool anyZeroAttachment = std::ranges::find(counts, 0u) != counts.end();
-      if (!planarGeometry && result.finishVolumeAfterDraw(anyZeroAttachment)) {
-        finalDiscovery = FinalDiscovery{key, image.pageCacheGeneration(channelIndex)};
-      }
-      VLOG(2) << fmt::format(
-        "compaction discovery: channel={} round={} anyZero={} filled={} evictedPageTable={} blocks={} capacity={}",
-        channelIndex,
-        roundIndex,
-        anyZeroAttachment,
-        result.filled,
-        result.evictedPageTable,
-        missingBlocks.size(),
-        image.numCachedImages(channelIndex));
+      fillPages(missingBlocks, complete);
       co_return;
     }
   };
@@ -3090,8 +3114,10 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     .maxBlockId = maxBlockId,
     .planarGeometry = payload.planarGeometry,
     .attCount = effectiveAttachmentCount,
-    .channelIndex = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)],
-    .image = *payload.image};
+    .channelIndex = channel,
+    .image = *payload.image,
+    .first = first,
+    .reuse = reuse};
   const std::string_view debugLabel = "VK raycaster compaction output parse";
   m_backend.registerAfterCurrentFrameCompletionHook(currentRenderThreadExecutorKeepAlive(debugLabel),
                                                     std::move(completion),

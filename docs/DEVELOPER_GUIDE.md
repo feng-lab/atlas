@@ -1813,6 +1813,9 @@ Notes
   - Both backends use the [source maximum](Atlas_Image_Paging_and_Progressive_Rendering.md) to skip
     empty image blocks. Reuse it across display ranges only for the same source and pyramid.
     Clear local maxima when replacing the source.
+  - Keep [first-round request sharing](Atlas_Image_Paging_and_Progressive_Rendering.md) local to one
+    eye and refinement cycle. The renderer owns the list. Vulkan still fills each channel at the
+    submission completion safe point, including when it can skip the dispatch and readback.
   - Both volume collectors call `volume_refinement::prioritizeBlockIds` after comparing the sorted discovery results.
     When the request count exceeds twice the number of image slots, alternating between the two ends can leave
     a paused ray waiting forever for a middle ID. Subsequent rounds start one cache capacity farther through the

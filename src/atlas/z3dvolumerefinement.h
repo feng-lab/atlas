@@ -10,8 +10,27 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <vector>
 
 namespace nim::volume_refinement {
+
+// One volume, eye and refinement cycle. Before any ray resumes, the only
+// channel-dependent discovery input is which pages are known empty. Only
+// share complete lists below capacity so neither collector can stop early
+// or reorder the requests to favor a channel's resident pages.
+struct FirstRoundBlocks
+{
+  glm::uvec2 extent;
+  uint32_t attachments;
+  std::vector<uint32_t> ids;
+
+  void remember(const std::vector<uint32_t>& requests, bool complete, size_t capacity)
+  {
+    if (complete && requests.size() < capacity) {
+      ids = requests;
+    }
+  }
+};
 
 // A normalized ray spans at most the largest source dimension at any level.
 // Below this bound the step exceeds one full FP32 spacing at t = 1, leaving

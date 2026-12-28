@@ -226,6 +226,23 @@ void Z3DImgRaycasterRenderer::setData(Z3DImg& img)
   compile();
 }
 
+std::shared_ptr<volume_refinement::FirstRoundBlocks> Z3DImgRaycasterRenderer::firstRoundBlocks(Z3DEye eye,
+                                                                                               size_t channel,
+                                                                                               uint32_t round,
+                                                                                               size_t channels,
+                                                                                               glm::uvec2 extent,
+                                                                                               uint32_t attachments)
+{
+  if (channels < 2 || round != 0 || m_img->hasKnownEmptyBlocks(channel)) {
+    return {};
+  }
+  auto& first = m_firstRoundBlocks[eye];
+  if (!first || first->extent != extent || first->attachments != attachments) {
+    first = std::make_shared<volume_refinement::FirstRoundBlocks>(extent, attachments);
+  }
+  return first;
+}
+
 size_t Z3DImgRaycasterRenderer::pendingVulkanDrawChannel(Z3DEye eye) const
 {
   CHECK(vulkanDrawPending(eye));
@@ -289,6 +306,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   // generation so the Vulkan path clears/refreshes progressive targets.
   if (!common.fastPathOnly) {
     if (m_channelIdx[eye] < 0) {
+      m_firstRoundBlocks[eye].reset();
       ++m_progressiveGeneration[eye];
     }
   }
@@ -612,7 +630,14 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
       // Volume discovery indexes full-size depth and entry/exit textures by pixel.
       // Scaling would miss rays or fetch outside those textures, even during refinement.
       if (compute) {
+        CHECK_LT(static_cast<size_t>(m_channelIdx[eye]), visibleChannels.size());
         common.blockIdDiscovery = std::make_shared<ImgBlockIdDiscovery>(m_outputSize, attachments);
+        common.blockIdDiscovery->firstRound = firstRoundBlocks(eye,
+                                                               visibleChannels[m_channelIdx[eye]],
+                                                               m_round[eye],
+                                                               visibleChannels.size(),
+                                                               m_outputSize,
+                                                               attachments);
       } else {
         common.blockIdDiscovery =
           std::make_shared<ImgBlockIdDiscovery>(pool.acquireBlockIdRenderTarget(m_outputSize,
@@ -1143,6 +1168,7 @@ void Z3DImgRaycasterRenderer::advanceChannel(Z3DEye eye, size_t channelCount)
   m_round[eye] = 0;
   if (static_cast<size_t>(++m_channelIdx[eye]) == channelCount) {
     m_channelIdx[eye] = -1;
+    m_firstRoundBlocks[eye].reset();
     auto& stats = m_pagingFrameStats[eye];
     if (stats && stats->hasActivity()) {
       LOG(INFO) << stats->formatSummary(absl::GetFlag(FLAGS_atlas_log_3d_paging_round_stats));
@@ -1188,6 +1214,7 @@ void Z3DImgRaycasterRenderer::setChannelCount(size_t count)
 
 void Z3DImgRaycasterRenderer::resetProgress(Z3DEye eye)
 {
+  m_firstRoundBlocks[eye].reset();
   m_channelIdx[eye] = -1;
   m_round[eye] = 0;
   m_vulkanProgressivePhase[eye] = VulkanProgressivePhase::BlockIdDiscovery;
@@ -1955,6 +1982,9 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
 
   auto& progressiveLayers = m_progressiveLayerLease[eye];
   Z3DScratchResourcePool::RenderTargetLease layerLease;
+  if (!progressive || m_channelIdx[eye] < 0) {
+    m_firstRoundBlocks[eye].reset();
+  }
   if (progressive && m_channelIdx[eye] < 0) {
     // Start of a new progressive (paged full-res) cycle:
     // - Show a fast preview immediately (downsampled volume).
@@ -2125,7 +2155,8 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
     }
     progress = progressiveProgress(eye);
   } else {
-    auto clearLocalStatsSinkGuard = folly::makeGuard([this]() {
+    auto clearLocalStatsSinkGuard = folly::makeGuard([this, eye]() {
+      m_firstRoundBlocks[eye].reset();
       if (m_img) {
         m_img->setReadStatsSink(nullptr);
       }
@@ -2290,15 +2321,6 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   maybeCancelFirstProgressiveRound();
   maybeCancel(cancellationToken);
 
-  m_image3DRaycasterBlockIDsShader->bind();
-  //          m_image3DRaycasterBlockIDsShader->setUniform("screen_dim_RCP",
-  //                                                      1.f / glm::vec2(m_blockIDsRenderTarget->size()));
-  m_image3DRaycasterBlockIDsShader->setUniform("ze_to_screen_pixel_voxel_size", ze_to_screen_pixel_voxel_size);
-  bindRaySetupGL(*m_image3DRaycasterBlockIDsShader, eye);
-
-  m_image3DRaycasterBlockIDsShader->setUniform("sampling_rate", m_samplingRateValue);
-
-  // render block ids
   const GLenum drawBuffers[] = {
     GL_COLOR_ATTACHMENT0,
     GL_COLOR_ATTACHMENT1,
@@ -2331,102 +2353,75 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
     }
   }
   effectiveAttachments = std::max<uint32_t>(1u, effectiveAttachments);
-  blockLease.renderTarget->bind();
-  glDrawBuffers(static_cast<GLsizei>(effectiveAttachments), drawBuffers);
-  glClear(GL_COLOR_BUFFER_BIT);
-
-  m_img->bindFullResBlockIDsShader(*m_image3DRaycasterBlockIDsShader, c);
-  m_image3DRaycasterBlockIDsShader->bindTexture("last_ray_depth", lastTarget->attachment(GL_COLOR_ATTACHMENT1));
-  renderScreenQuad(*m_VAO, *m_image3DRaycasterBlockIDsShader);
-
-  blockLease.renderTarget->release();
-  m_image3DRaycasterBlockIDsShader->release();
-  // glFinish();
-  bt.recordEvent("render blockids");
-
-  maybeCancelFirstProgressiveRound();
-  maybeCancel(cancellationToken);
-
-  // check missed blocks and upload
-  const Z3DTexture* missingBlockIDsTexture = blockLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0);
-  if (missingBlockIDsTexture->numPixels() * 4 != m_blockIDs.size()) {
-    m_blockIDs.resize(missingBlockIDsTexture->numPixels() * 4);
-    VLOG(1) << m_blockIDs.size();
-  }
-  maybeCancelFirstProgressiveRound();
-  missingBlockIDsTexture->downloadTextureToBuffer(GL_RGBA_INTEGER, GL_UNSIGNED_INT, m_blockIDs.data());
-  maybeCancelFirstProgressiveRound();
-
-#if 0
-          if (!QFileInfo("~/Downloads/test_missid.tif").exists()) {
-            ZImg img;
-            img.wrapData(m_blockIDs.data(), missingBlockIDsTexture->width(), missingBlockIDsTexture->height(), 1, 4);
-            ZImg outImg = img;
-            ZImgFormat::CXYZtoXYZC(img, outImg);
-            outImg.flip(Dimension::Y);
-            outImg.save("~/Downloads/test_missid.tif");
-          }
-#endif
-
-  Z3DBlockIdCollector blockIdCollector(m_img->maxPagedBlockID());
-  blockIdCollector.addBuffer(std::span<const uint32_t>(m_blockIDs.data(), m_blockIDs.size()));
-
-  maybeCancelFirstProgressiveRound();
-  maybeCancel(cancellationToken);
-
-  bool lastRound = blockIdCollector.stats().lastBufferAllZero;
-  if (lastRound) {
-    LOG(INFO) << "no (non-empty) blocks to render";
-    if (shouldBenchmarkZ3DBlockIdCollectors()) {
-      blockIdCollector.benchmarkCollectors(fmt::format("GL raycaster channel {} round {}", c, round),
-                                           Z3DBlockIdSortOrder::Ascending);
-    }
-    bt.recordEvent("collect blockids");
+  const auto capacity = m_img->numCachedImages(c);
+  const auto first =
+    exportMode == RaycastExportMode::Display && !shouldBenchmarkZ3DBlockIdCollectors()
+      ? firstRoundBlocks(eye, c, round, totalChannels, blockLease.renderTarget->size(), effectiveAttachments)
+      : nullptr;
+  const bool reuse = first && !first->ids.empty() && first->ids.size() < capacity;
+  bool lastRound = reuse;
+  bool needsFill = reuse;
+  std::vector<uint32_t> discovered;
+  if (reuse) {
+    VLOG(1) << "GL reusing first-round block IDs for channel " << c;
   } else {
-    // need to upload some image blocks to GPU
-    bool hasEnoughMissingIDs = blockIdCollector.stats().uniqueBlockIds >= m_img->numCachedImages(c);
-
-    for (auto att = 1u; !hasEnoughMissingIDs && !lastRound && att < effectiveAttachments; ++att) {
-      auto numberBlock = blockIdCollector.stats().uniqueBlockIds;
-      maybeCancelFirstProgressiveRound();
-      blockLease.renderTarget->attachment(drawBuffers[att])
-        ->downloadTextureToBuffer(GL_RGBA_INTEGER, GL_UNSIGNED_INT, m_blockIDs.data());
-      maybeCancelFirstProgressiveRound();
-
-      blockIdCollector.addBuffer(std::span<const uint32_t>(m_blockIDs.data(), m_blockIDs.size()));
-
-      hasEnoughMissingIDs = blockIdCollector.stats().uniqueBlockIds >= m_img->numCachedImages(c);
-
-      lastRound = !hasEnoughMissingIDs && numberBlock == blockIdCollector.stats().uniqueBlockIds;
-      if (lastRound) { // confirm
-        lastRound = blockIdCollector.stats().lastBufferAllZero;
-      }
-      if (lastRound) {
-        VLOG(1) << "last att: " << att;
-      }
-
-      maybeCancelFirstProgressiveRound();
-      maybeCancel(cancellationToken);
-    }
-
-    std::vector<uint32_t> missingBlockIDs;
-
-    Z3DBlockIdSortOrder blockIdOrder = Z3DBlockIdSortOrder::Ascending;
-    if ((round % 2 == 1) && hasEnoughMissingIDs) {
-      blockIdOrder = Z3DBlockIdSortOrder::Descending;
-    }
-    if (blockIdCollector.stats().uniqueBlockIds > 0u) {
-      blockIdCollector.fillSortedBlockIds(missingBlockIDs, blockIdOrder);
-    }
-    if (shouldBenchmarkZ3DBlockIdCollectors()) {
-      blockIdCollector.benchmarkCollectors(fmt::format("GL raycaster channel {} round {}", c, round), blockIdOrder);
-    }
-    volume_refinement::prioritizeBlockIds(missingBlockIDs, m_img->numCachedImages(c), round);
-    bt.recordEvent("collect blockids");
+    auto& shader = *m_image3DRaycasterBlockIDsShader;
+    shader.bind();
+    shader.setUniform("ze_to_screen_pixel_voxel_size", ze_to_screen_pixel_voxel_size);
+    bindRaySetupGL(shader, eye);
+    shader.setUniform("sampling_rate", m_samplingRateValue);
+    blockLease.renderTarget->bind();
+    glDrawBuffers(static_cast<GLsizei>(effectiveAttachments), drawBuffers);
+    glClear(GL_COLOR_BUFFER_BIT);
+    m_img->bindFullResBlockIDsShader(shader, c);
+    shader.bindTexture("last_ray_depth", lastTarget->attachment(GL_COLOR_ATTACHMENT1));
+    renderScreenQuad(*m_VAO, shader);
+    blockLease.renderTarget->release();
+    shader.release();
+    bt.recordEvent("render blockids");
 
     maybeCancelFirstProgressiveRound();
     maybeCancel(cancellationToken);
 
+    Z3DBlockIdCollector collector(m_img->maxPagedBlockID());
+    m_blockIDs.resize(blockLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0)->numPixels() * 4);
+    for (uint32_t att = 0; att < effectiveAttachments; ++att) {
+      maybeCancelFirstProgressiveRound();
+      blockLease.renderTarget->attachment(drawBuffers[att])
+        ->downloadTextureToBuffer(GL_RGBA_INTEGER, GL_UNSIGNED_INT, m_blockIDs.data());
+      maybeCancelFirstProgressiveRound();
+      collector.addBuffer(m_blockIDs);
+      maybeCancelFirstProgressiveRound();
+      maybeCancel(cancellationToken);
+      if (collector.stats().lastBufferAllZero) {
+        lastRound = true;
+        needsFill = att != 0;
+        break;
+      }
+      needsFill = true;
+      if (collector.stats().uniqueBlockIds >= capacity) {
+        break;
+      }
+    }
+    const auto order = (round % 2 == 1 && collector.stats().uniqueBlockIds >= capacity)
+                         ? Z3DBlockIdSortOrder::Descending
+                         : Z3DBlockIdSortOrder::Ascending;
+    if (collector.stats().uniqueBlockIds > 0u) {
+      collector.fillSortedBlockIds(discovered, order);
+    }
+    if (shouldBenchmarkZ3DBlockIdCollectors()) {
+      collector.benchmarkCollectors(fmt::format("GL raycaster channel {} round {}", c, round), order);
+    }
+    if (first) {
+      first->remember(discovered, lastRound, capacity);
+    }
+    volume_refinement::prioritizeBlockIds(discovered, capacity, round);
+    bt.recordEvent("collect blockids");
+  }
+  if (needsFill) {
+    maybeCancelFirstProgressiveRound();
+    maybeCancel(cancellationToken);
+    const auto& missingBlockIDs = reuse ? first->ids : discovered;
     const auto fill = m_img->updateAndUploadPageDirectoryCaches(missingBlockIDs, c, cancellationToken, bt, round);
     lastRound = fill.finishVolumeAfterDraw(lastRound);
 

@@ -2747,16 +2747,60 @@ at each of seven frames. A small camera shift replaced 136 of those IDs
 without changing the count. Raising only the first channel's minimum
 to 120 reduced its repeat demand to 359. The other two still needed 1,360.
 
-With the Vulkan request limit reduced to four IDs per ray, the cold and
-warm 30 GiB DVR views differed at 31 RGB pixels by one level each. Alpha
-matched. Both builds showed this difference. The cold view needed an
-extra fill. Treat the effect of pausing and resuming DVR separately.
+### Sharing first-round volume requests
 
-Next, measure first-round sharing within a single view when the ray
-setup, hierarchy and request limit agree and neither channel can omit
-known-empty pages. Keep fills, ordering and completion checks per channel.
-Later rounds use channel-specific ray progress. Defer reuse across frames
-until its invalidation and memory costs are justified.
+On the M5 Pro the three-channel view above needed one discovery instead
+of three. It retained three independent page fills and draws. These are
+median 4K render times in ms against `f1584996` using both run orders
+and the same five warm A frames per run. The Vulkan nested compute
+scope fell from 47.53 to 16.24 ms for DVR and 47.62 to 15.42 ms for MIP.
+
+| View | OpenGL before / after | Vulkan before / after |
+| --- | ---: | ---: |
+| Three-channel DVR | 257.48 / 192.35 | 232.65 / 200.91 |
+| Three-channel MIP | 209.76 / 145.19 | 199.19 / 167.05 |
+| Single-channel 30 GiB DVR | 142.68 / 144.80 | 130.96 / 131.94 |
+
+The single-channel control ran no shared passes. A stationary repeat
+with 26 warm frames per build measured 142.03 / 141.99 ms on OpenGL and
+130.06 / 129.27 ms on Vulkan. Across the timing runs and additional tests
+of range and transfer edits, sparse channels, proxy rays, raster discovery
+and memory pressure, all 313 paired exports and 780 paging records matched.
+
+An isolated 4K rendering-engine test alternated two views 150 units
+apart. It switched sharing off and on in both orders and traced the IDs
+passed to each fill. All 48 paired final buffers and all 144 ordered
+request lists matched. After the first two views, 20 measurements per
+configuration had no transfers. Time from preview to finished buffer
+fell from 275.06 to 212.85 ms on OpenGL and from 239.17 to 208.92 ms
+on Vulkan. The preview itself precedes discovery. The test used synchronous
+readback and excluded desktop presentation.
+
+With the first channel's minimum at 120, the initial discovery still
+served all channels. On subsequent views the first channel skipped
+known-empty bricks, and the other two shared a separate list. With a
+four-ID budget or 1,024 slots for the 1,360 requests, both tests kept
+independent discovery. Keep reuse within a single refinement cycle.
+
+### DVR precision across a pause
+
+With four IDs per ray the cold 30 GiB close-up needed another fill.
+The warm view already had those pages. Their 4K images differed by one
+RGB level at 31 pixels on Vulkan and 34 on OpenGL, with identical alpha.
+The usual request limit gave identical cold and warm images. Neither
+case used cross-channel sharing.
+
+In private builds, changing just the ray color accumulator from RGBA16
+UNORM to RGBA32F eliminated the cold/warm differences on both APIs. The
+same change eliminated 390 Vulkan and 379 OpenGL differences in a 1080p
+oblique three-channel view. In that view one brick was loaded a frame
+earlier with the wider accumulator. Requests can change if a resumed
+ray reaches full opacity at a different sample.
+
+Each wider color target adds 63.28 MiB at 4K, twice that with both
+accumulators live. Keep the production formats for now. Measure the
+frequency of actual pauses with default settings and evaluate the cost
+of retaining extra precision only on draws that may need to resume.
 
 ## Release checks
 
