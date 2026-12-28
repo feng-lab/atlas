@@ -103,7 +103,8 @@ void sampleVolumeNoPaging(in vec3 startRayPosition, in vec3 exitRayPosition, in 
   }
 }
 
-void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
+// True means the pass exhausted its sample budget inside this brick.
+bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
                  in vec3 samplePos, in uvec3 voxelCoord,
                  in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize, in float nextLevelT,
                  inout float currentRayLength, inout bool finished,
@@ -160,4 +161,5 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
   if (pipelineDVR && !finished && pendingT >= 0.0) {
     compositeSample(pendingVoxel, pendingT, result, rayDepth, finished);
   }
+  return !blockFinished;
 }

@@ -549,10 +549,11 @@ Full‑Resolution Progressive Raycaster (paged bricks)
     source axis times the sampling rate is below 2²³, the shader uses plain addition. This leaves
     a full FP32 spacing at the exit. Otherwise, if addition stalls, advance to the next larger
     float. Preserve every sum that already advances.
-  - Keep the nested 255 × 255 traversal limit. A resident brick can yield to level selection
-    after 255 samples without ending the ray. Empty-space stepping stops at a boundary, a level
-    transition or the ray exit. Progress at each step does not guarantee completion within the
-    traversal budget.
+  - Keep the nested 255 × 255 traversal limit. After 255 samples, the draw may still be inside
+    the same brick. Continue at the selected level in that case, including when compositing visible
+    zeros. Discovery advances to the next brick without this pause. In the experimental per-sample
+    mode, both passes also stop at a level crossing. Progress at each step does not guarantee
+    completion within the traversal budget.
   - For non‑terminal levels: per‑block traversal
     - Compute `voxelCoord` and `pageTableCoord = voxelCoord / image_block_size`.
     - Fetch page directory at `page_directory_bases[level] + pageTableCoord / page_table_block_size`.

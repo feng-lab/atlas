@@ -188,7 +188,7 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
 #define EMPTY 40000U
 
 #ifdef MIP
-void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
+bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
                  in vec3 samplePos, in uvec3 voxelCoord,
                  in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
                  in float zeFront, in float zeBack,
@@ -196,7 +196,7 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
                  inout float level0SampleCount, inout float level0LimitedSampleCount,
                  inout float currentRayLength, inout bool finished, inout float ch1V, inout float rayDepth)
 #else
-void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
+bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
                  in vec3 samplePos, in uvec3 voxelCoord,
                  in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
                  in float zeFront, in float zeBack,
@@ -285,6 +285,8 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
     voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
   }
+  return currentRayLength < atlasNextLevelT &&
+         !atlasOutsideBlock(voxelCoord, blockOrigin, voxelCoord - blockOrigin, image_block_size);
 }
 
 #define UNMAPPED 0U
@@ -352,6 +354,9 @@ void main()
 
     bool finished = false;
     bool hitMissedBlock = false;
+    // With brick-entry LOD, an inner loop boundary inside a brick must
+    // not select a page that discovery never requested.
+    bool continueBrick = false;
 #ifdef MIP
     const bool sampleZeros = false;
 #else
@@ -363,7 +368,7 @@ void main()
         while (curLevel + 1 < LEVEL_COUNT && currentRayLength >= atlasNextLevelT) {
 #else
         float desiredVoxelSize = atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), ze_to_screen_pixel_voxel_size);
-        while (curLevel+1 < LEVEL_COUNT && voxel_world_sizes[curLevel+1] <= desiredVoxelSize) {
+        while (!continueBrick && curLevel + 1 < LEVEL_COUNT && voxel_world_sizes[curLevel + 1] <= desiredVoxelSize) {
 #endif
           ++curLevel;
 #ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
@@ -418,6 +423,7 @@ void main()
           pageDirAddress = curPageDirAddress;
           pageDirEntry = texelFetch(page_directory, ivec3(pageDirAddress), 0);
         }
+        continueBrick = false;
         uint pagingFlag = pageDirEntry.w;
         if (pagingFlag != UNMAPPED && (pagingFlag != EMPTY || sampleZeros)) {
           uvec4 pageTableEntry = pageDirEntry;
@@ -427,19 +433,19 @@ void main()
           pagingFlag = pageTableEntry.w;
           if (pagingFlag != UNMAPPED && (pagingFlag != EMPTY || sampleZeros)) {
 #ifdef MIP
-            sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
-                        startRayPosition, exitRayPosition, stepSize,
-                        zeFront, zeBack,
-                        contributingSampleCount, insufficientSampleCount,
-                        level0SampleCount, level0LimitedSampleCount,
-                        currentRayLength, finished, ch1V, rayDepth);
+            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+                                        startRayPosition, exitRayPosition, stepSize,
+                                        zeFront, zeBack,
+                                        contributingSampleCount, insufficientSampleCount,
+                                        level0SampleCount, level0LimitedSampleCount,
+                                        currentRayLength, finished, ch1V, rayDepth);
 #else
-            sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
-                        startRayPosition, exitRayPosition, stepSize,
-                        zeFront, zeBack,
-                        contributingSampleCount, insufficientSampleCount,
-                        level0SampleCount, level0LimitedSampleCount,
-                        currentRayLength, finished, result, rayDepth);
+            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+                                        startRayPosition, exitRayPosition, stepSize,
+                                        zeFront, zeBack,
+                                        contributingSampleCount, insufficientSampleCount,
+                                        level0SampleCount, level0LimitedSampleCount,
+                                        currentRayLength, finished, result, rayDepth);
 #endif
           } else if (pagingFlag == UNMAPPED) {
             hitMissedBlock = true;

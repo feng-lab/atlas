@@ -121,12 +121,12 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
 }
 
 #ifdef MIP
-void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
+bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
   in vec3 samplePos, in uvec3 voxelCoord,
   in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
   inout float currentRayLength, inout bool finished, inout float ch1V, inout float rayDepth)
 #else
-void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
+bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
   in vec3 samplePos, in uvec3 voxelCoord,
   in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
   inout float currentRayLength, inout bool finished, inout vec4 result, inout float rayDepth)
@@ -191,6 +191,8 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     compositeSample(pendingVoxel, pendingT, result, rayDepth, finished);
   }
 #endif
+  return currentRayLength < atlasNextLevelT &&
+         !atlasOutsideBlock(voxelCoord, blockOrigin, voxelCoord - blockOrigin, image_block_size);
 }
 
 #define UNMAPPED 0U
@@ -214,14 +216,14 @@ float decodeMipPeak(vec4 value)
 #endif
 
 // Empty pages contain zeros. Only skip them when a zero cannot affect the ray.
-void sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
+bool sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
                       vec3 startRayPosition, vec3 exitRayPosition, float stepSize, float nextLevelT,
                       inout float t, inout bool finished, inout vec4 result, inout float rayDepth, float peak)
 {
 #ifdef LOCAL_MIP
   if (peak >= local_MIP_threshold) {
     finished = true;
-    return;
+    return false;
   }
 #endif
 #ifndef MIP
@@ -231,13 +233,14 @@ void sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
       compositeSample(0.0, t, result, rayDepth, finished);
       t = atlasNextRaySample(t, stepSize);
       if (finished || !atlasSampleInBlock(origin, blockSize, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
-        break;
+        return false;
       }
     }
-    return;
+    return true;
   }
 #endif
   t = atlasAdvancePastBlock(coord, blockSize, dimensions, startRayPosition, exitRayPosition, stepSize, nextLevelT, t);
+  return false;
 }
 
 void main()
@@ -295,13 +298,16 @@ void main()
 
     bool finished = false;
     bool hitMissedBlock = false;
+    // With brick-entry LOD, an inner loop boundary inside a brick must
+    // not select a page that discovery never requested.
+    bool continueBrick = false;
     for (int loop0=0; !finished && loop0<255; loop0++) {
       for (int loop1=0; !finished && loop1<255; loop1++) {
 #ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
         while (curLevel + 1 < LEVEL_COUNT && currentRayLength >= atlasNextLevelT) {
 #else
         float desiredVoxelSize = atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), ze_to_screen_pixel_voxel_size);
-        while (curLevel+1 < LEVEL_COUNT && voxel_world_sizes[curLevel+1] <= desiredVoxelSize) {
+        while (!continueBrick && curLevel + 1 < LEVEL_COUNT && voxel_world_sizes[curLevel + 1] <= desiredVoxelSize) {
 #endif
           ++curLevel;
 #ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
@@ -338,18 +344,18 @@ void main()
           pagingFlag = pageTableEntry.w;
           if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
 #ifdef MIP
-            sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
               startRayPosition, exitRayPosition, stepSize,
               currentRayLength, finished, ch1V, rayDepth);
 #else
-            sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
               startRayPosition, exitRayPosition, stepSize,
               currentRayLength, finished, result, rayDepth);
 #endif
           } else if (pagingFlag == UNMAPPED) { // unmapped block
             hitMissedBlock = true;
           } else { // empty block
-            sampleEmptyBlock(
+            continueBrick = sampleEmptyBlock(
               pageTableCoord, image_block_size,
               image_dimensions[curLevel], startRayPosition, exitRayPosition,
               stepSize, atlasNextLevelT, currentRayLength, finished, result, rayDepth, ch1V);
@@ -357,7 +363,7 @@ void main()
         } else if (pagingFlag == UNMAPPED) { // unmapped page directory
           hitMissedBlock = true;
         } else { // empty page directory
-          sampleEmptyBlock(
+          continueBrick = sampleEmptyBlock(
             directoryCoord, page_table_block_size * image_block_size,
             image_dimensions[curLevel], startRayPosition, exitRayPosition,
             stepSize, atlasNextLevelT, currentRayLength, finished, result, rayDepth, ch1V);

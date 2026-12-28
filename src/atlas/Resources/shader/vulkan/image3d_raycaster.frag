@@ -11,13 +11,13 @@ layout(location = 1) out vec4 FragData1;
 layout(constant_id = 51) const bool RESULT_OPAQUE = false;
 
 // Empty pages contain zeros. Only skip them when a zero cannot affect the ray.
-void sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
+bool sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
                       vec3 startRayPosition, vec3 exitRayPosition, float stepSize, float nextLevelT,
                       inout float t, inout bool finished, inout vec4 result, inout float rayDepth, float peak)
 {
   if (RAY_MODE == 1 && LOCAL_MIP && peak >= rp.local_MIP_threshold) {
     finished = true;
-    return;
+    return false;
   }
   if (RAY_MODE != 1 && textureLod(atlas_bindlessSampler2DLinear(rp.transfer_function), vec2(0.0, 0.5), 0.0).a > 0.0) {
     uvec3 origin = coord * blockSize;
@@ -25,12 +25,13 @@ void sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
       compositeSample(0.0, t, result, rayDepth, finished);
       t = atlasNextRaySample(t, stepSize);
       if (finished || !atlasSampleInBlock(origin, blockSize, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
-        break;
+        return false;
       }
     }
-    return;
+    return true;
   }
   t = atlasAdvancePastBlock(coord, blockSize, dimensions, startRayPosition, exitRayPosition, stepSize, nextLevelT, t);
+  return false;
 }
 
 void main()
@@ -73,6 +74,9 @@ void main()
 
   bool finished = false;
   bool hitMissedBlock = false;
+  // With brick-entry LOD, an inner loop boundary inside a brick must
+  // not select a page that discovery never requested.
+  bool continueBrick = false;
   // A paused ray stores the four bytes of its peak in RGBA16. Rounding to
   // one channel could let a later equal sample replace the frontmost peak.
   float mipValue = 0.0;
@@ -85,7 +89,7 @@ void main()
       float desiredVoxelSize = atlasPixelFootprint(mix(zeFront, zeBack, currentRayLength), pg.ze_to_screen_pixel_voxel_size);
       while (curLevel + 1 < LEVEL_COUNT &&
              (SAMPLE_LOD_TRANSITIONS ? currentRayLength >= nextLevelT
-                                     : pg.levels[curLevel+1].voxel_world_size_pad.x <= desiredVoxelSize)) {
+                                     : !continueBrick && pg.levels[curLevel+1].voxel_world_size_pad.x <= desiredVoxelSize)) {
         ++curLevel;
         nextLevelT = atlasLevelCrossing(curLevel, pixelFootprint);
         if (pg.levels[curLevel].image_dimensions.x == 0 || pg.levels[curLevel].image_dimensions.y == 0 || pg.levels[curLevel].image_dimensions.z == 0) {
@@ -119,13 +123,13 @@ void main()
                      0);
         pagingFlag = pageTableEntry.w;
         if (pagingFlag != 0u && pagingFlag != 40000u) {
-          sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
-                      startRayPosition, exitRayPosition, stepSize, nextLevelT,
-                      currentRayLength, finished, result, rayDepth, mipValue);
+          continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+                                      startRayPosition, exitRayPosition, stepSize, nextLevelT,
+                                      currentRayLength, finished, result, rayDepth, mipValue);
         } else if (pagingFlag == 0u) {
           hitMissedBlock = true;
         } else { // EMPTY block
-          sampleEmptyBlock(
+          continueBrick = sampleEmptyBlock(
             pageTableCoord, pg.image_block_size.xyz,
             pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
             stepSize, nextLevelT, currentRayLength, finished, result, rayDepth, mipValue);
@@ -133,7 +137,7 @@ void main()
       } else if (pagingFlag == 0u) {
         hitMissedBlock = true;
       } else { // EMPTY page directory
-        sampleEmptyBlock(
+        continueBrick = sampleEmptyBlock(
           directoryCoord, pg.page_table_block_size.xyz * pg.image_block_size.xyz,
           pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
           stepSize, nextLevelT, currentRayLength, finished, result, rayDepth, mipValue);

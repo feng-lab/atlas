@@ -2961,6 +2961,100 @@ TEST(ZVulkanImagePagingTest, ZeroIntensityInEmptyBricks)
   runZeroIntensitySmoke(RenderBackend::Vulkan);
 }
 
+void runBrickLevelSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_sample_lod_transitions", "false"));
+
+  // A looks down X. The center pixel spans 1.61 voxels at entry, 3.12 after
+  // 255 half-voxel steps, and 4.61 at the next brick (x = 252). Discovery
+  // visits levels 0 and 2. The peak at x = 162 still belongs to level 0.
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("levels.tif"));
+  ZImg volume(ZImgInfo(4096, 32, 32));
+  volume.fill(0);
+  for (size_t z = 0; z < volume.depth(); ++z) {
+    for (size_t y = 0; y < volume.height(); ++y) {
+      std::fill_n(volume.data<uint8_t>(4, y, z), 12, 55);
+      std::fill_n(volume.data<uint8_t>(162, y, z), 25, 231);
+      std::fill_n(volume.data<uint8_t>(600, y, z), 32, 110);
+    }
+  }
+  volume.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const auto id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Full Resolution Rendering Bool"] = true;
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Sampling Rate Float"] = 2.;
+  state["Compositing StringIntOption"] = "MIP Opaque";
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
+  const auto output = directory.filePath(QStringLiteral("capture.png"));
+  auto capture = [&](float eyeX, QImage& pixels) {
+    engine.camera().setCamera({eyeX, 16.f, 16.f}, {16.f, 16.f, 16.f}, {0.f, 0.f, 1.f});
+    engine.camera().setFrustum(glm::radians(60.f), 1.f, 1.f, 5000.f);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 97, 97));
+    pixels = QImage(output);
+    ASSERT_EQ(pixels.size(), QSize(97, 97));
+  };
+  for (bool empty : {false, true}) {
+    SCOPED_TRACE(empty);
+    if (empty) {
+      // Turn the same brick into visible zero samples without a physical slot.
+      state["Channel 1 Display Range DoubleSpan"] = json::array{250., 255.};
+      state["Compositing StringIntOption"] = "Direct Volume Rendering";
+      const glm::col4 faint(255, 0, 0, 1);
+      const Z3DTransferFunctionParameter transfer(QStringLiteral("Transfer Function 1"), 0., 1., faint, faint, 256);
+      state["Transfer Function 1 3DTransferFunction"] = transfer.jsonValue();
+    }
+    engine.read(id, state);
+    QImage first, other, returned;
+    ASSERT_NO_FATAL_FAILURE(capture(-135.f, first));
+    // B starts at level 1. Its new pages must have no influence on A.
+    ASSERT_NO_FATAL_FAILURE(capture(-220.f, other));
+    ASSERT_NO_FATAL_FAILURE(capture(-135.f, returned));
+    EXPECT_NE(first, other);
+    EXPECT_EQ(first, returned);
+    if (empty) {
+      EXPECT_GT(first.pixelColor(48, 48).alpha(), 0);
+    } else {
+      EXPECT_NEAR(first.pixelColor(48, 48).red(), 231, 1);
+    }
+  }
+}
+
+TEST(Z3DImagePagingTest, OpenGLBrickLevelSurvivesInnerLoopBoundary)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test brick-level selection";
+  }
+  runBrickLevelSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImagePagingTest, BrickLevelSurvivesInnerLoopBoundary)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test brick-level selection";
+  }
+  runBrickLevelSmoke(RenderBackend::Vulkan);
+}
+
 void runAnalyticGlobalCutSmoke(RenderBackend backend)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);

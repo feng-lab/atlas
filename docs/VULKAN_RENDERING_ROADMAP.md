@@ -2716,6 +2716,48 @@ All 72 paired frames matched at the original settings.
 | `0515_3to33`, DVR | 222.57 / 224.46 | 203.25 / 202.57 |
 | 30 GiB close-up, MIP | 116.04 / 115.28 | 110.65 / 111.47 |
 
+### Brick-level selection and repeated discovery
+
+The default draw used to reconsider resolution after 255 samples even
+inside one brick. Discovery skipped to the boundary. In the 97 × 97
+perspective regression, one pixel spans 1.61 voxels at entry, 3.12 at
+sample 255 and 4.61 at the next brick. Discovery requested levels 0 and
+2. The draw paused for level 1 and lost the peak at x = 162 until another
+camera loaded that page. Continuing at level 0 keeps the peak and leaves
+the per-sample transition experiment independent. In a 98 × 98 export on
+the M5 Pro, returning to the same view changed 100 pixels per backend
+before the fix and zero afterward.
+
+Paired 4K tests used two execution orders and the sequence A A B A A C A A.
+All 96 paired images matched. The table shows median render time in ms
+for the five warm A frames per run. Vulkan discovery is the nested compute
+scope with full profiling, already included in render time.
+
+| View | OpenGL before / after | Vulkan before / after | Vulkan discovery after |
+| --- | ---: | ---: | ---: |
+| 30 GiB close-up, DVR | 141.41 / 143.12 | 132.53 / 131.22 | 27.46 |
+| Three-channel NIM, DVR | 254.12 / 255.26 | 231.39 / 232.37 | 47.50 |
+| 30 GiB close-up, MIP | 118.97 / 118.83 | 113.75 / 112.48 | 27.39 |
+
+Separate traces recorded ordered request lists on both APIs. The 30 GiB
+view repeated all 2,195 IDs on camera return. With 1,024 slots at 1,680 MiB,
+the first view needed three rounds with 2,195, 1,171 and 373 requests.
+On `0515_3to33` all three channels requested identical lists of 1,360 IDs
+at each of seven frames. A small camera shift replaced 136 of those IDs
+without changing the count. Raising only the first channel's minimum
+to 120 reduced its repeat demand to 359. The other two still needed 1,360.
+
+With the Vulkan request limit reduced to four IDs per ray, the cold and
+warm 30 GiB DVR views differed at 31 RGB pixels by one level each. Alpha
+matched. Both builds showed this difference. The cold view needed an
+extra fill. Treat the effect of pausing and resuming DVR separately.
+
+Next, measure first-round sharing within a single view when the ray
+setup, hierarchy and request limit agree and neither channel can omit
+known-empty pages. Keep fills, ordering and completion checks per channel.
+Later rounds use channel-specific ray progress. Defer reuse across frames
+until its invalidation and memory costs are justified.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

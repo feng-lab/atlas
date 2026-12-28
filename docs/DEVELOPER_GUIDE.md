@@ -97,6 +97,8 @@ Volume Ray Setup
   volume axis suspends rendering until the volume has a valid transform again.
 - The independent experiment `--atlas_volume_rendering_sample_lod_transitions=true` changes **when** a
   paged ray moves to a coarser level. By default Atlas checks the projected pixel footprint at block entry.
+  If a sampling loop ends inside that block, keep its level until the ray crosses a block boundary.
+  Otherwise the draw can request a level that discovery skipped.
   The experiment computes the next crossing once per level and changes level before the first sample at or
   beyond it. Discovery, sampling, empty-space skips and resumed rays use the same test. A crossing exactly
   at the ray end counts if a sample lands there. A flat footprint never crosses a larger threshold.
