@@ -2600,8 +2600,90 @@ translucent volumes, overlays, mixed layers and tiled exports. The
 default tiled Vulkan export also matched under a 1,680 MiB budget.
 
 Vulkan GPU time at native resolution fell from 19.0 to 17.0 ms.
-Raycasting and merging still took about 16.4 ms. Profile those draws
-before changing readback or presentation.
+Raycasting and merging still took about 16.4 ms.
+
+### Overlap resident DVR texture lookups
+
+On the M5 Pro, nested timestamps inside one Vulkan recording gave
+implausible 0.002 ms draw intervals. With raster grouping disabled for
+profiling, the three channel draws and the merge took 14.91 and 0.49 ms
+for MIP, or 24.41 and 0.56 ms for DVR. The split and grouped MIP images
+matched. Keep the existing channel merge.
+
+The resident DVR shaders now fetch one voxel ahead to overlap independent
+volume and transfer-function reads. Each ray can leave one unused fetch at
+early saturation or the iteration limit. Private builds fetching three or
+five samples together saved a little more on long DVR rays, at the cost
+of additional unused reads and extra control flow at the end of the ray.
+Grouping global MIP reads saved at most about 2% in these views.
+
+With the linear opacity cap, lookahead matched all 80 default-rate
+frames against the shaders from `6f6812c2`. The
+three-channel LSM ran at 3840 × 2160 with normal raster grouping. Each
+version ran twice in opposite orders. Times are medians in ms over
+18 warm frames, including readback and excluding encoding.
+
+| View | OpenGL before / after | Vulkan before / after |
+| --- | ---: | ---: |
+| DVR, front | 30.37 / 28.48 | 26.55 / 24.33 |
+| DVR, oblique | 93.58 / 88.95 | 90.52 / 84.86 |
+
+Before the opacity correction, lookahead alone matched the baseline
+in 304 comparisons including lower rates, opaque and translucent
+transfer functions, slices, tiled exports and paged volumes. A
+257-sample regression checks the inner-loop boundary, the exit face,
+first-hit depth against a slice and early saturation in the reverse view.
+
+With lookahead alone at 4K, a fixed burst of 20 display-range edits could add a paint and
+delay the final image. Varying the burst length from 12 to 27 edits
+at 16 ms intervals gave 32 bursts per build and backend. Median time
+from the last edit to the final distinct Qt paint went from 69.6 to
+58.5 ms on Vulkan and 73.7 to 72.2 ms on OpenGL. Total distinct paints
+went from 284 to 302 and 262 to 263 respectively. Final images matched.
+These timings end at the canvas paint event. Treat the OpenGL
+interaction difference as inconclusive.
+
+### DVR opacity across sampling rates
+
+At rate 0.5, dividing an opaque blue sample's alpha by the rate gave
+it twice the remaining weight. With translucent red in front, both APIs
+returned (85, 0, 170) instead of (128, 0, 127) under linear scaling.
+The shared DVR compositor caps each sample before weighting color and
+alpha. Both the resident test and a paged ray crossing into its 33rd
+brick reproduced the error on both APIs.
+
+Exponential correction, `1 - (1 - alpha)^(1 / rate)`, is now the default.
+On the M5 Pro, a 16-voxel slab at opacity 32/255 gave center alpha 226
+on OpenGL and 225 on Vulkan at all six rates from 0.25 to 8. With linear
+scaling the same pixel ranged from 222 to 240 and 221 to 239 respectively.
+The reference interval follows the selected level's voxel step. Physical
+spacing and viewing direction can still affect the result.
+
+At the default rate the front 4K LSM changed at about 1.6 million pixels
+per API. The linear compatibility setting reproduced all 152 frames from
+the capped linear build. At rate one, and in MIP, Local MIP, ISO and X-ray,
+both settings matched.
+
+Median 4K render times in ms on the same machine, with both execution
+orders and the initial frame excluded. Earlier opacity saturation can
+change the number of samples. The faint LSM control used constant
+opacity 1/255 to keep rays traversing the volume.
+
+| View | OpenGL linear / exponential | Vulkan linear / exponential |
+| --- | ---: | ---: |
+| LSM, front | 28.68 / 28.77 | 24.61 / 25.04 |
+| LSM, oblique | 90.17 / 93.07 | 87.18 / 88.80 |
+| LSM, faint | 28.69 / 29.02 | 24.19 / 25.07 |
+| Paged NIM, 0515_3to33 | 213.09 / 220.24 | 198.18 / 198.65 |
+| 30 GiB paged view | 136.71 / 138.82 | 130.67 / 126.91 |
+
+In the 30 GiB view with exponential correction the Vulkan raycast, layer
+copy and merge batch took 97.35 ms, block discovery 26.75 ms and preview
+0.13 ms. A private Vulkan build kept RGB premultiplied within each ray
+and preserved the paused-ray format. It saved 1–2% on the resident
+views but took 3.7% longer on the 30 GiB view and changed some pixels
+by one level. Keep the existing accumulator. Profile the paged sampling
+loop and transfer-function lookup next.
 
 ## Release checks
 

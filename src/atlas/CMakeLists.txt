@@ -483,6 +483,7 @@ list(APPEND ATLAS_VK_SHADER_INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/paged_ray_traversal.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/slice_depth.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/weighted_blended.glslinc
+        ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/volume_dvr.glslinc
         ${CMAKE_CURRENT_SOURCE_DIR}/Resources/shader/volume_projection.glslinc)
 function(atlas_compile_vulkan_shader SRC MODULE)
   set(OUT ${ATLAS_VULKAN_SHADER_OUT}/${MODULE}.spv)

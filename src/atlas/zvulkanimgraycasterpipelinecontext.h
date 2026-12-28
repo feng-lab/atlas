@@ -120,6 +120,7 @@ private:
   struct FastPipelineKey
   {
     FastPipelineVariant variant = FastPipelineVariant::Volume;
+    bool linearDvrOpacity = false;
     ImgCompositingMode mode = ImgCompositingMode::DirectVolumeRendering;
     bool resultOpaque = false;
     bool depthEnabled = true;
@@ -128,7 +129,7 @@ private:
 
     auto tie() const
     {
-      return std::tuple(variant, mode, resultOpaque, depthEnabled, colorFormats, depthFormat);
+      return std::tuple(variant, linearDvrOpacity, mode, resultOpaque, depthEnabled, colorFormats, depthFormat);
     }
 
     bool operator==(const FastPipelineKey& rhs) const
@@ -172,6 +173,7 @@ private:
     bool hardwareInterpolation = false;
     bool sampleLodTransitions = false;
     bool guardRayProgress = false;
+    bool linearDvrOpacity = false;
 
     auto tie() const
     {
@@ -183,7 +185,8 @@ private:
                         levelCount,
                         hardwareInterpolation,
                         sampleLodTransitions,
-                        guardRayProgress);
+                        guardRayProgress,
+                        linearDvrOpacity);
     }
 
     bool operator<(const ProgressivePipelineKey& rhs) const

@@ -27,6 +27,7 @@ TEST(ZRunExport3DAnimationTest, ForwardsPagingSettingsToWorkers)
 {
   absl::FlagSaver saver;
   ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_maximum_round", "1"));
+  ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_linear_dvr_opacity", "true"));
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "128"));
   ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "2"));
   ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "false"));
@@ -40,6 +41,7 @@ TEST(ZRunExport3DAnimationTest, ForwardsPagingSettingsToWorkers)
 
   const auto arguments = ZRunExport3DAnimation::workerPagingArguments();
   EXPECT_TRUE(arguments.contains("--atlas_volume_rendering_maximum_round=1"));
+  EXPECT_TRUE(arguments.contains("--atlas_volume_rendering_linear_dvr_opacity=true"));
   EXPECT_TRUE(arguments.contains("--atlas_image_block_size=128"));
   EXPECT_TRUE(arguments.contains("--atlas_blockid_rt_max_attachments=2"));
   EXPECT_TRUE(arguments.contains("--atlas_vk_compute_blockid_discovery=false"));

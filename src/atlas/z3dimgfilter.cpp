@@ -318,7 +318,7 @@ Z3DImgFilter::Z3DImgFilter(Z3DGlobalParameters& globalParas, QObject* parent)
   addParameter(m_raycasterLocalMIPThreshold);
   addParameter(m_raycasterSamplingRate);
   m_raycasterSamplingRate.setDescription(
-    QStringLiteral("Raymarching step size multiplier. Smaller values improve quality and cost more."));
+    QStringLiteral("Higher values sample the volume more densely and can make rendering slower."));
 
   fullResolutionRenderingToggled();
   connect(&m_fullResolutionRendering,

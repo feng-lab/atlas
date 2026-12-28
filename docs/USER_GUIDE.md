@@ -1166,6 +1166,12 @@ The **Compositing** choice controls how the channel results become a volume: **D
 the transfer-function colors and opacity, while MIP-family modes emphasize high intensities. **Apply EM Preset** is a
 shortcut for the common dark-background EM mapping described above.
 
+**Direct Volume Rendering** uses exponential opacity correction to keep uniform regions looking
+consistent when you change **Sampling Rate**. Older scenes and animations may look more opaque.
+To use the earlier linear scaling, enable **Settings → Rendering → Use linear opacity for Direct Volume Rendering**
+and restart Atlas, or launch with `--atlas_volume_rendering_linear_dvr_opacity=true`.
+This preference applies to all views and exports. Both modes limit each sample to full opacity.
+
 #### Slices, cuts, and bounding boxes
 
 - Enable **Show X Slice**, **Show Y Slice**, or **Show Z Slice**, then change the matching **Slice Position** to inspect
@@ -1806,7 +1812,7 @@ Smaller caches can make revisiting the same areas slower.
 ### 11.3 Rendering Quality Tips
 
 1. Choose a [transparency method](#transparency-lighting-and-fog) suited to the geometry and available GPU memory.
-2. Increase sampling rate for smoother DVR at the expense of performance.
+2. Increase **Sampling Rate** for smoother Direct Volume Rendering. Lower values can render faster but miss fine details.
 3. For EM datasets with dark zero-value background, use **Apply EM Preset** in **Object View Setting** so empty areas become transparent in both slice and volume rendering, and the 3D image object switches to **Direct Volume Rendering**.
 4. Use tiled exports for extremely high resolutions to avoid GPU texture limits.
 5. For perspective stereo, aim the camera at the subject you want to appear at screen depth. Closer objects appear in front of the screen and farther objects appear behind it.

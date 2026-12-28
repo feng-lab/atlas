@@ -187,6 +187,7 @@ QStringList ZRunExport3DAnimation::workerPagingArguments()
   // Use the flag serializer so workers receive the same floating-point values and 64-bit budgets.
   QStringList arguments;
   for (const auto* name : {"atlas_volume_rendering_maximum_round",
+                           "atlas_volume_rendering_linear_dvr_opacity",
                            "atlas_image_block_size",
                            "atlas_blockid_rt_max_attachments",
                            "atlas_vk_compute_blockid_discovery",

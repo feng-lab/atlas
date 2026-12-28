@@ -1980,9 +1980,13 @@ Notes
   - A paused MIP or Local MIP ray stores the exact floating-point peak across the four channels of the
     RGBA16 accumulator. Rounding it to a single normalized channel can let an equally bright sample farther
     along the ray replace the first peak on resume. Completed rays store premultiplied color as usual.
-  - Paged DVR may fetch the next voxel while compositing the previous sample. Keep the original sample
-    order and depth. Finish the pending sample before leaving the brick or pass unless the ray has
+  - DVR may fetch one voxel ahead. Keep the original step sequence, transfer lookup order and first-hit
+    depth. For resident volumes, carry the next voxel across inner loops and include the exit face.
+    For paged volumes, finish the pending sample before leaving the brick or pass unless the ray has
     already reached full opacity.
+  - DVR treats transfer opacity as the opacity at sampling rate one. Scale transmittance with the
+    reciprocal rate at the selected level. The linear compatibility path caps each scaled opacity
+    before weighting color and alpha. Keep ISO and X-ray scaling independent of the DVR preference.
   - Cache transfer functions and slice colormaps by lookup-table width and generation. Compare generations
     for equality. Loading scene colors or switching animation keys must refresh a changed table even when
     the channel and image remain the same. The image supplied to the histogram editor during rendering

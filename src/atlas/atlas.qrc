@@ -158,6 +158,7 @@
         <file>Resources/shader/paged_ray_traversal.glslinc</file>
         <file>Resources/shader/slice_depth.glslinc</file>
         <file>Resources/shader/weighted_blended.glslinc</file>
+        <file>Resources/shader/volume_dvr.glslinc</file>
         <file>Resources/shader/volume_projection.glslinc</file>
         <file>Resources/shader/paged_probe.vert</file>
         <file>Resources/shader/paged_probe.frag</file>

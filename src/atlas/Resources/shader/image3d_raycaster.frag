@@ -45,19 +45,7 @@ uniform sampler1D transfer_function;
 layout(location = 0) out vec4 FragData0;
 layout(location = 1) out vec4 FragData1;
 
-vec4 compositeDVR(in vec4 curResult, in vec4 color, in float currentRayLength, inout float rayDepth)
-{
-  if (rayDepth < 0.0)
-    rayDepth = currentRayLength;
-
-  vec4 result = vec4(0.0);
-
-  result.a = curResult.a + (1.0 -curResult.a) * color.a;
-  // Guard against tiny/denormal alpha producing driver-dependent NaN/Inf bursts.
-  result.rgb = (curResult.rgb * curResult.a + (1.0 - curResult.a) * color.a * color.rgb) / max(result.a, 1e-6);
-
-  return result;
-}
+#include "volume_dvr.glslinc"
 
 vec4 compositeISO(in vec4 curResult, in vec4 color, in float currentRayLength, inout float rayDepth, in float isoValue)
 {
@@ -83,7 +71,7 @@ void compositeSample(float voxel, float t, inout vec4 result, inout float rayDep
 {
   vec4 color = textureLod(transfer_function, voxel, 0.0);
   if (color.a > 0.0) {
-    color.a /= sampling_rate;
+    color.a = atlasRaySampleOpacity(color.a, sampling_rate);
     result = COMPOSITING(result, color, t, rayDepth);
     if (result.a >= 1.0) {
       result.a = 1.0;

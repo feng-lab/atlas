@@ -1,0 +1,38 @@
+#ifdef VULKAN
+layout(constant_id = 82) const bool ATLAS_LINEAR_DVR_OPACITY = false;
+const bool exponentialDVR = RAY_MODE == 0 && !ATLAS_LINEAR_DVR_OPACITY;
+#elif defined(DVR) && !defined(ATLAS_LINEAR_DVR_OPACITY)
+const bool exponentialDVR = true;
+#else
+const bool exponentialDVR = false;
+#endif
+
+float atlasRaySampleOpacity(float alpha, float rate)
+{
+  // ISO and X-ray keep their existing linear scaling.
+  if (!exponentialDVR)
+    return alpha / rate;
+
+  // The transfer function specifies opacity at rate one. Transmittance
+  // multiplies across substeps, so a step of length 1/rate transmits this power.
+  if (rate == 1.0 || alpha == 1.0)
+    return alpha;
+  float opacity = 1.0 - pow(1.0 - alpha, 1.0 / rate);
+  // Preserve faint positive samples if subtraction rounds away their opacity.
+  return opacity > 0.0 ? opacity : alpha / rate;
+}
+
+vec4 compositeDVR(in vec4 curResult, in vec4 color, in float currentRayLength, inout float rayDepth)
+{
+  if (rayDepth < 0.0)
+    rayDepth = currentRayLength;
+
+  // Dividing sample opacity by a rate below one can push it past one.
+  // Limit its contribution to the remaining transparency before normalizing RGB.
+  float opacity = min(color.a, 1.0);
+  vec4 result;
+  result.a = curResult.a + (1.0 - curResult.a) * opacity;
+  // Guard against tiny/denormal alpha producing driver-dependent NaN/Inf bursts.
+  result.rgb = (curResult.rgb * curResult.a + (1.0 - curResult.a) * opacity * color.rgb) / max(result.a, 1e-6);
+  return result;
+}

@@ -58,6 +58,12 @@ ABSL_FLAG(bool,
           "projected voxel size. The default checks for level changes on brick entry.");
 
 ABSL_FLAG(bool,
+          atlas_volume_rendering_linear_dvr_opacity,
+          false,
+          "Use linear opacity scaling for Direct Volume Rendering to match older scenes. "
+          "The default exponential correction keeps uniform regions more consistent as the sampling rate changes.");
+
+ABSL_FLAG(bool,
           atlas_volume_rendering_analytic_ray_setup,
           true,
           "Reconstruct volume rays from full-frame pixel coordinates on OpenGL and Vulkan. "
@@ -1459,6 +1465,9 @@ std::string Z3DImgRaycasterRenderer::prepareShaderHeader(const PagedShaderKey& k
 
   switch (m_compositingModeValue) {
     case ImgCompositingMode::DirectVolumeRendering:
+      if (absl::GetFlag(FLAGS_atlas_volume_rendering_linear_dvr_opacity)) {
+        header.append("#define ATLAS_LINEAR_DVR_OPACITY\n");
+      }
       header.append("#define DVR\n"
                     "#define COMPOSITING(result, color, currentRayLength, rayDepth) "
                     "compositeDVR(result, color, currentRayLength, rayDepth);\n");

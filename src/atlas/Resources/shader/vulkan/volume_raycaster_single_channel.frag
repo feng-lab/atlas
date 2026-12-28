@@ -28,14 +28,7 @@ layout(push_constant) uniform RayParams {
 
 layout(location = 0) out vec4 FragData0;
 
-vec4 compositeDVR(vec4 curResult, vec4 color, float currentRayLength, inout float rayDepth)
-{
-  if (rayDepth < 0.0) rayDepth = currentRayLength;
-  vec4 result = vec4(0.0);
-  result.a = curResult.a + (1.0 - curResult.a) * color.a;
-  result.rgb = (curResult.rgb * curResult.a + (1.0 - curResult.a) * color.a * color.rgb) / max(result.a, 1e-6);
-  return result;
-}
+#include "volume_dvr.glslinc"
 
 vec4 compositeISO(vec4 curResult, vec4 color, float currentRayLength, inout float rayDepth)
 {
@@ -53,6 +46,12 @@ vec4 compositeXRay(vec4 curResult, vec4 color, float currentRayLength, inout flo
 {
   if (rayDepth < 0.0) rayDepth = currentRayLength;
   return curResult + color;
+}
+
+float sampleDVRVoxel(vec3 startPos, vec3 exitPos, float t)
+{
+  vec3 samplePos = mix(startPos, exitPos, t);
+  return textureLod(atlas_bindlessSampler3DLinearBorderZero(rp.volume_1), samplePos, 0.0).r;
 }
 
 void main()
@@ -77,10 +76,25 @@ void main()
   float currentRayLength = 0.0;
   float rayDepth = -1.0;
   bool finished = false;
+  float pendingVoxel = 0.0;
+  if (RAY_MODE == 0) {
+    pendingVoxel = sampleDVRVoxel(startRayPosition, exitRayPosition, currentRayLength);
+  }
   for (int loop0=0; !finished && loop0<255; ++loop0) {
     for (int loop1=0; !finished && loop1<255; ++loop1) {
-      vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-      float voxel = texture(atlas_bindlessSampler3DLinearBorderZero(rp.volume_1), samplePos).r;
+      float nextT = currentRayLength + stepSize;
+      float voxel;
+      if (RAY_MODE == 0) {
+        // Overlap the next volume fetch with this sample's transfer lookup.
+        // Keep the current position for first-hit depth, even across loop boundaries.
+        voxel = pendingVoxel;
+        if (nextT <= 1.0) {
+          pendingVoxel = sampleDVRVoxel(startRayPosition, exitRayPosition, nextT);
+        }
+      } else {
+        vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
+        voxel = texture(atlas_bindlessSampler3DLinearBorderZero(rp.volume_1), samplePos).r;
+      }
 
       if (RAY_MODE == 1) { // MIP
         if (LOCAL_MIP) {
@@ -93,7 +107,7 @@ void main()
       } else {
         vec4 color = texture(atlas_bindlessSampler2DLinear(rp.transfer_function_1), vec2(voxel, 0.5));
         if (color.a > 0.0) {
-          color.a /= rp.sampling_rate;
+          color.a = atlasRaySampleOpacity(color.a, rp.sampling_rate);
           if (RAY_MODE == 2) result = compositeISO(result, color, currentRayLength, rayDepth);
           else if (RAY_MODE == 3) result = compositeXRay(result, color, currentRayLength, rayDepth);
           else result = compositeDVR(result, color, currentRayLength, rayDepth);
@@ -101,7 +115,7 @@ void main()
         }
       }
 
-      currentRayLength += stepSize;
+      currentRayLength = nextT;
       finished = finished || (currentRayLength > 1.0);
     }
   }

@@ -114,6 +114,7 @@
 #include <vector>
 
 ABSL_DECLARE_FLAG(nim::RenderBackend, atlas_default_render_backend);
+ABSL_DECLARE_FLAG(bool, atlas_volume_rendering_linear_dvr_opacity);
 ABSL_DECLARE_FLAG(int32_t, atlas_ddp_max_passes);
 ABSL_DECLARE_FLAG(int32_t, atlas_vk_ddp_cpu_chunk_passes);
 ABSL_DECLARE_FLAG(bool, atlas_vk_ddp_indirect_count);
@@ -2418,6 +2419,49 @@ TEST(ZVulkanImagePagingTest, MipKeepsTheFrontmostEqualPeakAcrossRounds)
   EXPECT_NEAR(pixels.pixelColor(210, 210).red(), 100, 1);
 }
 
+double expectedDvrOpacity(double alpha, double rate)
+{
+  if (absl::GetFlag(FLAGS_atlas_volume_rendering_linear_dvr_opacity)) {
+    return std::min(alpha / rate, 1.);
+  }
+  return 1. - std::pow(1. - alpha, 1. / rate);
+}
+
+// At roughly half the normal voxel frequency, the only contributing samples
+// are a translucent red plane (48) and an opaque blue exit face (120).
+// Scaling blue past full opacity must not give it extra weight over red.
+void checkLowRateDvr(Z3DRenderingEngine& engine,
+                     size_t id,
+                     const json::object& state,
+                     const QString& output,
+                     float rate,
+                     bool reverse)
+{
+  auto dvr = state;
+  const glm::col4 clear(0, 0, 0, 0), red(255, 0, 0, 64), blue(0, 0, 255, 255);
+  Z3DTransferFunctionParameter transfer(QStringLiteral("Transfer Function 1"));
+  transfer.get().setKeys({ZColorMapKey(0., clear),
+                          ZColorMapKey(0.1, clear),
+                          ZColorMapKey(0.15, red),
+                          ZColorMapKey(0.25, red),
+                          ZColorMapKey(0.4, blue),
+                          ZColorMapKey(1., blue)});
+  dvr["Compositing StringIntOption"] = "Direct Volume Rendering";
+  dvr["Sampling Rate Float"] = rate;
+  dvr["Transfer Function 1 3DTransferFunction"] = transfer.jsonValue();
+  engine.read(id, dvr);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 65, 65));
+  const QImage frame(output);
+  ASSERT_EQ(frame.size(), QSize(65, 65));
+  const auto color = frame.pixelColor(32, 32);
+  const double expectedRed = reverse ? 0. : 255. * expectedDvrOpacity(64. / 255., rate);
+  EXPECT_NEAR(color.red(), expectedRed, 2);
+  EXPECT_NEAR(color.green(), 0, 1);
+  EXPECT_NEAR(color.blue(), 255.f - expectedRed, 2);
+  EXPECT_NEAR(color.alpha(), 255, 1);
+  engine.read(id, state);
+}
+
 struct PagedEndpointCapture
 {
   QImage forward;
@@ -2437,7 +2481,7 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
   ASSERT_TRUE(setCommandLineOption("atlas_log_3d_paging_frame_stats", "true"));
 
   // The first 32 bricks fill the discovery pass. Only the sample at t = 1
-  // enters the 33rd brick, where the only bright plane is waiting.
+  // enters the 33rd brick. Its faint predecessor is in the previous brick.
   constexpr int width = 32 * (128 - 4) + 1;
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
@@ -2446,6 +2490,7 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
   volume.fill(1);
   for (size_t z = 0; z < volume.depth(); ++z) {
     for (size_t y = 0; y < volume.height(); ++y) {
+      std::fill_n(volume.data<uint8_t>(width - 3, y, z), 2, 48);
       *volume.data<uint8_t>(width - 1, y, z) = 240;
     }
   }
@@ -2468,7 +2513,8 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
   state["Bound Box StringIntOption"] = "No Bound Box";
   state["Full Resolution Rendering Bool"] = true;
   state["Compositing StringIntOption"] = "MIP Opaque";
-  state["Sampling Rate Float"] = 2048.f / width;
+  constexpr float rate = 2048.f / width;
+  state["Sampling Rate Float"] = rate;
   state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
   engine.read(id, state);
 
@@ -2499,7 +2545,7 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
       // has just one sample, which must be composited before returning.
       Z3DTransferFunctionParameter red(QStringLiteral("Transfer Function 1"));
       red.get().setKeys({ZColorMapKey(0., glm::col4(0, 0, 0, 0)),
-                         ZColorMapKey(0.1, glm::col4(0, 0, 0, 0)),
+                         ZColorMapKey(0.25, glm::col4(0, 0, 0, 0)),
                          ZColorMapKey(0.4, glm::col4(255, 0, 0, 255)),
                          ZColorMapKey(1., glm::col4(255, 0, 0, 255))});
       auto dvr = state;
@@ -2511,7 +2557,7 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
       EXPECT_NEAR(color.red(), 255, 1);
       EXPECT_NEAR(color.green(), 0, 1);
       EXPECT_NEAR(color.blue(), 0, 1);
-      engine.read(id, state);
+      checkLowRateDvr(engine, id, state, output, rate, reverse);
     }
   }
   if (capture && backend == RenderBackend::Vulkan) {
@@ -2534,12 +2580,25 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
   }
 }
 
+// The opacity setting is a startup flag. Construct a fresh engine per mode.
+void checkDvrOpacityModes(const auto& run)
+{
+  absl::FlagSaver saver;
+  for (bool linear : {false, true}) {
+    SCOPED_TRACE(linear ? "linear" : "exponential");
+    absl::SetFlag(&FLAGS_atlas_volume_rendering_linear_dvr_opacity, linear);
+    ASSERT_NO_FATAL_FAILURE(run());
+  }
+}
+
 TEST(Z3DImagePagingTest, OpenGLResumesAtLastRaySample)
 {
   if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
     GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test paged ray endpoints";
   }
-  runPagedEndpointSmoke(RenderBackend::OpenGL);
+  checkDvrOpacityModes([] {
+    runPagedEndpointSmoke(RenderBackend::OpenGL);
+  });
 }
 
 TEST(ZVulkanImagePagingTest, ResumesAtLastRaySample)
@@ -2547,7 +2606,134 @@ TEST(ZVulkanImagePagingTest, ResumesAtLastRaySample)
   if (!vulkanSmokeEnabled()) {
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test paged ray endpoints";
   }
-  runPagedEndpointSmoke(RenderBackend::Vulkan);
+  checkDvrOpacityModes([] {
+    runPagedEndpointSmoke(RenderBackend::Vulkan);
+  });
+}
+
+void runResidentDvrEndpointSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("resident.tif"));
+  // Step by one voxel, giving exactly 257 samples including both faces.
+  // The last three straddle the 255-iteration inner loop boundary.
+  ZImg volume(ZImgInfo(32, 32, 256));
+  volume.fill(0);
+  std::fill_n(volume.data<uint8_t>(0, 0, 254), 32 * 32, 96);
+  std::fill_n(volume.data<uint8_t>(0, 0, 255), 32 * 32, 240);
+  volume.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const auto id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+
+  // The three voxel faces interpolate to 48, 168 and 120 (zero border).
+  // Half-opacity red and green over opaque blue give weights of 1/2, 1/4, 1/4.
+  const glm::col4 red(255, 0, 0, 128), green(0, 255, 0, 128), blue(0, 0, 255, 255);
+  Z3DTransferFunctionParameter transfer(QStringLiteral("Transfer Function 1"));
+  transfer.get().setKeys({ZColorMapKey(0., glm::col4(0, 0, 0, 0)),
+                          ZColorMapKey(0.15, red),
+                          ZColorMapKey(0.25, red),
+                          ZColorMapKey(0.4, blue),
+                          ZColorMapKey(0.55, blue),
+                          ZColorMapKey(0.6, green),
+                          ZColorMapKey(1., green)});
+  json::object state;
+  engine.write(id, state);
+  state["Compositing StringIntOption"] = "Direct Volume Rendering";
+  state["Sampling Rate Float"] = 1.;
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
+  state["Transfer Function 1 3DTransferFunction"] = transfer.jsonValue();
+  engine.read(id, state);
+  for (const bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    auto camera = engine.camera().get();
+    camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+    camera.setCamera({16.f, 16.f, reverse ? 456.f : -200.f}, {16.f, 16.f, 128.f}, {0.f, -1.f, 0.f});
+    camera.setFrustum(glm::radians(5.f), 1.f, 1.f, 1000.f);
+    engine.camera().set(camera);
+    const auto output = directory.filePath(QStringLiteral("dvr.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 65, 65));
+    const auto color = QImage(output).pixelColor(32, 32);
+    EXPECT_NEAR(color.alpha(), 255, 1);
+    EXPECT_NEAR(color.red(), reverse ? 0 : 128, 2);
+    EXPECT_NEAR(color.green(), reverse ? 0 : 64, 2);
+    EXPECT_NEAR(color.blue(), reverse ? 255 : 63, 2);
+    // Sampling every other face skips green and keeps both endpoints.
+    checkLowRateDvr(engine, id, state, output, 0.5f, reverse);
+    if (!reverse) {
+      // At rates 2 and 4 the ray visits the voxel center with intensity 96
+      // exactly once. Read the resulting opacity against a clear background.
+      auto single = state;
+      const glm::col4 faintRed(255, 0, 0, 192), clear(0, 0, 0, 0);
+      transfer.get().setKeys({ZColorMapKey(0., clear),
+                              ZColorMapKey(0.30, clear),
+                              ZColorMapKey(0.35, faintRed),
+                              ZColorMapKey(0.4, faintRed),
+                              ZColorMapKey(0.44, clear),
+                              ZColorMapKey(1., clear)});
+      single["Transfer Function 1 3DTransferFunction"] = transfer.jsonValue();
+      for (double rate : {2., 4.}) {
+        SCOPED_TRACE(rate);
+        single["Sampling Rate Float"] = rate;
+        engine.read(id, single);
+        ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 65, 65));
+        const auto pixel = QImage(output).pixelColor(32, 32);
+        EXPECT_NEAR(pixel.alpha(), 255. * expectedDvrOpacity(192. / 255., rate), 2);
+      }
+
+      // Bracket the first contribution at z = 254. Using the prefetched
+      // position for depth would put the volume behind both slices.
+      const ZColorMapParameter slice(QStringLiteral("Slice Channel 1 Colormap"),
+                                     0.,
+                                     1.,
+                                     glm::col4(0, 255, 0, 255),
+                                     glm::col4(0, 255, 0, 255));
+      auto overlay = state;
+      overlay["Slice Channel 1 Colormap ColorMap"] = slice.jsonValue();
+      overlay["Show Z Slice Bool"] = true;
+      for (int z : {253, 254}) {
+        SCOPED_TRACE(z);
+        overlay["Z Slice Position Int"] = z;
+        engine.read(id, overlay);
+        ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 65, 65));
+        const auto pixel = QImage(output).pixelColor(32, 32);
+        EXPECT_EQ(pixel, z == 253 ? QColor(0, 255, 0) : color);
+      }
+      engine.read(id, state);
+    }
+  }
+}
+
+TEST(Z3DImageDepthTest, OpenGLResidentDvrPreservesSampleOrderAcrossLoops)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test resident DVR";
+  }
+  checkDvrOpacityModes([] {
+    runResidentDvrEndpointSmoke(RenderBackend::OpenGL);
+  });
+}
+
+TEST(ZVulkanImageDepthTest, ResidentDvrPreservesSampleOrderAcrossLoops)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test resident DVR";
+  }
+  checkDvrOpacityModes([] {
+    runResidentDvrEndpointSmoke(RenderBackend::Vulkan);
+  });
 }
 
 TEST(ZVulkanImagePagingTest, ComputeDiscoveryMatchesRasterAcrossRoundsWithoutBlockIdTargets)

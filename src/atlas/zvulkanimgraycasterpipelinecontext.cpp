@@ -50,6 +50,7 @@
 #include <folly/coro/Task.h>
 
 ABSL_DECLARE_FLAG(bool, atlas_volume_rendering_sample_lod_transitions);
+ABSL_DECLARE_FLAG(bool, atlas_volume_rendering_linear_dvr_opacity);
 
 // Debug: save entry/exit textures after they are rendered (Vulkan only)
 ABSL_FLAG(bool,
@@ -268,6 +269,12 @@ uint32_t rayModeConstant(ImgCompositingMode mode)
     default:
       return 0u;
   }
+}
+
+bool usesLinearDvrOpacity(ImgCompositingMode mode)
+{
+  return mode == ImgCompositingMode::DirectVolumeRendering &&
+         absl::GetFlag(FLAGS_atlas_volume_rendering_linear_dvr_opacity);
 }
 
 bool usesLocalMip(ImgCompositingMode mode)
@@ -1240,6 +1247,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastDirect(Z3DRendererBase& 
 
     FastPipelineKey pipelineKey;
     pipelineKey.variant = FastPipelineVariant::Volume;
+    pipelineKey.linearDvrOpacity = usesLinearDvrOpacity(composite.mode);
     pipelineKey.mode = composite.mode;
     pipelineKey.resultOpaque = composite.resultOpaque;
     pipelineKey.depthEnabled = formats.depthFormat.has_value();
@@ -1730,7 +1738,8 @@ void ZVulkanImgRaycasterPipelineContext::recordStageProgressiveRaycast(Z3DRender
                                         prep.levelCount,
                                         prep.hardwareInterpolation,
                                         absl::GetFlag(FLAGS_atlas_volume_rendering_sample_lod_transitions),
-                                        prep.guardRayProgress};
+                                        prep.guardRayProgress,
+                                        usesLinearDvrOpacity(composite.mode)};
   auto& progressivePipeline = ensureProgressivePipeline(progressiveKey, formats);
 
   RaycasterProgressivePushConstants pc{};
@@ -1969,6 +1978,7 @@ void ZVulkanImgRaycasterPipelineContext::recordFastVolumeLayersOnly(Z3DRendererB
 
   FastPipelineKey layerKey;
   layerKey.variant = FastPipelineVariant::Volume;
+  layerKey.linearDvrOpacity = usesLinearDvrOpacity(composite.mode);
   layerKey.mode = composite.mode;
   layerKey.resultOpaque = composite.resultOpaque;
   layerKey.depthEnabled = layerFormats.depthFormat.has_value();
@@ -3297,20 +3307,22 @@ ZVulkanImgRaycasterPipelineContext::ensureProgressivePipeline(const ProgressiveP
                                 .size = static_cast<uint32_t>(sizeof(RaycasterProgressivePushConstants))};
   instance.pipeline->setPushConstantRanges({pcRange});
 
-  std::array<vk::SpecializationMapEntry, 6> entries{
+  std::array<vk::SpecializationMapEntry, 7> entries{
     vk::SpecializationMapEntry{.constantID = 80, .offset = 0 * sizeof(uint32_t), .size = sizeof(uint32_t)},
     vk::SpecializationMapEntry{.constantID = 81, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)},
     vk::SpecializationMapEntry{.constantID = 51, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)},
     vk::SpecializationMapEntry{.constantID = 70, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)},
     vk::SpecializationMapEntry{.constantID = 72, .offset = 4 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-    vk::SpecializationMapEntry{.constantID = 73, .offset = 5 * sizeof(uint32_t), .size = sizeof(uint32_t)}
+    vk::SpecializationMapEntry{.constantID = 73, .offset = 5 * sizeof(uint32_t), .size = sizeof(uint32_t)},
+    vk::SpecializationMapEntry{.constantID = 82, .offset = 6 * sizeof(uint32_t), .size = sizeof(uint32_t)}
   };
-  std::array<uint32_t, 6> values{rayModeConstant(key.mode),
+  std::array<uint32_t, 7> values{rayModeConstant(key.mode),
                                  key.localMip ? 1u : 0u,
                                  key.resultOpaque ? 1u : 0u,
                                  key.levelCount,
                                  key.hardwareInterpolation ? 1u : 0u,
-                                 key.sampleLodTransitions ? 1u : 0u};
+                                 key.sampleLodTransitions ? 1u : 0u,
+                                 key.linearDvrOpacity ? 1u : 0u};
   std::vector<uint8_t> data(sizeof(values));
   std::memcpy(data.data(), values.data(), sizeof(values));
   instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment,
@@ -3885,15 +3897,16 @@ ZVulkanImgRaycasterPipelineContext::ensureFastPipeline(const FastPipelineKey& ke
                                     .offset = 0,
                                     .size = static_cast<uint32_t>(sizeof(RaycasterFastVolumePushConstants))};
 
-      std::array<vk::SpecializationMapEntry, 3> entries{
+      std::array<vk::SpecializationMapEntry, 4> entries{
         vk::SpecializationMapEntry{.constantID = 80, .offset = 0 * sizeof(uint32_t), .size = sizeof(uint32_t)},
         vk::SpecializationMapEntry{.constantID = 81, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-        vk::SpecializationMapEntry{.constantID = 51, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)}
+        vk::SpecializationMapEntry{.constantID = 51, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)},
+        vk::SpecializationMapEntry{.constantID = 82, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)}
       };
       const uint32_t rayMode = rayModeConstant(key.mode);
       const uint32_t localMip = usesLocalMip(key.mode) ? 1u : 0u;
       const uint32_t opaque = key.resultOpaque ? 1u : 0u;
-      std::array<uint32_t, 3> values{rayMode, localMip, opaque};
+      std::array<uint32_t, 4> values{rayMode, localMip, opaque, key.linearDvrOpacity ? 1u : 0u};
       std::vector<uint8_t> data(sizeof(values));
       std::memcpy(data.data(), values.data(), sizeof(values));
       instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment,

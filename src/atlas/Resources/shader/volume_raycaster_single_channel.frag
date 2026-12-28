@@ -32,19 +32,7 @@ out vec4 FragData0;  // call glBindFragDataLocation before linking
 #define FragData0 gl_FragData[0]
 #endif
 
-vec4 compositeDVR(in vec4 curResult, in vec4 color, in float currentRayLength, inout float rayDepth)
-{
-  if (rayDepth < 0.0)
-    rayDepth = currentRayLength;
-
-  vec4 result = vec4(0.0);
-
-  result.a = curResult.a + (1.0 -curResult.a) * color.a;
-  // Guard against tiny/denormal alpha producing driver-dependent NaN/Inf bursts.
-  result.rgb = (curResult.rgb * curResult.a + (1.0 - curResult.a) * color.a * color.rgb) / max(result.a, 1e-6);
-
-  return result;
-}
+#include "volume_dvr.glslinc"
 
 vec4 compositeISO(in vec4 curResult, in vec4 color, in float currentRayLength, inout float rayDepth, in float isoValue)
 {
@@ -64,6 +52,18 @@ vec4 compositeXRay(in vec4 curResult, in vec4 color, in float currentRayLength, 
     rayDepth = currentRayLength;
   return curResult + color;
 }
+
+#ifdef DVR
+float sampleDVRVoxel(vec3 startPos, vec3 exitPos, float t)
+{
+  vec3 samplePos = mix(startPos, exitPos, t);
+#if GLSL_VERSION >= 130
+  return textureLod(volume_1, samplePos, 0.0).r;
+#else
+  return texture3D(volume_1, samplePos).r;
+#endif
+}
+#endif
 
 void main()
 {
@@ -95,17 +95,28 @@ void main()
     float currentRayLength = 0.0;
     float rayDepth = -1.0;
     bool finished = false;
+#ifdef DVR
+    float pendingVoxel = sampleDVRVoxel(startRayPosition, exitRayPosition, currentRayLength);
+#endif
     for (int loop0=0; !finished && loop0<255; loop0++) {
       for (int loop1=0; !finished && loop1<255; loop1++) {
+        float nextT = currentRayLength + stepSize;
         float voxel;
+#ifdef DVR
+        // Overlap the next volume fetch with this sample's transfer lookup.
+        // Keep the current position for first-hit depth, even across loop boundaries.
+        voxel = pendingVoxel;
+        if (nextT <= 1.0) {
+          pendingVoxel = sampleDVRVoxel(startRayPosition, exitRayPosition, nextT);
+        }
+#else
         vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-
 #if GLSL_VERSION >= 130
         voxel = texture(volume_1, samplePos).r;
 #else
         voxel = texture3D(volume_1, samplePos).r;
 #endif
-
+#endif
 
 #ifdef MIP
 #ifdef LOCAL_MIP
@@ -130,7 +141,7 @@ void main()
 #endif
 
         if (color.a > 0.0) {
-          color.a /= sampling_rate;
+          color.a = atlasRaySampleOpacity(color.a, sampling_rate);
           result = COMPOSITING(result, color, currentRayLength, rayDepth);
           if (result.a >= 1.0) {
             result.a = 1.0;
@@ -139,7 +150,7 @@ void main()
         }
 #endif // MIP
 
-        currentRayLength += stepSize;
+        currentRayLength = nextT;
         finished = finished || (currentRayLength > 1.0);
       }
     }

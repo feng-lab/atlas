@@ -36,18 +36,7 @@ out vec4 FragData0;
 #define FragData0 gl_FragData[0]
 #endif
 
-vec4 compositeDVR(in vec4 curResult, in vec4 color, in float currentRayLength, inout float rayDepth)
-{
-  if (rayDepth < 0.0)
-    rayDepth = currentRayLength;
-
-  vec4 result = vec4(0.0);
-
-  result.a = curResult.a + (1.0 -curResult.a) * color.a;
-  result.rgb = (curResult.rgb * curResult.a + (1.0 - curResult.a) * color.a * color.rgb) / max(result.a, 1e-6);
-
-  return result;
-}
+#include "volume_dvr.glslinc"
 
 vec4 compositeISO(in vec4 curResult, in vec4 color, in float currentRayLength, inout float rayDepth, in float isoValue)
 {
@@ -198,7 +187,7 @@ void main()
         }
 #endif
         if (color.a > 0.0) {
-          color.a /= sampling_rate;
+          color.a = atlasRaySampleOpacity(color.a, sampling_rate);
           result = COMPOSITING(result, color, currentRayLength, rayDepth);
           if (result.a >= 1.0) {
             result.a = 1.0;
