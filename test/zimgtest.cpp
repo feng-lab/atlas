@@ -1,6 +1,8 @@
 #include "zimgregioniterator.h"
 #include "ztest.h"
 #include <QTemporaryFile>
+#include <tbb/task_group.h>
+#include <limits>
 
 namespace {
 
@@ -111,6 +113,71 @@ TEST(Img, convert)
   ZImgRegionIterator<uint8_t> it1 = ZImgRegionIterator<uint8_t>(img2);
   for (; !it.isAtEnd(); ++it, ++it1) {
     ASSERT_EQ(*it, *it1);
+  }
+}
+
+TEST(Img, ParallelDisplayConversionMatchesSerialLookup)
+{
+  using namespace nim;
+  const auto check = []<typename T>(double lower, double upper, size_t validBits = 0) {
+    // Cover every source code, odd tails and separate time allocations.
+    ZImgInfo info(257, 257, 3, 2, 2);
+    info.setVoxelFormat<T>(validBits);
+    ZImg source(info);
+    const int minimum = std::numeric_limits<T>::min();
+    const size_t codes = validBits ? size_t{1} << validBits : std::numeric_limits<T>::max() - minimum + 1;
+    for (size_t t = 0; t < source.numTimes(); ++t) {
+      auto* data = source.timeData<T>(t);
+      for (size_t i = 0; i < source.timeVoxelNumber(); ++i) {
+        data[i] = static_cast<T>(minimum + static_cast<int>((i + t) % codes));
+      }
+    }
+    const ZImg original(source);
+    const auto serial = source.convertTo<uint8_t>(lower, upper);
+    const auto parallel = source.convertTo<uint8_t>(lower, upper, true);
+    EXPECT_EQ(parallel, serial);
+    EXPECT_EQ(parallel.validBitCount(), 0u);
+    EXPECT_EQ(source, original);
+    // In-place normalization also uses this lookup loop, with aliased input and output.
+    source.normalize(lower, upper);
+    EXPECT_EQ(source, original.convertTo<T>(lower, upper));
+  };
+  check.operator()<uint8_t>(0., 255.);
+  check.operator()<uint8_t>(11.75, 207.25);
+  check.operator()<int8_t>(-90.5, 91.25);
+  check.operator()<uint16_t>(15.5, 4000.75, 12);
+  check.operator()<uint16_t>(256., 50000.);
+  check.operator()<int16_t>(-30001., 30003.);
+  // Both endpoints truncate to one integer and select the full source range.
+  check.operator()<uint16_t>(18.25, 18.75);
+}
+
+TEST(Img, CancelledParentCannotLeavePartiallyConvertedPixels)
+{
+  using namespace nim;
+  ZImg source(ZImgInfo(513, 513, 1));
+  source.fill(100);
+  const auto expected = source.convertTo<uint8_t>(50, 150);
+  ZImg result;
+  tbb::task_group group;
+  group.run_and_wait([&] {
+    group.cancel();
+    result = source.convertTo<uint8_t>(50, 150, true);
+  });
+  EXPECT_EQ(result, expected);
+}
+
+TEST(Img, DisplayConversionFillsClippedAndInteriorVoxelsWithoutLookup)
+{
+  using namespace nim;
+  ZImg source(ZImgInfo(5, 1, 1, 1, 1, sizeof(float), VoxelFormat::Float));
+  for (int i = 0; i < 5; ++i) {
+    source.timeData<float>(0)[i] = static_cast<float>(i - 2);
+  }
+  const auto result = source.convertTo<uint8_t>(-1., 1., true);
+  const uint8_t expected[] = {0, 0, 127, 255, 255};
+  for (size_t i = 0; i < result.timeVoxelNumber(); ++i) {
+    EXPECT_EQ(result.timeData<uint8_t>(0)[i], expected[i]);
   }
 }
 

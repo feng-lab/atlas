@@ -1411,14 +1411,7 @@ void Z3DImg::setChannelDisplayRanges(const std::vector<glm::dvec2>& displayRange
     } else {
       const auto range = displayRanges[c];
       const auto view = img.createView(static_cast<index_t>(c), 0);
-      if (view.isType<uint8_t>() && range == glm::dvec2(0., 255.)) {
-        // Copy the channel once without zero-filling a conversion buffer first.
-        auto copy = std::make_shared<ZImg>(view);
-        copy->infoRef().setVoxelFormat<uint8_t>();
-        replacements[c] = std::move(copy);
-      } else {
-        replacements[c] = std::make_shared<ZImg>(view.convertTo<uint8_t>(range.x, range.y));
-      }
+      replacements[c] = std::make_shared<ZImg>(view.convertTo<uint8_t>(range.x, range.y, true));
     }
   }
   maybeCancel(cancellationToken);

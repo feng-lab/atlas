@@ -8,6 +8,7 @@
 #include "zsaturateoperation.h"
 #include "zlog.h"
 #include <QStringList>
+#include <functional>
 
 class QImage;
 
@@ -1165,16 +1166,26 @@ public:
     return res;
   }
 
-  // make img of new type, map [minData maxData] to target img data type range, return new img
+  // Map [minData, maxData] to the target type range.
   template<typename TDesVoxel = uint8_t, typename TRange>
   [[nodiscard]] ZImg convertTo(TRange minData, TRange maxData) const
   {
-    ZImgInfo info = m_info;
-    info.setVoxelFormat<TDesVoxel>();
-    ZImg res(info);
+    return convertTo<TDesVoxel>(minData, maxData, false);
+  }
+
+  // Opt into parallel integer lookups for large images. Block readers
+  // already run concurrently and use the serial overload above.
+  template<typename TDesVoxel = uint8_t, typename TRange>
+  [[nodiscard]] ZImg convertTo(TRange minData, TRange maxData, bool useMultithreading) const
+  {
+    // Both the identity copy and scaling paths overwrite every output voxel.
+    ZImg res;
+    res.m_info = m_info;
+    res.m_info.setVoxelFormat<TDesVoxel>();
+    res.allocate(false);
 
     imgTypeDispatcher(m_info, [&, this]<typename TVoxel>() {
-      this->scale_Impl<TVoxel, TDesVoxel>(minData, maxData, this, &res);
+      this->scale_Impl<TVoxel, TDesVoxel>(minData, maxData, this, &res, useMultithreading);
     });
 
     return res;
@@ -2013,8 +2024,10 @@ protected:
   void checkConnInput(size_t& conn) const;
 
 private:
+  static void parallelScaleRanges(size_t count, const std::function<void(size_t, size_t)>& apply);
+
   template<typename TVoxel, typename TDesVoxel>
-  static void scale_Impl(TVoxel minData, TVoxel maxData, const ZImg* src, ZImg* des)
+  static void scale_Impl(TVoxel minData, TVoxel maxData, const ZImg* src, ZImg* des, bool useMultithreading = false)
   {
     CHECK(src->isType<TVoxel>());
     CHECK(des->isType<TDesVoxel>());
@@ -2055,8 +2068,16 @@ private:
         for (size_t c = 0; c < src->numChannels(); ++c) {
           const TVoxel* data = src->channelData<TVoxel>(c, t);
           TDesVoxel* desData = des->channelData<TDesVoxel>(c, t);
-          for (size_t v = 0; v < src->channelVoxelNumber(); ++v) {
-            desData[v] = colormap[data[v] - colormapMin];
+          // Keep the three pointers local to the loop, including for in-place normalization.
+          const auto apply = [data, desData, table = colormap.data(), colormapMin](size_t first, size_t last) {
+            for (size_t v = first; v < last; ++v) {
+              desData[v] = table[data[v] - colormapMin];
+            }
+          };
+          if (useMultithreading) {
+            parallelScaleRanges(src->channelVoxelNumber(), apply);
+          } else {
+            apply(0, src->channelVoxelNumber());
           }
         }
       }

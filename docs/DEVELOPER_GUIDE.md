@@ -403,6 +403,10 @@ Neuroglancer Precomputed (HTTP)
     borrow native-size RAM pixels only during conversion and publish independently owned
     channels. A view of a cached preview must retain its immutable owner. Share the preview
     only when every channel can use it, since any one view retains the entire image.
+  - Whole-channel display conversion can split integer lookups across workers. Use the same
+    read-only table for disjoint voxel ranges and finish every write before returning the
+    image. Check cancellation before publishing replacements. Keep individual brick conversions
+    serial because the paging pipeline already processes multiple bricks concurrently.
   - When resizing only X and Y, `ZImg::resized` passes the contiguous planes of each time
     point to Highway together. They share filter weights and finish one plane at a time
     so the temporary memory budget still covers just one plane. Time points can have

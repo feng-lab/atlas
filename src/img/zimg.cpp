@@ -11,6 +11,9 @@
 #include <absl/flags/flag.h>
 #include <QFileInfo>
 #include <folly/ScopeGuard.h>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_group.h>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -1569,6 +1572,24 @@ ZImg ZImg::projectAlongDim(Dimension dim, ImgMergeMode mode, index_t startIn, in
 ZImg ZImg::maximumZProjection(index_t start, index_t end) const
 {
   return projectAlongDim(Dimension::Z, ImgMergeMode::Max, start, end);
+}
+
+void ZImg::parallelScaleRanges(size_t count, const std::function<void(size_t, size_t)>& apply)
+{
+  constexpr size_t grain = 64 * 1024;
+  if (count <= grain) {
+    apply(0, count);
+    return;
+  }
+
+  // A cancelled enclosing task must not let conversion return partial pixels.
+  tbb::task_group_context context(tbb::task_group_context::isolated);
+  tbb::parallel_for(
+    tbb::blocked_range<size_t>(0, count, grain),
+    [&](const auto& range) {
+      apply(range.begin(), range.end());
+    },
+    context);
 }
 
 ZImg ZImg::normalized() const

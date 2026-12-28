@@ -2443,6 +2443,65 @@ every interval. Only the 16 ms case failed to improve median final paint
 time. Keep the scheduler unchanged. Profile the remaining intensity
 conversion before deciding whether to coalesce more edits.
 
+### Integer display conversion
+
+Against `7d8158c6` on the M5 Pro, splitting a large channel across
+workers reduced median CPU time for a repeated LSM range adjustment from
+38.4 to 7.1 ms. Restoring the full range still took about 6.3 ms. The
+12-bit fixture went from 9.8 to 1.9 ms per adjustment. The same alternating
+launch protocol as above checked 640 edit states across eight fixtures.
+
+Keep individual brick lookups serial and capture the input, table and
+output pointers by value. Capturing by reference caused repeated pointer
+loads in the inner loop. With the final loop, warm 64³ and 128³ batches
+from 8-bit and 16-bit sources took 21–31% less time with one reader and
+14–23% less with 15 concurrent reads. All 5,120 padded bricks matched a
+scalar reference. These reads bypassed the converted cache and required
+no fresh tile decodes.
+
+Repeating the 4K LSM protocol above gave these medians. During bursts of
+20 edits at 16 ms intervals, distinct Qt paints rose from 7 to 12.5 on
+Vulkan and from 4 to 5 on OpenGL. Across the additional 8, 25, 33 and
+50 ms intervals, both backends also finished painting sooner. All 160
+settled images and 96 export captures matched within each backend. The
+export measures the rendering pipeline with animated range changes and
+excludes video encoding.
+
+| Backend | Single edit (ms) | Rapid edits (ms) | Export (ms/frame) |
+| --- | ---: | ---: | ---: |
+| Vulkan | 70.7 → 42.9 | 110.2 → 43.8 | 62.0 → 30.8 |
+| OpenGL | 118.9 → 90.7 | 162.1 → 115.5 | 122.4 → 86.0 |
+
+The paged NIM from `testscene1.scene` needed multiple refinement passes.
+The single-edit and 16 ms burst medians fell from 64.1 to 56.4 ms and
+79.4 to 53.7 ms on Vulkan, and from 189.1 to 184.5 ms and 318.5 to
+277.8 ms on OpenGL. All 96 settled states matched. Full-range resets
+changed little on either workload. Keep the scheduler unchanged.
+
+In a separate OpenGL experiment, replacing the contents of a matching
+98 MiB texture reduced the median upload call from 47.9 to 42.5 ms and
+single-edit latency from 92.2 to 86.4 ms. Seven of eight bursts painted
+six images instead of five, but median time to the final paint rose from
+103.5 to 144.6 ms. All 48 settled states matched. Defer reuse until
+testing how refinement responds to new input at several edit rates.
+
+### Open issue with fractional display ranges
+
+On `7d8158c6`, applying a scripted range of [12.2, 12.9] to the first
+8-bit LSM channel produced the same 4K image as [0, 255] on both
+backends. The integer controls normally step by one. Fractional scene
+and animation values reach conversion as doubles, where truncation can
+turn distinct endpoints into the equal-endpoint full-range request.
+
+Two adjacent 64³ blocks filled with 12 expose a second consequence.
+Put a single 13 in the second block. The first is skipped as empty
+because its maximum is below 12.2. In the second block, 12 maps to 12
+and 13 to 13. For this interval, clipping should map 12 to 0 and 13 to
+255 everywhere, as it does with [12, 13]. Check resident images,
+previews, in-place normalization and paged reads together. Preserve the
+intentional equal-endpoint API and prevent reuse of stale converted
+bricks when the mapping changes.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at
