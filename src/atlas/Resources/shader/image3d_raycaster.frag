@@ -213,6 +213,33 @@ float decodeMipPeak(vec4 value)
 }
 #endif
 
+// Empty pages contain zeros. Only skip them when a zero cannot affect the ray.
+void sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
+                      vec3 startRayPosition, vec3 exitRayPosition, float stepSize, float nextLevelT,
+                      inout float t, inout bool finished, inout vec4 result, inout float rayDepth, float peak)
+{
+#ifdef LOCAL_MIP
+  if (peak >= local_MIP_threshold) {
+    finished = true;
+    return;
+  }
+#endif
+#ifndef MIP
+  if (textureLod(transfer_function, 0.0, 0.0).a > 0.0) {
+    uvec3 origin = coord * blockSize;
+    for (int i = 0; i < atlasSamplesPerBlockPass; ++i) {
+      compositeSample(0.0, t, result, rayDepth, finished);
+      t = atlasNextRaySample(t, stepSize);
+      if (finished || !atlasSampleInBlock(origin, blockSize, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
+        break;
+      }
+    }
+    return;
+  }
+#endif
+  t = atlasAdvancePastBlock(coord, blockSize, dimensions, startRayPosition, exitRayPosition, stepSize, nextLevelT, t);
+}
+
 void main()
 {
   vec2 lastRayDepth = texelFetch(last_ray_depth, ivec2(gl_FragCoord.xy), 0).xy;
@@ -245,6 +272,8 @@ void main()
   } else {
 #ifdef MIP
     float ch1V = currentRayLength > 0.0 ? decodeMipPeak(result) : 0.0;
+#else
+    const float ch1V = 0.0;
 #endif
 
     float zeFront = entryTexCoordAndZ.w;
@@ -320,18 +349,18 @@ void main()
           } else if (pagingFlag == UNMAPPED) { // unmapped block
             hitMissedBlock = true;
           } else { // empty block
-            currentRayLength = atlasAdvancePastBlock(
+            sampleEmptyBlock(
               pageTableCoord, image_block_size,
               image_dimensions[curLevel], startRayPosition, exitRayPosition,
-              stepSize, atlasNextLevelT, currentRayLength);
+              stepSize, atlasNextLevelT, currentRayLength, finished, result, rayDepth, ch1V);
           }
         } else if (pagingFlag == UNMAPPED) { // unmapped page directory
           hitMissedBlock = true;
         } else { // empty page directory
-          currentRayLength = atlasAdvancePastBlock(
+          sampleEmptyBlock(
             directoryCoord, page_table_block_size * image_block_size,
             image_dimensions[curLevel], startRayPosition, exitRayPosition,
-            stepSize, atlasNextLevelT, currentRayLength);
+            stepSize, atlasNextLevelT, currentRayLength, finished, result, rayDepth, ch1V);
         }
 
         finished = finished || hitMissedBlock || (currentRayLength > 1.0);

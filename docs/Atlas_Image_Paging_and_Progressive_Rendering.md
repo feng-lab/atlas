@@ -407,8 +407,11 @@ Raycaster Progressive Accumulation (3D)
     the current visible channel of the current eye. A blocking capture uses the exact output grid for discovery.
   - An empty group of four IDs across all rays proves the request list has room to spare. A draw can finish the channel when
     all requested pages were filled and discovery still describes the page tables. Eviction can invalidate
-    known-empty bricks that volume discovery skipped. A volume with no requested IDs still needs a draw because
-    some rays may sample the resident coarsest level.
+    known-empty bricks that volume discovery skipped. A volume with no requested IDs still needs a draw.
+    Rays may sample the resident coarsest level or encounter known zeros that affect compositing.
+  - An empty page represents zero intensity after display-range conversion. Discovery can omit its ID.
+    Global MIP can skip the page, while Local MIP stops at the first zero after a qualifying peak.
+    DVR, ISO and X-ray evaluate visible zeros at the usual sample positions without fetching a brick.
   - Vulkan associates the fill with the stream, eye, progressive generation, channel, round and page-cache
     generation. The filter submits the matching draw and merge before it yields to the compositor. See the
     [cache protection rule](DEVELOPER_GUIDE.md) for the lifetime across submissions.

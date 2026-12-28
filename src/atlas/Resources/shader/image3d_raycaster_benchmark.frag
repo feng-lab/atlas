@@ -185,6 +185,8 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
   }
 }
 
+#define EMPTY 40000U
+
 #ifdef MIP
 void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
                  in vec3 samplePos, in uvec3 voxelCoord,
@@ -213,8 +215,9 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
         atlasOutsideBlock(voxelCoord, blockOrigin, localVoxel, image_block_size)) {
       break;
     }
-    float voxel = atlasSamplePagedVoxel(pageTableEntry.xyz, voxelCoord, localVoxel,
-                                        samplePos * image_dimensions[curLevel]);
+    // Include visible zeros in the same per-sample audit as mapped voxels.
+    float voxel = pageTableEntry.w == EMPTY ? 0.0 :
+      atlasSamplePagedVoxel(pageTableEntry.xyz, voxelCoord, localVoxel, samplePos * image_dimensions[curLevel]);
 
 #ifdef MIP
 #ifdef LOCAL_MIP
@@ -285,7 +288,6 @@ void sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
 }
 
 #define UNMAPPED 0U
-#define EMPTY 40000U
 #define UINTMAX 4294967295U
 
 void main()
@@ -350,6 +352,11 @@ void main()
 
     bool finished = false;
     bool hitMissedBlock = false;
+#ifdef MIP
+    const bool sampleZeros = false;
+#else
+    bool sampleZeros = textureLod(transfer_function, 0.0, 0.0).a > 0.0;
+#endif
     for (int loop0=0; !finished && loop0<255; loop0++) {
       for (int loop1=0; !finished && loop1<255; loop1++) {
 #ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
@@ -412,10 +419,13 @@ void main()
           pageDirEntry = texelFetch(page_directory, ivec3(pageDirAddress), 0);
         }
         uint pagingFlag = pageDirEntry.w;
-        if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
-          uvec4 pageTableEntry = texelFetch(page_table_cache, ivec3(pageDirEntry.xyz + pageTableCoord % page_table_block_size), 0);
+        if (pagingFlag != UNMAPPED && (pagingFlag != EMPTY || sampleZeros)) {
+          uvec4 pageTableEntry = pageDirEntry;
+          if (pagingFlag != EMPTY) {
+            pageTableEntry = texelFetch(page_table_cache, ivec3(pageDirEntry.xyz + pageTableCoord % page_table_block_size), 0);
+          }
           pagingFlag = pageTableEntry.w;
-          if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
+          if (pagingFlag != UNMAPPED && (pagingFlag != EMPTY || sampleZeros)) {
 #ifdef MIP
             sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
                         startRayPosition, exitRayPosition, stepSize,
@@ -448,6 +458,10 @@ void main()
             stepSize, atlasNextLevelT, currentRayLength);
         }
 
+#ifdef LOCAL_MIP
+        // As in the production shader, a zero ends a qualifying local peak.
+        finished = finished || (pagingFlag == EMPTY && ch1V >= local_MIP_threshold);
+#endif
         finished = finished || hitMissedBlock || (currentRayLength > 1.0);
       }
     }

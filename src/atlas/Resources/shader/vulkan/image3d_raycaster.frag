@@ -10,6 +10,29 @@ layout(location = 1) out vec4 FragData1;
 // Whether to force opaque output (MIP opaque/local MIP opaque parity)
 layout(constant_id = 51) const bool RESULT_OPAQUE = false;
 
+// Empty pages contain zeros. Only skip them when a zero cannot affect the ray.
+void sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
+                      vec3 startRayPosition, vec3 exitRayPosition, float stepSize, float nextLevelT,
+                      inout float t, inout bool finished, inout vec4 result, inout float rayDepth, float peak)
+{
+  if (RAY_MODE == 1 && LOCAL_MIP && peak >= rp.local_MIP_threshold) {
+    finished = true;
+    return;
+  }
+  if (RAY_MODE != 1 && textureLod(atlas_bindlessSampler2DLinear(rp.transfer_function), vec2(0.0, 0.5), 0.0).a > 0.0) {
+    uvec3 origin = coord * blockSize;
+    for (int i = 0; i < atlasSamplesPerBlockPass; ++i) {
+      compositeSample(0.0, t, result, rayDepth, finished);
+      t = atlasNextRaySample(t, stepSize);
+      if (finished || !atlasSampleInBlock(origin, blockSize, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
+        break;
+      }
+    }
+    return;
+  }
+  t = atlasAdvancePastBlock(coord, blockSize, dimensions, startRayPosition, exitRayPosition, stepSize, nextLevelT, t);
+}
+
 void main()
 {
   if (pg.image_block_size.x == 0 || pg.image_block_size.y == 0 || pg.image_block_size.z == 0) {
@@ -102,18 +125,18 @@ void main()
         } else if (pagingFlag == 0u) {
           hitMissedBlock = true;
         } else { // EMPTY block
-          currentRayLength = atlasAdvancePastBlock(
+          sampleEmptyBlock(
             pageTableCoord, pg.image_block_size.xyz,
             pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
-            stepSize, nextLevelT, currentRayLength);
+            stepSize, nextLevelT, currentRayLength, finished, result, rayDepth, mipValue);
         }
       } else if (pagingFlag == 0u) {
         hitMissedBlock = true;
       } else { // EMPTY page directory
-        currentRayLength = atlasAdvancePastBlock(
+        sampleEmptyBlock(
           directoryCoord, pg.page_table_block_size.xyz * pg.image_block_size.xyz,
           pg.levels[curLevel].image_dimensions.xyz, startRayPosition, exitRayPosition,
-          stepSize, nextLevelT, currentRayLength);
+          stepSize, nextLevelT, currentRayLength, finished, result, rayDepth, mipValue);
       }
       finished = finished || hitMissedBlock || (currentRayLength > 1.0);
     }

@@ -2682,8 +2682,39 @@ copy and merge batch took 97.35 ms, block discovery 26.75 ms and preview
 0.13 ms. A private Vulkan build kept RGB premultiplied within each ray
 and preserved the paused-ray format. It saved 1–2% on the resident
 views but took 3.7% longer on the 30 GiB view and changed some pixels
-by one level. Keep the existing accumulator. Profile the paged sampling
-loop and transfer-function lookup next.
+by one level. Keep the existing accumulator.
+
+### Paged transfer lookups and empty bricks
+
+On the M5 Pro, starting the transfer lookup one sample earlier preserved
+the 4K images but increased Vulkan raycasting batch time from 97.23 to
+108.25 ms on the 30 GiB close-up and from 152.17 to 171.33 ms on
+`0515_3to33`. Replacing the lookup with arithmetic for a linear ramp
+saved 2.29 ms on the close-up but changed 105,534 pixels by one level.
+Keep the current one-voxel lookahead and texture lookup.
+
+Both APIs skipped zeros in known-empty bricks even when they were visible.
+The regression measured alpha 166 in a mapped brick and 0 in an adjacent
+empty brick for equal rays. Local MIP also crossed an empty gap and chose
+255 over a qualifying peak of 160. Adding a bright voxel outside the
+view forced the empty brick into the cache. That changed seven of eight
+frames per API before the fix. Afterward all eight matched on each API,
+including a 513-sample ray. Repeating with linear opacity and sample-level
+LOD transitions also gave identical frames within each configuration.
+
+Testing for empty pages inside the mapped sampling loop increased the
+Vulkan close-up batch from 96.72 to 108.66 ms. Handling zeros on the
+empty path keeps the production loop unchanged.
+
+Median 4K frame render times in ms before and after the correction.
+Each case ran in both orders, with five frames after warm-up per run.
+All 72 paired frames matched at the original settings.
+
+| View | OpenGL before / after | Vulkan before / after |
+| --- | ---: | ---: |
+| 30 GiB close-up, DVR | 141.77 / 141.60 | 130.36 / 128.74 |
+| `0515_3to33`, DVR | 222.57 / 224.46 | 203.25 / 202.57 |
+| 30 GiB close-up, MIP | 116.04 / 115.28 | 110.65 / 111.47 |
 
 ## Release checks
 

@@ -2846,6 +2846,121 @@ TEST(ZVulkanImagePagingTest, RayProgressSpecializationFollowsSamplingRate)
   runRayProgressSpecializationSmoke(RenderBackend::Vulkan);
 }
 
+void runZeroIntensitySmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "128"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+
+  // Two slabs separated by a known-empty brick [124, 248), including its halo.
+  // Looking along Z, the first slab keeps the left brick mapped even on rays
+  // that see exactly the same zeros as the empty brick on the right.
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("zero.tif"));
+  ZImg volume(ZImgInfo(4096, 32, 32));
+  volume.fill(0);
+  for (size_t z = 0; z < volume.depth(); ++z) {
+    for (size_t y = 0; y < volume.height(); ++y) {
+      std::fill_n(volume.data<uint8_t>(111, y, z), 2, 160);
+      std::fill_n(volume.data<uint8_t>(255, y, z), 2, 255);
+    }
+  }
+  volume.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const auto id = doc.imgDoc().loadFile(path, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  doc.imgDoc().setImgChannelColor(id, 0, col4(255, 255, 255));
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  auto camera = engine.camera().get();
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setCamera({124.f, 16.f, -208.f}, {124.f, 16.f, 16.f}, {0.f, -1.f, 0.f});
+  camera.setFrustum(glm::radians(24.f), 1.f, 1.f, 5000.f);
+  engine.camera().set(camera);
+  json::object state;
+  engine.write(id, state);
+  state["Full Resolution Rendering Bool"] = true;
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
+  const auto output = directory.filePath(QStringLiteral("capture.png"));
+  auto checkZero = [&](const char* mode, int alpha, double expectedAlpha, int rate = 1) {
+    SCOPED_TRACE(mode);
+    SCOPED_TRACE(alpha);
+    SCOPED_TRACE(rate);
+    auto config = state;
+    config["Compositing StringIntOption"] = mode;
+    config["Sampling Rate Float"] = rate;
+    config["ISO Value Float"] = 0.5;
+    const glm::col4 red(255, 0, 0, alpha);
+    const Z3DTransferFunctionParameter transfer(QStringLiteral("Transfer Function 1"),
+                                                0.,
+                                                1.,
+                                                red,
+                                                glm::col4(0, 255, 0, 255),
+                                                256);
+    config["Transfer Function 1 3DTransferFunction"] = transfer.jsonValue();
+    engine.read(id, config);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 97, 97));
+    const QImage image(output);
+    ASSERT_EQ(image.size(), QSize(97, 97));
+    const auto mapped = image.pixelColor(24, 48);
+    EXPECT_NEAR(mapped.alpha(), expectedAlpha, 2);
+    EXPECT_EQ(image.pixelColor(72, 48), mapped);
+  };
+  // At rate one the slab has 33 samples, including both faces.
+  for (int alpha : {8, 0, 255, 8}) {
+    checkZero("Direct Volume Rendering", alpha, 255. * (1. - std::pow(1. - alpha / 255., 33.)));
+  }
+  checkZero("ISO Surface", 128, 255.);
+  checkZero("X Ray", 4, 33. * 4.);
+  // Cross two inner-loop boundaries while the ray stays inside one brick.
+  state["High-precision paged interpolation Bool"] = true;
+  checkZero("Direct Volume Rendering", 8, 255. * (1. - std::pow(1. - 8. / 255., 513. / 16.)), 16);
+
+  // Along X, steps of 16 land at 112, then 128 through 240 in the empty
+  // brick, then 256. Local MIP must stop at 128 before the brighter peak.
+  camera.setCamera({-200.f, 16.f, 16.f}, {16.f, 16.f, 16.f}, {0.f, 0.f, 1.f});
+  engine.camera().set(camera);
+  state["Sampling Rate Float"] = 1. / 16.;
+  auto checkPeak = [&](const char* mode, double threshold, int expectedPeak) {
+    SCOPED_TRACE(mode);
+    SCOPED_TRACE(threshold);
+    state["Local MIP Threshold Float"] = threshold;
+    state["Compositing StringIntOption"] = mode;
+    engine.read(id, state);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 97, 97));
+    EXPECT_NEAR(QImage(output).pixelColor(48, 48).red(), expectedPeak, 1);
+  };
+  checkPeak("MIP Opaque", 0.5, 255);
+  checkPeak("Local MIP Opaque", 0.5, 160);
+  checkPeak("Local MIP Opaque", 0.75, 255);
+}
+
+TEST(Z3DImagePagingTest, OpenGLZeroIntensityInEmptyBricks)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test empty bricks";
+  }
+  runZeroIntensitySmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImagePagingTest, ZeroIntensityInEmptyBricks)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test empty bricks";
+  }
+  runZeroIntensitySmoke(RenderBackend::Vulkan);
+}
+
 void runAnalyticGlobalCutSmoke(RenderBackend backend)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);

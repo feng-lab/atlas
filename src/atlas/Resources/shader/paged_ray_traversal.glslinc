@@ -25,24 +25,27 @@ bool atlasOutsideBlock(uvec3 voxel, uvec3 origin, uvec3 local, uvec3 blockSize)
   return any(lessThan(voxel, origin)) || any(greaterThanEqual(local, blockSize));
 }
 
-// Discovery and empty-space traversal must stop at the same sample as the
-// raycaster. Reuse the selected brick or directory bounds, keeping the original
-// sequence of floating-point additions, including the inclusive ray endpoint.
+// Discovery and rendering must stop at the same sample. Include the exit
+// face and leave the first sample at a level crossing for the next level.
+bool atlasSampleInBlock(uvec3 origin, uvec3 blockSize, uvec3 dimensions,
+                        vec3 startRayPosition, vec3 exitRayPosition, float nextLevelT, float t)
+{
+  if (t > 1.0 || t >= nextLevelT) {
+    return false;
+  }
+  vec3 pos = mix(startRayPosition, exitRayPosition, t);
+  uvec3 voxel = clamp(uvec3(pos * vec3(dimensions)), uvec3(0u), dimensions - 1u);
+  return !atlasOutsideBlock(voxel, origin, voxel - origin, blockSize);
+}
+
 float atlasAdvancePastBlock(uvec3 blockCoord, uvec3 blockSize, uvec3 dimensions,
                             vec3 startRayPosition, vec3 exitRayPosition,
                             float stepSize, float nextLevelT, float currentRayLength)
 {
   uvec3 origin = blockCoord * blockSize;
-  for (;;) {
+  do {
     currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
-    if (currentRayLength > 1.0 || currentRayLength >= nextLevelT) {
-      break;
-    }
-    vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-    uvec3 voxel = clamp(uvec3(samplePos * vec3(dimensions)), uvec3(0u), dimensions - 1u);
-    if (atlasOutsideBlock(voxel, origin, voxel - origin, blockSize)) {
-      break;
-    }
-  }
+  } while (atlasSampleInBlock(origin, blockSize, dimensions, startRayPosition, exitRayPosition,
+                              nextLevelT, currentRayLength));
   return currentRayLength;
 }

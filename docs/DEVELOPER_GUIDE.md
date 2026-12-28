@@ -1980,6 +1980,8 @@ Notes
   - A paused MIP or Local MIP ray stores the exact floating-point peak across the four channels of the
     RGBA16 accumulator. Rounding it to a single normalized channel can let an equally bright sample farther
     along the ray replace the first peak on resume. Completed rays store premultiplied color as usual.
+  - A known-empty page must render like the same samples in a mapped brick with zero intensity.
+    Zero can end a Local MIP peak or contribute opacity through the current transfer function.
   - DVR may fetch one voxel ahead. Keep the original step sequence, transfer lookup order and first-hit
     depth. For resident volumes, carry the next voxel across inner loops and include the exit face.
     For paged volumes, finish the pending sample before leaving the brick or pass unless the ray has
