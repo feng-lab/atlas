@@ -62,6 +62,8 @@ public:
     m_copyDepth = v;
   }
 
+  void enqueueSingleLayerResolve(Z3DEye eye, AttachmentHandle color, AttachmentHandle depth);
+
 protected:
   void compile() override;
 
@@ -70,10 +72,9 @@ protected:
   void render(Z3DEye eye) override;
 
   [[nodiscard]] TextureCopyPayload buildTextureCopyPayload() const;
-  [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye) const;
+  [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye, const TextureCopyPayload& payload) const;
 
   void enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bool picking) override;
-  void renderVulkan(Z3DEye eye, AttachmentHandle colorHandle, AttachmentHandle depthHandle);
 
 protected:
   const Z3DTexture* m_colorTexture = nullptr;

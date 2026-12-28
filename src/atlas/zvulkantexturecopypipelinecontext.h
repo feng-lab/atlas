@@ -29,8 +29,6 @@ public:
   explicit ZVulkanTextureCopyPipelineContext(Z3DRendererVulkanBackend& backend);
   ~ZVulkanTextureCopyPipelineContext();
 
-  void resetFrame();
-
   void record(Z3DRendererBase& renderer,
               const RenderBatch& batch,
               const TextureCopyPayload& payload,
@@ -95,13 +93,10 @@ private:
   std::map<PipelineKey, PipelineInstance> m_pipelineCache;
 
   std::unique_ptr<ZVulkanBuffer> m_vertexBuffer;
-  size_t m_vertexCapacity = 0;
-  size_t m_vertexCount = 0;
 
   vk::PipelineVertexInputStateCreateInfo makeVertexInputState() const;
 
-  void ensureVertexCapacity(size_t vertexCount);
-  void uploadGeometry();
+  void ensureQuad();
 
   PipelineInstance& ensurePipeline(const PipelineKey& key, const vulkan::AttachmentFormats& formats);
 };

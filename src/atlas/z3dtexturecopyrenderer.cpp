@@ -87,7 +87,7 @@ TextureCopyPayload Z3DTextureCopyRenderer::buildTextureCopyPayload() const
   return payload;
 }
 
-RenderBatch Z3DTextureCopyRenderer::buildRenderBatch(Z3DEye eye) const
+RenderBatch Z3DTextureCopyRenderer::buildRenderBatch(Z3DEye eye, const TextureCopyPayload& payload) const
 {
   RenderBatch batch;
 
@@ -103,14 +103,14 @@ RenderBatch Z3DTextureCopyRenderer::buildRenderBatch(Z3DEye eye) const
   batch.pass.colorAttachments = surface.colorAttachments;
   batch.pass.depthAttachment = surface.depthAttachment;
 
-  CHECK(m_colorAttachmentHandle.valid()) << "Texture copy renderer missing Vulkan color attachment handle.";
-  CHECK(!m_copyDepth || m_depthAttachmentHandle.valid())
+  CHECK(payload.colorAttachmentHandle.valid()) << "Texture copy renderer missing Vulkan color attachment handle.";
+  CHECK(!payload.copyDepth || payload.depthAttachmentHandle.valid())
     << "Texture copy renderer missing Vulkan depth attachment handle for depth-copy pass.";
   batch.pass.externalImageUses.push_back(
-    {m_colorAttachmentHandle, ExternalImageUseKind::SampledRead, ExternalImageAspectHint::Color});
-  if (m_copyDepth) {
+    {payload.colorAttachmentHandle, ExternalImageUseKind::SampledRead, ExternalImageAspectHint::Color});
+  if (payload.copyDepth) {
     batch.pass.externalImageUses.push_back(
-      {m_depthAttachmentHandle, ExternalImageUseKind::SampledRead, ExternalImageAspectHint::Depth});
+      {payload.depthAttachmentHandle, ExternalImageUseKind::SampledRead, ExternalImageAspectHint::Depth});
   } else {
     batch.pass.depthAttachment.reset();
   }
@@ -119,7 +119,7 @@ RenderBatch Z3DTextureCopyRenderer::buildRenderBatch(Z3DEye eye) const
   batch.draw.vertexCount = 4;
   batch.draw.indexCount = 0;
 
-  batch.geometry = buildTextureCopyPayload();
+  batch.geometry = payload;
 
   return batch;
 }
@@ -130,19 +130,17 @@ void Z3DTextureCopyRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend back
     return;
   }
 
-  CHECK(m_colorAttachmentHandle.valid()) << "Texture copy renderer missing Vulkan color attachment handle.";
-  CHECK(!m_copyDepth || m_depthAttachmentHandle.valid())
-    << "Texture copy renderer missing Vulkan depth attachment handle for depth-copy pass.";
-
-  auto batch = buildRenderBatch(eye);
-  m_rendererBase.appendBatch(std::move(batch));
+  m_rendererBase.appendBatch(buildRenderBatch(eye, buildTextureCopyPayload()));
 }
 
-void Z3DTextureCopyRenderer::renderVulkan(Z3DEye eye, AttachmentHandle colorHandle, AttachmentHandle depthHandle)
+void Z3DTextureCopyRenderer::enqueueSingleLayerResolve(Z3DEye eye, AttachmentHandle color, AttachmentHandle depth)
 {
-  setSourceAttachments(colorHandle, depthHandle);
-  auto batch = buildRenderBatch(eye);
-  m_rendererBase.appendBatch(std::move(batch));
+  // Use fresh copy settings, independent of the previous eye's final color-only flip.
+  TextureCopyPayload payload;
+  payload.mode = TextureCopyPayload::OutputMode::ResolveSingleLayer;
+  payload.colorAttachmentHandle = color;
+  payload.depthAttachmentHandle = depth;
+  m_rendererBase.appendBatch(buildRenderBatch(eye, payload));
 }
 
 void Z3DTextureCopyRenderer::createResources(RenderBackend backend)

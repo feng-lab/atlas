@@ -6606,6 +6606,64 @@ void runTwoVolumeTransparencySmoke(RenderBackend backend)
     engine.compositor().invalidateResult();
     checkLayers(128, 32, 70);
   }
+
+  // Keeping a second, fully transparent volume in the group forces the
+  // general resolve. Hiding it must give exactly the same single red layer.
+  // Pull back so the corners also exercise the uncovered far plane.
+  setOrthographicTestView(engine, 332.f);
+  parameters.transparencyMethod.select(backend == RenderBackend::Vulkan
+                                         ? QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")
+                                         : QStringLiteral("Dual Depth Peeling"));
+  json::object red, blue, green;
+  engine.write(ids[0], red);
+  engine.write(ids[1], blue);
+  engine.write(ids[2], green);
+  red["Show Z Slice Bool"] = false;
+  green["Visible Bool"] = false;
+  engine.read(ids[0], red);
+  engine.read(ids[2], green);
+  const glm::col4 clear(0, 0, 0, 0);
+  const Z3DTransferFunctionParameter empty(QStringLiteral("Transfer Function 1"), 0., 1., clear, clear, 256);
+  blue["Transfer Function 1 3DTransferFunction"] = empty.jsonValue();
+  for (const bool background : {false, true}) {
+    SCOPED_TRACE(background);
+    engine.read(json::object{
+      {"Compositor",
+       json::object{{"Show Axis Bool", false},
+                    {"Show Background Bool", background},
+                    {"Background Mode StringIntOption", "Gradient"},
+                    {"First Color Vec4", json::array{0., 0., 1., 1.}},
+                    {"Second Color Vec4", json::array{0., 0., 1., 1.}}}}
+    });
+    QImage reference;
+    ZImg referenceDepth;
+    for (const bool twoLayers : {true, false}) {
+      blue["Visible Bool"] = twoLayers;
+      engine.read(ids[1], blue);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
+      const QImage frame(output);
+      ASSERT_EQ(frame.size(), QSize(320, 240));
+      const auto color = frame.pixelColor(160, 120);
+      EXPECT_NEAR(color.alpha(), background ? 255 : 128, 2);
+      EXPECT_NEAR(color.red(), background ? 128 : 255, 2);
+      EXPECT_NEAR(color.blue(), background ? 127 : 0, 2);
+      const auto depthPath = directory.filePath(QStringLiteral("depth-%1-%2.tif").arg(background).arg(twoLayers));
+      engine.saveCurrentFrameDepth(depthPath);
+      ZImg depth(depthPath);
+      ASSERT_EQ(depth.width(), 320u);
+      ASSERT_EQ(depth.height(), 240u);
+      const auto center = *depth.data<uint32_t>(160, 120);
+      EXPECT_GT(center, 0u);
+      EXPECT_LT(center, *depth.data<uint32_t>(0, 0));
+      if (twoLayers) {
+        reference = frame;
+        referenceDepth = std::move(depth);
+      } else {
+        EXPECT_EQ(frame, reference);
+        EXPECT_EQ(depth, referenceDepth);
+      }
+    }
+  }
 }
 
 TEST(Z3DImageDepthTest, OpenGLTwoVolumesRespectDepthAndBlendScale)

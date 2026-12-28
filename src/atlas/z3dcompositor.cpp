@@ -1060,8 +1060,9 @@ void Z3DCompositor::saveOutputDepthToImage(const QString& filename, Z3DEye eye)
       f.resize(pixels);
       dtex->downloadData(f.data(), f.size() * sizeof(float));
       for (size_t i = 0; i < pixels; ++i) {
-        float v = std::clamp(f[i], 0.0f, 1.0f);
-        depth[i] = static_cast<uint32_t>(v * 4294967295.0f + 0.5f);
+        // The far plane maps to UINT32_MAX, which rounds up to 2^32 in float.
+        const double v = std::clamp(f[i], 0.0f, 1.0f);
+        depth[i] = static_cast<uint32_t>(v * std::numeric_limits<uint32_t>::max() + 0.5);
       }
     } else {
       // Assume D24UnormS8: just download packed 32-bit and keep 24-bit depth in low bits.
@@ -4241,6 +4242,29 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
   CHECK(glTarget != nullptr);
   const auto targetSize = glTarget->size();
 
+  const size_t maxPeelPasses = ddpPeelLimit(!filters.empty(), imageColorTexList.size());
+  // A merged image contributes at most one fragment per pixel. Its only
+  // peel writes the image to the front and leaves the back empty. Keep
+  // the usual intermediate target for background blending and AA.
+  if (!depthTexture && filters.empty() && imageColorTexList.size() == 1 && maxPeelPasses > 0) {
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ZERO);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_ALWAYS);
+    glTarget->bind();
+    glClearColor(0.f, 0.f, 0.f, 0.f);
+    glTarget->clear();
+    setViewport(targetSize);
+    m_textureCopyRenderer.setColorTexture(imageColorTexList.front());
+    m_textureCopyRenderer.setDepthTexture(imageDepthTexList.front());
+    m_rendererBase.render(eye, m_textureCopyRenderer);
+    glTarget->release();
+    glDepthFunc(GL_LESS);
+    return;
+  }
+
   auto& ddpLease = ensureDDPRenderTarget(targetSize);
   Z3DRenderTarget& ddpRT = *ddpLease.renderTarget;
   if (depthTexture) {
@@ -4262,8 +4286,6 @@ void Z3DCompositor::renderTransparentDDP(const std::vector<Z3DBoundedFilter*>& f
     {GL_COLOR_ATTACHMENT3, GL_COLOR_ATTACHMENT4, GL_COLOR_ATTACHMENT2}
   };
   const GLenum minMaxDepthDrawBuffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT6};
-
-  const size_t maxPeelPasses = ddpPeelLimit(!filters.empty(), imageColorTexList.size());
 
 #define MAX_DEPTH 1.0
 
@@ -5414,6 +5436,22 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   CHECK_GT(targetSize.x, 0u);
   CHECK_GT(targetSize.y, 0u);
   const glm::uvec4 ppllViewport(0u, 0u, targetSize.x, targetSize.y);
+  // Without geometry or an opaque depth input the list contains zero or
+  // one fragment. PPLL passes its premultiplied color and depth through
+  // unchanged, so no count, CPU readback, fragment storage or sort is needed.
+  if (!depthAttachmentHandle.valid() && filters.empty() && imageLayers.size() == 1) {
+    const auto& layer = imageLayers.front();
+    script.raster("transparency_single_image", {}, [&]() {
+      m_rendererBase.setActiveSurfaceWithLoadStore(targetLease,
+                                                   clearResolveTarget ? LoadOp::Clear : LoadOp::Load,
+                                                   StoreOp::Store,
+                                                   LoadOp::Clear,
+                                                   StoreOp::Store);
+      m_textureCopyRenderer.enqueueSingleLayerResolve(eye, layer.colorAttachment.handle, layer.depthAttachment.handle);
+    });
+    return;
+  }
+
   const ZVulkanPPLLStorage countStorage{uint64_t{targetSize.x} * targetSize.y, 0};
   const bool strict = vulkanBackend->device().residencyManager().strictBudgetActive();
   const bool reuseFragments = strict && !m_progressiveRendering && isDedicatedExport() &&

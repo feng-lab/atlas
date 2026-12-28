@@ -2562,6 +2562,47 @@ saved less. The parallel copy reduced warm rendering time by about 4%
 for one and three edited channels, but could add a paint and delay the
 final image during rapid edits. Keep the existing Vulkan upload path.
 
+### One composited volume at 4K
+
+On the M5 Pro, instrumenting the OpenGL LSM workload with completion
+waits moved 16.9 ms of earlier drawing out of the readback interval.
+Readback itself took 4.2 ms. Resolving one merged image directly reduced
+the transparency stage from 6.9 to 0.8 ms. With Vulkan PPLL the same
+shortcut removed the fragment-count readback and one submission.
+At native 3840 × 2160 it avoided 128 MiB of PPLL buffers in this scene
+or 411 MiB of OpenGL peeling attachments. With 2×2 supersampling the
+figures rose to 511 and 1,645 MiB respectively. These are logical
+resource sizes. A pool can retain memory allocated for earlier scenes.
+
+Compared with `4f068bb3`, single-tile 4K exports gave the following
+median warm render times in ms, including readback and excluding PNG
+encoding. Each process rendered 12 frames with three visible channels.
+Timing excluded the first frame. Execution order alternated across
+four launches per build at native resolution and two with 2×2 geometry
+supersampling. All 240 decoded frames matched within each backend.
+
+| Display range | OpenGL DDP | OpenGL direct | Vulkan PPLL | Vulkan direct |
+|---|---:|---:|---:|---:|
+| One edited channel | 40.0 | 34.0 | 32.0 | 29.6 |
+| Unchanged | 26.6 | 20.9 | 20.7 | 18.0 |
+| One edited channel, 2×2 | 60.5 | 37.0 | 38.9 | 30.2 |
+
+For 20 range edits sent 16 ms apart to a 4K Qt canvas, median time
+from the last edit to the final distinct paint fell from 53 to 43 ms
+on OpenGL and from 48 to 44 ms on Vulkan over eight bursts per build.
+With 2×2 supersampling and the axis visible, four bursts per build gave
+116 to 70 ms and 55 to 37 ms respectively. Median paint counts rose
+from 7 to 10 and 11 to 12 in the latter runs. Final images matched.
+The sample is small and ends at Qt painting, before monitor presentation.
+
+Another 136 frames matched across the paged NIM, 30 GiB close-up,
+translucent volumes, overlays, mixed layers and tiled exports. The
+default tiled Vulkan export also matched under a 1,680 MiB budget.
+
+Vulkan GPU time at native resolution fell from 19.0 to 17.0 ms.
+Raycasting and merging still took about 16.4 ms. Profile those draws
+before changing readback or presentation.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

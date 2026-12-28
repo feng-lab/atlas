@@ -685,7 +685,9 @@ struct TextureCopyPayload
   {
     NoChange,
     DivideByAlpha,
-    MultiplyAlpha
+    MultiplyAlpha,
+    // Composite one premultiplied layer over the background at depths strictly below the far plane.
+    ResolveSingleLayer
   };
 
   bool discardTransparent = true;

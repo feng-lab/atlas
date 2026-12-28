@@ -2173,6 +2173,9 @@ Transparency Methods
   (scene or Stay On Top), including when that group contains no transparent geometry. When both groups use PPLL,
   finish the scene submission before reusing the fragment buffers for Stay On Top. Retain each pair of merge inputs
   through the submission that samples them, including after intermediate readbacks.
+- With one merged image, no transparent geometry and no opaque depth input in the group, each pixel has at most
+  one fragment. OpenGL dual depth peeling (when a peel is allowed) and Vulkan PPLL can resolve the image directly.
+  Preserve the premultiplied color, transparent background and representative depth used by later overlays.
 - Under a strict Vulkan export budget, the opaque depth source and peeling attachments must fit
   together. Use their minimum combined size to skip impossible opaque draws. Check actual residency
   again at peeling time because other resources can become reclaimable between passes.

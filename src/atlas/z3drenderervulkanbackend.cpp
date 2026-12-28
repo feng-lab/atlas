@@ -583,9 +583,6 @@ try {
     m_coneContext->resetFrame();
   }
   if (m_backgroundContext) {}
-  if (m_textureCopyContext) {
-    m_textureCopyContext->resetFrame();
-  }
   if (m_textureBlendContext) {
     m_textureBlendContext->resetFrame();
   }

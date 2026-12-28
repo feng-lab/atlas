@@ -28,11 +28,6 @@ ZVulkanTextureCopyPipelineContext::ZVulkanTextureCopyPipelineContext(Z3DRenderer
 
 ZVulkanTextureCopyPipelineContext::~ZVulkanTextureCopyPipelineContext() = default;
 
-void ZVulkanTextureCopyPipelineContext::resetFrame()
-{
-  m_vertexCount = 0;
-}
-
 void ZVulkanTextureCopyPipelineContext::record(Z3DRendererBase& renderer,
                                                const RenderBatch& batch,
                                                const TextureCopyPayload& payload,
@@ -78,8 +73,6 @@ void ZVulkanTextureCopyPipelineContext::record(Z3DRendererBase& renderer,
                            enumOrUnderlying(colorTexture.format(), 16));
   }
 
-  // Fullscreen quad with UVs
-  m_vertexCount = 4;
   const bool ddpPeel = (batch.shaderHook.type == Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
   CopyImagePushConstants copyPC{};
   const auto& view = batch.viewStateOverride ? *batch.viewStateOverride : renderer.viewState();
@@ -131,8 +124,7 @@ void ZVulkanTextureCopyPipelineContext::record(Z3DRendererBase& renderer,
                          formats.depthFormat.has_value());
 
   // Ensure and bind local quad VBO with positions + UVs
-  ensureVertexCapacity(m_vertexCount);
-  uploadGeometry();
+  ensureQuad();
 
   const bool usesOITSet = key.ddpPeel || key.ppllCount || key.ppllStore;
   const bool usesLightingSet = key.wbInit;
@@ -168,7 +160,7 @@ void ZVulkanTextureCopyPipelineContext::record(Z3DRendererBase& renderer,
   const std::array<vk::DeviceSize, 1> vertexOffsets{vk::DeviceSize(0)};
   drawSpec.vertexBuffers = vertexBuffers;
   drawSpec.vertexOffsets = vertexOffsets;
-  drawSpec.vertexCount = static_cast<uint32_t>(m_vertexCount);
+  drawSpec.vertexCount = 4;
   drawSpec.instanceCount = 1;
   drawSpec.pushConstantsData = &copyPC;
   drawSpec.pushConstantsSize = sizeof(copyPC);
@@ -190,7 +182,7 @@ void ZVulkanTextureCopyPipelineContext::record(Z3DRendererBase& renderer,
 
   ZVulkanPipelineCommandRecorder recorder(cmd);
   recorder.recordGraphicsDraw(drawSpec);
-  VLOG(2) << fmt::format("draw {} verts", m_vertexCount);
+  VLOG(2) << fmt::format("draw {} verts", drawSpec.vertexCount);
 }
 
 vk::PipelineVertexInputStateCreateInfo ZVulkanTextureCopyPipelineContext::makeVertexInputState() const
@@ -217,31 +209,24 @@ vk::PipelineVertexInputStateCreateInfo ZVulkanTextureCopyPipelineContext::makeVe
   return info;
 }
 
-void ZVulkanTextureCopyPipelineContext::ensureVertexCapacity(size_t vertexCount)
+void ZVulkanTextureCopyPipelineContext::ensureQuad()
 {
-  const size_t required = vertexCount * sizeof(QuadVertex);
-  if (!m_vertexBuffer || m_vertexCapacity < required) {
-    // Host-visible VB so we can update without staging inside dynamic rendering
-    m_vertexBuffer = m_backend.device().createBuffer(required,
-                                                     vk::BufferUsageFlagBits::eVertexBuffer,
-                                                     vk::MemoryPropertyFlagBits::eHostVisible |
-                                                       vk::MemoryPropertyFlagBits::eHostCoherent);
-    m_vertexCapacity = required;
-  }
-}
-
-void ZVulkanTextureCopyPipelineContext::uploadGeometry()
-{
-  if (!m_vertexBuffer) {
+  // In-flight copies can still reference this buffer. The quad never changes.
+  if (m_vertexBuffer) {
     return;
   }
-  QuadVertex verts[4] = {
+  const QuadVertex verts[4] = {
     {glm::vec3(-1.0f, -1.0f, 0.0f), glm::vec2(0.0f, 0.0f)},
     {glm::vec3(1.0f,  -1.0f, 0.0f), glm::vec2(1.0f, 0.0f)},
     {glm::vec3(-1.0f, 1.0f,  0.0f), glm::vec2(0.0f, 1.0f)},
     {glm::vec3(1.0f,  1.0f,  0.0f), glm::vec2(1.0f, 1.0f)},
   };
-  m_vertexBuffer->copyData(verts, sizeof(verts));
+  auto buffer = m_backend.device().createBuffer(sizeof(verts),
+                                                vk::BufferUsageFlagBits::eVertexBuffer,
+                                                vk::MemoryPropertyFlagBits::eHostVisible |
+                                                  vk::MemoryPropertyFlagBits::eHostCoherent);
+  buffer->copyData(verts, sizeof(verts));
+  m_vertexBuffer = std::move(buffer);
 }
 
 ZVulkanTextureCopyPipelineContext::PipelineInstance&
@@ -307,6 +292,8 @@ ZVulkanTextureCopyPipelineContext::ensurePipeline(const PipelineKey& key, const 
   instance.pipeline->setCullMode(vk::CullModeFlagBits::eNone);
   instance.pipeline->setFrontFace(vk::FrontFace::eCounterClockwise);
   const bool hasDepth = formats.depthFormat.has_value();
+  const bool singleLayer = key.mode == TextureCopyPayload::OutputMode::ResolveSingleLayer;
+  CHECK(!singleLayer || (hasDepth && !usesOitShader && key.copyDepth && key.discardTransparent));
   instance.pipeline->setDepthTestEnable(hasDepth);
   if (key.ppllCount || key.ppllStore || key.ddpInit || key.ddpPeel || key.waInit || key.wbInit) {
     // OIT passes must not clobber the loaded opaque depth buffer.
@@ -316,7 +303,9 @@ ZVulkanTextureCopyPipelineContext::ensurePipeline(const PipelineKey& key, const 
   }
   if (hasDepth) {
     // Keep image samples tied with opaque geometry out of the weighted sums.
-    instance.pipeline->setDepthCompareOp(key.waInit || key.wbInit ? vk::CompareOp::eLess : vk::CompareOp::eLessOrEqual);
+    // PPLL excludes fragments at or behind the opaque depth (1 for a lone image).
+    instance.pipeline->setDepthCompareOp(key.waInit || key.wbInit || singleLayer ? vk::CompareOp::eLess
+                                                                                 : vk::CompareOp::eLessOrEqual);
   }
 
   if (key.waInit) {
@@ -384,7 +373,13 @@ ZVulkanTextureCopyPipelineContext::ensurePipeline(const PipelineKey& key, const 
     instance.pipeline->setColorBlendAttachments(std::move(atts));
   } else {
     vk::PipelineColorBlendAttachmentState blendAttachment{};
-    blendAttachment.blendEnable = false;
+    if (singleLayer) {
+      blendAttachment.blendEnable = true;
+      blendAttachment.srcColorBlendFactor = vk::BlendFactor::eOne;
+      blendAttachment.dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
+      blendAttachment.srcAlphaBlendFactor = vk::BlendFactor::eOne;
+      blendAttachment.dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha;
+    }
     blendAttachment.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
                                      vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
     instance.pipeline->setColorBlendAttachment(blendAttachment);
