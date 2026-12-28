@@ -46,8 +46,8 @@ constexpr std::array<char, 8> kImgRegionDiskCacheMagic = {'A', 'T', 'L', 'S', 'I
 
 using Blob = ZSqliteLRUCache::Blob;
 
-// Regions assembled before source-order pasting can contain stale mosaic seams.
-constexpr char kImgRegionKeyTag[8] = {'I', 'M', 'G', 'R', 'E', 'G', 'N', '2'};
+// Earlier converted regions can contain pixels computed with truncated display bounds.
+constexpr char kImgRegionKeyTag[8] = {'I', 'M', 'G', 'R', 'E', 'G', 'N', '3'};
 
 struct ImgRegionKeyBytes
 {

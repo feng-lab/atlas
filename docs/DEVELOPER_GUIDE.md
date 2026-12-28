@@ -403,6 +403,10 @@ Neuroglancer Precomputed (HTTP)
     borrow native-size RAM pixels only during conversion and publish independently owned
     channels. A view of a cached preview must retain its immutable owner. Share the preview
     only when every channel can use it, since any one view retains the entire image.
+  - Keep display bounds in source units, including fractional endpoints on integer images.
+    Use the same clipping rule for resident channels, previews and paged bricks. A cached
+    block maximum must never round down across the display minimum. When conversion changes
+    the stored bytes, version the converted-region key independently of raw previews.
   - Whole-channel display conversion can split integer lookups across workers. Use the same
     read-only table for disjoint voxel ranges and finish every write before returning the
     image. Check cancellation before publishing replacements. Keep individual brick conversions

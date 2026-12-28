@@ -8,7 +8,9 @@
 #include "zsaturateoperation.h"
 #include "zlog.h"
 #include <QStringList>
+#include <cmath>
 #include <functional>
+#include <type_traits>
 
 class QImage;
 
@@ -1166,7 +1168,7 @@ public:
     return res;
   }
 
-  // Map [minData, maxData] to the target type range.
+  // Map [minData, maxData] to the target type range. Equal endpoints select the full source range.
   template<typename TDesVoxel = uint8_t, typename TRange>
   [[nodiscard]] ZImg convertTo(TRange minData, TRange maxData) const
   {
@@ -2026,11 +2028,33 @@ protected:
 private:
   static void parallelScaleRanges(size_t count, const std::function<void(size_t, size_t)>& apply);
 
-  template<typename TVoxel, typename TDesVoxel>
-  static void scale_Impl(TVoxel minData, TVoxel maxData, const ZImg* src, ZImg* des, bool useMultithreading = false)
+  template<typename TVoxel, typename TDesVoxel, typename TRange>
+  static void scale_Impl(TRange lower, TRange upper, const ZImg* src, ZImg* des, bool useMultithreading = false)
   {
     CHECK(src->isType<TVoxel>());
     CHECK(des->isType<TDesVoxel>());
+    if constexpr (std::is_integral_v<TVoxel> && std::is_floating_point_v<TRange> &&
+                  std::numeric_limits<TVoxel>::digits > std::numeric_limits<double>::digits) {
+      // Subtract whole bounds as integers so nearby 64-bit codes remain distinct.
+      constexpr auto maximum = std::numeric_limits<TVoxel>::max();
+      const auto fits = [](double bound) {
+        return bound >= static_cast<double>(std::numeric_limits<TVoxel>::lowest()) &&
+               bound <= static_cast<double>(maximum) && bound == std::trunc(bound);
+      };
+      if (fits(lower) && fits(upper)) {
+        // The image's maximum rounds up to the next power of two as a double.
+        const auto code = [](double bound) {
+          return bound == static_cast<double>(maximum) ? maximum : static_cast<TVoxel>(bound);
+        };
+        return scale_Impl<TVoxel, TDesVoxel>(code(lower), code(upper), src, des, useMultithreading);
+      }
+    }
+
+    // Preserve fractional windows on integer images. Narrowing the endpoints
+    // first can turn distinct bounds into the equal-endpoint full-range request.
+    using Endpoint = std::conditional_t<std::is_integral_v<TVoxel> && std::is_floating_point_v<TRange>, double, TVoxel>;
+    Endpoint minData = static_cast<Endpoint>(lower);
+    Endpoint maxData = static_cast<Endpoint>(upper);
     TDesVoxel dataRangeMin = std::numeric_limits<TDesVoxel>::min();
     TDesVoxel dataRangeMax = std::numeric_limits<TDesVoxel>::max();
     if (des->voxelFormat() == VoxelFormat::Float) {
@@ -2043,25 +2067,26 @@ private:
         minData = TVoxel(0.0);
         maxData = TVoxel(1.0);
       } else {
-        minData = std::numeric_limits<TVoxel>::min();
-        maxData = std::numeric_limits<TVoxel>::max();
+        minData = static_cast<Endpoint>(std::numeric_limits<TVoxel>::min());
+        maxData = static_cast<Endpoint>(std::numeric_limits<TVoxel>::max());
       }
     }
 
-    if (src->voxelFormat() != VoxelFormat::Float && std::is_same_v<TVoxel, TDesVoxel> &&
-        dataRangeMin == TDesVoxel(minData) && dataRangeMax == TDesVoxel(maxData)) {
-      if (src != des) {
-        for (size_t t = 0; t < src->numTimes(); ++t) {
-          std::copy_n(src->timeData(t), src->timeByteNumber(), des->timeData(t));
+    if constexpr (std::is_integral_v<TVoxel> && std::is_same_v<TVoxel, TDesVoxel>) {
+      if (dataRangeMin == minData && dataRangeMax == maxData) {
+        if (src != des) {
+          for (size_t t = 0; t < src->numTimes(); ++t) {
+            std::copy_n(src->timeData(t), src->timeByteNumber(), des->timeData(t));
+          }
         }
+        return;
       }
-      return;
     }
 
     // use colormap
     if constexpr (sizeof(TVoxel) <= 2) { // can not be float
       std::vector<TDesVoxel> colormap;
-      buildScaleColormap(minData, maxData, dataRangeMin, dataRangeMax, colormap);
+      buildScaleColormap<TVoxel>(minData, maxData, dataRangeMin, dataRangeMax, colormap);
       TVoxel colormapMin = std::numeric_limits<TVoxel>::min();
 
       for (size_t t = 0; t < src->numTimes(); ++t) {
@@ -2082,6 +2107,15 @@ private:
         }
       }
     } else {
+      const auto offset = [minData](Endpoint value) {
+        if constexpr (std::is_integral_v<Endpoint>) {
+          // An ordered signed interval can span more than the signed maximum.
+          using U = std::make_unsigned_t<Endpoint>;
+          return static_cast<U>(value) - static_cast<U>(minData);
+        } else {
+          return value - minData;
+        }
+      };
       for (size_t t = 0; t < src->numTimes(); ++t) {
         for (size_t c = 0; c < src->numChannels(); ++c) {
           const TVoxel* data = src->channelData<TVoxel>(c, t);
@@ -2092,7 +2126,7 @@ private:
             } else if (data[v] >= maxData) {
               desData[v] = dataRangeMax;
             } else {
-              desData[v] = (data[v] - minData) * 1.0 / (maxData - minData) * dataRangeMax + dataRangeMin;
+              desData[v] = offset(data[v]) * 1.0 / offset(maxData) * dataRangeMax + dataRangeMin;
             }
           }
         }
@@ -2100,27 +2134,25 @@ private:
     }
   }
 
-  template<typename TVoxel, typename TDesVoxel>
-  static void buildScaleColormap(TVoxel minData,
-                                 TVoxel maxData,
+  template<typename TVoxel, typename TDesVoxel, typename TRange>
+  static void buildScaleColormap(TRange minData,
+                                 TRange maxData,
                                  TDesVoxel desDataRangeMin,
                                  TDesVoxel desDataRangeMax,
                                  std::vector<TDesVoxel>& res)
   {
-    if constexpr (sizeof(TVoxel) <= 2) {
-      TVoxel srcDataRangeMin = std::numeric_limits<TVoxel>::min();
-      TVoxel srcDataRangeMax = std::numeric_limits<TVoxel>::max();
-      res.resize(srcDataRangeMax - srcDataRangeMin + 1);
-      for (TVoxel v = srcDataRangeMin; v < srcDataRangeMax; ++v) {
-        if (v <= minData) {
-          res[v - srcDataRangeMin] = desDataRangeMin;
-        } else if (v >= maxData) {
-          res[v - srcDataRangeMin] = desDataRangeMax;
-        } else {
-          res[v - srcDataRangeMin] = (v - minData) * 1.0 / (maxData - minData) * desDataRangeMax + desDataRangeMin;
-        }
+    static_assert(sizeof(TVoxel) <= 2);
+    constexpr int first = std::numeric_limits<TVoxel>::min();
+    constexpr int last = std::numeric_limits<TVoxel>::max();
+    res.resize(last - first + 1);
+    for (int v = first; v <= last; ++v) {
+      if (v <= minData) {
+        res[v - first] = desDataRangeMin;
+      } else if (v >= maxData) {
+        res[v - first] = desDataRangeMax;
+      } else {
+        res[v - first] = (v - minData) * 1.0 / (maxData - minData) * desDataRangeMax + desDataRangeMin;
       }
-      res[srcDataRangeMax - srcDataRangeMin] = desDataRangeMax;
     }
   }
 

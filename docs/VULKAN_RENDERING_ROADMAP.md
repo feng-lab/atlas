@@ -2485,22 +2485,37 @@ six images instead of five, but median time to the final paint rose from
 103.5 to 144.6 ms. All 48 settled states matched. Defer reuse until
 testing how refinement responds to new input at several edit rates.
 
-### Open issue with fractional display ranges
+### Fractional display ranges
 
-On `7d8158c6`, applying a scripted range of [12.2, 12.9] to the first
-8-bit LSM channel produced the same 4K image as [0, 255] on both
-backends. The integer controls normally step by one. Fractional scene
-and animation values reach conversion as doubles, where truncation can
-turn distinct endpoints into the equal-endpoint full-range request.
+On `74d6eee9`, a range of [12.2, 12.9] produced the same 4K image as
+[0, 255] on the resident LSM and paged NIM with both backends. In a
+two-brick fixture a voxel of intensity 12 was black in a skipped brick
+but displayed as 12 in a brick containing a single 13. Narrowing the
+endpoints to integers had triggered full-range conversion. The initial
+contrast adjustment on higher bit depths can also give fractional limits.
 
-Two adjacent 64³ blocks filled with 12 expose a second consequence.
-Put a single 13 in the second block. The first is skipped as empty
-because its maximum is below 12.2. In the second block, 12 maps to 12
-and 13 to 13. For this interval, clipping should map 12 to 0 and 13 to
-255 everywhere, as it does with [12, 13]. Check resident images,
-previews, in-place normalization and paged reads together. Preserve the
-intentional equal-endpoint API and prevent reuse of stale converted
-bricks when the mapping changes.
+Clip and scale using the actual limits. For [12.2, 12.9], 12 maps to 0
+and 13 to 255, exactly like [12, 13]. Preserve the full-range request
+when the supplied bounds are equal. Keep whole 64-bit offsets exact
+before scaling and round the cached maximum upward when necessary so
+the empty-block check cannot discard a visible code. The converted-region
+disk key changed. Raw previews and source tiles remain reusable.
+
+On the M5 Pro, two 15-frame sequences at 4K on each backend covered
+the LSM and NIM. All 60 frames matched a repeat after restarting, all
+28 integer-window controls matched the old application, and all narrow
+windows matched the corresponding integer thresholds. Separate 8-, 12-
+and 16-bit fixtures matched independently mapped R8 images on both
+backends. For a lower bound at 2% of a full unsigned span, the corrected
+mapping moved 116 of 4,096 codes and 90 of 65,536 codes down one R8
+level. The impact on rendered pixels depends on the intensity distribution.
+
+Median whole-channel conversion for 512 × 512 × 128 voxels stayed within
+1.6% of the previous build. With warm source tiles and the converted cache
+bypassed, median batch times across 64³ and 128³ bricks varied from 3.4%
+faster to 2.0% slower. The 16-bit batches tended to be slightly slower.
+Each build ran six times in alternating orders. All 46,080 padded bricks
+matched their respective scalar references.
 
 ## Release checks
 

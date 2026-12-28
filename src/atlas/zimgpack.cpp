@@ -432,7 +432,15 @@ double blockMaximum(const ZImg& image)
         maximum = std::max(maximum, value);
       }
     }
-    return static_cast<double>(maximum);
+    const double bound = static_cast<double>(maximum);
+    if constexpr (std::numeric_limits<T>::digits > std::numeric_limits<double>::digits) {
+      // Skipping a block compares this bound to a double. Round upward if
+      // conversion lost a visible code just above the display minimum.
+      if (bound < static_cast<double>(std::numeric_limits<T>::max()) && static_cast<T>(bound) < maximum) {
+        return std::nextafter(bound, std::numeric_limits<double>::infinity());
+      }
+    }
+    return bound;
   });
 }
 

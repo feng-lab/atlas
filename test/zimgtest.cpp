@@ -148,8 +148,112 @@ TEST(Img, ParallelDisplayConversionMatchesSerialLookup)
   check.operator()<uint16_t>(15.5, 4000.75, 12);
   check.operator()<uint16_t>(256., 50000.);
   check.operator()<int16_t>(-30001., 30003.);
-  // Both endpoints truncate to one integer and select the full source range.
+  // Distinct fractional endpoints within one integer step are still a window.
   check.operator()<uint16_t>(18.25, 18.75);
+}
+
+TEST(Img, FractionalDisplayWindowsPreserveClippingAndContrast)
+{
+  using namespace nim;
+  const auto check = []<typename T>(double lower, double upper, T left, T middle, T right, uint8_t expectedMiddle) {
+    ZImgInfo info(3, 1);
+    info.setVoxelFormat<T>();
+    ZImg image(info);
+    auto* data = image.timeData<T>(0);
+    data[0] = left;
+    data[1] = middle;
+    data[2] = right;
+    const auto result = image.convertTo<uint8_t>(lower, upper);
+    const auto* pixels = result.timeData<uint8_t>(0);
+    EXPECT_EQ(pixels[0], 0);
+    EXPECT_EQ(pixels[1], expectedMiddle);
+    EXPECT_EQ(pixels[2], 255);
+    if constexpr (std::is_same_v<T, uint8_t>) {
+      image.normalize(lower, upper);
+      EXPECT_EQ(image, result);
+    }
+  };
+  check.operator()<uint8_t>(12.2, 12.9, 0, 12, 13, 0);
+  check.operator()<uint8_t>(0.5, 255., 0, 1, 255, 0);
+  check.operator()<int8_t>(-0.5, 0.5, -1, 0, 1, 127);
+  check.operator()<int16_t>(-13.875, -11.75, -14, -13, -11, 105);
+  // The default 2% offset for full-span 12-bit and 16-bit images.
+  check.operator()<uint16_t>(81.9, 4095., 0, 97, 4095, 0);
+  check.operator()<uint16_t>(1310.7, 65535., 0, 1562, 65535, 0);
+  check.operator()<uint32_t>(11.75, 13.875, 11, 13, 14, 150);
+  check.operator()<int32_t>(-0.5, 0.5, -1, 0, 1, 127);
+  check.operator()<uint64_t>(12.2, 12.9, 0, 12, 13, 0);
+  check.operator()<int64_t>(-0.5, 0.5, -1, 0, 1, 127);
+  // An explicitly empty range still requests the full source domain.
+  check.operator()<uint8_t>(12.2, 12.2, 0, 12, 255, 12);
+}
+
+TEST(Img, WholeDisplayWindowsPreserveWideIntegerOffsets)
+{
+  using namespace nim;
+  const auto check = []<typename T>(T first) {
+    ZImgInfo info(33, 1);
+    info.setVoxelFormat<T>();
+    ZImg source(info);
+    for (int i = 0; i <= 32; ++i) {
+      source.timeData<T>(0)[i] = first + i;
+    }
+    // The endpoints are representable doubles but individual codes between them are not.
+    const auto result = source.convertTo<uint8_t>(static_cast<double>(first), static_cast<double>(first + 32));
+    for (int i = 0; i <= 32; ++i) {
+      EXPECT_EQ(result.timeData<uint8_t>(0)[i], i * 255 / 32);
+    }
+  };
+  check(uint64_t{1} << 56);
+  check(-(int64_t{1} << 56));
+
+  // The highest representable source code is rounded up in the display limits.
+  ZImgInfo topInfo(3, 1);
+  topInfo.setVoxelFormat<uint64_t>();
+  ZImg top(topInfo);
+  const auto maximum = std::numeric_limits<uint64_t>::max();
+  auto* high = top.timeData<uint64_t>(0);
+  high[0] = maximum - 2047;
+  high[1] = maximum - 1023;
+  high[2] = maximum;
+  const auto window = top.convertTo<uint8_t>(static_cast<double>(high[0]), static_cast<double>(maximum));
+  EXPECT_EQ(window.timeData<uint8_t>(0)[0], 0);
+  EXPECT_EQ(window.timeData<uint8_t>(0)[1], 127);
+  EXPECT_EQ(window.timeData<uint8_t>(0)[2], 255);
+
+  ZImgInfo info(3, 1);
+  info.setVoxelFormat<int64_t>();
+  ZImg source(info);
+  auto* data = source.timeData<int64_t>(0);
+  data[0] = std::numeric_limits<int64_t>::min();
+  data[1] = 0;
+  data[2] = std::numeric_limits<int64_t>::max();
+  const auto result = source.convertTo<uint8_t>(data[0], data[2]);
+  EXPECT_EQ(result.timeData<uint8_t>(0)[0], 0);
+  EXPECT_EQ(result.timeData<uint8_t>(0)[1], 127);
+  EXPECT_EQ(result.timeData<uint8_t>(0)[2], 255);
+}
+
+TEST(Img, DisplayWindowUsesFractionalLowerBoundForHighBitDepthData)
+{
+  using namespace nim;
+  for (size_t bits : {12u, 16u}) {
+    SCOPED_TRACE(bits);
+    ZImgInfo info(65536, 2);
+    info.setVoxelFormat<uint16_t>(bits);
+    ZImg source(info);
+    const size_t maximum = (size_t{1} << bits) - 1;
+    ZImg expected(ZImgInfo(info.width, info.height));
+    for (size_t i = 0; i < source.timeVoxelNumber(); ++i) {
+      const auto code = i % (maximum + 1);
+      source.timeData<uint16_t>(0)[i] = static_cast<uint16_t>(code);
+      // Exact integer reference for clipping at 1/32 of the source span.
+      if (32 * code > maximum) {
+        expected.timeData<uint8_t>(0)[i] = static_cast<uint8_t>((32 * code - maximum) * 255 / (31 * maximum));
+      }
+    }
+    EXPECT_EQ(source.convertTo<uint8_t>(maximum / 32., static_cast<double>(maximum), true), expected);
+  }
 }
 
 TEST(Img, CancelledParentCannotLeavePartiallyConvertedPixels)

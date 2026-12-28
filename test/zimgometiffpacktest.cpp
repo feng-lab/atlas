@@ -203,6 +203,84 @@ TEST(ZImgOmeTiffPack, BlockMaximumUsesSourceValuesAcrossDisplayRangeChanges)
   check(VoxelFormat::Float, -0.25f);
 }
 
+TEST(ZImgOmeTiffPack, RoundedBlockMaximumDoesNotHideAVisibleInteger)
+{
+  ZImgSource source;
+  source.filenames = {QStringLiteral("wide.nim")};
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgInfo info(2, 1);
+  info.setVoxelFormat<uint64_t>();
+  auto tile = std::make_shared<ZImg>(info);
+  constexpr auto base = uint64_t{1} << 56;
+  tile->timeData<uint64_t>(0)[0] = base;
+  tile->timeData<uint64_t>(0)[1] = base + 1;
+  std::vector<std::shared_ptr<ZImgSubBlock>> tiles{std::make_shared<ZImgPackSubBlock>(tile, 1, 0, 0, 0, 0, 2, 1)};
+  ZImgPack pack(source, &info, &tiles);
+  const auto result = folly::coro::blockingWait(pack.readRegionToImgAsync(1,
+                                                                          1,
+                                                                          0,
+                                                                          0,
+                                                                          0,
+                                                                          0,
+                                                                          0,
+                                                                          ZImgInfo(2, 1),
+                                                                          double(base),
+                                                                          double(base + 32),
+                                                                          nullptr,
+                                                                          {},
+                                                                          ZImgPack::ReadRegionCachePolicy::Bypass));
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result->timeData<uint8_t>(0)[0], 0);
+  EXPECT_EQ(result->timeData<uint8_t>(0)[1], 7);
+  EXPECT_FALSE(pack.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 2, 1, 1, double(base)));
+  EXPECT_TRUE(pack.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 2, 1, 1, double(base + 32)));
+}
+
+TEST(ZImgOmeTiffPack, FractionalDisplayRangesAgreeWithBlockSkipping)
+{
+  // Exercise both in-place R8 normalization and conversion from 16-bit source data.
+  for (const size_t bytes : {1u, 2u}) {
+    SCOPED_TRACE(bytes);
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("adjacent.tif"));
+    ZImg source(ZImgInfo(32, 16, 1, 1, 1, bytes));
+    source.fill(12);
+    if (bytes == 1) {
+      *source.data<uint8_t>(17, 9) = 13;
+    } else {
+      *source.data<uint16_t>(17, 9) = 13;
+    }
+    source.save(path, FileFormat::Tiff);
+    ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+    const ZImgInfo output(16, 16);
+    const auto read = [&](index_t x, double low, double high) {
+      return folly::coro::blockingWait(pack.readRegionToImgAsync(1, 1, x, 0, 0, 0, 0, output, low, high));
+    };
+
+    // The same value 12 must be black whether its block is skipped or retained.
+    EXPECT_FALSE(read(0, 12.2, 12.9));
+    EXPECT_TRUE(pack.isEmptyBlock(1, 1, 0, 0, 0, 0, 0, 16, 16, 1, 12.2));
+    const auto right = read(16, 12.2, 12.9);
+    ASSERT_TRUE(right);
+    ZImg expected(output);
+    *expected.data<uint8_t>(1, 9) = 255;
+    EXPECT_EQ(*right, expected);
+
+    // The wider interval spans 17 eighths, so each eighth is exactly 15 levels.
+    const auto leftWide = read(0, 11.75, 13.875);
+    const auto rightWide = read(16, 11.75, 13.875);
+    ASSERT_TRUE(leftWide);
+    ASSERT_TRUE(rightWide);
+    expected.fill(30);
+    EXPECT_EQ(*leftWide, expected);
+    *expected.data<uint8_t>(1, 9) = 150;
+    EXPECT_EQ(*rightWide, expected);
+    EXPECT_EQ(read(16, 12.2, 12.9), right);
+    EXPECT_FALSE(read(0, 12.2, 12.9));
+  }
+}
+
 TEST(ZImgOmeTiffPack, ReopenedEmptyRegionRevealsItsPeakWhenTheMinimumDrops)
 {
   QTemporaryDir directory;
