@@ -2344,7 +2344,8 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   // For interactive progressive rendering, reduce the number of attachments used for missing-block
   // discovery to shorten each progressive round (fewer block IDs captured per pixel => fewer blocks
   // paged per round). This improves time-to-next-frame but may require more rounds to converge.
-  auto blockLease = scratchPool.acquireBlockIdRenderTarget(lastTarget->size(), -1, progressive ? -1.0 : 1.0);
+  // Discovery indexes full-size depth and ray endpoints by fragment coordinate.
+  auto blockLease = scratchPool.acquireBlockIdRenderTarget(lastTarget->size(), -1, /*scale=*/1.0);
   uint32_t effectiveAttachments = blockLease.attachments;
   if (progressive) {
     const uint32_t cap = absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments);
@@ -2393,13 +2394,11 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
       collector.addBuffer(m_blockIDs);
       maybeCancelFirstProgressiveRound();
       maybeCancel(cancellationToken);
-      if (collector.stats().lastBufferAllZero) {
-        lastRound = true;
-        needsFill = att != 0;
-        break;
-      }
-      needsFill = true;
-      if (collector.stats().uniqueBlockIds >= capacity) {
+      // Each ray writes a contiguous prefix. Only a real fourth ID can
+      // precede another group. Still fill the IDs in a partial group.
+      needsFill |= !collector.stats().lastBufferAllZero;
+      lastRound = !collector.stats().lastBufferHasFourthId;
+      if (lastRound || collector.stats().uniqueBlockIds >= capacity) {
         break;
       }
     }

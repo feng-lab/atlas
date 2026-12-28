@@ -1307,10 +1307,11 @@ Vulkan Block-ID Compaction
   raycaster passes. Standalone slices use append methods.
 - With GPU-unique compaction, volumes use compute discovery by default. Each output pixel traces a ray
   and marks the bitset directly. The attachment limits still control how many groups of four IDs each ray
-  can request. Set `--atlas_vk_compute_blockid_discovery=false` for a raster comparison. Both paths ignore
-  `--atlas_blockid_rt_scale` and use the full output grid. Slices, planar views, other compaction methods and
-  compaction benchmarks keep raster discovery. Compare emitted IDs and empty four-ID bands across paths.
-  Compute counts occupied workgroups per band, so raw counts can differ.
+  can request. Set `--atlas_vk_compute_blockid_discovery=false` for a raster comparison. Volume discovery
+  on both APIs uses the full output grid regardless of `--atlas_blockid_rt_scale`. Slices, planar views,
+  other compaction methods and compaction benchmarks keep raster discovery. Compute reports the maximum
+  number of IDs any ray used in each group. Compare emitted IDs and empty groups across paths.
+  A partial group can let compute [finish earlier](Atlas_Image_Paging_and_Progressive_Rendering.md).
 - Methods:
   - `--atlas_vk_blockid_compaction_method=append_storage_parallel_flush_gpu_unique|append_storage_parallel_flush|append_sampled_parallel_flush|dense_bitset_readback|dense_bitset_flags_readback`
     - `append_storage_parallel_flush_gpu_unique` (default) emits unique IDs from the GPU bitset. Raster discovery first populates the bitset from the storage images. Read back only `unique_count * sizeof(uint32_t)` bytes of IDs.

@@ -2773,6 +2773,11 @@ void runRayProgressSpecializationSmoke(RenderBackend backend)
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  // Leave no unused attachment. One ID in the only group is still complete.
+  ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "1"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "true"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_blockid_compaction_method", "append_storage_parallel_flush_gpu_unique"));
+  ASSERT_TRUE(setCommandLineOption("atlas_benchmark_vk_blockid_compaction", "false"));
   ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
   ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(768u * 1024 * 1024)));
@@ -2817,7 +2822,9 @@ void runRayProgressSpecializationSmoke(RenderBackend backend)
     state["Sampling Rate Float"] = rate;
     engine.read(id, state);
     const QString output = directory.filePath(QStringLiteral("thin.png"));
+    const ScopedLogCapture extraRound("channel 0 round 1", absl::LogSeverity::kInfo);
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+    EXPECT_EQ(extraRound.count(), 0u);
     const QImage pixels(output);
     ASSERT_EQ(pixels.size(), QSize(size, size));
     EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), rate == 1.f ? 100 : 200, 1);
@@ -5509,6 +5516,31 @@ TEST(Z3DImagePagingTest, OpenGLAnalyticInteractiveCameraMoveAndResize)
     GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 with an OpenGL context to run the interactive camera smoke";
   }
   runAnalyticInteractiveCameraSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DImagePagingTest, OpenGLVolumeDiscoveryCoversInteractiveViewportRegardlessOfTargetScale)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to compare interactive volume discovery";
+  }
+  auto application = makeSmokeTestApplicationIfNeeded(RenderBackend::OpenGL);
+  absl::FlagSaver flags;
+  QImage reference;
+  for (const auto* scale : {"1.0", "0.5", "1.5"}) {
+    SCOPED_TRACE(scale);
+    ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_scale", scale));
+    QImage frame;
+    const ScopedLogCapture extraRound("channel 0 round 1", absl::LogSeverity::kInfo);
+    ASSERT_NO_FATAL_FAILURE(
+      runAnalyticInteractiveCameraSmoke(RenderBackend::OpenGL, NavigationMode::Headless, false, &frame));
+    ASSERT_FALSE(frame.isNull());
+    EXPECT_EQ(extraRound.count(), 0u);
+    if (reference.isNull()) {
+      reference = frame;
+    } else {
+      EXPECT_EQ(frame, reference);
+    }
+  }
 }
 
 TEST(ZVulkanImagePagingTest, AnalyticInteractiveCameraMoveAndResize)

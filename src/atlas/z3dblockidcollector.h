@@ -23,6 +23,8 @@ struct Z3DBlockIdCollectionStats
   size_t wordsProcessed = 0;
   size_t uniqueBlockIds = 0;
   bool lastBufferAllZero = true;
+  // For RGBA volume discovery, a real ID in any fourth lane can have a successor.
+  bool lastBufferHasFourthId = false;
 };
 
 enum class Z3DBlockIdCollectorMethod

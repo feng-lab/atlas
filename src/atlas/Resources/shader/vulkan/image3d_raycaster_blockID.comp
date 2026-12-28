@@ -23,8 +23,9 @@ layout(push_constant) uniform DiscoveryParams {
 #include "include/raycaster_paging.glslinc"
 #include "include/analytic_ray_setup.glslinc"
 
-// Same bitset and header as the raster compaction pass. Each count tracks
-// occupied workgroups in one four-ID band. Only the emit pass writes count.
+// Same bitset and header as the raster compaction pass. Each counts entry
+// is the maximum number of requests by one ray in that four-ID group.
+// Only the emit pass writes count.
 layout(std430, set = 3, binding = 0) buffer BlockUnique {
   uint count;
   uint counts[8];
@@ -32,14 +33,15 @@ layout(std430, set = 3, binding = 0) buffer BlockUnique {
 };
 
 const uint INVALID_BLOCK_ID_FLAG = 0x80000000u;
-shared uint occupiedBands;
+shared uint longestPrefix;
 shared uint recent[256];
-uint rayBands = 0u;
+uint rayRequests = 0u;
 
 void atlasRecordBlockID(int index, uint blockID)
 {
   if (blockID == 0u || blockID == 0xFFFFFFFFu) return;
-  rayBands |= 1u << (uint(index) >> 2u);
+  // Real IDs form a contiguous prefix. Track its length before deduplication.
+  rayRequests = uint(index) + 1u;
   if (blockID > rp.max_block_id) {
     atomicOr(counts[0], INVALID_BLOCK_ID_FLAG);
     return;
@@ -60,7 +62,7 @@ void atlasRecordBlockID(int index, uint blockID)
 void main()
 {
   uint lane = gl_LocalInvocationIndex;
-  if (lane == 0u) occupiedBands = 0u;
+  if (lane == 0u) longestPrefix = 0u;
   recent[lane] = 0u;
   barrier();
 
@@ -70,10 +72,11 @@ void main()
     float currentRayLength = rp.first_round != 0u ? 0.0 : texelFetch(lastRayDepth, ivec2(pixel), 0).x;
     atlasDiscoverBlockIDs(vec2(pixel) + vec2(0.5), currentRayLength, int(rp.ids_per_ray));
   }
-  if (rayBands != 0u) atomicOr(occupiedBands, rayBands);
+  if (rayRequests != 0u) atomicMax(longestPrefix, rayRequests);
   barrier();
 
-  if (lane < 8u && (occupiedBands & (1u << lane)) != 0u) {
-    atomicAdd(counts[lane], 1u);
+  uint first = 4u * lane;
+  if (lane < 8u && longestPrefix > first) {
+    atomicMax(counts[lane], min(4u, longestPrefix - first));
   }
 }

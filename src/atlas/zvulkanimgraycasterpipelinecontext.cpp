@@ -2859,7 +2859,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     std::shared_ptr<volume_refinement::FirstRoundBlocks> first;
     bool reuse;
 
-    void fillPages(const std::vector<uint32_t>& missingBlocks, bool anyZeroAttachment)
+    void fillPages(const std::vector<uint32_t>& missingBlocks, bool complete)
     {
       const auto roundIndex = static_cast<uint32_t>(key.roundIndexRaw);
       maybeCancel(cancellationToken);
@@ -2876,14 +2876,14 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
       }
 
       // Only the matching volume draw and merge may advance the channel.
-      if (!planarGeometry && result.finishVolumeAfterDraw(anyZeroAttachment)) {
+      if (!planarGeometry && result.finishVolumeAfterDraw(complete)) {
         finalDiscovery = FinalDiscovery{key, image.pageCacheGeneration(channelIndex)};
       }
       VLOG(2) << fmt::format(
-        "compaction discovery: channel={} round={} anyZero={} filled={} evictedPageTable={} blocks={} capacity={}",
+        "compaction discovery: channel={} round={} complete={} filled={} evictedPageTable={} blocks={} capacity={}",
         channelIndex,
         roundIndex,
-        anyZeroAttachment,
+        complete,
         result.filled,
         result.evictedPageTable,
         missingBlocks.size(),
@@ -3057,7 +3057,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
                       result.payloadReadbackMs,
                       result.cpuParseMs,
                       countsText,
-                      computeDiscovery ? " count_unit=occupied_workgroups" : "");
+                      computeDiscovery ? " count_unit=max_ids_per_ray" : "");
         if (benchmarkCompaction) {
           LOG(INFO) << parseMessage;
         } else {
@@ -3085,7 +3085,9 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
 
       auto& missingBlocks = productionIt->blockIds;
       const auto counts = std::span(productionIt->counts).first(attCount);
-      const bool complete = std::ranges::find(counts, 0u) != counts.end();
+      // Compute reports how many of each group's four slots a ray used.
+      // Raster totals can prove completion only with an unused attachment.
+      const bool complete = computeDiscovery ? counts.back() < 4u : std::ranges::find(counts, 0u) != counts.end();
       if (first) {
         first->remember(missingBlocks, complete, image.maxCachedImages());
       }

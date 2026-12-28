@@ -314,7 +314,7 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
   unmapped pages generate requests. Only known-empty pages can change which IDs a ray emits.
   Check each channel before its fill, since the fill itself can identify new empty pages.
   Reuse requires no known-empty pages in either discovery, the same discovery extent and
-  request limit, an unused ID group and fewer requests than the cache capacity. Each channel
+  request limit, a complete list and fewer requests than the cache capacity. Each channel
   still fills its own pages and checks whether the draw can finish. Later rounds resume from
   channel-specific depths and always discover their own requests.
 - Vulkan can also populate the bitset from raster targets, including slice and planar requests.
@@ -412,8 +412,13 @@ Raycaster Progressive Accumulation (3D)
     intermediate colors differently when a ray pauses at a different brick.
 - Completion
   - The fast preview and the discovery pass consume no raycast rounds. Count each full-resolution draw against
-    the current visible channel of the current eye. A blocking capture uses the exact output grid for discovery.
-  - An empty group of four IDs across all rays proves the request list has room to spare. A draw can finish the channel when
+    the current visible channel of the current eye. Volume discovery uses the exact output grid
+    because it reads ray depths and endpoints at the same pixel coordinates.
+  - Each ray packs its requests consecutively in groups of four. OpenGL and Vulkan compute can
+    stop at the first group in which no ray needs a fourth ID. Count repeated IDs before
+    deduplication and exclude the coarsest-level marker. A full group can have a successor.
+    Vulkan raster discovery has only group totals and still requires an empty group.
+  - With a complete list, the draw can finish the channel when
     all requested pages were filled and discovery still describes the page tables. Eviction can invalidate
     known-empty bricks that volume discovery skipped. A volume with no requested IDs still needs a draw.
     Rays may sample the resident coarsest level or encounter known zeros that affect compositing.

@@ -1699,8 +1699,8 @@ changes.
   replay attributed higher resident memory to clean pages mapped from the image region cache.
 
   All 920 sorted request lists, 788 paging records and 100 PNGs matched the raster reference.
-  Each four-ID band agreed on whether it was empty. Compare occupancy because compute counts
-  workgroups. Camera motion, resizing, guarded traversal, proxy rays and recovery from
+  Each four-ID band agreed on whether it was empty. The compute shader in that experiment counted
+  occupied workgroups. Camera motion, resizing, guarded traversal, proxy rays and recovery from
   cancellation before and after a page fill passed.
 - [x] Keep raster coverage for slices and planar views while deferring texture preparation.
   Five M5 Pro captures including oblique slices and constrained paging matched exactly.
@@ -2782,6 +2782,47 @@ known-empty bricks, and the other two shared a separate list. With a
 four-ID budget or 1,024 slots for the 1,360 requests, both tests kept
 independent discovery. Keep reuse within a single refinement cycle.
 
+### Completing a partial group of volume requests
+
+On the M5 Pro, moving the eye 1,200 units along X in the interactive
+test above raised the longest request list from four to five bricks.
+At the default limit of eight IDs per ray, the previous build ran two
+discovery passes per channel. Recognizing the partial second group let
+all three channels share one discovery. Each still checked 1,577 brick
+requests against its own cache and performed its own draw.
+
+Median time in ms from preview to finished 4K buffer against `f512a453`.
+Each comparison used both execution orders and 20 warm views per build
+with no transfers. The test excluded desktop presentation.
+
+| Three-channel DVR | OpenGL before / after | Vulkan before / after |
+| --- | ---: | ---: |
+| Oblique, five IDs | 301.74 / 184.05 | 223.21 / 179.04 |
+| Front, four IDs | 210.22 / 211.50 | 207.43 / 207.00 |
+
+With the limit reduced to four IDs, the front view still required a
+follow-up check. Across these three interactive comparisons, all 144
+paired buffers and 432 ordered request lists matched. At 4K, a partial
+group also saves OpenGL a 126.56 MiB readback when another attachment
+would otherwise be checked.
+
+The 30 GiB close-up used exactly eight IDs. Default 4K export render
+times were 142.84 / 142.03 ms on OpenGL and 129.64 / 130.59 ms on Vulkan.
+With 128-voxel bricks and a four-ID limit, the three-channel front view
+needed only three IDs. Render times fell from 233.94 to 168.44 ms on
+OpenGL and from 221.28 to 185.32 ms on Vulkan. All 270 paired exports
+and 706 paging records matched across the timing and regression runs.
+
+The Vulkan discovery time on the 30 GiB view rose from 26.35 to
+27.16 ms in the first comparison. A stationary repeat with 26 warm
+frames per build gave 27.29 / 27.00 ms. A private shader combining
+slot masks instead of taking the maximum measured 27.37 ms.
+
+OpenGL interactive volume discovery now matches the ray buffer extent.
+Previously, a half-size target changed the camera-return image and a
+1.5× target took two views to the 100-round limit. Both scales now
+match the full-size reference in one volume round per view.
+
 ### DVR precision across a pause
 
 With four IDs per ray the cold 30 GiB close-up needed another fill.
@@ -2796,6 +2837,15 @@ same change eliminated 390 Vulkan and 379 OpenGL differences in a 1080p
 oblique three-channel view. In that view one brick was loaded a frame
 earlier with the wider accumulator. Requests can change if a resumed
 ray reaches full opacity at a different sample.
+
+In a steeper three-channel view, a 4K capture needed up to 22 IDs per
+ray. With the interactive limit of eight IDs, the cold frame paused
+to load more bricks. Compared with the warm frame, 206 Vulkan and 230
+OpenGL pixels changed by one RGB level. Alpha matched. At 1080p, 45
+and 55 pixels changed respectively. Both builds reproduced these
+differences. With 32 IDs, both cold and warm captures matched the warm
+eight-ID capture. Returning to the same view after moving the camera
+also reproduced the warm image at each limit.
 
 Each wider color target adds 63.28 MiB at 4K, twice that with both
 accumulators live. Keep the production formats for now. Measure the

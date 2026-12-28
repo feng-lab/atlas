@@ -157,6 +157,7 @@ public:
     }
 
     std::atomic<bool> sawNonZero{false};
+    std::atomic<bool> sawFourthId{false};
 
     tbb::parallel_for(tbb::blocked_range<size_t>(0, blockIds.size()), [&](const tbb::blocked_range<size_t>& range) {
       auto& local = m_localBits->local();
@@ -165,6 +166,7 @@ public:
       }
 
       bool localSawNonZero = false;
+      bool localSawFourthId = false;
       for (size_t i = range.begin(); i != range.end(); ++i) {
         const uint32_t blockId = blockIds[i];
         if (blockId == 0u) {
@@ -175,7 +177,13 @@ public:
           continue;
         }
 
+        // A range can start partway through a pixel. Count duplicate IDs
+        // too, since they still consume a slot in an individual ray.
+        localSawFourthId |= i % 4 == 3;
         local[wordIndex(blockId)] |= wordMask(blockId);
+      }
+      if (localSawFourthId) {
+        sawFourthId.store(true, std::memory_order_relaxed);
       }
       if (localSawNonZero) {
         sawNonZero.store(true, std::memory_order_relaxed);
@@ -186,6 +194,7 @@ public:
     ++m_stats.buffersProcessed;
     m_stats.wordsProcessed += blockIds.size();
     m_stats.lastBufferAllZero = !sawNonZero.load(std::memory_order_relaxed);
+    m_stats.lastBufferHasFourthId = sawFourthId.load(std::memory_order_relaxed);
   }
 
   [[nodiscard]] std::vector<uint32_t> blockIds(Z3DBlockIdSortOrder order) const

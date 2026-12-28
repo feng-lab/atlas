@@ -457,7 +457,11 @@ makeLeaseFromSlot(Z3DScratchResourcePool& pool, Slot* slot, uint32_t attachments
 namespace nim {} // namespace nim
 
 ABSL_FLAG(uint32_t, atlas_blockid_rt_max_attachments, 8, "Max color attachments for block-id FBO");
-ABSL_FLAG(double, atlas_blockid_rt_scale, 1.0, "Scale factor for block-id FBO size (relative to viewport)");
+ABSL_FLAG(
+  double,
+  atlas_blockid_rt_scale,
+  1.0,
+  "Scale interactive slice and planar block-ID targets relative to the viewport. Volume rays use the full grid.");
 
 namespace nim {
 

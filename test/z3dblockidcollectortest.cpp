@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -76,6 +77,28 @@ TEST(Z3DBlockIdCollectorTest, AccumulatesAcrossBuffersAndTracksLastAllZeroBuffer
   std::vector<uint32_t> ids;
   collector.fillSortedBlockIds(ids, Z3DBlockIdSortOrder::Ascending);
   EXPECT_EQ(ids, uniqueSortedReference(buffers, Z3DBlockIdSortOrder::Ascending));
+}
+
+TEST(Z3DBlockIdCollectorTest, FourthRaySlotDetectsPossibleContinuationBeforeDeduplication)
+{
+  Z3DBlockIdCollector collector(8u);
+  constexpr uint32_t end = std::numeric_limits<uint32_t>::max();
+  std::vector<uint32_t> ids{1u, 2u, 3u, end, 4u, 5u, 0u, 0u};
+  collector.addBuffer(ids);
+  EXPECT_FALSE(collector.stats().lastBufferHasFourthId);
+  EXPECT_FALSE(collector.stats().lastBufferAllZero);
+
+  // Only the very last ray fills the group. Its fourth ID is already known.
+  ids.resize(4 * 65537, 0u);
+  std::iota(ids.end() - 4, ids.end(), 1u);
+  collector.addBuffer(ids);
+  EXPECT_TRUE(collector.stats().lastBufferHasFourthId);
+  EXPECT_EQ(collector.stats().uniqueBlockIds, 5u);
+
+  std::fill(ids.begin(), ids.end(), 0u);
+  collector.addBuffer(ids);
+  EXPECT_FALSE(collector.stats().lastBufferHasFourthId);
+  EXPECT_TRUE(collector.stats().lastBufferAllZero);
 }
 
 TEST(Z3DBlockIdCollectorTest, MatchesReferenceOnGeneratedRendererLikeInputs)
