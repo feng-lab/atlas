@@ -2392,6 +2392,24 @@ from 5 to 9 on OpenGL. Keep the current schedule while investigating how to
 interrupt obsolete refinement without extra conversions or delaying single
 edits. Measure resident volume conversion separately.
 
+### Background depth when blending volumes
+
+The December 28 Intel Mac handoff traced a missing checkerboard on the UHD
+630 to a near-zero background depth sampled by Blend Delayed. Only enabling
+depth writes and explicitly exporting the far plane together restored the
+volume. The driver mechanism remains unknown. Preserve loaded depth and the
+foreground occlusion comparison.
+
+On the M5 Pro, all 16 checkerboard captures after `2003ecf9` matched the
+previous build. PPLL and Blend Delayed agreed for direct and tiled output
+with a gradient, hidden or uniform background and with native sampling.
+Two launches per build in opposite orders produced identical RGBA frames
+at 4K (96 captures across both raster merging settings) and on the dense
+PPLL scene (28 captures). Excluding each launch's first frame, median GPU
+time at 4K with normal merging went from 4.659 to 4.666 ms. With merging
+disabled the isolated background pass went from 0.423 to 0.436 ms.
+Keep the explicit write for cleared depth attachments.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

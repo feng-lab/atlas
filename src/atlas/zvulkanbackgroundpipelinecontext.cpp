@@ -117,8 +117,8 @@ ZVulkanBackgroundPipelineContext::ensurePipeline(const PipelineKey& key)
   auto pipeline = device.createPipeline(*shader, vertexInput, vk::PrimitiveTopology::eTriangleStrip);
   pipeline->setAttachmentFormats(key.colorFormats, key.depthFormat);
   pipeline->setCullMode(vk::CullModeFlagBits::eNone);
-  // On UHD 630 via MoltenVK a later volume blend can sample a cleared depth as zero
-  // unless the background shader explicitly writes it. Preserve loaded depth.
+  // Volume blending samples this depth. Explicitly write the far plane when
+  // clearing so an empty background cannot occlude the volume. Preserve loaded depth.
   pipeline->setDepthTestEnable(key.initializeDepth);
   pipeline->setDepthWriteEnable(key.initializeDepth);
   pipeline->setDepthCompareOp(vk::CompareOp::eAlways);
