@@ -84,6 +84,46 @@ TEST(Z3DVolumeRefinementTest, EightBitVolumesApplyPerChannelRangesWithoutChangin
   }
 }
 
+TEST(Z3DVolumeRefinementTest, ResidentRangeEditsKeepIndependentChannelSnapshots)
+{
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("resident.nim"));
+  ZImg source(ZImgInfo(17, 9, 3, 2, 2));
+  source.fill(19);
+  std::fill_n(source.channelData<uint8_t>(0), source.channelVoxelNumber(), 100);
+  std::fill_n(source.channelData<uint8_t>(1), source.channelVoxelNumber(), 212);
+  source.save(path, FileFormat::HDF5Img);
+  std::shared_ptr<const ZImg> first, second, mapped;
+  {
+    ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::HDF5Img));
+    ASSERT_FALSE(pack.isDiskCached());
+    const std::vector<glm::dvec2> full(2, glm::dvec2(0., 255.));
+    Z3DImg volume(pack, glm::vec3(1.f), full, {});
+    ASSERT_FALSE(volume.isVolumeDownsampled());
+    volume.setChannelDisplayRanges(full);
+    first = volume.channelImageShared(0);
+    second = volume.channelImageShared(1);
+    EXPECT_NE(first->channelData<uint8_t>(0), pack.img().channelData<uint8_t>(0));
+    EXPECT_NE(second->channelData<uint8_t>(0), pack.img().channelData<uint8_t>(1));
+    const auto generation = volume.volumeGeneration(1);
+    auto edited = full;
+    edited[0] = {60., 160.};
+    volume.setChannelDisplayRanges(edited);
+    mapped = volume.channelImageShared(0);
+    EXPECT_EQ(volume.channelImageShared(1), second);
+    volume.setChannelDisplayRanges(full);
+    EXPECT_EQ(*volume.channelImageShared(0), *first);
+    EXPECT_EQ(volume.channelImageShared(1), second);
+    EXPECT_EQ(volume.volumeGeneration(1), generation);
+    EXPECT_EQ(pack.img(), source);
+  }
+  // A pending upload or histogram can still use any of these snapshots.
+  EXPECT_EQ(*first, source.createView(0, 0));
+  EXPECT_EQ(*second, source.createView(1, 0));
+  EXPECT_EQ(*mapped, source.createView(0, 0).convertTo<uint8_t>(60., 160.));
+}
+
 TEST(Z3DVolumeRefinementTest, CancelledRangeEditLeavesMappingsValidForRetry)
 {
   QTemporaryDir directory;

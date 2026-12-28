@@ -177,9 +177,10 @@ Image Management
   - Effective preview volume dimensions and spacing are recorded as `m_volumeDimension` and `m_volumeSpacing`. Downsampled status governs fast vs. progressive path.
 - Channels and textures
   - `Z3DImg::setChannelDisplayRanges()` maps each channel's display range to R8 for both the resident
-    volume and the paged preview. For 8-bit images the renderer shares the original
-    pixels when all source channels are available and use the full range. Otherwise it
-    builds separate channel images from the original intensities.
+    volume and the paged preview. When the source is already in RAM and fits at native
+    resolution, it reads only the channels that need new pixels. For cached 8-bit previews
+    it shares the original pixels when all source channels are available and use the full
+    range. Otherwise it builds separate channel images from the original intensities.
   - For a local image, editing a range invalidates the preview texture and page mappings
     only for the affected channels, even if a change of CPU storage replaces other views.
     A Neuroglancer preview refreshes every channel because a missing chunk can become available.

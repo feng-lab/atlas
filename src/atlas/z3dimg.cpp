@@ -1367,23 +1367,28 @@ void Z3DImg::setChannelDisplayRanges(const std::vector<glm::dvec2>& displayRange
   }
 
   const auto cancellationToken = Z3DRenderGlobalState::instance().currentCancellationToken();
+  // Read a native-size RAM snapshot in place. The pack owns these pixels,
+  // so only independently owned channel images may outlive this call.
+  const bool useSource = !m_isVolumeDownsampled && !m_imgPack.isDiskCached();
   ZImgPack::PreviewBuildResult preview;
-  try {
-    auto task = folly::coro::co_withCancellation(
-      cancellationToken,
-      m_imgPack.resizedImgCachedAsync(m_volumeDimension.x, m_volumeDimension.y, m_volumeDimension.z, 0));
-    preview = folly::coro::blockingWait(folly::coro::co_withExecutor(folly::getGlobalCPUExecutor(), std::move(task)));
+  if (!useSource) {
+    try {
+      auto task = folly::coro::co_withCancellation(
+        cancellationToken,
+        m_imgPack.resizedImgCachedAsync(m_volumeDimension.x, m_volumeDimension.y, m_volumeDimension.z, 0));
+      preview = folly::coro::blockingWait(folly::coro::co_withExecutor(folly::getGlobalCPUExecutor(), std::move(task)));
+    }
+    catch (const folly::OperationCancelled&) {
+      throw ZCancellationException();
+    }
+    CHECK(preview.image);
   }
-  catch (const folly::OperationCancelled&) {
-    throw ZCancellationException();
-  }
-  const auto& img = preview.image;
-  CHECK(img);
+  const auto& img = useSource ? m_imgPack.img() : *preview.image;
 
   // Switching between shared and converted storage replaces every CPU view.
   // Otherwise one unchanged channel would keep the whole source alive.
   const auto canShare = [&](const auto& ranges) {
-    return img->isType<uint8_t>() && img->numChannels() == m_nChannels &&
+    return preview.image && img.isType<uint8_t>() && img.numChannels() == m_nChannels &&
            std::ranges::all_of(ranges, [](const glm::dvec2& range) {
              return range == glm::dvec2(0., 255.);
            });
@@ -1402,11 +1407,18 @@ void Z3DImg::setChannelDisplayRanges(const std::vector<glm::dvec2>& displayRange
     }
     maybeCancel(cancellationToken);
     if (sharePixels) {
-      replacements[c] = sharedR8Channel(img, c);
+      replacements[c] = sharedR8Channel(preview.image, c);
     } else {
       const auto range = displayRanges[c];
-      const auto view = img->createView(static_cast<index_t>(c), 0);
-      replacements[c] = std::make_shared<ZImg>(view.convertTo<uint8_t>(range.x, range.y));
+      const auto view = img.createView(static_cast<index_t>(c), 0);
+      if (view.isType<uint8_t>() && range == glm::dvec2(0., 255.)) {
+        // Copy the channel once without zero-filling a conversion buffer first.
+        auto copy = std::make_shared<ZImg>(view);
+        copy->infoRef().setVoxelFormat<uint8_t>();
+        replacements[c] = std::move(copy);
+      } else {
+        replacements[c] = std::make_shared<ZImg>(view.convertTo<uint8_t>(range.x, range.y));
+      }
     }
   }
   maybeCancel(cancellationToken);
@@ -1416,7 +1428,7 @@ void Z3DImg::setChannelDisplayRanges(const std::vector<glm::dvec2>& displayRange
     if (replacements[c]) {
       auto& channel = m_channelResources[c];
       channel.image = std::move(replacements[c]);
-      channel.dimensions = glm::uvec3(img->width(), img->height(), img->depth());
+      channel.dimensions = glm::uvec3(img.width(), img.height(), img.depth());
     }
     // GPU generations describe pixel contents, independent of CPU ownership.
     if (pixelsChanged(c)) {

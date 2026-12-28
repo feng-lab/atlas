@@ -2410,6 +2410,39 @@ time at 4K with normal merging went from 4.659 to 4.666 ms. With merging
 disabled the isolated background pass went from 0.423 to 0.436 ms.
 Keep the explicit write for cleared depth attachments.
 
+### Native-size resident display range edits
+
+On the M5 Pro, a same-size preview of the three-channel LSM from
+`testscene4.scene` copied 294 MiB per edit. Reading the loaded snapshot
+directly and retaining independent outputs reduced median CPU time to
+narrow one channel from 77.1 to 39.6 ms, adjust it again from 57.7 to
+39.7 ms and restore it from 19.8 to 7.1 ms. Two launches per build in
+opposite orders used four five-edit cycles each, excluding the first
+cycle. On three synthetic 512 × 512 × 99 channels with 12-bit values in
+16-bit storage, repeated edits went from 19.0 to 9.8 ms. Cached and paged
+controls showed little change.
+
+The 4K offscreen Qt runs used the LSM, opaque MIP and four launches per
+build and backend against `e7451547`. Each launch included a single edit
+and two sequences of 20 edits at 16 ms intervals. Times are medians from
+the last edit to the last distinct paint. The export column measures the
+rendering pipeline interval for 22 warm frames per build and backend from
+two direct 12-frame 4K exports with range keys. All 96 export captures
+matched their corresponding frames on the same backend.
+
+| Backend | Single edit (ms) | Rapid edits (ms) | Export (ms/frame) |
+| --- | ---: | ---: | ---: |
+| Vulkan | 115.1 → 73.7 | 113.0 → 118.7 | 91.2 → 69.0 |
+| OpenGL | 155.7 → 119.0 | 245.5 → 152.9 | 142.4 → 120.4 |
+
+Vulkan painted six or seven images during rapid edits, up from five.
+Six paints finished in 66–68 ms after the last edit, seven in 118–123 ms.
+Two further runs per build at each of seven intervals from 8 to 50 ms
+reduced the longest parameter response and increased paint counts at
+every interval. Only the 16 ms case failed to improve median final paint
+time. Keep the scheduler unchanged. Profile the remaining intensity
+conversion before deciding whether to coalesce more edits.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

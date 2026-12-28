@@ -399,9 +399,10 @@ Neuroglancer Precomputed (HTTP)
     dataset fingerprint across reopens. When the original is already in RAM, share only
     downsampled previews of that loaded snapshot, in memory. Replacing the file must not
     change an open image. Skip previews larger than a cache segment.
-  - A channel view in `Z3DImg` must keep its immutable source alive. Histogram and upload
-    work can outlive both the cache entry and the volume. Share only when all channels
-    can use the original pixels, since any one view retains the entire image.
+  - Histogram and upload work can outlive both the image pack and the volume. In `Z3DImg`,
+    borrow native-size RAM pixels only during conversion and publish independently owned
+    channels. A view of a cached preview must retain its immutable owner. Share the preview
+    only when every channel can use it, since any one view retains the entire image.
   - When resizing only X and Y, `ZImg::resized` passes the contiguous planes of each time
     point to Highway together. They share filter weights and finish one plane at a time
     so the temporary memory budget still covers just one plane. Time points can have
