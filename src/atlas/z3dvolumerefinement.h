@@ -14,6 +14,18 @@
 
 namespace nim::volume_refinement {
 
+// The volume shaders can report up to eight groups of four IDs per ray.
+// A zero cap lets blocking captures and uncapped refinement use all groups.
+inline constexpr uint32_t maxBlockIdAttachments = 8u;
+
+[[nodiscard]] inline uint32_t blockIdAttachments(uint32_t available, uint32_t interactiveCap)
+{
+  if (available == 0u || available > maxBlockIdAttachments) {
+    throw ZException("Volume block-ID discovery requires between one and eight attachments");
+  }
+  return interactiveCap == 0u ? available : std::min(available, interactiveCap);
+}
+
 // One volume, eye and refinement cycle. Before any ray resumes, the only
 // channel-dependent discovery input is which pages are known empty. Only
 // share complete lists below capacity so neither collector can stop early

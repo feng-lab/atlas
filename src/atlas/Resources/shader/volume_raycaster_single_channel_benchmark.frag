@@ -18,6 +18,7 @@ uniform float ze_to_zw_b;
 #ifdef SCREEN_SPACE_AUDIT_OUTPUT
 uniform float ze_to_screen_pixel_voxel_size;
 uniform float selected_voxel_world_size;
+uniform bool selected_level_zero;
 #endif
 
 #ifndef ATLAS_ANALYTIC_RAY_SETUP
@@ -71,21 +72,11 @@ void markAuditContribution(in float selectedVoxelSize,
                            inout float level0LimitedSampleCount)
 {
   contributingSampleCount += 1.0;
-  level0SampleCount += 1.0;
+  if (selected_level_zero) level0SampleCount += 1.0;
   if (selectedVoxelSize > desiredVoxelSize) {
     insufficientSampleCount += 1.0;
-    level0LimitedSampleCount += 1.0;
+    if (selected_level_zero) level0LimitedSampleCount += 1.0;
   }
-}
-
-bool auditColorContributes(in vec4 color)
-{
-#ifdef ISO
-  float epsilon = 0.02;
-  return color.a >= iso_value - epsilon && color.a <= iso_value + epsilon;
-#else
-  return color.a > 0.0;
-#endif
 }
 #endif
 
@@ -176,16 +167,6 @@ void main()
         vec4 color = texture1D(transfer_function_1, voxel);
 #endif
 
-#ifdef SCREEN_SPACE_AUDIT_OUTPUT
-        if (auditColorContributes(color)) {
-          markAuditContribution(selected_voxel_world_size,
-                                desiredVoxelSizeAtCurrentRayLength(zeFront, zeBack, currentRayLength),
-                                contributingSampleCount,
-                                insufficientSampleCount,
-                                level0SampleCount,
-                                level0LimitedSampleCount);
-        }
-#endif
         if (color.a > 0.0) {
           color.a = atlasRaySampleOpacity(color.a, sampling_rate);
           result = COMPOSITING(result, color, currentRayLength, rayDepth);
@@ -194,6 +175,16 @@ void main()
             finished = true;
           }
         }
+#ifdef SCREEN_SPACE_AUDIT_OUTPUT
+        if (atlasAuditContribution(color, result)) {
+          markAuditContribution(selected_voxel_world_size,
+                                desiredVoxelSizeAtCurrentRayLength(zeFront, zeBack, currentRayLength),
+                                contributingSampleCount,
+                                insufficientSampleCount,
+                                level0SampleCount,
+                                level0LimitedSampleCount);
+        }
+#endif
 #endif
 
         currentRayLength += stepSize;

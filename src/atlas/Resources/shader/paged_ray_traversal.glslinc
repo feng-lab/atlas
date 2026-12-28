@@ -25,9 +25,16 @@ bool atlasOutsideBlock(uvec3 voxel, uvec3 origin, uvec3 local, uvec3 blockSize)
   return any(lessThan(voxel, origin)) || any(greaterThanEqual(local, blockSize));
 }
 
+bool atlasInClippedBlock(uvec3 voxel, uvec3 origin, uvec3 extent)
+{
+  // Clipping the final block to the image excludes wrapped differences:
+  // below the origin, voxel - origin is at least 2^32 - origin.
+  return all(lessThan(voxel - origin, extent));
+}
+
 // Discovery and rendering must stop at the same sample. Include the exit
 // face and leave the first sample at a level crossing for the next level.
-bool atlasSampleInBlock(uvec3 origin, uvec3 blockSize, uvec3 dimensions,
+bool atlasSampleInBlock(uvec3 origin, uvec3 extent, uvec3 dimensions,
                         vec3 startRayPosition, vec3 exitRayPosition, float nextLevelT, float t)
 {
   if (t > 1.0 || t >= nextLevelT) {
@@ -35,7 +42,7 @@ bool atlasSampleInBlock(uvec3 origin, uvec3 blockSize, uvec3 dimensions,
   }
   vec3 pos = mix(startRayPosition, exitRayPosition, t);
   uvec3 voxel = clamp(uvec3(pos * vec3(dimensions)), uvec3(0u), dimensions - 1u);
-  return !atlasOutsideBlock(voxel, origin, voxel - origin, blockSize);
+  return atlasInClippedBlock(voxel, origin, extent);
 }
 
 float atlasAdvancePastBlock(uvec3 blockCoord, uvec3 blockSize, uvec3 dimensions,
@@ -43,9 +50,10 @@ float atlasAdvancePastBlock(uvec3 blockCoord, uvec3 blockSize, uvec3 dimensions,
                             float stepSize, float nextLevelT, float currentRayLength)
 {
   uvec3 origin = blockCoord * blockSize;
+  uvec3 extent = min(blockSize, dimensions - origin);
   do {
     currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
-  } while (atlasSampleInBlock(origin, blockSize, dimensions, startRayPosition, exitRayPosition,
+  } while (atlasSampleInBlock(origin, extent, dimensions, startRayPosition, exitRayPosition,
                               nextLevelT, currentRayLength));
   return currentRayLength;
 }

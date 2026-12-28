@@ -27,6 +27,7 @@ const float atlasNextLevelT = 2.0;
 uniform sampler2DArray ray_entry_exit_tex_coord;
 #endif
 
+uniform bool first_round;
 uniform sampler2D last_ray_depth;
 
 layout(location = 0) out uvec4 FragData0;
@@ -44,7 +45,7 @@ layout(location = 7) out uvec4 FragData7;
 
 void main()
 {
-  float currentRayLength = texelFetch(last_ray_depth, ivec2(gl_FragCoord.xy), 0).x;
+  float currentRayLength = first_round ? 0.0 : texelFetch(last_ray_depth, ivec2(gl_FragCoord.xy), 0).x;
   if (currentRayLength > 1.0) {
     discard;
   }

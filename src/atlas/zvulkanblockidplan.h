@@ -1,5 +1,6 @@
 #pragma once
 
+#include "z3dvolumerefinement.h"
 #include "zexception.h"
 #include "zvulkandevicesupport.h"
 #include "zvulkanrenderconversions.h"
@@ -15,7 +16,7 @@ namespace nim {
 // All offsets are in uint32 words from the start of the storage buffer.
 struct ZVulkanBlockIdPlan
 {
-  static constexpr uint32_t maxAttachments = 8u;
+  static constexpr uint32_t maxAttachments = volume_refinement::maxBlockIdAttachments;
   static constexpr uint32_t headerWords = 1u + maxAttachments; // count and counts[8]
 
   size_t outputBytes = 0;
@@ -25,14 +26,6 @@ struct ZVulkanBlockIdPlan
   uint32_t groupsX = 0;
   uint32_t groupsY = 0;
   uint32_t emitGroups = 0;
-
-  [[nodiscard]] static uint32_t volumeAttachments(uint32_t available, uint32_t interactiveCap)
-  {
-    if (available == 0u || available > maxAttachments) {
-      throw ZException("Vulkan block-ID compaction requires between one and eight attachments");
-    }
-    return interactiveCap == 0u ? available : std::min(available, interactiveCap);
-  }
 
   [[nodiscard]] static bool rawFits(uint32_t width,
                                     uint32_t height,

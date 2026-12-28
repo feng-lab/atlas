@@ -306,8 +306,8 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
     sentinels. Keep the IDs of known-empty bricks so their page tables remain mapped during the draw. An empty
     brick samples the zero entry of the transfer function. For unmapped bricks the slice shader samples the resident preview.
   - Files: src/atlas/z3dimgslicerenderer.cpp:268, 304, 315
-- Volume discovery uses ray entry and exit positions and the previous accumulators to find requests
-  on unfinished rays. Vulkan normally marks a global bitset directly in compute. OpenGL and the
+- Volume discovery starts at ray entry and uses the saved depth to resume unfinished rays.
+  Vulkan normally marks a global bitset directly in compute. OpenGL and the
   Vulkan raster path write IDs into RGBA32UI attachments.
 - OpenGL and Vulkan compute can share the sorted requests for the first round of one volume,
   eye and refinement cycle. All channels start at the same ray positions. Both mapped and
@@ -365,8 +365,8 @@ Renderer(GL)        Z3DImg                 ZImgPack             CPU Pool        
     |                 |  upload updateSubImage to image_cache ---------------------------> |
     |                 |  update page table + directory ---------------------------------> |
     |<----------------|  return when all IDs handled                                      |
-    | Raycaster pass (uses entry/exit, last accumulators, caches) ----------------------> |
-    | Swap accumulators; continue until rays complete                                     |
+    | Raycast from entry or resume from the previous result ----------------------------> |
+    | Retain the result for the next round or merge the completed channel                 |
 ```
 
 Cache Structures and Semantics
@@ -383,20 +383,16 @@ Cache Structures and Semantics
 
 Raycaster Progressive Accumulation (3D)
 
-- State: per eye `m_channelIdx[eye]`, `m_round[eye]`, and `m_progressiveLayerLease` for intermediate multi‑channel images. Ping‑pong accumulators (`m_lastRaycastAccum` and `m_currentRaycastAccum`) store last color/depth and current outputs for iterative refinement.
-  - File: src/atlas/z3dimgraycasterrenderer.h:128
+- Track the active channel, round and intermediate layers separately for each eye.
+  Both backends start each channel with zero color and ray progress. The first draw needs
+  one output. A resumed draw reads the previous color and depth while writing a second
+  target, then keeps the new result. The scratch pool can reuse the old target.
 - Interactive rendering draws a preview for each visible channel before refinement.
   A blocking full-resolution capture skips the preview raycast. Vulkan still clears every channel
   layer so intermediate merges can safely read channels that are waiting for their first draw.
   Both paths keep the resident preview texture available for coarse samples.
-- Each round:
-  - Discover bricks, upload missing ones, then render the active channel using `m_image3DRaycasterShader` with:
-    - Entry/exit texture (layer 0/1)
-    - Last color (accumulator 0) and last ray depth (accumulator 1)
-    - Page directory/table and image cache bound
-    - Transfer function for that channel
-  - Swap accumulators and advance round/channel via `finalizeProgressiveRound()`
-  - Files: src/atlas/z3dimgraycasterrenderer.cpp:1352, 1416
+- Each round discovers bricks, fills missing pages and raycasts the active channel.
+  When that channel finishes, merge its result into the channel layers and advance.
 - Scheduling under cache pressure
   - A ray pauses at the first unavailable brick, although discovery can report several more bricks along that ray.
     Choosing only the smallest and largest IDs can leave the blocking brick out of every fill.

@@ -2478,6 +2478,9 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  if (backend == RenderBackend::OpenGL) {
+    ASSERT_TRUE(setCommandLineOption("atlas_enable_benchmark_screen_space_sufficiency_audit", "true"));
+  }
   ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_analytic_ray_setup", "true"));
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "128"));
   ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_maximum_round", "100"));
@@ -2538,6 +2541,14 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
     if (!reverse) {
       EXPECT_EQ(allBricks.count(), 1u);
+      if (backend == RenderBackend::OpenGL) {
+        // The far endpoint resumes with the previous color and depth still bound.
+        EXPECT_EQ(engine.globalParas()
+                    .scratchPool()
+                    .scratchLiveCounts(backend, ScratchImageUsage::RaycastAccumulator)
+                    .residentSlots,
+                  2u);
+      }
     }
     const QImage pixels(output);
     ASSERT_EQ(pixels.size(), QSize(size, size));
@@ -2562,6 +2573,28 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
       EXPECT_NEAR(color.green(), 0, 1);
       EXPECT_NEAR(color.blue(), 0, 1);
       checkLowRateDvr(engine, id, state, output, rate, reverse);
+    }
+  }
+  if (backend == RenderBackend::OpenGL) {
+    // A wide view selects the resident preview. Force the same preview
+    // close up, where its voxels are too large for the screen pixels.
+    for (const bool refine : {true, false}) {
+      SCOPED_TRACE(refine);
+      state["Full Resolution Rendering Bool"] = refine;
+      engine.read(id, state);
+      auto camera = engine.camera().get();
+      camera.setCamera({width / 2.f, 16.f, -2048.f}, {width / 2.f, 16.f, 16.f}, {0.f, 1.f, 0.f});
+      // Changing the camera also refits its clipping range. Zoom with the field of view.
+      camera.setFrustum(glm::radians(refine ? 90.f : 3.f), 1.f, 1.f, 4096.f);
+      engine.camera().set(camera);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(directory.filePath(QStringLiteral("preview.png")), size, size));
+      ScreenSpaceSufficiencyAudit audit;
+      std::string message;
+      ASSERT_TRUE(engine.screenSpaceSufficiencyAuditForObject(id, audit, message)) << message;
+      EXPECT_GT(audit.contributingSamples, 0u);
+      EXPECT_EQ(audit.level0Samples, 0u);
+      EXPECT_EQ(audit.level0LimitedSamples, 0u);
+      EXPECT_EQ(audit.insufficientSamples, refine ? 0u : audit.contributingSamples);
     }
   }
   if (capture && backend == RenderBackend::Vulkan) {
@@ -2773,6 +2806,9 @@ void runRayProgressSpecializationSmoke(RenderBackend backend)
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  if (backend == RenderBackend::OpenGL) {
+    ASSERT_TRUE(setCommandLineOption("atlas_enable_benchmark_screen_space_sufficiency_audit", "true"));
+  }
   // Leave no unused attachment. One ID in the only group is still complete.
   ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "1"));
   ASSERT_TRUE(setCommandLineOption("atlas_vk_compute_blockid_discovery", "true"));
@@ -2828,15 +2864,18 @@ void runRayProgressSpecializationSmoke(RenderBackend backend)
     const QImage pixels(output);
     ASSERT_EQ(pixels.size(), QSize(size, size));
     EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), rate == 1.f ? 100 : 200, 1);
-    if (backend == RenderBackend::Vulkan) {
-      // These short rays finish in one round. A fresh draw starts from zero
-      // even when the last draw left a different peak in the pooled target.
-      const auto candidates = engine.globalParas().scratchPool().vulkanScratchBackingCandidates(true);
-      EXPECT_EQ(std::ranges::count_if(candidates,
-                                      [](const auto& target) {
-                                        return target.usage == ScratchImageUsage::RaycastAccumulator;
-                                      }),
-                1);
+    // Each draw starts at zero even if the previous draw left a brighter peak.
+    const auto& pool = engine.globalParas().scratchPool();
+    EXPECT_EQ(pool.scratchLiveCounts(backend, ScratchImageUsage::RaycastAccumulator).residentSlots, 1u);
+    if (backend == RenderBackend::OpenGL && rate == 20.f) {
+      // Interpolating up the bright plane produces several successive MIP records per ray.
+      ScreenSpaceSufficiencyAudit audit;
+      std::string message;
+      ASSERT_TRUE(engine.screenSpaceSufficiencyAuditForObject(id, audit, message)) << message;
+      EXPECT_GT(audit.contributingPixels, 0u);
+      EXPECT_GT(audit.contributingSamples, audit.contributingPixels);
+      EXPECT_EQ(audit.level0Samples, audit.contributingSamples);
+      EXPECT_EQ(audit.level0Pixels, audit.contributingPixels);
     }
   }
 }
@@ -2862,6 +2901,9 @@ void runZeroIntensitySmoke(RenderBackend backend)
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  if (backend == RenderBackend::OpenGL) {
+    ASSERT_TRUE(setCommandLineOption("atlas_enable_benchmark_screen_space_sufficiency_audit", "true"));
+  }
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "128"));
   ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
 
@@ -2903,6 +2945,7 @@ void runZeroIntensitySmoke(RenderBackend backend)
   state["Bound Box StringIntOption"] = "No Bound Box";
   state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
   const auto output = directory.filePath(QStringLiteral("capture.png"));
+  engine.setOutputSize(glm::uvec2(97));
   auto checkZero = [&](const char* mode, int alpha, double expectedAlpha, int rate = 1) {
     SCOPED_TRACE(mode);
     SCOPED_TRACE(alpha);
@@ -2912,12 +2955,10 @@ void runZeroIntensitySmoke(RenderBackend backend)
     config["Sampling Rate Float"] = rate;
     config["ISO Value Float"] = 0.5;
     const glm::col4 red(255, 0, 0, alpha);
-    const Z3DTransferFunctionParameter transfer(QStringLiteral("Transfer Function 1"),
-                                                0.,
-                                                1.,
-                                                red,
-                                                glm::col4(0, 255, 0, 255),
-                                                256);
+    // A coarse preview can blend the neighboring slab into the test pixel.
+    // Use a constant transfer function for its ISO hit-count check.
+    const auto high = config.at("Full Resolution Rendering Bool").as_bool() ? glm::col4(0, 255, 0, 255) : red;
+    const Z3DTransferFunctionParameter transfer(QStringLiteral("Transfer Function 1"), 0., 1., red, high, 256);
     config["Transfer Function 1 3DTransferFunction"] = transfer.jsonValue();
     engine.read(id, config);
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 97, 97));
@@ -2926,12 +2967,34 @@ void runZeroIntensitySmoke(RenderBackend backend)
     const auto mapped = image.pixelColor(24, 48);
     EXPECT_NEAR(mapped.alpha(), expectedAlpha, 2);
     EXPECT_EQ(image.pixelColor(72, 48), mapped);
+    if (backend == RenderBackend::OpenGL && std::string_view(mode) == "ISO Surface") {
+      // The first hit ends the ray, so each visible pixel must contribute exactly one sample.
+      uint64_t hits = 0;
+      for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+          hits += image.pixelColor(x, y).alpha() != 0;
+        }
+      }
+      ScreenSpaceSufficiencyAudit audit;
+      std::string message;
+      ASSERT_TRUE(engine.screenSpaceSufficiencyAuditForObject(id, audit, message)) << message;
+      EXPECT_EQ(audit.contributingPixels, hits);
+      EXPECT_EQ(audit.contributingSamples, hits);
+    }
   };
   // At rate one the slab has 33 samples, including both faces.
   for (int alpha : {8, 0, 255, 8}) {
     checkZero("Direct Volume Rendering", alpha, 255. * (1. - std::pow(1. - alpha / 255., 33.)));
   }
   checkZero("ISO Surface", 128, 255.);
+  if (backend == RenderBackend::OpenGL) {
+    // At rate two, 128 falls below the ISO band and 255 enters it.
+    checkZero("ISO Surface", 128, 0., 2);
+    checkZero("ISO Surface", 255, 255., 2);
+    state["Full Resolution Rendering Bool"] = false;
+    checkZero("ISO Surface", 255, 255., 2);
+    state["Full Resolution Rendering Bool"] = true;
+  }
   checkZero("X Ray", 4, 33. * 4.);
   // Cross two inner-loop boundaries while the ray stays inside one brick.
   state["High-precision paged interpolation Bool"] = true;
@@ -5244,6 +5307,10 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flagSaver;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  if (backend == RenderBackend::OpenGL && mode == NavigationMode::Headless) {
+    ASSERT_TRUE(setCommandLineOption("atlas_blockid_rt_max_attachments", "4"));
+    ASSERT_TRUE(setCommandLineOption("atlas_volume_rendering_progressive_blockid_effective_attachments", "2"));
+  }
   if (mode != NavigationMode::Headless) {
     ASSERT_TRUE(setCommandLineOption("atlas_3d_smooth_navigation", mode == NavigationMode::Smooth ? "true" : "false"));
   }
@@ -5351,6 +5418,24 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
   engine.setOutputSize(originalSize);
   ASSERT_NO_FATAL_FAILURE(converge(restored));
   EXPECT_EQ(first, restored);
+
+  if (backend == RenderBackend::OpenGL) {
+    // Include free attachments retained for reuse after interactive rendering and capture.
+    const auto attachmentCount = [&] {
+      return engine.globalParas().scratchPool().scratchLiveCounts(backend, ScratchImageUsage::BlockId).residentTextures;
+    };
+    EXPECT_EQ(attachmentCount(), 2u);
+    const auto output = directory.filePath(QStringLiteral("capture.png"));
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, originalSize.x, originalSize.y));
+    EXPECT_EQ(attachmentCount(), 4u);
+    QImage afterCapture;
+    moveTo(1890.f);
+    ASSERT_NO_FATAL_FAILURE(converge(afterCapture));
+    EXPECT_EQ(afterCapture, moved);
+    moveTo(630.f);
+    ASSERT_NO_FATAL_FAILURE(converge(afterCapture));
+    EXPECT_EQ(afterCapture, first);
+  }
 
   if (backend == RenderBackend::Vulkan) {
     // Repeat the resize at the same camera. Step one interactive frame at a

@@ -21,10 +21,11 @@ bool sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
   }
   if (RAY_MODE != 1 && textureLod(atlas_bindlessSampler2DLinear(rp.transfer_function), vec2(0.0, 0.5), 0.0).a > 0.0) {
     uvec3 origin = coord * blockSize;
+    uvec3 extent = min(blockSize, dimensions - origin);
     for (int i = 0; i < atlasSamplesPerBlockPass; ++i) {
       compositeSample(0.0, t, result, rayDepth, finished);
       t = atlasNextRaySample(t, stepSize);
-      if (finished || !atlasSampleInBlock(origin, blockSize, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
+      if (finished || !atlasSampleInBlock(origin, extent, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
         return false;
       }
     }

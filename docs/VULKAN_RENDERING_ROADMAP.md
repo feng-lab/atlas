@@ -2847,10 +2847,329 @@ differences. With 32 IDs, both cold and warm captures matched the warm
 eight-ID capture. Returning to the same view after moving the camera
 also reproduced the warm image at each limit.
 
-Each wider color target adds 63.28 MiB at 4K, twice that with both
-accumulators live. Keep the production formats for now. Measure the
-frequency of actual pauses with default settings and evaluate the cost
-of retaining extra precision only on draws that may need to resume.
+### Selective DVR accumulation
+
+An M5 Pro experiment at `64fd967b` kept RGBA16 for draws known to finish
+and wrote RGBA32F when a ray might resume. The decision comes after
+page filling. Vulkan had to defer target selection and check the page
+cache generation. The final channel layers stayed RGBA16.
+
+Selective and always-wide accumulation matched in all 156 paired exports.
+Against the current build, 50 of 172 selective frames differed. Every
+change was one RGB level with identical output alpha. The largest count
+was 7,419 pixels in a 4K frame.
+
+At 1,680 MiB the 30 GiB Vulkan close-up needed three fills even with 32
+IDs per ray. Its first 4K frame differed from the uninterrupted reference
+by one RGB level at 6,456 pixels with the current accumulator. Both wider
+variants matched the reference across all four frames.
+
+Changing the memory budget can also change the hardware interpolation
+grid. With explicit interpolation on both layouts, the steep three-channel
+view differed at 3,351 pixels in the first constrained frame and 3,387
+in the repeat. All four selective frames matched the uninterrupted
+reference. Interpolation precision alone cannot preserve a paused sum.
+
+Each wider color target adds 63.28 MiB at 4K. In the steep view with
+eight IDs the two wide targets needed 379.69 MiB including ray position
+and depth. Selective allocation retained another narrow target, bringing
+the pool to 506.25 MiB versus 253.13 MiB today. With 32 IDs and no pause,
+the selective path needed only the narrow format. The Vulkan pool could
+also reclaim free targets under pressure. Four of the 27 paired export
+runs differed in paging records despite identical output.
+
+Keep the current formats. Reserving both widths increases retained memory
+in the very case where precision matters. Measure opportunities to avoid
+allocating a second target on single-pass views before revisiting this.
+
+### Interactive request limit and DVR pauses
+
+In the steep view, increasing the interactive limit from eight IDs per
+ray to 32 let the three channels share a complete discovery. At 4K the
+warm view took three refinement updates instead of six. The current
+format with 32 IDs matched the selective result with eight IDs in all
+32 paired interactive buffers across OpenGL and Vulkan. A larger limit
+cannot prevent a pause when the requested data exceeds cache capacity.
+
+M5 Pro median times in ms for ten warm views per configuration in both
+run orders combined. Each view used synchronous engine readback without
+desktop presentation. Refinement excludes the preview. The longest
+update is the median of each view's slowest refinement step.
+
+| Steep view | Current, 8 IDs | Selective, 8 IDs | Always wide, 8 IDs | Current, 32 IDs |
+| --- | ---: | ---: | ---: | ---: |
+| OpenGL refinement | 457.06 | 461.77 | 462.01 | 367.38 |
+| OpenGL longest update | 140.22 | 139.79 | 140.43 | 170.29 |
+| Vulkan refinement | 397.91 | 406.39 | 404.40 | 361.02 |
+| Vulkan longest update | 134.24 | 140.52 | 142.05 | 127.70 |
+
+At 32 IDs the 30 GiB close-up finished in one update. Refinement fell
+from 155.73 to 143.29 ms on OpenGL and from 138.56 to 133.17 ms on
+Vulkan. The three-channel front view remained within 1 ms on each API.
+Both controls kept identical images.
+
+### Interactive request limits during camera motion
+
+A follow-up on the M5 Pro varied the number of four-ID groups allowed
+per ray during interactive refinement. Blocking exports use their own
+configured limit. Both tables use 3840 × 2160 engine buffers with
+synchronous readback and exclude desktop presentation.
+
+Median DVR refinement time in ms after the preview, automatic memory
+budget. Each cell combines six warm views of the original pose across
+ascending and descending limit sweeps. None required brick transfers.
+
+| View | 8 IDs | 12 IDs | 16 IDs | 24 IDs | 32 IDs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three channels, steep, OpenGL | 445.0 | 474.6 | 493.2 | 355.8 | 345.1 |
+| Three channels, steep, Vulkan | 385.4 | 397.2 | 397.9 | 356.8 | 346.5 |
+| 30 GiB close-up, OpenGL | 154.6 | 141.6 | 141.9 | 143.3 | 141.7 |
+| 30 GiB close-up, Vulkan | 136.3 | 131.7 | 131.7 | 133.0 | 132.2 |
+
+The longest ray in the steep view requested 22 IDs. At 24 and 32 the
+three channels shared one complete discovery of 2,810 bricks and took
+three updates. At 8, 12 and 16 each channel needed an extra check.
+Reading more groups without finishing discovery cost time on OpenGL.
+The 30 GiB view needed exactly eight IDs, so even 12 removed the extra
+check. Front and oblique views needed four and five IDs respectively
+and finished in three updates throughout.
+
+The median longest update in the steep view rose from 135.8 to 160.7 ms
+on OpenGL at 24 IDs and fell from 135.3 to 126.5 ms on Vulkan. Vulkan
+compute discovery avoided full-size ID targets at every limit. Once
+each channel finished in a single draw, its accumulator storage fell
+from 253.13 to 126.56 MiB. OpenGL retained two accumulators in both cases.
+
+With a 1,680 MiB budget override both APIs used 1,024 slots per channel.
+Only Vulkan enforced the residency limit. The steep view took 15 updates
+at eight IDs and nine at 24 for both DVR and MIP. DVR refinement fell
+from 879 to 694 ms on Vulkan and stayed near 1,150 ms on OpenGL. The
+30 GiB view needed three updates throughout. These pressure checks used
+two repeat views per limit in ascending order.
+
+The motion test called the canvas cancellation method during refinement
+and moved the camera 150 units. Times below run from the actual request
+until the new DVR preview was ready. Each cell gives the median and
+95th percentile in ms over 24 offsets spread across the first 120 ms.
+A request that arrived too late to interrupt a draw still counts.
+
+| View | 8 IDs | 24 IDs |
+| --- | ---: | ---: |
+| Three channels, steep, OpenGL | 68.8 / 122.0 | 62.4 / 111.7 |
+| Three channels, steep, Vulkan | 73.0 / 125.1 | 76.9 / 129.5 |
+| 30 GiB close-up, OpenGL | 82.2 / 131.3 | 79.7 / 131.5 |
+| 30 GiB close-up, Vulkan | 86.2 / 138.4 | 88.6 / 141.8 |
+
+Across the limit, pressure and motion tests, all 478 replacement previews
+matched uninterrupted previews. All 158 warm camera returns reproduced
+the same image within each configuration. With the constrained steep
+view, switching from eight to 24 IDs changed 40 OpenGL and 64 Vulkan
+pixels in DVR by one RGB level with unchanged alpha. MIP matched.
+
+Keep eight IDs for interactive rendering. Moving the steep camera closer
+to edge-on saturated even 32 IDs. All three limits tested took six
+updates after warm-up. Median refinement over four transfer-free views
+in both orders at 8 / 24 / 32 IDs was 541 / 667 / 708 ms on OpenGL and
+466 / 501 / 516 ms on Vulkan. More requests helped when they eliminated
+a pass, but cost time when the ray needed another pass anyway.
+
+OpenGL previously allocated eight RGBA32UI targets before applying the
+interactive limit. Requesting just two at the default saves 759.38 MiB
+at 4K on a fresh pool. A capture can still grow the slot, which retains
+the larger allocation until normal trimming. In 21 replays all 123
+refined buffers and 51 replacement previews matched the original build.
+Two pressure runs differed in how many bricks were already mapped after
+cancellation. With no interruptions, both run orders matched in images,
+requests and refills on both APIs.
+
+### First-round outputs and exact request limits
+
+On the M5 Pro at 3840 × 2160, starting OpenGL rays at zero in the shader
+reduced accumulator storage from 253.13 to 126.56 MiB on a fresh pool when
+each channel finished in one draw. Resumed draws still needed both targets.
+Warm refinement changed little. The front view took 210.4 / 206.1 ms before
+and after, and the steep view took 458.4 / 460.0 ms. Each median combines
+14 transfer-free views across both orders.
+
+Keep the conservative extra round when a ray fills its last group of IDs.
+Two Vulkan compute experiments checked for a further request or tested the
+exit face before advancing through the last brick. Both saved one update
+on the 30 GiB close-up, but neither helped longer rays. Median DVR times
+in ms under the same conditions were as follows.
+
+| View | Current | Check next request | Test exit first |
+| --- | ---: | ---: | ---: |
+| 30 GiB close-up, 8 IDs | 135.1 | 131.1 | 132.7 |
+| Three channels, steep, 8 IDs | 380.7 | 390.9 | 394.9 |
+| Three channels, front, 8 IDs | 204.7 | 204.1 | 204.5 |
+| Three channels, front, 4 IDs | 253.4 | 204.9 | 207.0 |
+
+The four-ID control put the front view exactly at the limit. Both experiments
+matched all 120 reference images, including the MIP close-up and oblique DVR.
+
+### Traversal through a brick or empty directory
+
+Clipping the extent to the image once per region removes a lower-bound
+comparison from each discovery step. Keep the existing bounds test in the
+resident sampler. Applying the same change there increased the steep-view
+Vulkan raycasting batch from 327 to 335 ms in the initial trial.
+
+At 3840 × 2160 on the M5 Pro, the table shows median time in ms for ten
+warm DVR refinements per variant across both orders. OpenGL discovery
+includes collection and readback on the calling thread. Vulkan discovery
+is the GPU block-ID scope. Both are included in their respective totals.
+
+| View | OpenGL discovery | OpenGL total | Vulkan discovery | Vulkan total |
+| --- | ---: | ---: | ---: | ---: |
+| 30 GiB close-up | 53.01 → 50.09 | 153.68 → 153.28 | 27.46 → 26.63 | 135.81 → 135.27 |
+| Three channels, oblique | 29.64 → 29.17 | 182.50 → 184.35 | 13.60 → 13.34 | 179.22 → 177.69 |
+| Three channels, steep | 146.43 → 143.81 | 458.79 → 458.45 | 47.97 → 45.91 | 390.95 → 387.86 |
+
+Discovery medians fell in all six cases. Total times varied by run order,
+especially on OpenGL. All 96 paired frames and paging counts matched,
+as did 24 more checks with reverse traversal, MIP and explicit interpolation.
+The additional Vulkan checks used a 1,680 MiB budget.
+
+### Resolution selection and narrow MIP peaks
+
+The OpenGL audit measures geometric sufficiency. A narrow bright structure
+can still lose intensity when several voxels are averaged into a coarser
+level. Test this separately against a native crop. For ISO, count only
+hits accepted by the compositor after correcting opacity for sampling rate.
+
+The M5 Pro comparison used four 2048 × 2048 × 169 regions from the
+30 GiB volume at 1∶1∶20 spacing, with the centers from the fidelity
+benchmark. A reconstructed near-axial perspective camera used a 45°
+vertical field of view, 8% fit margin and distances of 0.6, 1 and 1.8
+times the fitted distance. The reference sampled the native crop eight
+times per voxel. Paged views used two samples per voxel. Scores are
+mean screenshot SSIM over the four reference foreground bounds.
+
+At 2000 × 1500, selecting the level at brick entry beat switching within
+a brick in all 12 MIP views. Mean SSIM was 0.972 / 0.966 close up,
+0.862 / 0.853 fitted and 0.677 / 0.637 wide. DVR was tied close up
+and favored brick entry at both other distances. Keep brick-entry selection.
+
+Separate trials scaled the footprint used for selecting levels in both
+discovery and rendering. The intermediate trial used 1/√2 and the finer
+trial used 1/2. Neither changed the audit footprint. One close-up needed
+another round under both trials. Its MIP and DVR screenshots are included,
+but single-round audit counts were unavailable.
+
+| MIP view | Current | Intermediate | Finer |
+| --- | ---: | ---: | ---: |
+| 2000 × 1500, fitted | 0.862 | 0.961 | 0.994 |
+| 2000 × 1500, wide | 0.677 | 0.873 | 0.881 |
+| 3840 × 2160, fitted | 0.959 | 0.993 | 0.993 |
+| 3840 × 2160, wide | 0.861 | 0.876 | 0.995 |
+
+At 2000 × 1500 the mean wide-view brick demand rose from 599 to 986
+and 2,228. With a second reference made by averaging 2 × 2 display
+pixels from a 4000 × 3000 native render, wide-view scores were 0.766,
+0.887 and 0.879. Both finer trials improved on the default. Their
+relative ranking depends on the reference.
+
+The two trials gave identical screenshots in all four fitted 4K views.
+In the wide views, the finer trial reduced mean absolute intensity error
+on the reference foreground from 16.22 to 1.67 on the 0–255 scale.
+The intermediate trial reached 14.01.
+
+Warm 4K MIP refinement on the first region alternated those two views.
+Times in ms are medians of ten transfer-free frames per view across
+forward and reverse order, excluding previews and desktop presentation.
+
+| Backend and view | Current | Intermediate | Finer |
+| --- | ---: | ---: | ---: |
+| OpenGL, fitted | 107.82 | 108.63 | 108.99 |
+| OpenGL, wide | 47.62 | 53.18 | 61.96 |
+| Vulkan, fitted | 88.90 | 93.41 | 97.97 |
+| Vulkan, wide | 14.07 | 20.36 | 33.65 |
+
+### Distance cues, fine structures and depth selection
+
+Keep the cubic pyramid and the existing selection threshold. MIP chooses
+a maximum along each ray. Pooling maxima over XY first can raise a peak
+on a neighboring ray. Dimming the final color changes neither the samples
+nor the selected depth. Whether a viewer prefers that cue is a separate
+question.
+
+The M5 Pro trials used identical level-zero data with either cubic NIM
+overviews or recursively pooled 2 × 2 XY maxima. In perspective, the
+peak of a one-voxel line fell from 193 nearby to 83 farther away.
+A 36-voxel band at the same two depths peaked at 193 and 203. Reversing
+the camera reversed which copy was dim. The sampled orthographic
+profiles had equal peaks at both depths. At 4.455 voxels per pixel,
+the integrated line signal divided by the flat-band value averaged
+1.12 voxels with cubic filtering and 3.99 with maximum pooling.
+Both separated 30 of 64 line pairs in OpenGL using a 25% dip between
+peaks of at least 20 on the 0–255 scale. The result depends on phase
+and gap width.
+
+In a separate OpenGL test, an opaque green slice divided two padded
+microscopy crops (Zhaohu and channel one of Slice 15) at their middle Z.
+Both used 1∶1∶20 spacing for comparison. Each crop had eight 1200 × 1200
+views. The table counts pixels where slice visibility differed from
+both native controls at two and eight samples per voxel.
+
+| Crop | Current | XY maxima | Finer cubic |
+| --- | ---: | ---: | ---: |
+| Zhaohu | 280,145 | 247,083 | 68,944 |
+| Slice 15 | 1,154,637 | 915,928 | 95,733 |
+
+Maximum pooling reduced the total but more often exposed the slice where both
+controls showed no green. An illustrative 35% fade applied after
+selecting the native winner preserved every green mask. It sent some
+intensities of one to black. These single-channel results do not
+establish a preferred depth cue or cover multi-image blending.
+
+A 4K Vulkan return to a cropped view of the original 30 GiB volume
+requested 1,072, 2,232 and 4,104 bricks with current, intermediate and
+finer selection. All were resident on return under automatic allocation.
+At 1,680 MiB the three settings restored 146, 2,233 and 4,924 bricks
+from host memory, including repeat restorations. All 24 camera returns were byte-identical
+within each setting across the two budgets, views and run orders.
+
+With a fixed 4K Vulkan camera on the uncropped volume, increasing
+the selection footprint by 0.025% crossed the 2× to 4× threshold at
+the entry face. In the two deliberately selected views, 355,426 and
+394,829 of 8,294,400 pixels changed by more than ten intensity levels.
+The same perturbation changed zero pixels in the two views just beyond
+the boundary. Returning to the original camera with the original policy
+reproduced all four OpenGL and Vulkan controls byte for byte.
+
+### Thin lines and level changes
+
+Keep adaptive cubic selection. With rays farther apart than the support
+of native trilinear interpolation, entire groups of parallel lines can
+fall between rays. The M5 Pro test used 48 lines per group, one voxel
+wide and three Z planes deep, spaced 32 voxels apart. At intensity
+192/255, both OpenGL and Vulkan lost the entire group in 16 of 32
+orthographic offsets at four voxels per pixel and 24 of 32 at eight.
+In perspective at eight voxels per pixel the group vanished in 18 of 32.
+These counts held for all eight source alignments at both two and eight
+native samples per voxel. Adaptive rendering retained a nonzero signal
+from each line. At intensity 2/255 the 4× and 8× overviews already
+contained zeros at the line centers. Check feature visibility alongside
+similarity to a native render.
+
+Two isolated Vulkan trials spread the 2× to 4× change over ±5% of the
+threshold. One varied the threshold across an 8 × 8 pixel pattern. The
+other blended aligned levels at each sample before MIP. In one fixed
+4K view of the 30 GiB volume, varying only the selection footprint by
+±0.0125% gave the following counts. GPU times are medians of six warm,
+transfer-free frames per nearby pose across both execution orders.
+
+| Trial | Pixels changing by >10/255 | GPU ms before / after | Bricks after |
+| --- | ---: | ---: | ---: |
+| Current | 357,801 | 384.8 / 362.2 | 11,183 |
+| Distributed thresholds | 3,115 | 528.3 / 524.6 | 21,434 |
+| Two-level blend | 2,170 | 626.7 / 640.6 | 21,569 |
+
+Both reduced the jump but also changed pixels beyond the original
+boundary. Distributed thresholds patterned uniform lines. On a 3072 × 3072
+voxel crop at 1,680 MiB, five alternating views restored 720, 1,920 and
+3,120 bricks respectively. Each trial matched its own automatic-budget
+images. Defer both approaches given the extra paging and GPU work.
 
 ## Release checks
 

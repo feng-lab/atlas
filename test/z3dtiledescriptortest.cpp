@@ -1203,15 +1203,6 @@ protected:
   }
 };
 
-TEST_F(ZVulkanBlockIdPlanTest, InteractiveCapUsesOnlyAvailableAttachments)
-{
-  EXPECT_EQ(Plan::volumeAttachments(8u, 0u), 8u);
-  EXPECT_EQ(Plan::volumeAttachments(8u, 3u), 3u);
-  EXPECT_EQ(Plan::volumeAttachments(2u, 4u), 2u);
-  EXPECT_THROW((void)Plan::volumeAttachments(0u, 0u), ZException);
-  EXPECT_THROW((void)Plan::volumeAttachments(9u, 1u), ZException);
-}
-
 TEST_F(ZVulkanBlockIdPlanTest, UniqueOutputIsBoundedByBothInputLanesAndInclusiveDomain)
 {
   const auto volume = Plan::make(17u, 16u, 2u, 1000000u, unique, limits);

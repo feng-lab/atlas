@@ -24,6 +24,7 @@ namespace {
 // Exercise the exact GLSL used by both renderers against the division-based traversal.
 using glm::floatBitsToUint;
 using glm::max;
+using glm::min;
 using glm::uintBitsToFloat;
 using glm::uvec3;
 using glm::vec3;
@@ -337,7 +338,9 @@ TEST(Z3DVolumeRefinementTest, GuardedOffsetsMatchDivisionAtBrickAndDirectoryFace
                        << "width " << width << ", span " << span << ", start " << start << ", voxel " << voxel);
           const uint32_t local = voxel - origin;
           const bool inside = !atlasOutsideBlock(uvec3(voxel), uvec3(origin), uvec3(local), uvec3(span));
+          const uint32_t extent = std::min(span, (lastVoxel + 1u) - origin);
           EXPECT_EQ(inside, voxel / width / bricksPerRegion == region);
+          EXPECT_EQ(atlasInClippedBlock(uvec3(voxel), uvec3(origin), uvec3(extent)), inside);
           if (inside) {
             EXPECT_EQ(local, voxel % span);
           }
@@ -415,6 +418,15 @@ TEST(Z3DVolumeRefinementTest, StableDemandCoversEveryBrickWithinOneSweep)
   checkSweep(3322, 1024, 24);
   checkSweep(7, 3, 1);
   checkSweep(12, 4, std::numeric_limits<int32_t>::max() - 3u);
+}
+
+TEST(Z3DVolumeRefinementTest, InteractiveCapUsesOnlyAvailableAttachments)
+{
+  EXPECT_EQ(blockIdAttachments(8u, 0u), 8u);
+  EXPECT_EQ(blockIdAttachments(8u, 3u), 3u);
+  EXPECT_EQ(blockIdAttachments(2u, 4u), 2u);
+  EXPECT_THROW((void)blockIdAttachments(0u, 0u), ZException);
+  EXPECT_THROW((void)blockIdAttachments(9u, 1u), ZException);
 }
 
 TEST(Z3DVolumeRefinementTest, MipReuseRequiresCompleteDiscoveryAndTimeToPassEveryBlocker)

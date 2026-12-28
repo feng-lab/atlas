@@ -35,6 +35,7 @@ const float atlasNextLevelT = 2.0;
 uniform sampler2DArray ray_entry_exit_tex_coord;
 #endif
 
+uniform bool first_round;
 uniform sampler2D last_ray_depth;
 uniform sampler2D last_color;
 
@@ -90,16 +91,6 @@ void markAuditContribution(in float selectedVoxelSize,
     }
   }
 }
-
-bool auditColorContributes(in vec4 color)
-{
-#ifdef ISO
-  float epsilon = 0.02;
-  return color.a >= iso_value - epsilon && color.a <= iso_value + epsilon;
-#else
-  return color.a > 0.0;
-#endif
-}
 #endif
 
 #ifdef MIP
@@ -134,7 +125,7 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
                               insufficientSampleCount,
                               level0SampleCount,
                               level0LimitedSampleCount,
-                              /*selectedLevel=*/0);
+                              /*selectedLevel=*/LEVEL_COUNT - 1);
 #endif
         ch1V = voxel;
         rayDepth = currentRayLength;
@@ -148,7 +139,7 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
                               insufficientSampleCount,
                               level0SampleCount,
                               level0LimitedSampleCount,
-                              /*selectedLevel=*/0);
+                              /*selectedLevel=*/LEVEL_COUNT - 1);
 #endif
         ch1V = voxel;
         rayDepth = currentRayLength;
@@ -158,17 +149,6 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
 #else
       vec4 color = texture(transfer_function, voxel);
 
-#ifdef SCREEN_SPACE_AUDIT_OUTPUT
-      if (auditColorContributes(color)) {
-        markAuditContribution(selectedVoxelSize,
-                              desiredVoxelSizeAtCurrentRayLength(zeFront, zeBack, currentRayLength),
-                              contributingSampleCount,
-                              insufficientSampleCount,
-                              level0SampleCount,
-                              level0LimitedSampleCount,
-                              /*selectedLevel=*/0);
-      }
-#endif
       if (color.a > 0.0) {
         color.a = atlasRaySampleOpacity(color.a, sampling_rate);
         result = COMPOSITING(result, color, currentRayLength, rayDepth);
@@ -177,6 +157,17 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
           finished = true;
         }
       }
+#ifdef SCREEN_SPACE_AUDIT_OUTPUT
+      if (atlasAuditContribution(color, result)) {
+        markAuditContribution(selectedVoxelSize,
+                              desiredVoxelSizeAtCurrentRayLength(zeFront, zeBack, currentRayLength),
+                              contributingSampleCount,
+                              insufficientSampleCount,
+                              level0SampleCount,
+                              level0LimitedSampleCount,
+                              /*selectedLevel=*/LEVEL_COUNT - 1);
+      }
+#endif
 #endif // MIP
 
       currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
@@ -255,8 +246,16 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
 #else
     vec4 color = texture(transfer_function, voxel);
 
+    if (color.a > 0.0) {
+      color.a = atlasRaySampleOpacity(color.a, sampling_rate);
+      result = COMPOSITING(result, color, currentRayLength, rayDepth);
+      if (result.a >= 1.0) {
+        result.a = 1.0;
+        finished = true;
+      }
+    }
 #ifdef SCREEN_SPACE_AUDIT_OUTPUT
-    if (auditColorContributes(color)) {
+    if (atlasAuditContribution(color, result)) {
       markAuditContribution(selectedVoxelSize,
                             desiredVoxelSizeAtCurrentRayLength(zeFront, zeBack, currentRayLength),
                             contributingSampleCount,
@@ -266,14 +265,6 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
                             curLevel);
     }
 #endif
-    if (color.a > 0.0) {
-      color.a = atlasRaySampleOpacity(color.a, sampling_rate);
-      result = COMPOSITING(result, color, currentRayLength, rayDepth);
-      if (result.a >= 1.0) {
-        result.a = 1.0;
-        finished = true;
-      }
-    }
 #endif // MIP
     currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
 #ifdef ATLAS_SAMPLE_LOD_TRANSITIONS
@@ -294,8 +285,12 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
 
 void main()
 {
-  vec2 lastRayDepth = texelFetch(last_ray_depth, ivec2(gl_FragCoord.xy), 0).xy;
-  vec4 result = texelFetch(last_color, ivec2(gl_FragCoord.xy), 0);
+  vec2 lastRayDepth = vec2(0.0);
+  vec4 result = vec4(0.0);
+  if (!first_round) {
+    lastRayDepth = texelFetch(last_ray_depth, ivec2(gl_FragCoord.xy), 0).xy;
+    result = texelFetch(last_color, ivec2(gl_FragCoord.xy), 0);
+  }
   float currentRayLength = lastRayDepth.x;
   float rayDepth = lastRayDepth.y;
   if (currentRayLength > 1.0) {

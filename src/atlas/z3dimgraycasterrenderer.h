@@ -366,7 +366,8 @@ private:
                                 float ze_to_screen_pixel_voxel_size,
                                 size_t totalChannels,
                                 Z3DPagedShader& raycasterVariants,
-                                RaycastExportMode exportMode = RaycastExportMode::Display);
+                                RaycastExportMode exportMode,
+                                Z3DScratchResourcePool::RenderTargetLease& accumulated);
 
   void render3DImageFast(Z3DEye eye, const std::vector<size_t>& visibleIdxs);
   [[nodiscard]] bool
@@ -379,7 +380,7 @@ private:
   [[nodiscard]] float benchmarkSelectedVoxelWorldSize() const;
   void bindRaySetupGL(Z3DShaderProgram& shader, Z3DEye eye) const;
 
-  void ensureRaycastAccumulators(Z3DEye eye);
+  void ensureVulkanRaycastAccumulator(Z3DEye eye);
   void releaseAllRaycastAccumulators();
 
 protected:
@@ -399,6 +400,7 @@ protected:
   std::unique_ptr<Z3DShaderProgram> m_scVolumeSliceWithTransferfunShader;
   std::unique_ptr<Z3DShaderProgram> m_image3DSliceWithTransferfunBlockIDsShader;
   std::unique_ptr<Z3DPagedShader> m_image3DSliceWithTransferfunShader;
+  std::unique_ptr<Z3DTexture> m_firstRoundTexture;
   std::unique_ptr<Z3DShaderProgram> m_image3DRaycasterBlockIDsShader;
   std::unique_ptr<Z3DPagedShader> m_image3DRaycasterShader;
   std::unique_ptr<Z3DPagedShader> m_image3DBenchmarkRawMIPShader;

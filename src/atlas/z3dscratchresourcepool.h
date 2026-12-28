@@ -533,15 +533,7 @@ public:
     return m_reuseStatsCounter;
   }
 
-private:
-  enum class ScratchAcquireKind
-  {
-    ExactReuse,
-    CompatibleReuse,
-    RetargetReuse,
-    NewSlot
-  };
-
+  // Includes free slots retained for reuse as well as active leases.
   struct ScratchUsageLiveCounts
   {
     uint64_t slots = 0;
@@ -550,6 +542,17 @@ private:
     uint64_t inUseTextures = 0;
     uint64_t residentSlots = 0;
     uint64_t residentTextures = 0;
+  };
+
+  [[nodiscard]] ScratchUsageLiveCounts scratchLiveCounts(RenderBackend backend, ScratchImageUsage usage) const;
+
+private:
+  enum class ScratchAcquireKind
+  {
+    ExactReuse,
+    CompatibleReuse,
+    RetargetReuse,
+    NewSlot
   };
 
   struct ScratchUsageReuseStats
@@ -717,7 +720,6 @@ private:
   void recordVulkanAllocationRecovery(ScratchImageUsage usage);
   void recordVulkanBudgetTrim(ScratchImageUsage usage, uint64_t slots);
   void recordVulkanEvictAll(ScratchImageUsage usage, uint64_t slots);
-  [[nodiscard]] ScratchUsageLiveCounts scratchLiveCounts(RenderBackend backend, ScratchImageUsage usage) const;
 
   template<typename Slot>
   void markSlotAcquired(Slot& slot)

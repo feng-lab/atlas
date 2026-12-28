@@ -1293,10 +1293,12 @@ Vulkan Block-ID Compaction
   The flush therefore counts each valid ID once per group and attachment. Only the GPU-unique method deduplicates
   across groups and attachments before emitting a list. Run `ZVulkanBlockIdCompactionTest.*` in
   `zvulkantileworkerpooltest` to check collisions, duplicates, sentinels and invalid-ID reporting on a device.
-- `ZVulkanBlockIdPlan` checks dispatch and storage limits before allocation. The interactive
-  `--atlas_volume_rendering_progressive_blockid_effective_attachments` cap defaults to two.
-  Zero uses all configured outputs. The ray traversal, fragment outputs, scratch lease and compaction
-  dispatches use the same count. Blocking captures always use the configured count (eight by default).
+- OpenGL and Vulkan choose the number of four-ID groups per ray before acquiring scratch storage.
+  `--atlas_volume_rendering_progressive_blockid_effective_attachments` limits interactive refinement.
+  Set it to zero to use all configured groups. Blocking captures always use the configured maximum.
+  OpenGL can grow a pooled framebuffer for a capture and use just the requested outputs on
+  subsequent interactive draws.
+  `ZVulkanBlockIdPlan` checks dispatch and storage limits before allocation.
 - The default method reserves one bit for each possible ID, including the unused zero bit, and a list
   of at most `min(maxBlockId, inputLanes)` IDs. A volume has four lanes per pixel and attachment.
   A slice or planar target has one active lane per pixel. The emit pass strides over the bitset when

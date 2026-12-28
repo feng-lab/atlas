@@ -36,6 +36,7 @@ const float atlasNextLevelT = 2.0;
 uniform sampler2DArray ray_entry_exit_tex_coord;
 #endif
 
+uniform bool first_round;
 uniform sampler2D last_ray_depth;
 uniform sampler2D last_color;
 
@@ -229,10 +230,11 @@ bool sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
 #ifndef MIP
   if (textureLod(transfer_function, 0.0, 0.0).a > 0.0) {
     uvec3 origin = coord * blockSize;
+    uvec3 extent = min(blockSize, dimensions - origin);
     for (int i = 0; i < atlasSamplesPerBlockPass; ++i) {
       compositeSample(0.0, t, result, rayDepth, finished);
       t = atlasNextRaySample(t, stepSize);
-      if (finished || !atlasSampleInBlock(origin, blockSize, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
+      if (finished || !atlasSampleInBlock(origin, extent, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
         return false;
       }
     }
@@ -245,8 +247,12 @@ bool sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
 
 void main()
 {
-  vec2 lastRayDepth = texelFetch(last_ray_depth, ivec2(gl_FragCoord.xy), 0).xy;
-  vec4 result = texelFetch(last_color, ivec2(gl_FragCoord.xy), 0);
+  vec2 lastRayDepth = vec2(0.0);
+  vec4 result = vec4(0.0);
+  if (!first_round) {
+    lastRayDepth = texelFetch(last_ray_depth, ivec2(gl_FragCoord.xy), 0).xy;
+    result = texelFetch(last_color, ivec2(gl_FragCoord.xy), 0);
+  }
   float currentRayLength = lastRayDepth.x;
   float rayDepth = lastRayDepth.y;
   if (currentRayLength > 1.0) {

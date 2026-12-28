@@ -22,6 +22,18 @@ float atlasRaySampleOpacity(float alpha, float rate)
   return opacity > 0.0 ? opacity : alpha / rate;
 }
 
+#ifdef SCREEN_SPACE_AUDIT_OUTPUT
+bool atlasAuditContribution(vec4 sampleColor, vec4 result)
+{
+#ifdef ISO
+  // A hit ends the ray. Use the actual decision after opacity correction.
+  return result.a > 0.0;
+#else
+  return sampleColor.a > 0.0;
+#endif
+}
+#endif
+
 vec4 compositeDVR(in vec4 curResult, in vec4 color, in float currentRayLength, inout float rayDepth)
 {
   if (rayDepth < 0.0)

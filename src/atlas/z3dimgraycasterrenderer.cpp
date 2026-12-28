@@ -18,7 +18,6 @@
 #include "z3dscratchresourcepool.h"
 #include "z3drenderglobalstate.h"
 #include "z3drenderervulkanbackend.h"
-#include "zvulkanblockidplan.h"
 #include "zvulkanresidencymanager.h"
 #include "zvulkantexture.h"
 #include <folly/OperationCancelled.h>
@@ -97,6 +96,13 @@ namespace {
 uint32_t volumeRoundLimit()
 {
   return volume_refinement::checkedRoundLimit(absl::GetFlag(FLAGS_atlas_volume_rendering_maximum_round));
+}
+
+uint32_t volumeBlockIdAttachments(const Z3DScratchResourcePool& pool, bool interactive)
+{
+  const auto cap =
+    interactive ? absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments) : 0u;
+  return volume_refinement::blockIdAttachments(pool.blockIdMaxAttachments(), cap);
 }
 
 void checkVolumeRefinementCapacity(const ImgRaycasterPayload& payload,
@@ -476,7 +482,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   if (!common.fastPathOnly) {
     // The preview only seeds the layer array. Round zero initializes the accumulators.
     if (!planarGeometry && common.channelIndexRaw >= 0) {
-      ensureRaycastAccumulators(eye);
+      ensureVulkanRaycastAccumulator(eye);
 
       if (common.roundIndexRaw > 0) {
         CHECK(m_lastRaycastAccum[eye].hasVulkanImage() && m_lastRaycastAccum[eye].descriptor.size == m_outputSize);
@@ -617,12 +623,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   const VulkanProgressivePhase phase = m_vulkanProgressivePhase[eye];
   switch (phase) {
     case VulkanProgressivePhase::BlockIdDiscovery: {
-      // Keep the same four-ID groups per ray with or without raster targets.
-      // Captures retain the full count even when interactive refinement is capped.
-      const uint32_t cap = common.interactiveProgressivePaging
-                             ? absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments)
-                             : 0u;
-      const auto attachments = ZVulkanBlockIdPlan::volumeAttachments(pool.blockIdMaxAttachments(), cap);
+      const auto attachments = volumeBlockIdAttachments(pool, common.interactiveProgressivePaging);
       const bool compute = absl::GetFlag(FLAGS_atlas_vk_compute_blockid_discovery) &&
                            !absl::GetFlag(FLAGS_atlas_benchmark_vk_blockid_compaction) &&
                            absl::GetFlag(FLAGS_atlas_vk_blockid_compaction_method) ==
@@ -1109,44 +1110,27 @@ void Z3DImgRaycasterRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend bac
   }
 }
 
-void Z3DImgRaycasterRenderer::ensureRaycastAccumulators(Z3DEye eye)
+void Z3DImgRaycasterRenderer::ensureVulkanRaycastAccumulator(Z3DEye eye)
 {
   CHECK_GT(m_outputSize.x, 0u);
   CHECK_GT(m_outputSize.y, 0u);
 
-  if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-    auto& pool = m_rendererBase.scratchPool();
-    // The first round starts from zero in the shaders. Subsequent rounds
-    // read the previous output retained by finalizeProgressiveRound().
-    if (m_round[eye] == 0) {
-      m_lastRaycastAccum[eye].release();
-    }
-    auto& current = m_currentRaycastAccum[eye];
-    if (!current.hasVulkanImage() || current.descriptor.size != m_outputSize) {
-      current.release();
-      current = pool.acquireRaycastAccumulatorRenderTarget(m_outputSize, RenderBackend::Vulkan);
-    }
-    return;
+  // The first round starts from zero in the shaders. Subsequent rounds
+  // read the previous output retained by finalizeProgressiveRound().
+  if (m_round[eye] == 0) {
+    m_lastRaycastAccum[eye].release();
   }
-
-  auto ensureGlLease = [&](Z3DScratchResourcePool::RenderTargetLease& lease) {
-    if (!lease || !lease.hasGLRenderTarget() || lease.renderTarget->size() != m_outputSize) {
-      lease.release();
-      m_rendererBase.acquirePersistentRaycastAccumulatorRenderTarget(lease, m_outputSize);
-    }
-  };
-
-  ensureGlLease(m_lastRaycastAccum[eye]);
-  ensureGlLease(m_currentRaycastAccum[eye]);
+  auto& current = m_currentRaycastAccum[eye];
+  if (!current.hasVulkanImage() || current.descriptor.size != m_outputSize) {
+    current.release();
+    current = m_rendererBase.scratchPool().acquireRaycastAccumulatorRenderTarget(m_outputSize, RenderBackend::Vulkan);
+  }
 }
 
 void Z3DImgRaycasterRenderer::finalizeProgressiveRound(Z3DEye eye, bool lastRound, size_t channelCount)
 {
+  CHECK(m_rendererBase.activeBackend() == RenderBackend::Vulkan);
   std::swap(m_lastRaycastAccum[eye], m_currentRaycastAccum[eye]);
-
-  if (m_rendererBase.activeBackend() != RenderBackend::Vulkan) {
-    return;
-  }
 
   m_vulkanProgressivePhase[eye] = VulkanProgressivePhase::BlockIdDiscovery;
   if (!renderingStarted(eye)) {
@@ -2091,7 +2075,6 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
 #endif
 
   if (progressive) {
-    ensureRaycastAccumulators(eye);
     CHECK(m_channelIdx[eye] >= 0 && m_channelIdx[eye] < static_cast<int>(visibleIdxs.size()))
       << m_channelIdx[eye] << " " << visibleIdxs.size();
 
@@ -2123,7 +2106,8 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
                                                     ze_to_screen_pixel_voxel_size,
                                                     visibleIdxs.size(),
                                                     *m_image3DRaycasterShader,
-                                                    RaycastExportMode::Display);
+                                                    RaycastExportMode::Display,
+                                                    m_lastRaycastAccum[eye]);
     maybeCancel(cancellationToken);
 
     auto* lastTarget = m_lastRaycastAccum[eye].renderTarget;
@@ -2175,7 +2159,6 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
       m_img->setReadStatsSink(nullptr);
     }
 
-    ensureRaycastAccumulators(eye);
     layerLease = m_rendererBase.scratchPool().acquireLayerArrayRenderTarget(m_outputSize,
                                                                             static_cast<uint32_t>(visibleIdxs.size()));
     // VLOG(1) << "lease acquired";
@@ -2191,7 +2174,8 @@ double Z3DImgRaycasterRenderer::render3DImage(Z3DEye eye, const std::vector<size
                                                         ze_to_screen_pixel_voxel_size,
                                                         visibleIdxs.size(),
                                                         *m_image3DRaycasterShader,
-                                                        RaycastExportMode::Display);
+                                                        RaycastExportMode::Display,
+                                                        m_lastRaycastAccum[eye]);
 #if defined(__linux__)
         if (debugTextureOutput) {
           auto* debugTarget = m_lastRaycastAccum[eye].renderTarget;
@@ -2292,7 +2276,8 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
                                                        float ze_to_screen_pixel_voxel_size,
                                                        size_t totalChannels,
                                                        Z3DPagedShader& raycasterVariants,
-                                                       RaycastExportMode exportMode)
+                                                       RaycastExportMode exportMode,
+                                                       Z3DScratchResourcePool::RenderTargetLease& accumulated)
 {
   // Raw MIP and screen-space audit also enter here. Refresh before block discovery.
   if (m_pagedShaderKey != pagedShaderKey()) {
@@ -2312,11 +2297,24 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   LOG(INFO) << "channel " << c << " round " << round;
   ZBenchTimer bt(fmt::format("render 3D image channel {} round {}", c, round));
 
-  ensureRaycastAccumulators(eye);
-  auto* lastTarget = m_lastRaycastAccum[eye].renderTarget;
-  auto* currentTarget = m_currentRaycastAccum[eye].renderTarget;
-  CHECK(lastTarget);
-  CHECK(currentTarget);
+  // Each channel starts at zero, including captures with their own round counter.
+  // Keep the completed target per eye. Only a resumed draw needs a separate output.
+  const bool firstRound = round == 0;
+  const bool audit = exportMode == RaycastExportMode::ScreenSpaceAudit;
+  if (audit) {
+    CHECK(firstRound);
+  } else if (firstRound && (!accumulated.hasGLRenderTarget() || accumulated.renderTarget->size() != m_outputSize)) {
+    accumulated.release();
+    m_rendererBase.acquirePersistentRaycastAccumulatorRenderTarget(accumulated, m_outputSize);
+  }
+  CHECK(accumulated.hasGLRenderTarget() && accumulated.renderTarget->size() == m_outputSize);
+  // Both samplers still need valid bindings when the shader skips the fetches.
+  if (!m_firstRoundTexture) {
+    m_firstRoundTexture =
+      std::make_unique<Z3DTexture>(GL_TEXTURE_2D, GLint(GL_RGBA8), glm::uvec3(1u), GL_RGBA, GL_UNSIGNED_BYTE);
+  }
+  auto* lastDepth = firstRound ? m_firstRoundTexture.get() : accumulated.renderTarget->attachment(GL_COLOR_ATTACHMENT1);
+  auto* lastColor = firstRound ? m_firstRoundTexture.get() : accumulated.renderTarget->attachment(GL_COLOR_ATTACHMENT0);
 
   maybeCancelFirstProgressiveRound();
   maybeCancel(cancellationToken);
@@ -2331,29 +2329,13 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
     GL_COLOR_ATTACHMENT6,
     GL_COLOR_ATTACHMENT7,
   };
+  static_assert(std::size(drawBuffers) == volume_refinement::maxBlockIdAttachments);
 
-  if (round == 0) {
-    lastTarget->bind();
-    glDrawBuffers(2, drawBuffers);
-    lastTarget->clear();
-    lastTarget->release();
-  }
-
-  // Acquire multi-attachment Block ID RT via scratch pool.
-  //
-  // For interactive progressive rendering, reduce the number of attachments used for missing-block
-  // discovery to shorten each progressive round (fewer block IDs captured per pixel => fewer blocks
-  // paged per round). This improves time-to-next-frame but may require more rounds to converge.
-  // Discovery indexes full-size depth and ray endpoints by fragment coordinate.
-  auto blockLease = scratchPool.acquireBlockIdRenderTarget(lastTarget->size(), -1, /*scale=*/1.0);
-  uint32_t effectiveAttachments = blockLease.attachments;
-  if (progressive) {
-    const uint32_t cap = absl::GetFlag(FLAGS_atlas_volume_rendering_progressive_blockid_effective_attachments);
-    if (cap != 0u) {
-      effectiveAttachments = std::min(effectiveAttachments, cap);
-    }
-  }
-  effectiveAttachments = std::max<uint32_t>(1u, effectiveAttachments);
+  // Request only the outputs we will read. The pool can grow this slot for
+  // a later capture. Discovery still needs the full ray buffer extent.
+  const auto attachments = volumeBlockIdAttachments(scratchPool, progressive);
+  auto blockLease = scratchPool.acquireBlockIdRenderTarget(m_outputSize, static_cast<int>(attachments), /*scale=*/1.0);
+  const auto effectiveAttachments = blockLease.attachments;
   const auto capacity = m_img->numCachedImages(c);
   const auto first =
     exportMode == RaycastExportMode::Display && !shouldBenchmarkZ3DBlockIdCollectors()
@@ -2375,7 +2357,8 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
     glDrawBuffers(static_cast<GLsizei>(effectiveAttachments), drawBuffers);
     glClear(GL_COLOR_BUFFER_BIT);
     m_img->bindFullResBlockIDsShader(shader, c);
-    shader.bindTexture("last_ray_depth", lastTarget->attachment(GL_COLOR_ATTACHMENT1));
+    shader.setUniform("first_round", firstRound);
+    shader.bindTexture("last_ray_depth", lastDepth);
     renderScreenQuad(*m_VAO, shader);
     blockLease.renderTarget->release();
     shader.release();
@@ -2433,7 +2416,12 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
     }
   }
 
-  // render channels one by one
+  Z3DScratchResourcePool::RenderTargetLease next;
+  if (!firstRound) {
+    next = scratchPool.acquireRaycastAccumulatorRenderTarget(m_outputSize);
+  }
+  auto* currentTarget = firstRound ? accumulated.renderTarget : next.renderTarget;
+
   auto& raycasterShader = m_img->bindFullResRenderShader(raycasterVariants, c);
 
   raycasterShader.setUniform("ze_to_zw_b", ze_to_zw_b);
@@ -2442,8 +2430,9 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
 
   bindRaySetupGL(raycasterShader, eye);
 
-  raycasterShader.bindTexture("last_color", lastTarget->attachment(GL_COLOR_ATTACHMENT0));
-  raycasterShader.bindTexture("last_ray_depth", lastTarget->attachment(GL_COLOR_ATTACHMENT1));
+  raycasterShader.setUniform("first_round", firstRound);
+  raycasterShader.bindTexture("last_color", lastColor);
+  raycasterShader.bindTexture("last_ray_depth", lastDepth);
 
   if (m_compositingModeValue == ImgCompositingMode::IsoSurface) {
     raycasterShader.setUniform("iso_value", m_isoValue);
@@ -2462,11 +2451,11 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   }
 
   currentTarget->bind();
-  glDrawBuffers(2, drawBuffers);
+  glDrawBuffers(audit ? 1 : 2, drawBuffers);
   currentTarget->clear();
 
   m_img->bindFullResRenderTextures(raycasterShader, c);
-  if (exportMode != RaycastExportMode::RawMIP) {
+  if (exportMode == RaycastExportMode::Display || (audit && !isMIPFamilyMode(m_compositingModeValue))) {
     CHECK(c < m_transferFunctions.size());
     CHECK(m_transferFunctions[c] != nullptr);
     if (auto* tex = transferTextureGL(*m_transferFunctions[c])) {
@@ -2482,7 +2471,9 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
   bt.recordEvent("render image");
   STOP_AND_VLOG(bt)
 
-  finalizeProgressiveRound(eye, lastRound, totalChannels);
+  if (!firstRound) {
+    accumulated = std::move(next);
+  }
   return lastRound;
 }
 
@@ -2673,7 +2664,8 @@ ScreenSpaceSufficiencyAudit Z3DImgRaycasterRenderer::aggregateScreenSpaceAudit(c
 float Z3DImgRaycasterRenderer::benchmarkSelectedVoxelWorldSize() const
 {
   if (m_img && !m_img->voxelWorldSizesLevels().empty()) {
-    return m_img->voxelWorldSizesLevels().front();
+    // The fast path samples the resident preview when refinement is disabled.
+    return m_img->voxelWorldSizesLevels().back();
   }
   CHECK(m_benchmarkSelectedVoxelWorldSizeHint.has_value())
     << "Benchmark screen-space audit requires a selected voxel world size hint for resident volumes.";
@@ -2724,6 +2716,7 @@ bool Z3DImgRaycasterRenderer::render3DImageFastScreenSpaceAudit(Z3DEye eye,
   m_scBenchmarkScreenSpaceAuditShader->setUniform("ze_to_zw_a", a);
   m_scBenchmarkScreenSpaceAuditShader->setUniform("ze_to_screen_pixel_voxel_size", zeToScreenPixelVoxelSize);
   m_scBenchmarkScreenSpaceAuditShader->setUniform("selected_voxel_world_size", benchmarkSelectedVoxelWorldSize());
+  m_scBenchmarkScreenSpaceAuditShader->setUniform("selected_level_zero", !m_img->isVolumeDownsampled());
   bindRaySetupGL(*m_scBenchmarkScreenSpaceAuditShader, eye);
 
   if (m_compositingModeValue == ImgCompositingMode::IsoSurface) {
@@ -2736,7 +2729,11 @@ bool Z3DImgRaycasterRenderer::render3DImageFastScreenSpaceAudit(Z3DEye eye,
   }
 
   m_scBenchmarkScreenSpaceAuditShader->setUniform("sampling_rate", m_samplingRateValue);
-  bindVolumeAndTransferFunc(*m_scBenchmarkScreenSpaceAuditShader, visibleIdxs[0]);
+  if (isMIPFamilyMode(m_compositingModeValue)) {
+    bindVolumeOnly(*m_scBenchmarkScreenSpaceAuditShader, visibleIdxs[0]);
+  } else {
+    bindVolumeAndTransferFunc(*m_scBenchmarkScreenSpaceAuditShader, visibleIdxs[0]);
+  }
   renderScreenQuad(*m_VAO, *m_scBenchmarkScreenSpaceAuditShader);
   m_scBenchmarkScreenSpaceAuditShader->release();
 
@@ -2790,7 +2787,6 @@ bool Z3DImgRaycasterRenderer::saveRawMIPImage(Z3DEye eye, const QString& path, s
   const float ze_to_screen_pixel_voxel_size =
     volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
 
-  ensureRaycastAccumulators(eye);
   const uint32_t maxRounds = volumeRoundLimit();
   for (uint32_t round = 0; round < maxRounds; ++round) {
     const bool lastRound = render3DImageForOneRound(eye,
@@ -2802,7 +2798,8 @@ bool Z3DImgRaycasterRenderer::saveRawMIPImage(Z3DEye eye, const QString& path, s
                                                     ze_to_screen_pixel_voxel_size,
                                                     visibleIdxs.size(),
                                                     *m_image3DBenchmarkRawMIPShader,
-                                                    RaycastExportMode::RawMIP);
+                                                    RaycastExportMode::RawMIP,
+                                                    m_lastRaycastAccum[eye]);
     if (lastRound) {
       break;
     }
@@ -2862,7 +2859,11 @@ bool Z3DImgRaycasterRenderer::screenSpaceSufficiencyAudit(Z3DEye eye,
   const float ze_to_screen_pixel_voxel_size =
     volumePixelScale(pixelEyeSpaceSize, n, sceneState.devicePixelRatio, viewState.eyes[MonoEye].isPerspective);
 
-  ensureRaycastAccumulators(eye);
+  // Counts can exceed one even for MIP. The normalized display accumulator
+  // would clamp each count to one, turning sample totals into pixel totals.
+  auto auditLease = m_rendererBase.scratchPool().acquireTempRenderTarget2D(m_outputSize,
+                                                                           ScratchFormat::RGBA32F,
+                                                                           ScratchFormat::Depth32F);
   const bool lastRound = render3DImageForOneRound(eye,
                                                   visibleIdxs[0],
                                                   /*round=*/0,
@@ -2872,19 +2873,15 @@ bool Z3DImgRaycasterRenderer::screenSpaceSufficiencyAudit(Z3DEye eye,
                                                   ze_to_screen_pixel_voxel_size,
                                                   visibleIdxs.size(),
                                                   *m_image3DBenchmarkScreenSpaceAuditShader,
-                                                  RaycastExportMode::ScreenSpaceAudit);
+                                                  RaycastExportMode::ScreenSpaceAudit,
+                                                  auditLease);
   if (!lastRound) {
     error =
       "screen-space audit requires a warm page cache and single-round completion, but additional paging rounds were needed";
     return false;
   }
 
-  auto* lastTarget = m_lastRaycastAccum[eye].renderTarget;
-  if (lastTarget == nullptr) {
-    error = "screen-space audit missing final raycast accumulator";
-    return false;
-  }
-  audit = aggregateScreenSpaceAudit(*lastTarget->attachment(GL_COLOR_ATTACHMENT0));
+  audit = aggregateScreenSpaceAudit(*auditLease.renderTarget->attachment(GL_COLOR_ATTACHMENT0));
   return true;
 }
 
@@ -2959,6 +2956,7 @@ void Z3DImgRaycasterRenderer::destroyResources()
   m_scVolumeSliceWithTransferfunShader.reset();
   m_image3DSliceWithTransferfunBlockIDsShader.reset();
   m_image3DSliceWithTransferfunShader.reset();
+  m_firstRoundTexture.reset();
   m_image3DRaycasterBlockIDsShader.reset();
   m_image3DRaycasterShader.reset();
   m_image3DBenchmarkRawMIPShader.reset();

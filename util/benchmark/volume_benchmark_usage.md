@@ -885,10 +885,11 @@ Use the render driver to compare, for each ROI and mode:
 - `coarse_l1`: resident ROI downsampled by `2x` in XY, upscaled back to the native scene footprint
 - `coarse_l2`: resident ROI downsampled by `4x` in XY, upscaled back to the native scene footprint
 
-Launch Atlas first:
+The raw MIP and screen-space audit exports require OpenGL. Launch Atlas with both enabled.
 
 ```bash
 ~/code/atlas/build/Release/src/atlas/Atlas.app/Contents/MacOS/Atlas \
+  --atlas_default_render_backend=opengl \
   --atlas_log_benchmark_render_timings \
   --atlas_enable_benchmark_raw_mip_export \
   --atlas_enable_benchmark_screen_space_sufficiency_audit
@@ -1032,6 +1033,16 @@ Current fidelity metrics:
 - screen-space audit summaries from `ExportScreenSpaceSufficiencyAudit3D`
 
 Current screen-space audit interpretation:
+
+- Check that the reference fits in GPU memory and each image has contributing pixels.
+  Compare level-zero fractions within the adaptive volume. Each standalone coarse
+  control has its own level zero. Sufficiency measures voxel size relative to a
+  screen pixel. Use image comparisons to assess preservation of intensity peaks.
+- In MIP, each strict increase in the running maximum counts as a contributing sample.
+  A ray with several increases still contributes just one pixel. The resident preview
+  of a downsampled image counts as a coarse level, even if it is the only level displayed.
+  Rerun older paged audits before comparing sample fractions. The previous output
+  clamped counts to one per pixel and credited preview samples to level zero.
 
 - `sufficient_*` metrics are most useful for forced coarse controls (`coarse_l1`,
   `coarse_l2`), where they directly show how often the chosen source resolution
