@@ -1978,9 +1978,13 @@ Notes
     for equality. Loading scene colors or switching animation keys must refresh a changed table even when
     the channel and image remain the same. The image supplied to the histogram editor during rendering
     has its own change signal so attaching it does not cancel an otherwise valid preview.
-    Histogram workers retain immutable channel pixels independently of the editor. Keep one scan active
-    per editor and publish the plot and bounds together only for the current image. A domain edit must
-    publish both endpoints together and preserve their precision when the controls refresh.
+    Histogram workers retain immutable channel pixels independently of the editor. Only start scans
+    while the editor is visible. Keep at most one scan active per editor and publish the plot and
+    bounds together only for the current image. A domain edit must publish both endpoints together
+    and preserve their precision when the controls refresh.
+    Refresh both display range limits and values together. A reply from the rendering thread must
+    never overwrite a newer pending edit. Intensity scaling requires a nonzero interval, even for
+    constant images. Other spans, such as cuts, can select a single plane.
   - Both backends call `volume_refinement::finishChannelAfterDraw` with the paging result and round-limit
     condition separately. A CLI export warns once per process only if the limit ends refinement before
     discovery can confirm completion. A full discovery buffer can leave completion uncertain even when

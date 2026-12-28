@@ -71,6 +71,7 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QDoubleSpinBox>
 #include <QContextMenuEvent>
 #include <QDialog>
 #include <QEvent>
@@ -5608,6 +5609,24 @@ void checkPagedChannelRangeEdits(RenderBackend backend)
   };
   const auto initial = capture(255., true, 2);
   const auto edited = capture(128., true, 1);
+  // A collapsed interval from a scene or a control must not invalidate
+  // the current mapping or reach a zero-width transfer function.
+  EXPECT_EQ(capture(0., true, 0), edited);
+  ZDoubleSpanParameter* range = nullptr;
+  for (auto* parameter : engine.parametersOfViewSetting(id)) {
+    if (parameter->name() == QStringLiteral("Channel 1 Display Range")) {
+      range = qobject_cast<ZDoubleSpanParameter*>(parameter);
+    }
+  }
+  ASSERT_NE(range, nullptr);
+  ASSERT_EQ(range->get(), glm::dvec2(0., 128.));
+  std::unique_ptr<QWidget> widget(range->createWidget());
+  const auto boxes = widget->findChildren<QDoubleSpinBox*>();
+  ASSERT_EQ(boxes.size(), 2);
+  boxes[1]->setValue(0.);
+  EXPECT_EQ(boxes[1]->value(), 128.);
+  EXPECT_EQ(boxes[0]->maximum(), 128.);
+  EXPECT_EQ(range->get(), glm::dvec2(0., 128.));
   ASSERT_EQ(initial.size(), QSize(64, 64));
   ASSERT_EQ(edited.size(), initial.size());
   EXPECT_GT(qRed(edited.pixel(32, 32)), qRed(initial.pixel(32, 32)));
@@ -5616,6 +5635,29 @@ void checkPagedChannelRangeEdits(RenderBackend backend)
   EXPECT_NE(hidden, edited);
   EXPECT_EQ(capture(255., false, 0), hidden);
   EXPECT_EQ(capture(255., true, 1), initial);
+
+  const auto constantPath = directory.filePath(QStringLiteral("constant.nim"));
+  ZImg constant(ZImgInfo(16, 16, 16, 1, 1, 4, VoxelFormat::Float));
+  constant.fill(42.f);
+  constant.save(constantPath, FileFormat::HDF5Img);
+  ZImgPack pack(ZImgSource(constantPath, ZImgRegion(), 0, FileFormat::HDF5Img));
+  ASSERT_EQ(pack.rangeMin(), 42.);
+  ASSERT_EQ(pack.rangeMax(), 42.);
+  Z3DImgFilter filter(engine.globalParas());
+  filter.setData(pack);
+  const auto* span = qobject_cast<ZDoubleSpanParameter*>(filter.parameter(QStringLiteral("Channel 1 Display Range")));
+  ASSERT_NE(span, nullptr);
+  EXPECT_LT(span->lowerValue(), span->upperValue());
+  EXPECT_GE(span->upperValue(), 42.);
+
+  const auto invalidPath = directory.filePath(QStringLiteral("invalid-bounds.nim"));
+  constant.fill(std::numeric_limits<float>::quiet_NaN());
+  constant.save(invalidPath, FileFormat::HDF5Img);
+  ZImgPack invalid(ZImgSource(invalidPath, ZImgRegion(), 0, FileFormat::HDF5Img));
+  QSignalSpy errors(&filter, &Z3DImgFilter::renderingError);
+  filter.setData(invalid);
+  EXPECT_EQ(errors.count(), 1);
+  EXPECT_FALSE(filter.isReady(MonoEye));
 }
 
 TEST(ZVulkanImagePagingTest, RangeEditsPreserveOtherChannels)

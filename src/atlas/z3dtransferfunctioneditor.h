@@ -146,6 +146,7 @@ protected Q_SLOTS:
   void reset();
 
 protected:
+  void showEvent(QShowEvent* event) override;
   QLayout* createMappingLayout();
 
   Z3DTransferFunctionParameter* m_transferFunction = nullptr;

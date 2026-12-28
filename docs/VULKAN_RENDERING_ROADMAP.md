@@ -2362,6 +2362,36 @@ editor displayed the final histogram in all 40. With replacements spaced
 renders. The last edit took 33–90 ms to reach the final plot because an
 active scan can finish before the latest one starts.
 
+### Interactive display range edits at 4K
+
+On the M5 Pro, an offscreen 3840 × 2160 Qt canvas rendered opaque MIP while
+the lower bound advanced from 0 to 20 at 16 ms intervals. Each row covers
+eight sequences, split between spin box steps and absolute edits, with run
+order reversed across processes. The histogram editor was closed. All 64
+final images matched a single edit to the same range on the same backend.
+
+Times are medians in milliseconds. The response column measures the longest
+wait in each sequence from an edit to the UI receiving its parameter change.
+The final paint column measures time from the last edit until Qt painted the
+last distinct image. Neither measures GPU time or display scanout.
+
+| Volume | Backend | Refinement | Longest response | Final paint |
+| --- | --- | --- | ---: | ---: |
+| Paged | Vulkan | Current | 41.4 | 70.4 |
+| Paged | Vulkan | Wait for idle | 9.4 | 70.0 |
+| Paged | Vulkan | Yield between passes | 9.2 | 80.7 |
+| Paged | OpenGL | Current | 180.6 | 342.4 |
+| Paged | OpenGL | Wait for idle | 37.9 | 203.9 |
+| Paged | OpenGL | Yield between passes | 38.6 | 207.4 |
+| Resident | Vulkan | Current | 67.1 | 115.3 |
+| Resident | OpenGL | Current | 139.3 | 255.5 |
+
+Both alternatives were experiments. Reusing the 32 ms navigation idle timer
+increased median channel preview replacements from 9.5 to 13 on Vulkan and
+from 5 to 9 on OpenGL. Keep the current schedule while investigating how to
+interrupt obsolete refinement without extra conversions or delaying single
+edits. Measure resident volume conversion separately.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

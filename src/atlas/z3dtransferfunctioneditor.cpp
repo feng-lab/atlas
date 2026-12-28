@@ -924,6 +924,11 @@ Z3DTransferFunctionEditor::Z3DTransferFunctionEditor(Z3DTransferFunctionParamete
   createWidgets();
   createConnections();
   updateFromTransferFunction();
+}
+
+void Z3DTransferFunctionEditor::showEvent(QShowEvent* event)
+{
+  QWidget::showEvent(event);
   imageChanged();
 }
 
@@ -1108,7 +1113,9 @@ void Z3DTransferFunctionEditor::domainMaxSpinBoxChanged(double max)
 
 void Z3DTransferFunctionEditor::imageChanged()
 {
-  auto image = m_transferFunction->image();
+  // Closing a reusable editor hides it. Drop superseded pixels while hidden
+  // and pick up the latest image when the window is shown again.
+  auto image = isVisible() ? m_transferFunction->image() : nullptr;
   if (image == m_image) {
     return;
   }
@@ -1133,8 +1140,10 @@ void Z3DTransferFunctionEditor::startHistogram()
     watcher->deleteLater();
     m_histogramRunning = false;
     if (image != m_image) {
-      if (m_image && !m_image->isEmpty()) {
+      if (isVisible() && m_image && !m_image->isEmpty()) {
         startHistogram();
+      } else {
+        m_image.reset();
       }
       return;
     }

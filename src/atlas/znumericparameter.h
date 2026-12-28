@@ -1026,6 +1026,8 @@ Q_SIGNALS:
 
   void upperValueWillChange(double);
 
+  void spanWillChange(double lower, double upper);
+
   void rangeChanged(double min, double max);
 
 protected:

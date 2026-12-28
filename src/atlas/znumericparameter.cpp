@@ -6,6 +6,9 @@
 #include "zclickablelabel.h"
 #include "zspanslider.h"
 #include <QBoxLayout>
+#include <QCoreApplication>
+#include <QPointer>
+#include <QSignalBlocker>
 #include <QGroupBox>
 #include <QLabel>
 
@@ -2342,6 +2345,7 @@ void ZDoubleSpanParameter::setUpperValue(double v)
 // Read-only hook: emit per-endpoint willChange; never mutate 'value'.
 void ZDoubleSpanParameter::beforeChange(const glm::dvec2& value)
 {
+  Q_EMIT spanWillChange(value[0], value[1]);
   if (value[0] != m_value[0]) {
     Q_EMIT lowerValueWillChange(value[0]);
   }
@@ -2367,14 +2371,12 @@ QWidget* ZDoubleSpanParameter::actualCreateWidget(QWidget* parent)
     }
 
     auto sb1 = new ZDoubleSpinBox();
+    sb1->setDecimals(m_decimal);
     sb1->setRange(m_min, m_value[1]);
     sb1->setValue(m_value[0]);
     sb1->setSingleStep(m_step);
-    sb1->setDecimals(m_decimal);
     sb1->setPrefix(m_prefix);
     sb1->setSuffix(m_suffix);
-    connect(sb1, qOverload<double>(&ZDoubleSpinBox::valueChanged), this, &ZDoubleSpanParameter::setLowerValue);
-    connect(this, &ZDoubleSpanParameter::lowerValueWillChange, sb1, &ZDoubleSpinBox::setValueBlockSignals);
     if (m_nameOfEachValue.at(0).isEmpty()) {
       lo->addWidget(sb1);
     } else {
@@ -2392,14 +2394,12 @@ QWidget* ZDoubleSpanParameter::actualCreateWidget(QWidget* parent)
       }
     }
     auto sb2 = new ZDoubleSpinBox();
+    sb2->setDecimals(m_decimal);
     sb2->setRange(m_value[0], m_max);
     sb2->setValue(m_value[1]);
     sb2->setSingleStep(m_step);
-    sb2->setDecimals(m_decimal);
     sb2->setPrefix(m_prefix);
     sb2->setSuffix(m_suffix);
-    connect(sb2, qOverload<double>(&ZDoubleSpinBox::valueChanged), this, &ZDoubleSpanParameter::setUpperValue);
-    connect(this, &ZDoubleSpanParameter::upperValueWillChange, sb2, &ZDoubleSpinBox::setValueBlockSignals);
     if (m_nameOfEachValue.at(1).isEmpty()) {
       lo->addWidget(sb2);
     } else {
@@ -2416,8 +2416,46 @@ QWidget* ZDoubleSpanParameter::actualCreateWidget(QWidget* parent)
         lo->addLayout(hlo);
       }
     }
-    connect(sb1, qOverload<double>(&ZDoubleSpinBox::valueChanged), sb2, &ZDoubleSpinBox::setMinimum);
-    connect(sb2, qOverload<double>(&ZDoubleSpinBox::valueChanged), sb1, &ZDoubleSpinBox::setMaximum);
+    // Apply both endpoints together. One end of a new span can lie beyond
+    // the old limit of the other, for example when switching animation keys.
+    auto pending = std::make_shared<size_t>(0);
+    const auto display = [sb1, sb2, pending](double lower, double upper) {
+      if (*pending != 0) {
+        return;
+      }
+      const QSignalBlocker blockLower(sb1);
+      const QSignalBlocker blockUpper(sb2);
+      sb1->setMaximum(upper);
+      sb2->setMinimum(lower);
+      sb1->setValue(lower);
+      sb2->setValue(upper);
+    };
+    connect(this, &ZDoubleSpanParameter::spanWillChange, w, display);
+
+    // Edits may queue on the rendering thread. An earlier reply must not
+    // roll back a newer step. Only the UI thread accesses the pending count.
+    const auto bind = [=, this](ZDoubleSpinBox* box, auto setter) {
+      connect(box, &QDoubleSpinBox::valueChanged, w, [pending] {
+        ++*pending;
+      });
+      connect(box,
+              &QDoubleSpinBox::valueChanged,
+              this,
+              [this, pending, display, setter, widget = QPointer(w)](double value) {
+                (this->*setter)(value);
+                // A rejected edit has no change signal. Always return the accepted span.
+                QMetaObject::invokeMethod(QCoreApplication::instance(), [pending, display, widget, span = m_value] {
+                  --*pending;
+                  if (widget) {
+                    display(span.x, span.y);
+                  }
+                });
+              });
+    };
+    connect(sb1, &QDoubleSpinBox::valueChanged, sb2, &QDoubleSpinBox::setMinimum);
+    connect(sb2, &QDoubleSpinBox::valueChanged, sb1, &QDoubleSpinBox::setMaximum);
+    bind(sb1, &ZDoubleSpanParameter::setLowerValue);
+    bind(sb2, &ZDoubleSpanParameter::setUpperValue);
     lo->setContentsMargins(0, 0, 0, 0);
     w->setLayout(lo);
     return w;

@@ -40,6 +40,24 @@ namespace nim {
 
 namespace {
 
+// Keep the DoubleSpan scene and animation type. Other spans (such as cuts)
+// can legitimately collapse to a single plane, but intensity scaling cannot.
+class ChannelDisplayRange final : public ZDoubleSpanParameter
+{
+public:
+  using ZDoubleSpanParameter::ZDoubleSpanParameter;
+
+protected:
+  void makeValid(glm::dvec2& value) const override
+  {
+    ZDoubleSpanParameter::makeValid(value);
+    if (!(value.x < value.y)) {
+      LOG(WARNING) << "Ignoring empty display range for " << name().toStdString();
+      value = get();
+    }
+  }
+};
+
 Z3DPagingCacheBudget pagingCacheBudget(Z3DRendererBase& renderer)
 {
   // The canonical GPU controls image fit and preview resolution. Each worker owns its cache allocations.
@@ -422,20 +440,28 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
       }
     }
 
-    std::vector<glm::dvec2> drs;
-    if (packFor3D->imgInfo().isType<uint8_t>()) {
-      drs = std::vector<glm::dvec2>(packFor3D->imgInfo().numChannels, glm::dvec2(0, 255));
-    } else if (packFor3D->hasMinMax() && packFor3D->maxIntensity() > packFor3D->minIntensity()) {
-      drs = std::vector<glm::dvec2>(
-        packFor3D->imgInfo().numChannels,
-        glm::dvec2(packFor3D->minIntensity() + (packFor3D->maxIntensity() - packFor3D->minIntensity()) * 0.02,
-                   packFor3D->maxIntensity()));
-    } else {
-      drs = std::vector<glm::dvec2>(
-        packFor3D->imgInfo().numChannels,
-        glm::dvec2(packFor3D->rangeMin() + (packFor3D->rangeMax() - packFor3D->rangeMin()) * 0.02,
-                   packFor3D->rangeMax()));
+    glm::dvec2 limits(packFor3D->rangeMin(), packFor3D->rangeMax());
+    if (!std::isfinite(limits.x) || !std::isfinite(limits.y) || limits.x > limits.y) {
+      throw ZException("The image has invalid intensity bounds.");
     }
+    // A constant floating-point image has only one measured value. Keep
+    // the normalized interval available and include the measured value.
+    if (limits.x == limits.y) {
+      limits = {std::min(0., limits.x), std::max(1., limits.y)};
+    }
+    glm::dvec2 initialRange = limits;
+    if (packFor3D->imgInfo().isType<uint8_t>()) {
+      initialRange = {0., 255.};
+    } else {
+      if (packFor3D->hasMinMax() && packFor3D->maxIntensity() > packFor3D->minIntensity()) {
+        initialRange = {packFor3D->minIntensity(), packFor3D->maxIntensity()};
+      }
+      initialRange.x += (initialRange.y - initialRange.x) * 0.02;
+      if (!(initialRange.x < initialRange.y)) {
+        throw ZException("The image intensity range cannot be represented.");
+      }
+    }
+    const std::vector<glm::dvec2> drs(packFor3D->imgInfo().numChannels, initialRange);
 
     // Paging needs nonzero spacing even when attaching an image mid-animation. Initialize the hidden
     // image with unit spacing until changeCoordTransform() supplies its first non-collapsed scale.
@@ -462,10 +488,10 @@ void Z3DImgFilter::setData(const ZImgPack& imgPack)
         QColor(0, 0, 0),
         QColor(m_3dImg->channelColor(c).r, m_3dImg->channelColor(c).g, m_3dImg->channelColor(c).b));
       m_doubleChannelRangeParas.emplace_back(
-        std::make_unique<ZDoubleSpanParameter>(QString("Channel %1 Display Range").arg(c + 1),
-                                               drs[c],
-                                               packFor3D->rangeMin(),
-                                               packFor3D->rangeMax()));
+        std::make_unique<ChannelDisplayRange>(QString("Channel %1 Display Range").arg(c + 1),
+                                              drs[c],
+                                              limits.x,
+                                              limits.y));
       m_doubleChannelRangeParas.back()->setStyle("SPINBOX");
       if (packFor3D->imgInfo().voxelFormat != VoxelFormat::Float) {
         m_doubleChannelRangeParas.back()->setDecimal(0);

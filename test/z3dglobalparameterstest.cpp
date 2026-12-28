@@ -6,13 +6,17 @@
 #include "z3dtransferfunctioneditor.h"
 #include "zcolormap.h"
 #include "zimg.h"
+#include "znumericparameter.h"
 #include "zparameteranimation.h"
 
 #include <gtest/gtest.h>
 #include <QApplication>
 #include <QDoubleSpinBox>
+#include <QFutureWatcher>
 #include <QLabel>
 #include <QPushButton>
+#include <QSemaphore>
+#include <QThread>
 #include <QThreadPool>
 #include <cstdint>
 #include <numeric>
@@ -113,17 +117,76 @@ TEST(Z3DColorLookupTest, DomainEditsPublishOnlyCompleteRanges)
   }
 }
 
-TEST(Z3DColorLookupTest, EditorPublishesLatestHistogramAndExactFit)
+class OffscreenApplication
 {
   int argc = 3;
-  char name[] = "lookup";
-  char platform[] = "-platform";
-  char offscreen[] = "offscreen";
-  char* argv[] = {name, platform, offscreen, nullptr};
-  std::unique_ptr<QApplication> app;
-  if (!QApplication::instance()) {
-    app = std::make_unique<QApplication>(argc, argv);
+  QByteArray name = "lookup";
+  QByteArray platform = "-platform";
+  QByteArray offscreen = "offscreen";
+  char* argv[4] = {name.data(), platform.data(), offscreen.data(), nullptr};
+  std::unique_ptr<QApplication> app = QApplication::instance() ? nullptr : std::make_unique<QApplication>(argc, argv);
+};
+
+TEST(Z3DColorLookupTest, SpanControlsApplyBothLimitsAndPreserveQueuedSteps)
+{
+  OffscreenApplication app;
+  QThread thread;
+  auto* span = new ZDoubleSpanParameter(QStringLiteral("Range"), {10., 100.}, 0., 255.);
+  span->setStyle(QStringLiteral("SPINBOX"));
+  span->setSingleStep(1.);
+  std::unique_ptr<QWidget> widget(span->createWidget());
+  const auto boxes = widget->findChildren<QDoubleSpinBox*>();
+  ASSERT_EQ(boxes.size(), 2);
+  for (auto next : {glm::dvec2(150., 200.), glm::dvec2(0., 5.), glm::dvec2(10., 100.)}) {
+    span->set(next);
+    EXPECT_EQ(boxes[0]->value(), next.x);
+    EXPECT_EQ(boxes[0]->maximum(), next.y);
+    EXPECT_EQ(boxes[1]->value(), next.y);
+    EXPECT_EQ(boxes[1]->minimum(), next.x);
   }
+
+  // Hold the model between edits. Deliver the first reply after the second click.
+  span->moveToThread(&thread);
+  QObject::connect(&thread, &QThread::finished, span, &QObject::deleteLater);
+  thread.start();
+  QSemaphore entered, release;
+  boxes[0]->stepUp();
+  QMetaObject::invokeMethod(
+    span,
+    [&] {
+      entered.release();
+      release.acquire();
+    },
+    Qt::QueuedConnection);
+  EXPECT_TRUE(entered.tryAcquire(1, 10000));
+  boxes[0]->stepUp();
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+  EXPECT_EQ(boxes[0]->value(), 12.);
+  boxes[0]->stepUp();
+  release.release();
+  double applied = 0.;
+  QMetaObject::invokeMethod(
+    span,
+    [&] {
+      applied = span->lowerValue();
+    },
+    Qt::BlockingQueuedConnection);
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+  EXPECT_EQ(applied, 13.);
+  EXPECT_EQ(boxes[0]->value(), applied);
+
+  // A reply can outlive the panel that submitted the last edit.
+  boxes[1]->stepDown();
+  widget.reset();
+  QMetaObject::invokeMethod(span, [] {}, Qt::BlockingQueuedConnection);
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+  thread.quit();
+  thread.wait();
+}
+
+TEST(Z3DColorLookupTest, EditorPublishesLatestHistogramAndExactFit)
+{
+  OffscreenApplication app;
   struct Editor : Z3DTransferFunctionEditor
   {
     using Z3DTransferFunctionEditor::Z3DTransferFunctionEditor;
@@ -136,6 +199,7 @@ TEST(Z3DColorLookupTest, EditorPublishesLatestHistogramAndExactFit)
   };
   Z3DTransferFunctionParameter transfer(QStringLiteral("Lookup"));
   Editor editor(&transfer);
+  editor.show();
   auto* fit = editor.m_fitDomainToDataButton;
   EXPECT_FALSE(fit->isEnabled());
 
@@ -222,6 +286,18 @@ TEST(Z3DColorLookupTest, EditorPublishesLatestHistogramAndExactFit)
   QCoreApplication::sendPostedEvents();
   EXPECT_FALSE(fit->isEnabled());
   EXPECT_EQ(editor.m_dataMaxValueLabel->text(), QStringLiteral("-"));
+
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  editor.close();
+  transfer.setImage(first);
+  transfer.setImage(latest);
+  EXPECT_TRUE(editor.findChildren<QFutureWatcherBase*>().isEmpty());
+  editor.show();
+  ASSERT_TRUE(waitForScan());
+  QCoreApplication::sendPostedEvents();
+  EXPECT_TRUE(fit->isEnabled());
+  EXPECT_EQ(editor.m_dataMinValueLabel->text(), QStringLiteral("0.2"));
+  EXPECT_EQ(editor.m_dataMaxValueLabel->text(), QStringLiteral("0.8"));
 }
 
 TEST(Z3DColorLookupTest, MovedMapStillTracksEdits)

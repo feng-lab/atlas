@@ -1142,7 +1142,7 @@ Atlas uses a classical **trackball/orbit** camera controller centered on the cam
 
 For an image object, **Show Channel N** toggles a channel. **Channel N Display Range** sets the intensity
 interval for both the preview and the full-resolution view. Narrow the interval to see more contrast in dim
-structures. The source data stays unchanged.
+structures. If the two bounds meet, Atlas keeps the previous range. The source data stays unchanged.
 
 Click the preview beside **Transfer Function N** to open the transfer function editor.
 
