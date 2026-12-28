@@ -186,6 +186,8 @@ Image Management
     A Neuroglancer preview refreshes every channel because a missing chunk can become available.
   - Array layer limits cap the channel count. `Z3DImg::channelTexture()` creates each
     OpenGL texture on demand and refreshes it when the channel's generation changes.
+    Large volumes and previews upload in groups of complete planes through a bounded
+    pixel unpack buffer. Each channel retains its existing texture format and sampler.
   - `Z3DImg::switchRendererBackend` drops the old uploader and context-bound textures. Even when both
     backends use the same grid, the new textures start empty and require fresh page mappings.
 - Paging caches
@@ -321,11 +323,10 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
   2) If the page table block is not mapped: allocate it (LRU) via `insertPageTableBlockToCache`, zero its entries, update the page directory entry and count. File: src/atlas/z3dimg.cpp:825
   3) If the brick is empty by threshold (`isEmptyBlock`), mark the page table entry as `m_emptyPageTableEntry`.
   4) Otherwise, stage a pendingTask for the brick.
-  5) Read bricks async via `ZImgPack::readRegionToImgAsync(...)` and upload:
-     - Queue‑based async path (default) copies CPU results to `updateSubImage` directly
-       - Files: src/atlas/z3dimg.cpp:1116, 1159
-     - PBO path (optional for large batches) maps a GL pixel buffer and copies once before per‑brick `updateSubImage`
-       - Files: src/atlas/z3dimg.cpp:1196, 1230
+  5) Read bricks asynchronously. In `Z3DImg::readAndUploadImageBlocksGL`, batches below the
+     configured threshold stream directly from the CPU queue. Other batches stage the completed
+     reads in an OpenGL pixel unpack buffer. If staging fails, unbind the buffer before passing
+     client pointers to `updateSubImage`. With the buffer bound, OpenGL interprets them as offsets.
   6) Invalidate/evict victims: `insertImageBlockToCache` updates the page table entry to point at the new atlas position; evicted bricks clear their page table entry and decrement the owning page directory counter
      - File: src/atlas/z3dimg.cpp:879
   7) Upload updated page directory and page table caches to GPU textures if any changes occurred

@@ -6,7 +6,6 @@
 #include "z3dpagingcachebudget.h"
 #include "z3dtypes.h"
 #include "z3dtexture.h"
-#include "z3dvertexbufferobject.h"
 #include "zbbox.h"
 #include "zfolly.h"
 
@@ -487,8 +486,6 @@ private:
   std::vector<ChannelResources> m_channelResources;
   size_t m_nChannels = 0;
   bool m_isVolumeDownsampled;
-
-  std::unique_ptr<Z3DVertexBufferObject> m_PBO;
 
   std::vector<glm::dvec2> m_channelDisplayRanges;
 

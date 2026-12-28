@@ -19,6 +19,7 @@
 #include "z3dscratchresourcepool.h"
 #include "z3dswcview.h"
 #include "z3dtexture.h"
+#include "z3dvertexbufferobject.h"
 #include "z3dtiledescriptor.h"
 #include "z3dtransferfunction.h"
 #include "z3dtransformparameter.h"
@@ -5674,6 +5675,57 @@ TEST(Z3DImagePagingTest, OpenGLRangeEditsPreserveOtherChannels)
     GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test paged range edits";
   }
   checkPagedChannelRangeEdits(RenderBackend::OpenGL);
+}
+
+TEST(Z3DImagePagingTest, OpenGLResidentChannelUploadsPreservePixelsAndUnpackBinding)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test resident volume uploads";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded(RenderBackend::OpenGL);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::OpenGL);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("resident.tif"));
+  // Odd row length, distinct consecutive planes and a partial final upload.
+  ZImg source(ZImgInfo(513, 257, 71));
+  auto* pixels = source.channelData(0);
+  for (size_t i = 0; i < source.byteNumber(); ++i) {
+    pixels[i] = static_cast<uint8_t>(i + i / source.width());
+  }
+  source.save(path, FileFormat::Tiff);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+  constexpr uint64_t mib = 1024 * 1024;
+  std::vector<glm::dvec2> ranges(1, glm::dvec2(0., 255.));
+  Z3DImg image(pack, glm::vec3(1.f), ranges, {64 * mib, mib});
+  ASSERT_FALSE(image.isVolumeDownsampled());
+
+  Z3DVertexBufferObject sentinel;
+  sentinel.bind(GL_PIXEL_UNPACK_BUFFER);
+  GLint expectedBinding = 0;
+  glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &expectedBinding);
+  ASSERT_NE(expectedBinding, 0);
+  std::vector<uint8_t> actual(source.byteNumber());
+  for (const double lower : {0., 37., 0.}) {
+    SCOPED_TRACE(lower);
+    ranges.front().x = lower;
+    image.setChannelDisplayRanges(ranges);
+    const auto* texture = image.channelTexture(0);
+    ASSERT_NE(texture, nullptr);
+    GLint binding = 0;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &binding);
+    EXPECT_EQ(binding, expectedBinding);
+    texture->downloadTextureToBuffer(GL_RED, GL_UNSIGNED_BYTE, actual.data());
+    const auto expected = image.channelImageShared(0);
+    ASSERT_EQ(expected->channelByteNumber(), actual.size());
+    EXPECT_TRUE(std::equal(actual.begin(), actual.end(), expected->channelData(0)));
+  }
+  sentinel.release(GL_PIXEL_UNPACK_BUFFER);
 }
 
 void runVolumeCapacitySmoke(bool compute, int size)

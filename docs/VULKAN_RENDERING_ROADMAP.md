@@ -2517,6 +2517,51 @@ faster to 2.0% slower. The 16-bit batches tended to be slightly slower.
 Each build ran six times in alternating orders. All 46,080 padded bricks
 matched their respective scalar references.
 
+### Resident volume uploads during display range edits
+
+On the M5 Pro, the 4K LSM workload above updated 98 MiB per changed
+channel. An OpenGL pixel unpack buffer reused across groups of planes
+outperformed both direct client uploads and a full-channel buffer.
+Staging 4–32 MiB at a time gave similar results. Keep staging bounded
+and leave small textures on the direct path.
+
+With four launches per build in alternating order against `5d45bfa2`,
+median time to the last distinct Qt paint fell from 91.7 to 45.7 ms
+for one edit and from 129.3 to 41.1 ms after 20 edits at 16 ms intervals.
+The burst produced ten distinct paints, up from five. The last paint
+also arrived sooner at 8, 25, 33 and 50 ms intervals. All 112 settled
+canvas images matched the two reference states for the original and
+adjusted ranges.
+
+Four direct 4K exports per build and workload gave these median
+rendering times after frame zero, excluding file encoding. All 104
+OpenGL frame pairs and 60 paging records matched.
+
+| Range edits | Before (ms) | After (ms) |
+| --- | ---: | ---: |
+| Resident LSM, one channel | 91.6 | 38.5 |
+| Resident LSM, three channels | 204.3 | 60.6 |
+| Full-resolution paged NIM, one channel | 386.6 | 377.0 |
+
+On the paged NIM, median time to the final paint after rapid edits fell
+from 301.7 to 249.6 ms across three launches per build. Releasing the
+408 MiB brick buffer took a median 69.9 ms over seven transfers in one
+instrumented export. The directory and table updates took 0.23 ms.
+Include buffer release in the brick upload interval. The wait can move
+between rendering stages, so use end-to-end times for comparisons.
+After correcting the timer boundary, two more paired runs measured
+391.1 versus 380.3 ms per warm frame. The paged export benefit is small.
+
+With staging deliberately unavailable, all 21 OpenGL frames matched
+the normal path across the LSM, paged NIM and 30 GiB close-up. Recheck
+buffer reuse stalls on discrete GPUs.
+
+In separate Vulkan trials, parallelizing the host copy reduced median
+upload time from 3.93 to 3.07 ms. Splitting the upload across submissions
+saved less. The parallel copy reduced warm rendering time by about 4%
+for one and three edited channels, but could add a paint and delay the
+final image during rapid edits. Keep the existing Vulkan upload path.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

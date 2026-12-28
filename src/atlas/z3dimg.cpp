@@ -8,6 +8,7 @@
 #include "z3dperfcollector.h"
 #include "z3drenderglobalstate.h"
 #include "z3dtexture.h"
+#include "z3dvertexbufferobject.h"
 #include "z3dvolumerefinement.h"
 #include "zvulkanimageblockuploader.h"
 #include "zbenchtimer.h"
@@ -127,6 +128,45 @@ bool equalUvec3(const glm::uvec3& lhs, const glm::uvec3& rhs)
   return lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z;
 }
 
+// A bound pixel unpack buffer turns every client pointer (including nullptr)
+// into a byte offset. Start in client mode and restore the caller's binding.
+class ScopedPixelUnpack
+{
+public:
+  ScopedPixelUnpack()
+  {
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &m_previous);
+    if (m_previous) {
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+  }
+
+  ~ScopedPixelUnpack()
+  {
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_previous);
+  }
+
+  [[nodiscard]] bool stage(size_t bytes, const void* pixels)
+  {
+    m_buffer.emplace();
+    m_buffer->bind(GL_PIXEL_UNPACK_BUFFER);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, pixels, GL_STREAM_DRAW);
+    // Check a fresh store. The debug callback can consume the GL error.
+    GLint64 allocated = 0;
+    glGetBufferParameteri64v(GL_PIXEL_UNPACK_BUFFER, GL_BUFFER_SIZE, &allocated);
+    if (allocated == static_cast<GLint64>(bytes)) {
+      return true;
+    }
+    m_buffer->release(GL_PIXEL_UNPACK_BUFFER);
+    LOG(WARNING) << "Could not stage " << bytes << " bytes for texture upload, using client memory";
+    return false;
+  }
+
+private:
+  GLint m_previous = 0;
+  std::optional<Z3DVertexBufferObject> m_buffer;
+};
+
 std::unique_ptr<Z3DTexture> createChannelTexture(const ZImg& image)
 {
   glm::uvec3 dimensions(image.width(), image.height(), image.depth());
@@ -155,14 +195,33 @@ std::unique_ptr<Z3DTexture> createChannelTexture(const ZImg& image)
   // edge replication differences during linear filtering in the fast raycaster path.
   // Keep 2D textures on edge clamp so we do not change slice/image behavior here.
   const GLint wrap = dimensions.z > 1 ? GLint(GL_CLAMP_TO_BORDER) : GLint(GL_CLAMP_TO_EDGE);
+  ScopedPixelUnpack unpack;
+  // Reuse a bounded staging buffer for whole planes of large resident volumes
+  // and previews. Small images go directly to the texture.
+  constexpr size_t stagingBytes = 8 * 1024 * 1024;
+  const size_t planeBytes = image.planeByteNumber();
+  const bool useSlabs = dimensions.z > 1 && image.channelByteNumber() >= stagingBytes && planeBytes <= stagingBytes;
+  const auto* pixels = image.channelData(0);
   auto texture = std::make_unique<Z3DTexture>(internalFormat,
                                               dimensions,
                                               format,
                                               dataType,
-                                              image.channelData(0),
+                                              useSlabs ? nullptr : pixels,
                                               GLint(GL_LINEAR),
                                               GLint(GL_LINEAR),
                                               wrap);
+  if (useSlabs) {
+    const auto planes = static_cast<uint32_t>(stagingBytes / planeBytes);
+    if (unpack.stage(planes * planeBytes, nullptr)) {
+      for (uint32_t z = 0; z < dimensions.z; z += planes) {
+        const auto count = std::min(planes, dimensions.z - z);
+        glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, count * planeBytes, image.planeData(z));
+        texture->updateSubImage({0, 0, z}, {dimensions.x, dimensions.y, count}, nullptr);
+      }
+    } else {
+      texture->updateImage(pixels);
+    }
+  }
   if (wrap == GLint(GL_CLAMP_TO_BORDER)) {
     texture->setBorderColor(glm::vec4(0.0f));
   }
@@ -258,7 +317,6 @@ Z3DImg::Z3DImg(const ZImgPack& imgPack,
   m_nChannels = m_imgPack.imgInfo().numChannels;
   m_volumeGenerations.assign(m_nChannels, 0);
   m_pageCacheGenerations.assign(m_nChannels, 0);
-  m_PBO.reset();
   m_lastPagingLodStatsLogTimes.assign(m_nChannels, std::chrono::steady_clock::time_point{});
 
 #if 0
@@ -1215,6 +1273,7 @@ Z3DImg::PageFillResult Z3DImg::updateAndUploadPageDirectoryCaches(const std::vec
       if (m_vulkanImageBlockUploader) {
         m_vulkanImageBlockUploader->uploadPageCaches(*this, c, update, bt);
       } else {
+        ScopedPixelUnpack unpack;
         m_channelPageDirectoryTextures[c]->updateImage(m_channelPageDirectories[c].data());
         update.directoryBytes = static_cast<uint64_t>(pageDirectoryView(c).size_bytes());
 
@@ -1477,7 +1536,6 @@ void Z3DImg::switchRendererBackend(RenderBackend backend, Z3DPagingCacheBudget b
 {
   // The previous backend may already have destroyed the uploader. Drop all context-bound state.
   m_vulkanImageBlockUploader = nullptr;
-  m_PBO.reset();
   if (backend == RenderBackend::Vulkan) {
     for (auto& channel : m_channelResources) {
       channel.texture.reset();
@@ -1839,29 +1897,10 @@ size_t Z3DImg::readAndUploadImageBlocksGL(size_t c,
   //    VLOG(1) << "number of priorities: " << static_cast<int>(p->getNumPriorities());
   //  }
 
-  uint8_t* pboPtr = nullptr;
-  std::vector<uint8_t> pboLocalBuffer;
-  if (pendingTasks.size() >= absl::GetFlag(FLAGS_atlas_number_of_blocks_to_use_PBO_threashold)) {
-    if (!m_PBO) {
-      m_PBO = std::make_unique<Z3DVertexBufferObject>();
-    }
-    m_PBO->bind(GL_PIXEL_UNPACK_BUFFER);
-    glBufferData(GL_PIXEL_UNPACK_BUFFER, blockSizeInByte * pendingTasks.size(), nullptr, GL_STREAM_DRAW);
-    pboPtr = (uint8_t*)glMapBuffer(GL_PIXEL_UNPACK_BUFFER, GL_WRITE_ONLY);
-    if (!pboPtr) {
-      LOG(WARNING) << "glMapBuffer failed on PBO";
-    } else {
-      pboLocalBuffer.resize(blockSizeInByte * pendingTasks.size());
-    }
-  }
-  auto pboGuard = folly::makeGuard([=, this]() {
-    if (m_PBO) {
-      m_PBO->release(GL_PIXEL_UNPACK_BUFFER);
-    }
-  });
-
-  if (!pboPtr) {
+  const char* uploadEvent = "image blocks uploading";
+  if (pendingTasks.size() < absl::GetFlag(FLAGS_atlas_number_of_blocks_to_use_PBO_threashold)) {
     maybeCancel(cancellationToken);
+    ScopedPixelUnpack unpack;
 
     folly::UMPSCQueue<std::tuple<size_t, std::shared_ptr<ZImg>, std::optional<std::string>>, true> imgQueue;
 #if 1
@@ -1969,107 +2008,38 @@ size_t Z3DImg::readAndUploadImageBlocksGL(size_t c,
     // Ensure the reader finished and propagate any unexpected failures.
     std::move(readFuture).get();
     CHECK(remainingBlocksToUpload == 0) << "3D paging block reader ended before delivering all blocks";
-    bt.recordEvent("image blocks uploading");
   } else {
-    // use PBO
-    std::vector<std::optional<std::string>> failureMessages;
-    { // scope for glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-      auto bufferGuard = folly::makeGuard([]() {
-        glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-      });
+    maybeCancel(cancellationToken);
+    std::vector<std::optional<std::string>> failureMessages(pendingTasks.size());
+    std::vector<uint8_t> pixels(blockSizeInByte * pendingTasks.size());
+    try {
+      folly::coro::blockingWait(folly::coro::co_withCancellation(
+        cancellationToken,
+        readImageBlocksToBufferAsync(c, pendingTasks, resInfo, pixels.data(), failureMessages)));
 
-      maybeCancel(cancellationToken);
-
-      CHECK(m_blockUploadingBatchSize > 0);
-      failureMessages.resize(pendingTasks.size());
-
-#if 1
-      try {
-        folly::coro::blockingWait(folly::coro::co_withCancellation(
-          cancellationToken,
-          readImageBlocksToBufferAsync(c, pendingTasks, resInfo, pboLocalBuffer.data(), failureMessages)));
-
-        for (size_t i = 0; i < pendingTasks.size(); ++i) {
-          if (failureMessages[i].has_value()) {
-            recordPagingFailure(std::get<0>(pendingTasks[i]), *failureMessages[i]);
-          }
+      for (size_t i = 0; i < pendingTasks.size(); ++i) {
+        if (failureMessages[i].has_value()) {
+          recordPagingFailure(std::get<0>(pendingTasks[i]), *failureMessages[i]);
         }
       }
-      catch (const folly::OperationCancelled&) {
-        // co_withCancellation reports cancellation via folly::OperationCancelled.
-        // Translate to Atlas' cancellation type so higher-level paging/rendering
-        // code can handle it consistently.
-        throw ZCancellationException();
-      }
-#else
-      size_t taskIdx = 0;
-      while (taskIdx < pendingTasks.size()) {
-        maybeCancel(cancellationToken);
-
-        size_t numberOfTasks = std::min(m_blockUploadingBatchSize, pendingTasks.size() - taskIdx);
-        std::vector<folly::Future<folly::Unit>> blockFutures;
-        blockFutures.reserve(numberOfTasks);
-        size_t finalTaskIdx = taskIdx + numberOfTasks;
-        for (; taskIdx < finalTaskIdx; ++taskIdx) {
-          const auto& pageTableEntryKey = std::get<0>(pendingTasks[taskIdx]);
-          auto pageTableEntryPtr = std::get<1>(pendingTasks[taskIdx]);
-          glm::uvec4 blockImagePos = pageTableEntryKey * glm::uvec4(m_imageBlockSize, 1);
-          blockFutures.push_back(folly::via(cpuExecutor, [=, this, &resInfo, &pboLocalBuffer]() {
-            return m_imgPack
-              .readRegionToImg(m_levelScales[blockImagePos.w].x,
-                               m_levelScales[blockImagePos.w].z,
-                               index_t(blockImagePos.x) - index_t(m_imageBlockSizePad.x) / 2,
-                               index_t(blockImagePos.y) - index_t(m_imageBlockSizePad.y) / 2,
-                               index_t(blockImagePos.z) - index_t(m_imageBlockSizePad.z) / 2,
-                               c,
-                               0,
-                               resInfo,
-                               m_channelDisplayRanges[c].x,
-                               m_channelDisplayRanges[c].y,
-                               cancellationToken)
-              .thenValueInline([=, this, &pboLocalBuffer](std::shared_ptr<ZImg>&& img) {
-                maybeCancel(cancellationToken);
-                if (!img) {
-                  *pageTableEntryPtr = m_emptyPageTableEntry;
-                } else {
-                  std::copy_n(img->channelData(0), blockSizeInByte, pboLocalBuffer.data() + taskIdx * blockSizeInByte);
-                }
-              });
-          }));
-        }
-        auto f = folly::collect(blockFutures).via(cpuExecutor).thenValueInline([=](auto&&) {
-          maybeCancel(cancellationToken);
-          LOG(INFO) << fmt::format("finish block {}", taskIdx);
-        });
-
-        const auto executorStatusLogInterval =
-          std::chrono::seconds(absl::GetFlag(FLAGS_atlas_log_folly_global_executor_status_interval_in_seconds));
-        while (!f.wait(executorStatusLogInterval).isReady()) {
-          maybeCancel(cancellationToken);
-
-          auto poolStats = p->getPoolStats();
-          LOG(INFO) << fmt::format("pending/total task count: {}/{}, active/idle thread count: {}/{}",
-                                   poolStats.pendingTaskCount,
-                                   poolStats.totalTaskCount,
-                                   poolStats.activeThreadCount,
-                                   poolStats.idleThreadCount);
-        }
-      }
-#endif
-
-      maybeCancel(cancellationToken);
-
-      //      if (true) {
-      //        auto [minv, maxv] = std::ranges::minmax_element(pboLocalBuffer);
-      //        if (*maxv > 200) {
-      //          CHECK(false) << *maxv << " " << *minv;
-      //        }
-      //      }
-      std::copy_n(pboLocalBuffer.data(), pboLocalBuffer.size(), pboPtr);
-      clearAndDeallocate(pboLocalBuffer);
-      LOG(INFO) << "image blocks reading finished.";
-      bt.recordEvent("image blocks reading to PBO");
     }
+    catch (const folly::OperationCancelled&) {
+      // co_withCancellation reports cancellation via folly::OperationCancelled.
+      // Translate to Atlas' cancellation type so higher-level paging/rendering
+      // code can handle it consistently.
+      throw ZCancellationException();
+    }
+
+    maybeCancel(cancellationToken);
+    // Keep the completed reads for client uploads if staging fails.
+    ScopedPixelUnpack unpack;
+    const bool staged = unpack.stage(pixels.size(), pixels.data());
+    if (staged) {
+      clearAndDeallocate(pixels);
+      uploadEvent = "PBO uploading";
+    }
+    LOG(INFO) << "image blocks reading finished.";
+    bt.recordEvent(staged ? "image blocks reading to PBO" : "image blocks reading");
 
     for (size_t i = 0; i < pendingTasks.size(); ++i) {
       maybeCancel(cancellationToken);
@@ -2083,13 +2053,15 @@ size_t Z3DImg::readAndUploadImageBlocksGL(size_t c,
         continue;
       }
       insertImageBlockToCache(c, pageTableEntryKey, *pageTableEntryPtr);
-      m_channelImageCacheTextures[c]->updateSubImage(pageTableEntryPtr->xyz(),
-                                                     imageBlockSize,
-                                                     (const void*)(i * blockSizeInByte));
+      const size_t offset = i * blockSizeInByte;
+      const void* data = staged ? reinterpret_cast<const void*>(offset) : pixels.data() + offset;
+      m_channelImageCacheTextures[c]->updateSubImage(pageTableEntryPtr->xyz(), imageBlockSize, data);
     }
-    bt.recordEvent("PBO uploading");
   }
 
+  // Releasing the unpack buffer can wait for pending transfers. Include that
+  // wait here so it is not attributed to the next page-table update.
+  bt.recordEvent(uploadEvent);
   return emptyBlockCount;
 }
 
@@ -2354,6 +2326,7 @@ void Z3DImg::ensureGLPagingTexturesForChannel(size_t c)
   }
 
   if (!m_channelPageDirectoryTextures[c] || m_channelPageDirectoryTextures[c]->dimension() != m_pageDirectorySize) {
+    ScopedPixelUnpack unpack;
     m_channelPageDirectoryTextures[c] = std::make_unique<Z3DTexture>(GL_TEXTURE_3D,
                                                                      GLint(GL_RGBA32UI),
                                                                      m_pageDirectorySize,
@@ -2365,6 +2338,7 @@ void Z3DImg::ensureGLPagingTexturesForChannel(size_t c)
   }
 
   if (!m_channelPageTableCacheTextures[c] || m_channelPageTableCacheTextures[c]->dimension() != m_pageTableCacheSize) {
+    ScopedPixelUnpack unpack;
     m_channelPageTableCacheTextures[c] = std::make_unique<Z3DTexture>(GL_TEXTURE_3D,
                                                                       GLint(GL_RGBA32UI),
                                                                       m_pageTableCacheSize,
@@ -2376,6 +2350,7 @@ void Z3DImg::ensureGLPagingTexturesForChannel(size_t c)
   }
 
   if (!m_channelImageCacheTextures[c] || m_channelImageCacheTextures[c]->dimension() != imageCacheDimensions) {
+    ScopedPixelUnpack unpack;
     m_channelImageCacheTextures[c] = std::make_unique<Z3DTexture>(GLint(GL_R8),
                                                                   imageCacheDimensions,
                                                                   GL_RED,
