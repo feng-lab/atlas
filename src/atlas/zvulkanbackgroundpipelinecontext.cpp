@@ -44,6 +44,11 @@ void ZVulkanBackgroundPipelineContext::record(Z3DRendererBase& renderer,
   key.orientation = payload.orientation;
   key.colorFormats = formats.colorFormats;
   key.depthFormat = formats.depthFormat;
+  if (batch.pass.depthAttachment && batch.pass.depthAttachment->loadOp == LoadOp::Clear) {
+    CHECK(key.depthFormat.has_value());
+    CHECK_EQ(batch.pass.depthAttachment->clearValue.depth, 1.0f);
+    key.initializeDepth = true;
+  }
 
   auto& pipeline = ensurePipeline(key);
 
@@ -112,8 +117,11 @@ ZVulkanBackgroundPipelineContext::ensurePipeline(const PipelineKey& key)
   auto pipeline = device.createPipeline(*shader, vertexInput, vk::PrimitiveTopology::eTriangleStrip);
   pipeline->setAttachmentFormats(key.colorFormats, key.depthFormat);
   pipeline->setCullMode(vk::CullModeFlagBits::eNone);
-  pipeline->setDepthTestEnable(false);
-  pipeline->setDepthWriteEnable(false);
+  // On UHD 630 via MoltenVK a later volume blend can sample a cleared depth as zero
+  // unless the background shader explicitly writes it. Preserve loaded depth.
+  pipeline->setDepthTestEnable(key.initializeDepth);
+  pipeline->setDepthWriteEnable(key.initializeDepth);
+  pipeline->setDepthCompareOp(vk::CompareOp::eAlways);
   pipeline->setColorBlendAttachments(
     std::vector<vk::PipelineColorBlendAttachmentState>(key.colorFormats.size(),
                                                        vulkan::toVkBlendAttachment(BlendState{})));

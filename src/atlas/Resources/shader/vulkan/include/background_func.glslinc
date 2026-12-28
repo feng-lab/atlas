@@ -29,5 +29,6 @@ void fragment_func(out vec4 fragColor, out float fragDepth)
     fragColor = vec4(0,0,0,1);
   }
 
-  fragDepth = gl_FragCoord.z;
+  // Match the depth clear exactly. The shared fullscreen quad sits just inside the far plane.
+  fragDepth = 1.0;
 }

@@ -39,10 +39,11 @@ private:
     BackgroundGradientOrientation orientation = BackgroundGradientOrientation::BottomToTop;
     std::vector<vk::Format> colorFormats;
     std::optional<vk::Format> depthFormat;
+    bool initializeDepth = false;
 
     auto tie() const
     {
-      return std::tie(mode, orientation, colorFormats, depthFormat);
+      return std::tie(mode, orientation, colorFormats, depthFormat, initializeDepth);
     }
 
     bool operator<(const PipelineKey& rhs) const

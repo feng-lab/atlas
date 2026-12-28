@@ -6600,12 +6600,22 @@ auto addMeshLodTestSource(ZDoc& doc, const QString& root, bool splitRows = false
   return store;
 }
 
+using TestTriangle = std::array<glm::vec3, 3>;
+
+// Decode the fixture's quantized vertices independently of the LOD loader.
+TestTriangle meshLodTestTriangle(float x, float width)
+{
+  constexpr float midpoint = 512.f / 1023.f;
+  constexpr float z = 96.f * midpoint;
+  return TestTriangle{
+    {{x, 0.f, z}, {x + width * midpoint, 96.f, z}, {x + width, 0.f, z}}
+  };
+}
+
 // The fixtures below contain disjoint, single-layer triangles. Check both
 // images against the projected edges, including gaps and the interiors of
 // translucent surfaces. Clipping a triangle to a tile can change which side
 // of an edge a sample falls on after rasterizer subpixel rounding.
-using TestTriangle = std::array<glm::vec3, 3>;
-
 void checkMeshCoverage(const QImage& full,
                        const QImage& tiled,
                        const Z3DCamera& camera,
@@ -6694,15 +6704,8 @@ void runMeshLodTileFragments(RenderBackend backend)
   ASSERT_GT(qAlpha(reference.pixel(42, 120)), 0);
   ASSERT_EQ(qAlpha(reference.pixel(160, 120)), 0);
   ASSERT_GT(qAlpha(reference.pixel(278, 120)), 0);
-  // Decode the fixture's quantized vertices independently of the LOD loader.
-  const auto fragment = [](float x) {
-    constexpr float midpoint = 512.f / 1023.f;
-    constexpr float z = 96.f * midpoint;
-    return TestTriangle{
-      {{x, 0.f, z}, {x + 32.f * midpoint, 96.f, z}, {x + 32.f, 0.f, z}}
-    };
-  };
-  checkMeshCoverage(reference, assembled, camera, MonoEye, {fragment(0.f), fragment(96.f)}, 1, 1.);
+  const std::vector<TestTriangle> fragments{meshLodTestTriangle(0.f, 32.f), meshLodTestTriangle(96.f, 32.f)};
+  checkMeshCoverage(reference, assembled, camera, MonoEye, fragments, 1, 1.);
 }
 
 void runMeshLodBatchRetry(RenderBackend backend)
@@ -6925,25 +6928,37 @@ void runMeshLodExportSmoke(RenderBackend backend)
   ASSERT_EQ(files.size(), 2);
   EXPECT_EQ(QImage(frames.filePath(files[0])), QImage(frames.filePath(files[1])));
 
-  // Compare eye order and the half-size filter with a synchronous still.
+  // Compare each animation to a still with the same tile crop. Rasterization
+  // can round a projected triangle edge differently in the direct view.
   for (const auto mode : {Z3DScreenShotType::FullSideBySideStereoView, Z3DScreenShotType::HalfSideBySideStereoView}) {
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, mode, 160, 16));
-    const QImage reference(output);
-    ASSERT_EQ(reference.size(), QSize(mode == Z3DScreenShotType::FullSideBySideStereoView ? 640 : 320, 240));
+    const QImage tiled(output);
+    ASSERT_EQ(tiled.size(), QSize(mode == stereo ? 640 : 320, 240));
     render(mode);
     ASSERT_TRUE(errors.isEmpty());
     EXPECT_EQ(visits, (std::vector<int>{1, 1, 1, 1, 2, 2, 2, 2}));
     for (const auto& file : files) {
-      EXPECT_EQ(QImage(frames.filePath(file)), reference);
+      EXPECT_EQ(QImage(frames.filePath(file)), tiled);
     }
     // Exercise direct stereo assembly and saving with the same frame range.
     for (const auto& file : files) {
       ASSERT_TRUE(QFile::remove(frames.filePath(file)));
     }
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240, mode, 320, 16));
+    const QImage direct(output);
+    ASSERT_EQ(direct.size(), tiled.size());
+    if (mode == stereo) {
+      // Check both layouts against each eye's projection before half-width filtering.
+      const auto triangle = meshLodTestTriangle(0.f, 128.f);
+      for (auto eye : {LeftEye, RightEye}) {
+        const QRect half(eye == LeftEye ? 0 : 320, 0, 320, 240);
+        checkMeshCoverage(direct.copy(half), tiled.copy(half), engine.camera().get(), eye, {triangle}, 1, 1.);
+      }
+    }
     engine.export3DAnimation(&animation, {}, 24, 1, 3, glm::ivec2(320, 240), true, mode, &folder, true, 320, 16);
     ASSERT_TRUE(errors.isEmpty());
     for (const auto& file : files) {
-      EXPECT_EQ(QImage(frames.filePath(file)), reference);
+      EXPECT_EQ(QImage(frames.filePath(file)), direct);
     }
   }
 }
