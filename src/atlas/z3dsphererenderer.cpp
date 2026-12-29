@@ -19,6 +19,8 @@ namespace nim {
 
 namespace {
 
+const glm::vec4 kDefaultSphereMaterial{1.f, 1.f, 1.f, 10.f};
+
 size_t preferredSphereBatchSize()
 {
   return std::max<uint64_t>(1, absl::GetFlag(FLAGS_atlas_sphere_preferred_instance_budget_per_segment));
@@ -113,10 +115,10 @@ void Z3DSphereRenderer::renderUsingOpengl()
     glTranslatef(loc.x, loc.y, loc.z);
     float diameter = m_pointAndRadius[i].w * sizeScale() * 2;
     glScalef(diameter, diameter, diameter);
-    // overwrite material property setted by z3drendererbase
-    if (m_useDynamicMaterial && !m_specularAndShininess.empty()) {
-      glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, m_specularAndShininess[i].w);
-      glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, glm::value_ptr(glm::vec4(m_specularAndShininess[i].xyz(), 1.f)));
+    if (m_useDynamicMaterial) {
+      const auto& material = m_specularAndShininess.empty() ? kDefaultSphereMaterial : m_specularAndShininess[i];
+      glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, material.w);
+      glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, glm::value_ptr(glm::vec4(material.xyz(), 1.f)));
     }
     glColor4fv(glm::value_ptr(glm::vec4(m_pointColors[i].rgb(), m_pointColors[i].a * opacity())));
     gluSphere(quadric, .5, m_sphereSlicesStacks, m_sphereSlicesStacks);
@@ -181,7 +183,11 @@ void Z3DSphereRenderer::drawSpheres(Z3DEye eye, bool picking)
   }
 
   const auto& colors = picking ? m_pointPickingColors : m_pointColors;
-  const bool material = !picking && m_useDynamicMaterial;
+  const bool material = !picking && m_useDynamicMaterial && !m_specularAndShininess.empty();
+  if (!picking && m_useDynamicMaterial && m_specularAndShininess.empty()) {
+    // Disabled arrays read the current attribute. Set it on every draw since it belongs to the context.
+    glVertexAttrib4fv(3, glm::value_ptr(kDefaultSphereMaterial));
+  }
   using Attribute = Z3DInstancedArrays::Attribute;
   m_instances.draw(picking,
                    m_pointAndRadius.size(),
@@ -214,9 +220,14 @@ Z3DSphereRenderer::buildSpherePayload(size_t instanceStart, size_t instanceCount
   }
   payload.flags = kInstanceQuadCorners;
   payload.indices = kInstanceQuadIndices;
-  payload.useDynamicMaterial = m_useDynamicMaterial;
+  payload.useDynamicMaterial = m_useDynamicMaterial && !m_specularAndShininess.empty();
   payload.wantsLighting = needLighting();
   payload.params = m_rendererBase.parameterState();
+  if (m_useDynamicMaterial && m_specularAndShininess.empty()) {
+    // SWCs use the same material on every sphere, independent of the connector material.
+    payload.params.materialSpecular = glm::vec4(kDefaultSphereMaterial.xyz(), 1.f);
+    payload.params.materialShininess = kDefaultSphereMaterial.w;
+  }
   payload.paramsCaptured = true;
   // Per-stream generation counters
   payload.centersGen = m_centersGen;
@@ -303,8 +314,9 @@ void Z3DSphereRenderer::appendDefaultColors()
   if (m_pointColors.size() < m_pointAndRadius.size()) {
     m_pointColors.resize(m_pointAndRadius.size(), glm::vec4(0.f, 0.f, 0.f, 1.f));
   }
-  if (m_useDynamicMaterial && m_specularAndShininess.size() < m_pointAndRadius.size()) {
-    m_specularAndShininess.resize(m_pointAndRadius.size(), glm::vec4(1.f, 1.f, 1.f, 10.f));
+  if (m_useDynamicMaterial && !m_specularAndShininess.empty() &&
+      m_specularAndShininess.size() < m_pointAndRadius.size()) {
+    m_specularAndShininess.resize(m_pointAndRadius.size(), kDefaultSphereMaterial);
   }
 }
 

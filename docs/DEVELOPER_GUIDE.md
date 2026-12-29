@@ -1091,6 +1091,9 @@ Vulkan Pipeline Invariants
   - Appearance cache keys still keep `picking` and any material-layout dimension (for example `dynamicMaterial`) because those streams genuinely differ between passes.
   - Cone endpoints with identical colors share one allocation bound twice. Recheck the color
     layout on reuse, since a gradient can replace a solid color without changing the vertex count.
+  - Spheres with dynamic material enabled and no material array use one shared default
+    for the draw. Keep it independent of the renderer's material so editing SWC connectors
+    leaves node highlights unchanged. Only nonempty material arrays need per-instance storage.
   - Spheres, cones and smooth lines share indexed geometry across instances. Only corner
     flags advance per vertex. Keep the instance count in cached and indirect draws because
     the index count stays fixed when a batch grows or shrinks. Native thin lines use their

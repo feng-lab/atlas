@@ -7637,6 +7637,14 @@ void runSwcModeSwitchSmoke(RenderBackend backend)
     const int x = node->x < 64. ? 81 : node->x > 64. ? 239 : 160;
     EXPECT_EQ(picking.pickingObjectAtWidgetPos({x, 120}).object, &node);
   }
+  // SWC nodes have their own default highlights even without a per-node material array.
+  const QImage spheres(path);
+  const auto originalState = state;
+  state["Material Specular Vec4"] = json::array{0., 0., 0., 1.};
+  state["Material Shininess Float"] = 1.;
+  draw("Sphere", "Single Color");
+  EXPECT_EQ(QImage(path), spheres);
+  state = originalState;
   draw("Normal", "Single Color");
   EXPECT_EQ(QImage(path), reference);
   EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack);

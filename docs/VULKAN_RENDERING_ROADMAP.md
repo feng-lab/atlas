@@ -1631,6 +1631,38 @@ changes.
   matched, including stereo, gradients, transparency and forced batch boundaries.
   The optional Vulkan indirect-count path needs separate verification on a
   device supporting it.
+- [x] **Share the default sphere material.** With 567,481 SWC nodes, removing
+  repeated material values saved 8.66 MiB of CPU storage on both backends.
+  Vulkan also stopped staging zeros for picking. Initial sphere copies including
+  picking fell from 43.30 to 25.98 MiB. All 256 eye images and 240 sets of raw
+  picking colors, object IDs and depth buffers matched at 3840 × 2160.
+
+  In four paired runs of `testscene2.scene` on the M5 Pro, median first-frame
+  renderer time fell from 169.6 to 158.8 ms with Vulkan PPLL and from 444.1
+  to 438.1 ms with OpenGL Weighted Average. Mean warm frame time changed from
+  22.48 to 22.19 ms and 22.05 to 22.07 ms respectively. With the meshes removed
+  and all SWCs opaque, Vulkan went from 13.79 to 13.24 ms. Measurements include
+  picking and readback and exclude scene loading and Qt presentation.
+- [x] **Profile sphere and cone shading at 4K.** In 12 OpenGL picking passes
+  on the M5 Pro, 20% of sphere quad samples and 14% of cone quad samples
+  survived the analytic hit test with depth testing disabled. Moving cone
+  slope calculation to the vertex shader gave no consistent frame savings.
+  Keep the conservative bounds and the shared intersection math.
+
+  An experimental fixed upper bound with a guard for each active light let
+  the Vulkan compiler unroll the loop. Mean warm time fell 2.9% in the mixed
+  scene and 0.3% with just its meshes. The 32 affected SPIR-V modules grew
+  by 54% in total. Eight pixels across 112 frames changed by one level in
+  one RGB channel. Picking and alpha matched. Using the same loop bound on
+  OpenGL took 2% longer in the mixed scene. Keep the existing lighting loop.
+
+  With the material change alone, the M5 Pro averaged 26.90 ms of Vulkan
+  GPU time at 4K with all 201 trees at half opacity and three meshes visible.
+  Across 44 warm frames, PPLL count took 6.29 ms, store 10.21 ms, scan
+  1.28 ms, resolve 3.34 ms and picking 4.93 ms. Sum both transparency
+  passes per frame since one tree draws on top. Without meshes, count
+  and store still took 5.97 and 8.02 ms. Prioritize work shared by these
+  passes and opaque drawing.
 - [x] **Draw the shared stereo picking target once.** The right eye overwrote the
   left eye before any input could read it. With the cone change held fixed, mean
   3840 × 2160 per-eye stereo pair time on the M5 Pro fell from 49.27 to 42.53 ms

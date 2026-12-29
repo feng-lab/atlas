@@ -909,7 +909,8 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
   CHECK_EQ(payload.indexValueBias, 0u);
   const size_t crBytes = m_instanceCount * sizeof(glm::vec4);
   const size_t colBytes = m_instanceCount * sizeof(glm::vec4);
-  const size_t spBytes = m_instanceCount * sizeof(glm::vec4);
+  const bool dynamicSpecular = !payload.pickingPass && payload.useDynamicMaterial;
+  const size_t spBytes = dynamicSpecular ? colBytes : 0;
   const size_t flBytes = payload.flags.size_bytes();
   const size_t idxBytes = m_indexCount * sizeof(uint32_t);
   const bool hasStreamKey = payload.streamKey != 0;
@@ -918,8 +919,6 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
                                          payload.streamSegmentOrdinal,
                                          payload.pickingPass,
                                          payload.useDynamicMaterial};
-  const bool dynamicSpecular = !payload.pickingPass && payload.useDynamicMaterial;
-
   GeometryCacheEntry* boundGeometryStaticEntry = nullptr;
   AppearanceCacheEntry* boundAppearanceStaticEntry = nullptr;
   bool geometryBound = false;
@@ -935,11 +934,16 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     boundGeometryStaticEntry = &entry;
     geometryBound = true;
   };
+  // The fixed vertex layout still needs a valid binding when the shader ignores the material attribute.
+  auto bindAppearance = [&](const auto& color, const auto& specular) {
+    const auto& second = dynamicSpecular ? specular : color;
+    m_colorBuffer = color.buffer;
+    m_specularBuffer = second.buffer;
+    m_colorOffset = color.offset;
+    m_specularOffset = second.offset;
+  };
   auto bindAppearanceStatic = [&](AppearanceCacheEntry& entry) {
-    m_colorBuffer = entry.vbColor.buffer;
-    m_specularBuffer = entry.vbSpecular.buffer;
-    m_colorOffset = entry.vbColor.offset;
-    m_specularOffset = entry.vbSpecular.offset;
+    bindAppearance(entry.vbColor, entry.vbSpecular);
     boundAppearanceStaticEntry = &entry;
     appearanceBound = true;
   };
@@ -981,12 +985,9 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
         const bool colorSame = payload.pickingPass ? (pending->pickingColorsGen == payload.pickingColorsGen)
                                                    : (pending->colorsGen == payload.colorsGen);
         const bool specularSame = !dynamicSpecular || (pending->specularGen == payload.specularGen);
-        const bool buffersOk = pending->color.buffer && pending->specular.buffer;
+        const bool buffersOk = pending->color.buffer && bool(pending->specular.buffer) == dynamicSpecular;
         if (sizeSame && colorSame && specularSame && buffersOk) {
-          m_colorBuffer = pending->color.buffer;
-          m_specularBuffer = pending->specular.buffer;
-          m_colorOffset = pending->color.offset;
-          m_specularOffset = pending->specular.offset;
+          bindAppearance(pending->color, pending->specular);
           appearanceBound = true;
         }
       }
@@ -997,7 +998,8 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
         const bool colorSame = payload.pickingPass ? (entry->pickingColorsGen == payload.pickingColorsGen)
                                                    : (entry->colorsGen == payload.colorsGen);
         const bool specularSame = !dynamicSpecular || (entry->specularGen == payload.specularGen);
-        if (entry->promoted && sizeSame && colorSame && specularSame && entry->vbColor && entry->vbSpecular) {
+        if (entry->promoted && sizeSame && colorSame && specularSame && entry->vbColor &&
+            bool(entry->vbSpecular) == dynamicSpecular) {
           bindAppearanceStatic(*entry);
         }
       }
@@ -1061,7 +1063,9 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
   }
   if (needAppearanceUpload) {
     colSlice = m_backend.suballocateUpload(colBytes, alignof(glm::vec4));
-    spSlice = m_backend.suballocateUpload(spBytes, alignof(glm::vec4));
+    if (dynamicSpecular) {
+      spSlice = m_backend.suballocateUpload(spBytes, alignof(glm::vec4));
+    }
   }
   if (needGeometryUpload) {
     indexSlice = m_backend.suballocateUpload(idxBytes, alignof(uint32_t));
@@ -1069,7 +1073,8 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
 
   if ((needGeometryUpload && (!crSlice.buffer || !crSlice.mapped || !flSlice.buffer || !flSlice.mapped ||
                               !indexSlice.buffer || !indexSlice.mapped)) ||
-      (needAppearanceUpload && (!colSlice.buffer || !colSlice.mapped || !spSlice.buffer || !spSlice.mapped))) {
+      (needAppearanceUpload &&
+       (!colSlice.buffer || !colSlice.mapped || (dynamicSpecular && (!spSlice.buffer || !spSlice.mapped))))) {
     m_instanceCount = 0;
     m_indexCount = 0;
     return;
@@ -1098,18 +1103,13 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
         cOut[i] = (i < payload.colors.size()) ? payload.colors[i] : glm::vec4(1.0f);
       }
     }
-    auto* spOut = static_cast<glm::vec4*>(spSlice.mapped);
     if (dynamicSpecular) {
+      auto* spOut = static_cast<glm::vec4*>(spSlice.mapped);
       for (size_t i = 0; i < m_instanceCount; ++i) {
         spOut[i] = (i < payload.specularAndShininess.size()) ? payload.specularAndShininess[i] : glm::vec4(0.0f);
       }
-    } else {
-      std::memset(spOut, 0, spBytes);
     }
-    m_colorBuffer = colSlice.buffer;
-    m_specularBuffer = spSlice.buffer;
-    m_colorOffset = colSlice.offset;
-    m_specularOffset = spSlice.offset;
+    bindAppearance(colSlice, spSlice);
   }
 
   if (hasStreamKey) {
