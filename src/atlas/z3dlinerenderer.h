@@ -1,5 +1,7 @@
 #pragma once
 
+#include "z3dinstancedarrays.h"
+
 #include "z3dprimitiverenderer.h"
 #include "z3dgpuinfo.h"
 #include "z3drendercommands.h"
@@ -44,10 +46,7 @@ public:
   void buildWideLineGeometry(std::vector<LineWideVertex>& outVertices, std::vector<uint32_t>& outIndices) const;
 
   // default true since glLineWidth only support 1 pixel width line from now on
-  void setUseSmoothLine(bool v)
-  {
-    m_useSmoothLine = v;
-  }
+  void setUseSmoothLine(bool v);
 
   void setLineWidth(float v)
   {
@@ -151,26 +150,18 @@ private:
   bool m_screenAligned = false;
   bool m_roundCap = true;
 
-  void renderSmooth(Z3DEye eye);
+  void renderSmooth(Z3DEye eye, bool picking);
 
-  void renderSmoothPicking(Z3DEye eye);
+  const size_t m_segmentBudget;
 
   std::vector<glm::vec3> m_smoothLineP0s;
   std::vector<glm::vec3> m_smoothLineP1s;
   std::vector<glm::vec4> m_smoothLineP0Colors;
   std::vector<glm::vec4> m_smoothLineP1Colors;
   std::vector<glm::vec4> m_smoothLinePickingColors;
-  std::vector<GLfloat> m_allFlags;
-  std::vector<GLuint> m_indexs;
-
-  std::unique_ptr<Z3DVertexArrayObject> m_VAOs;
-  std::unique_ptr<Z3DVertexArrayObject> m_pickingVAOs;
-  std::vector<std::unique_ptr<Z3DVertexBufferObject>> m_batchVBOs;
-  std::vector<std::unique_ptr<Z3DVertexBufferObject>> m_batchPickingVBOs;
+  Z3DInstancedArrays m_instances;
   bool m_useGeomLineShader = false;
 
-  [[nodiscard]] LinePayload buildLinePayload(bool picking) const;
-  [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye, bool picking) const;
   [[nodiscard]] LinePayload
   buildLinePayload(bool picking, size_t segmentStart, size_t segmentCount, uint32_t streamSegmentOrdinal) const;
   [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye,
@@ -195,7 +186,6 @@ private:
   uint32_t m_smoothC0Gen = 0;
   uint32_t m_smoothC1Gen = 0;
   uint32_t m_smoothPickGen = 0;
-  uint32_t m_smoothFlagsGen = 0;
 };
 
 } // namespace nim

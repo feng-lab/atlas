@@ -44,6 +44,7 @@
 #include "zrenderthreadexecutor_tls.h"
 #include "zscenejsonio.h"
 #include "zswc.h"
+#include "zpunctadoc.h"
 #include "zswcdoc.h"
 #include "zswcpack.h"
 #include "ztracesettings.h"
@@ -7481,12 +7482,97 @@ void setOrthographicTestView(Z3DRenderingEngine& engine, float eyeZ)
   engine.camera().set(camera);
 }
 
+void setSphereTestView(Z3DRenderingEngine& engine)
+{
+  setOrthographicTestView(engine, -134.f);
+  engine.globalParas().setDevicePixelRatio(1.f);
+  json::object compositor;
+  engine.compositor().write(compositor);
+  compositor["Show Axis Bool"] = false;
+  compositor["Show Background Bool"] = false;
+  engine.compositor().read(compositor);
+}
+
+void runSphereMaterialSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_sphere_preferred_instance_budget_per_segment", "2"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  std::list<ZPunctum> points;
+  const std::array<col4, 3> colors{
+    {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}}
+  };
+  for (int i = 0; i < 3; ++i) {
+    auto& point = points.emplace_back(32. + 32. * i, 48., 48., 7.);
+    point.setColor(colors[i]);
+    point.setMaxIntensity(20. + 100. * i);
+  }
+  const auto id =
+    doc.punctaDoc().addPunctaFromExternalSource(ZPuncta(points), QStringLiteral("spheres"), QString{}, json::object{});
+  const auto& originals = doc.punctaDoc().punctaPack(id).punctaPts();
+  ASSERT_EQ(originals.size(), 3u);
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  setSphereTestView(engine);
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Color Mode StringIntOption"] = "Original Point Color";
+  const auto path = directory.filePath(QStringLiteral("spheres.png"));
+  const auto draw = [&](bool dynamic) {
+    SCOPED_TRACE(dynamic);
+    state["Calculate Material Property From Intensity Bool"] = dynamic;
+    engine.read(id, state);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    const QImage image(path);
+    ASSERT_EQ(image.size(), QSize(320, 240));
+    auto& picking = engine.globalParas().pickingManager;
+    // Two instances in the first draw, one in the second.
+    for (int i = 0; i < 3; ++i) {
+      const int x = 81 + 79 * i;
+      EXPECT_EQ(picking.pickingObjectAtWidgetPos({x, 120}).object, originals[i]);
+      const auto pixel = image.pixel(x, 120);
+      const std::array<int, 3> rgb{qRed(pixel), qGreen(pixel), qBlue(pixel)};
+      EXPECT_GT(rgb[i], rgb[(i + 1) % 3]);
+      EXPECT_GT(rgb[i], rgb[(i + 2) % 3]);
+    }
+  };
+  draw(true);
+  const QImage material(path);
+  draw(false);
+  EXPECT_NE(QImage(path), material);
+  draw(true);
+  EXPECT_EQ(QImage(path), material);
+}
+
+TEST(Z3DGeometryTest, VulkanSegmentedSphereMaterialsAndPicking)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the sphere material smoke";
+  }
+  runSphereMaterialSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, OpenGLSegmentedSphereMaterialsAndPicking)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the sphere material smoke";
+  }
+  runSphereMaterialSmoke(RenderBackend::OpenGL);
+}
+
 void runSwcModeSwitchSmoke(RenderBackend backend)
 {
   auto app = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flags;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
   ASSERT_TRUE(setCommandLineOption("atlas_cone_preferred_instance_budget_per_segment", "1"));
+  ASSERT_TRUE(setCommandLineOption("atlas_sphere_preferred_instance_budget_per_segment", "2"));
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
   ZDoc doc;
@@ -7499,11 +7585,7 @@ void runSwcModeSwitchSmoke(RenderBackend backend)
   Z3DRenderingEngine engine(doc);
   engine.init();
   ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
-  setOrthographicTestView(engine, -134.f);
-  engine.globalParas().setDevicePixelRatio(1.f);
-  engine.read(json::object{
-    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
-  });
+  setSphereTestView(engine);
   json::object state;
   engine.write(id, state);
   state["Bound Box StringIntOption"] = "No Bound Box";
@@ -7551,7 +7633,10 @@ void runSwcModeSwitchSmoke(RenderBackend backend)
     ASSERT_EQ(hits.size(), 1u);
     EXPECT_EQ(hits.front().object, &pack);
   }
-  EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack.decomposedNodes().front());
+  for (const auto& node : pack.decomposedNodes()) {
+    const int x = node->x < 64. ? 81 : node->x > 64. ? 239 : 160;
+    EXPECT_EQ(picking.pickingObjectAtWidgetPos({x, 120}).object, &node);
+  }
   draw("Normal", "Single Color");
   EXPECT_EQ(QImage(path), reference);
   EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack);
@@ -7569,6 +7654,20 @@ void runSwcModeSwitchSmoke(RenderBackend backend)
     draw(mode, "Single Color");
     EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, nullptr);
     EXPECT_EQ(qAlpha(QImage(path).pixel(120, 120)), 0);
+  }
+  pack.undoStack()->undo();
+  draw("Normal", "Single Color");
+  EXPECT_EQ(QImage(path), reference);
+
+  // The first segment shrinks from two instances to one. The second vanishes.
+  ZSwc isolated;
+  isolated.appendRoot(SwcNode(1, 1, 64., 48., 48., 5., -1));
+  pack.replaceSwcWithUndo(QStringLiteral("Isolate"), std::move(isolated));
+  draw("Sphere", "Single Color");
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack.decomposedNodes().front());
+  for (int x : {81, 239}) {
+    EXPECT_EQ(picking.pickingObjectAtWidgetPos({x, 120}).object, nullptr);
+    EXPECT_EQ(qAlpha(QImage(path).pixel(x, 120)), 0);
   }
   pack.undoStack()->undo();
   draw("Normal", "Single Color");
@@ -9798,7 +9897,13 @@ TEST(Z3DGeometryTest, WideLineColorUpdatesPreserveSegmentEndpoints)
       lines.buildWideLineGeometry(vertices, indices);
       ASSERT_EQ(vertices.size(), 4 * count);
       ASSERT_EQ(indices.size(), 6 * count);
+      constexpr std::array<float, 4> cornerFlags{0.f, 32.f, 2.f, 34.f};
+      constexpr std::array<uint32_t, 6> quadIndices{0, 1, 2, 2, 1, 3};
+      for (size_t i = 0; i < indices.size(); ++i) {
+        EXPECT_EQ(indices[i], 4 * (i / 6) + quadIndices[i % 6]);
+      }
       for (size_t i = 0; i < vertices.size(); ++i) {
+        EXPECT_EQ(vertices[i].flags, cornerFlags[i % 4]);
         const size_t start = i / 4;
         EXPECT_EQ(vertices[i].p0, points[start]);
         EXPECT_EQ(vertices[i].p1, points[start + 1]);
@@ -9807,6 +9912,142 @@ TEST(Z3DGeometryTest, WideLineColorUpdatesPreserveSegmentEndpoints)
       }
     }
   }
+}
+
+void runSegmentedWideLinesSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_line_preferred_segment_budget_per_segment", "2"));
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  ASSERT_EQ(renderer.activeBackend(), backend);
+  const glm::uvec2 size(128, 128);
+  Z3DCamera camera(backend);
+  camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+  camera.setFrustum(glm::radians(90.f), 1.f, 1.f, 3.f);
+  renderer.viewState() = Z3DRendererBase::buildViewStateFromCamera(camera);
+  renderer.frameState().updateViewportData(size);
+  auto target =
+    renderer.scratchPool().acquireTempRenderTarget2D(size, ScratchFormat::RGBA8, ScratchFormat::Depth32F, backend);
+  QImage image(size.x, size.y, QImage::Format_RGBA8888);
+  const std::array<glm::vec4, 3> rgb{
+    {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}}
+  };
+  for (bool strip : {false, true}) {
+    SCOPED_TRACE(strip);
+    // The third segment starts a new draw at x=80, reusing the strip's previous endpoint.
+    std::vector<glm::vec3> points;
+    std::vector<glm::vec4> colors, picks;
+    for (int i = 0; i < (strip ? 4 : 6); ++i) {
+      const int endpoint = strip ? i : (i + 1) / 2;
+      points.emplace_back(-0.75f + 0.5f * endpoint, 0.f, -2.f);
+      colors.push_back(rgb[endpoint % 3]);
+      picks.push_back(rgb[(endpoint + 1) % 3]);
+    }
+    Z3DLineRenderer lines(renderer);
+    lines.setLineStrip(strip);
+    lines.setLineWidth(6.f);
+    lines.setData(points);
+    lines.setDataColors(colors);
+    lines.setDataPickingColors(picks);
+    const auto draw = [&](bool picking) {
+      SCOPED_TRACE(picking);
+      Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+      if (backend == RenderBackend::Vulkan) {
+        auto* vk = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+        ASSERT_NE(vk, nullptr);
+        ZVulkanLinearScript script(renderer, *vk, "segmented_wide_lines_test");
+        {
+          auto group = script.scopedSubmissionGroup();
+          script.raster("wide_lines", {}, [&] {
+            renderer.setActiveSurfaceWithLoadStore(target,
+                                                   LoadOp::Clear,
+                                                   StoreOp::Store,
+                                                   LoadOp::Clear,
+                                                   StoreOp::Store);
+            if (picking) {
+              renderer.renderPickingVulkan(MonoEye, lines);
+            } else {
+              renderer.renderVulkan(MonoEye, lines);
+            }
+          });
+        }
+        script.flushAndWaitForCompletion("wide_lines_readback");
+        target.colorAttachment(0)->downloadData(image.bits(), image.sizeInBytes());
+      } else {
+        auto& gl = target.glRenderTarget();
+        gl.bind();
+        gl.clear();
+        if (picking) {
+          renderer.renderPicking(MonoEye, lines);
+        } else {
+          renderer.render(MonoEye, lines);
+        }
+        gl.release();
+        gl.colorTexture()->downloadTextureToBuffer(GL_RGBA, GL_UNSIGNED_BYTE, image.bits());
+      }
+    };
+    for (bool picking : {true, false, true, false}) {
+      SCOPED_TRACE(picking);
+      ASSERT_NO_FATAL_FAILURE(draw(picking));
+      for (int i = 0; i < 3; ++i) {
+        SCOPED_TRACE(i);
+        for (int offset : {8, 24}) {
+          SCOPED_TRACE(offset);
+          const auto pixel = image.pixel(16 + 32 * i + offset, 64);
+          const std::array<int, 3> channels{qRed(pixel), qGreen(pixel), qBlue(pixel)};
+          EXPECT_EQ(qAlpha(pixel), 255);
+          EXPECT_EQ(channels[(i + 2) % 3], 0);
+          if (picking) {
+            // Both halves of a segment use its first endpoint's picking ID.
+            EXPECT_EQ(channels[i], 0);
+            EXPECT_EQ(channels[(i + 1) % 3], 255);
+          } else {
+            const int first = channels[i];
+            const int second = channels[(i + 1) % 3];
+            EXPECT_GT(std::min(first, second), 0);
+            EXPECT_GT(offset == 8 ? first : second, offset == 8 ? second : first);
+          }
+        }
+      }
+    }
+
+    // Truncating endpoints also truncates their colors. Restoring the original
+    // count before drawing must not revive the last segment's cached colors.
+    lines.setData(std::span<const glm::vec3>(points).first(2));
+    lines.setData(points);
+    for (bool picking : {false, true}) {
+      SCOPED_TRACE(picking);
+      ASSERT_NO_FATAL_FAILURE(draw(picking));
+      const auto pixel = image.pixel(96, 64);
+      EXPECT_EQ(qRed(pixel), 0);
+      EXPECT_EQ(qGreen(pixel), 0);
+      EXPECT_EQ(qBlue(pixel), 0);
+      if (!picking) {
+        EXPECT_EQ(qAlpha(pixel), 255);
+      }
+    }
+  }
+}
+
+TEST(Z3DGeometryTest, VulkanSegmentedWideLinesAndPicking)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the wide-line smoke";
+  }
+  runSegmentedWideLinesSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, OpenGLSegmentedWideLinesAndPicking)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the wide-line smoke";
+  }
+  runSegmentedWideLinesSmoke(RenderBackend::OpenGL);
 }
 
 TEST(Z3DGeometryTest, VulkanWideLinesDrawEachSegmentAtItsOwnWidth)

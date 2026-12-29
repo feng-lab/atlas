@@ -91,7 +91,7 @@ private:
 
   std::map<PipelineKey, PipelineInstance> m_pipelines;
 
-  size_t m_vertexCount = 0;
+  size_t m_instanceCount = 0;
   size_t m_indexCount = 0;
   bool m_usedStaticVBThisFrame = false; // debug/telemetry: true if bound static VBs after uploadGeometry
   // Upload arena-backed SoA slices (per-attribute buffers)
@@ -152,9 +152,8 @@ private:
   struct DDPArgs
   {
     bool prepared = false;
-    bool indexed = false;
     Z3DRendererVulkanBackend::DDPArgsSlot slot;
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t indexCount = 0;
   };
   struct DDPStreamKey
@@ -210,7 +209,7 @@ private:
     Z3DRendererVulkanBackend::StaticSlice vbCenterRadius{};
     Z3DRendererVulkanBackend::StaticSlice vbFlags{};
     Z3DRendererVulkanBackend::StaticSlice ib{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t indexCount = 0;
     uint32_t centersGen = 0;
     uint32_t flagsGen = 0;
@@ -238,7 +237,7 @@ private:
   {
     Z3DRendererVulkanBackend::StaticSlice vbColor{};
     Z3DRendererVulkanBackend::StaticSlice vbSpecular{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t colorsGen = 0;
     uint32_t pickingColorsGen = 0;
     uint32_t specularGen = 0;
@@ -251,7 +250,7 @@ private:
     Z3DRendererVulkanBackend::UploadSlice centerRadius{};
     Z3DRendererVulkanBackend::UploadSlice flags{};
     Z3DRendererVulkanBackend::UploadSlice index{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t indexCount = 0;
     uint32_t centersGen = 0;
     uint32_t flagsGen = 0;
@@ -261,7 +260,7 @@ private:
   {
     Z3DRendererVulkanBackend::UploadSlice color{};
     Z3DRendererVulkanBackend::UploadSlice specular{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t colorsGen = 0;
     uint32_t pickingColorsGen = 0;
     uint32_t specularGen = 0;
@@ -342,7 +341,7 @@ private:
     uint64_t indexBufferSegmentId = 0;
     vk::IndexType indexType{vk::IndexType::eUint32};
     uint32_t indexCount = 0;
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     vk::Viewport viewport{};
     vk::Rect2D scissor{};
 
@@ -362,7 +361,7 @@ private:
              vertexOffsets == rhs.vertexOffsets && vertexBufferSegmentIds == rhs.vertexBufferSegmentIds &&
              indexBuffer == rhs.indexBuffer && indexOffset == rhs.indexOffset && indexType == rhs.indexType &&
              indexCount == rhs.indexCount && indexBufferSegmentId == rhs.indexBufferSegmentId &&
-             vertexCount == rhs.vertexCount && viewportEq && scissorEq;
+             instanceCount == rhs.instanceCount && viewportEq && scissorEq;
     }
   };
 

@@ -222,7 +222,7 @@ private:
     Z3DRendererVulkanBackend::StaticSlice vbP1{};
     Z3DRendererVulkanBackend::StaticSlice vbFlags{};
     Z3DRendererVulkanBackend::StaticSlice ib{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t indexCount = 0;
     uint32_t p0Gen = 0;
     uint32_t p1Gen = 0;
@@ -250,7 +250,7 @@ private:
   {
     Z3DRendererVulkanBackend::StaticSlice vbC0{};
     Z3DRendererVulkanBackend::StaticSlice vbC1{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t c0Gen = 0;
     uint32_t c1Gen = 0;
     uint32_t pickGen = 0;
@@ -264,7 +264,7 @@ private:
     Z3DRendererVulkanBackend::UploadSlice p1{};
     Z3DRendererVulkanBackend::UploadSlice flags{};
     Z3DRendererVulkanBackend::UploadSlice index{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t indexCount = 0;
     uint32_t p0Gen = 0;
     uint32_t p1Gen = 0;
@@ -275,7 +275,7 @@ private:
   {
     Z3DRendererVulkanBackend::UploadSlice c0{};
     Z3DRendererVulkanBackend::UploadSlice c1{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t c0Gen = 0;
     uint32_t c1Gen = 0;
     uint32_t pickGen = 0;
@@ -419,9 +419,8 @@ private:
   struct DDPArgs
   {
     bool widePrepared = false;
-    bool widePerSegment = false;
-    std::vector<Z3DRendererVulkanBackend::DDPArgsSlot> wideSlots;
-    uint32_t wideIndexCount = 0;
+    Z3DRendererVulkanBackend::DDPArgsSlot wideSlot;
+    uint32_t wideInstanceCount = 0;
 
     bool thinPrepared = false;
     bool thinIndexed = false;

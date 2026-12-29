@@ -1612,6 +1612,25 @@ changes.
   Across the 24-frame mode and color sequence, total rendering time fell by 24%
   on Vulkan and 11% on OpenGL in two paired runs. After visiting every mode, the
   neuron-only scene retained 608 MiB of vector capacity.
+- [x] **Draw spheres with instanced quads.** In `testscene2.scene` with 567,481
+  nodes, SWC vector capacity fell from 346 to 221 MiB and first-frame Vulkan
+  sphere staging fell from 195 to 43 MiB including picking. Over four paired
+  runs on the M5 Pro at 3840 × 2160, median first-frame time fell from 215 to
+  186 ms with Vulkan PPLL and from 475 to 455 ms with OpenGL Weighted Average.
+  Steady camera movement stayed near 23 ms on both.
+- [x] **Instance cones and smooth lines on both backends.** In the same scene
+  with 567,280 edges, initial SWC vector capacity fell from 221 MiB with
+  sphere instancing alone to 95 MiB with all three primitives instanced.
+  Switching through every drawing mode left 193 MiB allocated, down from
+  483 MiB. First-frame Vulkan cone staging including picking fell from 160 to
+  35 MiB. In the gradient line scene, static line copies fell from 212 to
+  48 MiB. In four paired 4K runs on the M5 Pro against the sphere-only build,
+  median first-frame time for the mixed scene fell from 209 to 173 ms on
+  Vulkan PPLL and from 490 to 456 ms on OpenGL Weighted Average. Steady
+  rendering changed little. All 232 images and 216 depth and picking maps
+  matched, including stereo, gradients, transparency and forced batch boundaries.
+  The optional Vulkan indirect-count path needs separate verification on a
+  device supporting it.
 - [x] **Draw the shared stereo picking target once.** The right eye overwrote the
   left eye before any input could read it. With the cone change held fixed, mean
   3840 × 2160 per-eye stereo pair time on the M5 Pro fell from 49.27 to 42.53 ms

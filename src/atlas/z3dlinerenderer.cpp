@@ -9,22 +9,17 @@
 #include "zcommandlineflags.h"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
-ABSL_FLAG(
-  uint64_t,
-  atlas_line_preferred_segment_budget_per_segment,
-  1000000,
-  "Preferred logical line-segment budget for one renderer-owned segment. The default matches the historical "
-  "wide-line batching policy of 4,000,000 expanded vertices (1,000,000 actual segments); backends still enforce "
-  "maxMonolithicGeometryStreamBytes as a hard safety guard.");
+ABSL_FLAG(uint64_t,
+          atlas_line_preferred_segment_budget_per_segment,
+          1000000,
+          "Preferred number of logical line segments per draw, subject to backend buffer limits.");
 
 namespace nim {
 
 namespace {
-
-constexpr size_t kWideLineVerticesPerSegment = 4;
-constexpr size_t kWideLineIndicesPerSegment = 6;
 
 size_t lineSegmentCount(size_t vertices, bool strip)
 {
@@ -34,23 +29,22 @@ size_t lineSegmentCount(size_t vertices, bool strip)
 // Wide lines use a quad per segment. Its four vertices share the same
 // endpoints. Picking only uses the first endpoint's color.
 template<class T>
-void expandWideLineAttribute(const std::vector<T>& source,
-                             size_t segments,
-                             bool strip,
-                             std::vector<T>& first,
-                             std::vector<T>* second = nullptr)
+void splitLineAttribute(const std::vector<T>& source,
+                        size_t segments,
+                        bool strip,
+                        std::vector<T>& first,
+                        std::vector<T>* second = nullptr)
 {
   CHECK_LE(segments, lineSegmentCount(source.size(), strip));
-  first.resize(segments * kWideLineVerticesPerSegment);
+  first.resize(segments);
   if (second) {
     second->resize(first.size());
   }
   for (size_t i = 0; i < segments; ++i) {
     const size_t src = strip ? i : 2 * i;
-    const size_t dst = i * kWideLineVerticesPerSegment;
-    std::fill_n(first.data() + dst, kWideLineVerticesPerSegment, source[src]);
+    first[i] = source[src];
     if (second) {
-      std::fill_n(second->data() + dst, kWideLineVerticesPerSegment, source[src + 1]);
+      (*second)[i] = source[src + 1];
     }
   }
 }
@@ -59,6 +53,7 @@ void expandWideLineAttribute(const std::vector<T>& source,
 
 Z3DLineRenderer::Z3DLineRenderer(Z3DRendererBase& rendererBase)
   : Z3DPrimitiveRenderer(rendererBase)
+  , m_segmentBudget(std::max<uint64_t>(1, absl::GetFlag(FLAGS_atlas_line_preferred_segment_budget_per_segment)))
 {
   updateLineWidth();
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
@@ -103,11 +98,7 @@ void Z3DLineRenderer::createResources(RenderBackend backend)
   m_pickingVAO = std::make_unique<Z3DVertexArrayObject>(1);
   m_VBOs = std::make_unique<Z3DVertexBufferObject>(2);
   m_pickingVBOs = std::make_unique<Z3DVertexBufferObject>(2);
-  m_VAOs = std::make_unique<Z3DVertexArrayObject>(1);
-  m_pickingVAOs = std::make_unique<Z3DVertexArrayObject>(1);
-
-  m_batchVBOs.clear();
-  m_batchPickingVBOs.clear();
+  m_instances.clear();
 
   m_dataChanged = true;
   m_pickingDataChanged = true;
@@ -122,10 +113,18 @@ void Z3DLineRenderer::destroyResources()
   m_pickingVAO.reset();
   m_VBOs.reset();
   m_pickingVBOs.reset();
-  m_VAOs.reset();
-  m_pickingVAOs.reset();
-  m_batchVBOs.clear();
-  m_batchPickingVBOs.clear();
+  m_instances.clear();
+}
+
+void Z3DLineRenderer::setUseSmoothLine(bool enabled)
+{
+  if (m_useSmoothLine == enabled) {
+    return;
+  }
+  m_useSmoothLine = enabled;
+  refreshSmoothLinePayloads();
+  m_dataChanged = true;
+  m_pickingDataChanged = true;
 }
 
 void Z3DLineRenderer::setData(std::span<const glm::vec3> lines)
@@ -138,8 +137,21 @@ void Z3DLineRenderer::setData(std::vector<glm::vec3> lines)
 {
   m_linePositions = std::move(lines);
 
+  // Removing endpoints truncates their colors and picking IDs. A later edit
+  // can restore the old vertex count before Vulkan sees the smaller stream.
+  const auto oldColors = m_lineColors.size();
+  const auto oldPicking = m_linePickingColors.size();
   ensureLineColorStorage();
   syncPickingColorCount();
+  if (oldColors != m_lineColors.size()) {
+    ++m_colorsGen;
+    ++m_smoothC0Gen;
+    ++m_smoothC1Gen;
+  }
+  if (oldPicking != m_linePickingColors.size()) {
+    ++m_pickingColorsGen;
+    ++m_smoothPickGen;
+  }
   refreshSmoothLinePayloads();
 
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
@@ -148,13 +160,11 @@ void Z3DLineRenderer::setData(std::vector<glm::vec3> lines)
 #endif
   m_dataChanged = true;
   m_pickingDataChanged = true;
-  // Bump gens for positions and expanded smooth/indices
   m_positionsGen++;
   m_smoothGen++;
   m_indicesGen++;
   m_smoothP0Gen++;
   m_smoothP1Gen++;
-  m_smoothFlagsGen++;
 }
 
 void Z3DLineRenderer::setDataColors(std::span<const glm::vec4> lineColorsInput)
@@ -174,8 +184,8 @@ void Z3DLineRenderer::setDataColors(std::vector<glm::vec4> lineColorsInput)
   m_hasExplicitColors = !m_lineColors.empty();
 
   ensureLineColorStorage();
-  const size_t segments = m_hasExplicitColors ? m_smoothLineP0s.size() / kWideLineVerticesPerSegment : 0;
-  expandWideLineAttribute(m_lineColors, segments, m_isLineStrip, m_smoothLineP0Colors, &m_smoothLineP1Colors);
+  const size_t segments = m_hasExplicitColors ? m_smoothLineP0s.size() : 0;
+  splitLineAttribute(m_lineColors, segments, m_isLineStrip, m_smoothLineP0Colors, &m_smoothLineP1Colors);
 
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglRenderer();
@@ -183,6 +193,7 @@ void Z3DLineRenderer::setDataColors(std::vector<glm::vec4> lineColorsInput)
   m_dataChanged = true;
   // Bump for Vulkan caches
   m_smoothGen++;
+  m_instances.invalidateAppearance(false);
   m_colorsGen++;
   m_smoothC0Gen++;
   m_smoothC1Gen++;
@@ -211,8 +222,8 @@ void Z3DLineRenderer::setDataPickingColors(std::vector<glm::vec4> linePickingCol
 {
   m_linePickingColors = std::move(linePickingColorsInput);
   syncPickingColorCount();
-  const size_t segments = m_linePickingColors.empty() ? 0 : m_smoothLineP0s.size() / kWideLineVerticesPerSegment;
-  expandWideLineAttribute(m_linePickingColors, segments, m_isLineStrip, m_smoothLinePickingColors);
+  const size_t segments = m_linePickingColors.empty() ? 0 : m_smoothLineP0s.size();
+  splitLineAttribute(m_linePickingColors, segments, m_isLineStrip, m_smoothLinePickingColors);
 
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglPickingRenderer();
@@ -220,6 +231,7 @@ void Z3DLineRenderer::setDataPickingColors(std::vector<glm::vec4> linePickingCol
   m_pickingDataChanged = true;
   // Bump for Vulkan caches
   m_smoothGen++;
+  m_instances.invalidateAppearance(true);
   m_pickingColorsGen++;
   m_smoothPickGen++;
 }
@@ -252,6 +264,8 @@ void Z3DLineRenderer::compile()
   if (m_rendererBase.activeBackend() != RenderBackend::OpenGL) {
     return;
   }
+  m_instances.invalidateAppearance(false);
+  m_instances.invalidateAppearance(true);
   DCHECK(m_lineShaderGrp != nullptr);
   m_lineShaderGrp->setHeader(m_rendererBase.generateHeader() + generateHeader());
   if (m_useGeomLineShader) {
@@ -344,35 +358,19 @@ void Z3DLineRenderer::refreshSmoothLinePayloads()
     return;
   }
 
-  const size_t segments = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
-  expandWideLineAttribute(m_linePositions, segments, m_isLineStrip, m_smoothLineP0s, &m_smoothLineP1s);
-  expandWideLineAttribute(m_lineColors,
-                          m_hasExplicitColors ? segments : 0,
-                          m_isLineStrip,
-                          m_smoothLineP0Colors,
-                          &m_smoothLineP1Colors);
-  expandWideLineAttribute(m_linePickingColors,
-                          m_linePickingColors.empty() ? 0 : segments,
-                          m_isLineStrip,
-                          m_smoothLinePickingColors);
+  const size_t segments = m_useSmoothLine ? lineSegmentCount(m_linePositions.size(), m_isLineStrip) : 0;
+  splitLineAttribute(m_linePositions, segments, m_isLineStrip, m_smoothLineP0s, &m_smoothLineP1s);
+  splitLineAttribute(m_lineColors,
+                     m_hasExplicitColors ? segments : 0,
+                     m_isLineStrip,
+                     m_smoothLineP0Colors,
+                     &m_smoothLineP1Colors);
+  splitLineAttribute(m_linePickingColors,
+                     m_linePickingColors.empty() ? 0 : segments,
+                     m_isLineStrip,
+                     m_smoothLinePickingColors);
 
-  constexpr GLuint quadIndices[kWideLineIndicesPerSegment] = {0, 1, 2, 2, 1, 3};
-  constexpr float cornerFlags[kWideLineVerticesPerSegment] = {0 << 4 | 0, 2 << 4 | 0, 0 << 4 | 2, 2 << 4 | 2};
-  m_indexs.clear();
-  m_indexs.reserve(segments * kWideLineIndicesPerSegment);
-  for (size_t i = 0; i < segments; ++i) {
-    const auto base = static_cast<GLuint>(i * kWideLineVerticesPerSegment);
-    for (GLuint idx : quadIndices) {
-      m_indexs.push_back(idx + base);
-    }
-  }
-
-  const size_t targetSize = m_smoothLineP0s.size();
-  const size_t previousSize = m_allFlags.size();
-  m_allFlags.resize(targetSize);
-  for (size_t i = previousSize; i < targetSize; i += kWideLineVerticesPerSegment) {
-    std::copy_n(cornerFlags, kWideLineVerticesPerSegment, m_allFlags.data() + i);
-  }
+  m_instances.invalidateGeometry();
 }
 
 std::vector<glm::vec4>& Z3DLineRenderer::lineColors()
@@ -391,33 +389,22 @@ void Z3DLineRenderer::buildWideLineGeometry(std::vector<LineWideVertex>& outVert
     return;
   }
 
-  const size_t vertexCount = m_smoothLineP0s.size();
-  if (vertexCount == 0) {
-    return;
+  // Only callers requesting an explicit triangle list need expanded vertices.
+  const size_t count = m_smoothLineP0s.size();
+  CHECK_LE(count, std::numeric_limits<uint32_t>::max() / kInstanceQuadCorners.size());
+  outVertices.reserve(count * kInstanceQuadCorners.size());
+  outIndices.reserve(count * kInstanceQuadIndices.size());
+  for (size_t i = 0; i < count; ++i) {
+    const auto first = static_cast<uint32_t>(outVertices.size());
+    const auto c0 = m_smoothLineP0Colors.empty() ? glm::vec4(0.f, 0.f, 0.f, 1.f) : m_smoothLineP0Colors[i];
+    const auto c1 = m_smoothLineP1Colors.empty() ? c0 : m_smoothLineP1Colors[i];
+    for (float corner : kInstanceQuadCorners) {
+      outVertices.push_back({m_smoothLineP0s[i], m_smoothLineP1s[i], c0, c1, corner});
+    }
+    for (uint32_t index : kInstanceQuadIndices) {
+      outIndices.push_back(first + index);
+    }
   }
-
-  const bool hasP0Colors = !m_smoothLineP0Colors.empty();
-  const bool hasP1Colors = !m_smoothLineP1Colors.empty();
-  const glm::vec4 defaultColor(0.f, 0.f, 0.f, 1.f);
-
-  outVertices.reserve(vertexCount);
-  for (size_t i = 0; i < vertexCount; ++i) {
-    LineWideVertex vertex{};
-    vertex.p0 = m_smoothLineP0s[i];
-    vertex.p1 = m_smoothLineP1s[i];
-    vertex.c0 = hasP0Colors ? m_smoothLineP0Colors[i] : defaultColor;
-    vertex.c1 = hasP1Colors ? m_smoothLineP1Colors[i] : vertex.c0;
-    vertex.flags = (i < m_allFlags.size()) ? m_allFlags[i] : 0.f;
-    outVertices.push_back(vertex);
-  }
-
-  outIndices.assign(m_indexs.begin(), m_indexs.end());
-}
-
-LinePayload Z3DLineRenderer::buildLinePayload(bool picking) const
-{
-  const size_t totalSegmentCount = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
-  return buildLinePayload(picking, 0, totalSegmentCount, 0u);
 }
 
 LinePayload Z3DLineRenderer::buildLinePayload(bool picking,
@@ -425,53 +412,36 @@ LinePayload Z3DLineRenderer::buildLinePayload(bool picking,
                                               size_t segmentCount,
                                               uint32_t streamSegmentOrdinal) const
 {
-  const size_t thinVertexStart = m_isLineStrip ? segmentStart : (segmentStart * 2);
-  const size_t thinVertexCount = m_isLineStrip ? (segmentCount > 0 ? segmentCount + 1 : 0u) : (segmentCount * 2);
-  const size_t wideVertexStart = segmentStart * kWideLineVerticesPerSegment;
-  const size_t wideVertexCount = segmentCount * kWideLineVerticesPerSegment;
-  const size_t wideIndexStart = segmentStart * kWideLineIndicesPerSegment;
-  const size_t wideIndexCount = segmentCount * kWideLineIndicesPerSegment;
-
   LinePayload payload;
   payload.streamKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
   payload.streamSegmentOrdinal = streamSegmentOrdinal;
-  payload.indexValueBias = static_cast<uint32_t>(wideVertexStart);
-  payload.positions = subspanOrEmpty(m_linePositions, thinVertexStart, thinVertexCount);
-
-  if (thinVertexCount > 0) {
-    auto& colors = const_cast<Z3DLineRenderer*>(this)->lineColors();
-    if (colors.size() >= thinVertexStart + thinVertexCount) {
-      payload.colors = subspanOrEmpty(colors, thinVertexStart, thinVertexCount);
+  if (m_useSmoothLine) {
+    payload.smoothP0Positions = subspanOrEmpty(m_smoothLineP0s, segmentStart, segmentCount);
+    payload.smoothP1Positions = subspanOrEmpty(m_smoothLineP1s, segmentStart, segmentCount);
+    if (!m_smoothLineP0Colors.empty()) {
+      payload.smoothP0Colors = subspanOrEmpty(m_smoothLineP0Colors, segmentStart, segmentCount);
+      payload.smoothP1Colors = subspanOrEmpty(m_smoothLineP1Colors, segmentStart, segmentCount);
+    }
+    if (!m_smoothLinePickingColors.empty()) {
+      payload.smoothPickingColors = subspanOrEmpty(m_smoothLinePickingColors, segmentStart, segmentCount);
+    }
+    payload.smoothFlags = kInstanceQuadCorners;
+    payload.smoothIndices = kInstanceQuadIndices;
+  } else {
+    const size_t first = m_isLineStrip ? segmentStart : 2 * segmentStart;
+    const size_t count = m_isLineStrip ? segmentCount + 1 : 2 * segmentCount;
+    payload.positions = subspanOrEmpty(m_linePositions, first, count);
+    payload.colors = subspanOrEmpty(m_lineColors, first, count);
+    if (!m_linePickingColors.empty()) {
+      payload.pickingColors = subspanOrEmpty(m_linePickingColors, first, count);
     }
   }
-
-  if (m_linePickingColors.size() >= thinVertexStart + thinVertexCount) {
-    payload.pickingColors = subspanOrEmpty(m_linePickingColors, thinVertexStart, thinVertexCount);
-  }
-  if (m_lineWidthArray.size() >= segmentStart + segmentCount) {
+  // Apply an incomplete width array consistently regardless of batch boundaries.
+  if (m_lineWidthArray.size() >= lineSegmentCount(m_linePositions.size(), m_isLineStrip)) {
     payload.perSegmentWidths = subspanOrEmpty(m_lineWidthArray, segmentStart, segmentCount);
   }
   payload.params = m_rendererBase.parameterState();
   payload.paramsCaptured = true;
-
-  payload.smoothP0Positions = subspanOrEmpty(m_smoothLineP0s, wideVertexStart, wideVertexCount);
-  payload.smoothP1Positions = subspanOrEmpty(m_smoothLineP1s, wideVertexStart, wideVertexCount);
-  if (m_smoothLineP0Colors.size() >= wideVertexStart + wideVertexCount) {
-    payload.smoothP0Colors = subspanOrEmpty(m_smoothLineP0Colors, wideVertexStart, wideVertexCount);
-  }
-  if (m_smoothLineP1Colors.size() >= wideVertexStart + wideVertexCount) {
-    payload.smoothP1Colors = subspanOrEmpty(m_smoothLineP1Colors, wideVertexStart, wideVertexCount);
-  }
-  if (m_smoothLinePickingColors.size() >= wideVertexStart + wideVertexCount) {
-    payload.smoothPickingColors = subspanOrEmpty(m_smoothLinePickingColors, wideVertexStart, wideVertexCount);
-  }
-  if (m_allFlags.size() >= wideVertexStart + wideVertexCount) {
-    payload.smoothFlags = subspanOrEmpty(m_allFlags, wideVertexStart, wideVertexCount);
-  }
-  if (wideIndexCount > 0) {
-    CHECK(wideIndexStart + wideIndexCount <= m_indexs.size()) << "Line segment index range exceeds backing storage";
-    payload.smoothIndices = spanFromGLuints(m_indexs).subspan(wideIndexStart, wideIndexCount);
-  }
   payload.useSmoothLine = m_useSmoothLine;
   payload.useTextureColor = m_useTextureColor;
   payload.screenAligned = m_screenAligned;
@@ -497,16 +467,8 @@ LinePayload Z3DLineRenderer::buildLinePayload(bool picking,
   payload.smoothP0ColorsGen = m_smoothC0Gen;
   payload.smoothP1ColorsGen = m_smoothC1Gen;
   payload.smoothPickingColorsGen = m_smoothPickGen;
-  payload.smoothFlagsGen = m_smoothFlagsGen;
-  payload.smoothIndicesGen = m_indicesGen;
 
   return payload;
-}
-
-RenderBatch Z3DLineRenderer::buildRenderBatch(Z3DEye eye, bool picking) const
-{
-  const size_t totalSegmentCount = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
-  return buildRenderBatch(eye, picking, 0, totalSegmentCount, 0u);
 }
 
 RenderBatch Z3DLineRenderer::buildRenderBatch(Z3DEye eye,
@@ -519,11 +481,16 @@ RenderBatch Z3DLineRenderer::buildRenderBatch(Z3DEye eye,
 
   batch.eye = eye;
 
-  batch.draw.topology = m_isLineStrip ? PrimitiveTopology::LineStrip : PrimitiveTopology::LineList;
-
   auto payload = buildLinePayload(picking, segmentStart, segmentCount, streamSegmentOrdinal);
-  batch.draw.vertexCount = static_cast<uint32_t>(payload.positions.size());
-  batch.draw.indexCount = static_cast<uint32_t>(payload.smoothIndices.size());
+  if (m_useSmoothLine) {
+    batch.draw.topology = PrimitiveTopology::TriangleList;
+    batch.draw.vertexCount = kInstanceQuadCorners.size();
+    batch.draw.indexCount = kInstanceQuadIndices.size();
+    batch.draw.instanceCount = static_cast<uint32_t>(segmentCount);
+  } else {
+    batch.draw.topology = m_isLineStrip ? PrimitiveTopology::LineStrip : PrimitiveTopology::LineList;
+    batch.draw.vertexCount = static_cast<uint32_t>(payload.positions.size());
+  }
   batch.geometry = std::move(payload);
 
   return batch;
@@ -639,7 +606,7 @@ void Z3DLineRenderer::render(Z3DEye eye)
   updateLineWidth();
 
   if (!m_useGeomLineShader && m_useSmoothLine) {
-    renderSmooth(eye);
+    renderSmooth(eye, false);
     return;
   }
 
@@ -781,7 +748,7 @@ void Z3DLineRenderer::renderPicking(Z3DEye eye)
   }
 
   if (!m_useGeomLineShader && m_useSmoothLine) {
-    renderSmoothPicking(eye);
+    renderSmooth(eye, true);
     return;
   }
 
@@ -897,477 +864,67 @@ void Z3DLineRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bo
   const auto* renderBackend = m_rendererBase.backend();
   CHECK(renderBackend != nullptr) << "Line segmentation requires an active backend";
   const size_t maxStreamBytes = renderBackend->maxMonolithicGeometryStreamBytes();
-  const size_t preferredSegmentBudget =
-    std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_line_preferred_segment_budget_per_segment)));
-  const size_t totalSegmentCount = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
-
-  auto rangeFitsHardLimit = [&](size_t segmentCount) {
-    if (maxStreamBytes == std::numeric_limits<size_t>::max()) {
-      return true;
-    }
-    if (m_useSmoothLine) {
-      const size_t vertexCount = segmentCount * kWideLineVerticesPerSegment;
-      const size_t indexCount = segmentCount * kWideLineIndicesPerSegment;
-      return vertexCount * sizeof(glm::vec4) <= maxStreamBytes && vertexCount * sizeof(glm::vec3) <= maxStreamBytes &&
-             indexCount * sizeof(uint32_t) <= maxStreamBytes;
-    }
-
-    const size_t thinVertexCount = m_isLineStrip ? (segmentCount > 0 ? segmentCount + 1 : 0u) : (segmentCount * 2);
-    const size_t indexCount = m_isLineStrip ? thinVertexCount : 0u;
-    return thinVertexCount * sizeof(glm::vec4) <= maxStreamBytes &&
-           thinVertexCount * sizeof(glm::vec3) <= maxStreamBytes && indexCount * sizeof(uint32_t) <= maxStreamBytes;
-  };
-
-  if (totalSegmentCount <= preferredSegmentBudget && rangeFitsHardLimit(totalSegmentCount)) {
-    auto batch = buildRenderBatch(eye, picking);
-    m_rendererBase.appendBatch(std::move(batch));
+  const size_t segments = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
+  if (!segments) {
     return;
   }
-
-  size_t rangeStart = 0;
-  size_t rangeCount = 0;
-  uint32_t streamSegmentOrdinal = 0;
-  auto flushRange = [&](size_t rangeEnd) {
-    if (rangeEnd <= rangeStart) {
-      return;
-    }
-    auto batch = buildRenderBatch(eye, picking, rangeStart, rangeEnd - rangeStart, streamSegmentOrdinal++);
-    m_rendererBase.appendBatch(std::move(batch));
-    rangeStart = rangeEnd;
-    rangeCount = 0;
-  };
-
-  for (size_t segmentIndex = 0; segmentIndex < totalSegmentCount; ++segmentIndex) {
-    const size_t candidateCount = rangeCount + 1;
-    if (segmentIndex > rangeStart && (candidateCount > preferredSegmentBudget || !rangeFitsHardLimit(candidateCount))) {
-      flushRange(segmentIndex);
-    }
-    rangeCount++;
-    CHECK(rangeFitsHardLimit(rangeCount))
-      << "Renderer-owned line segmentation produced a segment that still exceeds the backend hard stream limit";
+  const size_t maxElements = std::min<size_t>(maxStreamBytes / sizeof(glm::vec4), std::numeric_limits<uint32_t>::max());
+  size_t budget = std::min(m_segmentBudget, maxElements);
+  if (m_useSmoothLine) {
+    CHECK_GE(maxStreamBytes, sizeof(kInstanceQuadCorners));
+    CHECK_GE(maxStreamBytes, sizeof(kInstanceQuadIndices));
+  } else {
+    // Consecutive strips share the last vertex of the preceding batch.
+    CHECK_GE(maxElements, 2u);
+    budget = std::min(budget, m_isLineStrip ? maxElements - 1 : maxElements / 2);
   }
-  flushRange(totalSegmentCount);
+  CHECK_GT(budget, 0u);
+  uint32_t ordinal = 0;
+  for (size_t start = 0; start < segments;) {
+    const size_t count = std::min(budget, segments - start);
+    m_rendererBase.appendBatch(buildRenderBatch(eye, picking, start, count, ordinal++));
+    start += count;
+  }
 }
 
-void Z3DLineRenderer::renderSmooth(Z3DEye eye)
+void Z3DLineRenderer::renderSmooth(Z3DEye eye, bool picking)
 {
-  const size_t batchVertexBudget =
-    std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_line_preferred_segment_budget_per_segment))) *
-    kWideLineVerticesPerSegment;
+  const size_t count = m_smoothLineP0s.size();
+  if (!count) {
+    return;
+  }
   updateLineWidth();
-
-  if (m_smoothLineP0Colors.size() < m_smoothLineP0s.size()) {
-    for (size_t i = m_smoothLineP0Colors.size(); i < m_smoothLineP0s.size(); ++i) {
-      m_smoothLineP0Colors.emplace_back(0.f, 0.f, 0.f, 1.f);
-      m_smoothLineP1Colors.emplace_back(0.f, 0.f, 0.f, 1.f);
-    }
-  }
-
   m_smoothLineShaderGrp1->bind();
-  Z3DShaderProgram& shader = m_smoothLineShaderGrp1->get();
+  auto& shader = m_smoothLineShaderGrp1->get();
   m_rendererBase.setGlobalShaderParameters(shader, eye);
-  setShaderParameters(shader);
-  shader.setLineWidthUniform(m_lineWidth);
-  if (m_useTextureColor) {
-    shader.bindTexture("texture", m_texture);
-  }
-
-  size_t numBatch = std::ceil(m_smoothLineP0s.size() * 1.0 / batchVertexBudget);
-
-  if (m_useVAO) {
-    if (m_dataChanged) {
-      m_VAOs->resize(numBatch);
-
-      m_batchVBOs.resize(numBatch);
-      for (auto& batchVBO : m_batchVBOs) {
-        if (!batchVBO) {
-          batchVBO = std::make_unique<Z3DVertexBufferObject>(6);
-        } else {
-          batchVBO->resize(6);
-        }
-      }
-
-      // set vertex data
-      auto attr_p0 = shader.p0AttributeLocation();
-      auto attr_p1 = shader.p1AttributeLocation();
-      GLint attr_p0color = -1;
-      GLint attr_p1color = -1;
-      if (!m_useTextureColor) {
-        attr_p0color = shader.p0ColorAttributeLocation();
-        attr_p1color = shader.p1ColorAttributeLocation();
-      }
-      auto attr_flags = shader.flagsAttributeLocation();
-
-      for (size_t i = 0; i < numBatch; ++i) {
-        m_VAOs->bind(i);
-        size_t size = batchVertexBudget;
-        if (i == numBatch - 1) {
-          size = m_smoothLineP0s.size() - (numBatch - 1) * batchVertexBudget;
-        }
-        size_t start = batchVertexBudget * i;
-
-        glEnableVertexAttribArray(attr_p0);
-        m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 0);
-        glBufferData(GL_ARRAY_BUFFER, size * 3 * sizeof(GLfloat), &(m_smoothLineP0s[start]), GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_p0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_p1);
-        m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 1);
-        glBufferData(GL_ARRAY_BUFFER, size * 3 * sizeof(GLfloat), &(m_smoothLineP1s[start]), GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_p1, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        if (!m_useTextureColor) {
-          glEnableVertexAttribArray(attr_p0color);
-          m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 3);
-          glBufferData(GL_ARRAY_BUFFER, size * 4 * sizeof(GLfloat), &(m_smoothLineP0Colors[start]), GL_STATIC_DRAW);
-          glVertexAttribPointer(attr_p0color, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-          glEnableVertexAttribArray(attr_p1color);
-          m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 4);
-          glBufferData(GL_ARRAY_BUFFER, size * 4 * sizeof(GLfloat), &(m_smoothLineP1Colors[start]), GL_STATIC_DRAW);
-          glVertexAttribPointer(attr_p1color, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-        }
-
-        glEnableVertexAttribArray(attr_flags);
-        m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 2);
-        glBufferData(GL_ARRAY_BUFFER, size * sizeof(GLfloat), &(m_allFlags[start]), GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_flags, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        m_batchVBOs[i]->bind(GL_ELEMENT_ARRAY_BUFFER, 5);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, size * 6 / 4 * sizeof(GLuint), m_indexs.data(), GL_STATIC_DRAW);
-
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        m_VAOs->release();
-      }
-
-      m_dataChanged = false;
-    }
-
-    for (size_t i = 0; i < numBatch; ++i) {
-      size_t size = batchVertexBudget;
-      if (i == numBatch - 1) {
-        size = m_smoothLineP0s.size() - (numBatch - 1) * batchVertexBudget;
-      }
-      m_VAOs->bind(i);
-      glDrawElements(GL_TRIANGLES, size * 6 / 4, GL_UNSIGNED_INT, nullptr);
-      m_VAOs->release();
-    }
-
+  if (picking) {
+    setPickingShaderParameters(shader);
   } else {
-    if (m_dataChanged) {
-      m_batchVBOs.resize(numBatch);
-      for (auto& batchVBO : m_batchVBOs) {
-        if (!batchVBO) {
-          batchVBO = std::make_unique<Z3DVertexBufferObject>(6);
-        } else {
-          batchVBO->resize(6);
-        }
-      }
+    setShaderParameters(shader);
+    if (m_useTextureColor) {
+      shader.bindTexture("texture", m_texture);
+    } else if (m_smoothLineP0Colors.empty()) {
+      m_smoothLineP0Colors.resize(count, glm::vec4(0.f, 0.f, 0.f, 1.f));
+      m_smoothLineP1Colors = m_smoothLineP0Colors;
     }
-    // set vertex data
-    auto attr_p0 = shader.p0AttributeLocation();
-    auto attr_p1 = shader.p1AttributeLocation();
-    GLint attr_p0color = -1;
-    GLint attr_p1color = -1;
-    if (!m_useTextureColor) {
-      attr_p0color = shader.p0ColorAttributeLocation();
-      attr_p1color = shader.p1ColorAttributeLocation();
-    }
-    auto attr_flags = shader.flagsAttributeLocation();
-
-    for (size_t i = 0; i < numBatch; ++i) {
-      size_t size = batchVertexBudget;
-      if (i == numBatch - 1) {
-        size = m_smoothLineP0s.size() - (numBatch - 1) * batchVertexBudget;
-      }
-      size_t start = batchVertexBudget * i;
-
-      glEnableVertexAttribArray(attr_p0);
-      m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 0);
-      if (m_dataChanged) {
-        glBufferData(GL_ARRAY_BUFFER, size * 3 * sizeof(GLfloat), &(m_smoothLineP0s[start]), GL_STATIC_DRAW);
-      }
-      glVertexAttribPointer(attr_p0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_p1);
-      m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 1);
-      if (m_dataChanged) {
-        glBufferData(GL_ARRAY_BUFFER, size * 3 * sizeof(GLfloat), &(m_smoothLineP1s[start]), GL_STATIC_DRAW);
-      }
-      glVertexAttribPointer(attr_p1, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      if (!m_useTextureColor) {
-        glEnableVertexAttribArray(attr_p0color);
-        m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 3);
-        if (m_dataChanged) {
-          glBufferData(GL_ARRAY_BUFFER, size * 4 * sizeof(GLfloat), &(m_smoothLineP0Colors[start]), GL_STATIC_DRAW);
-        }
-        glVertexAttribPointer(attr_p0color, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_p1color);
-        m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 4);
-        if (m_dataChanged) {
-          glBufferData(GL_ARRAY_BUFFER, size * 4 * sizeof(GLfloat), &(m_smoothLineP1Colors[start]), GL_STATIC_DRAW);
-        }
-        glVertexAttribPointer(attr_p1color, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-      }
-
-      glEnableVertexAttribArray(attr_flags);
-      m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 2);
-      if (m_dataChanged) {
-        glBufferData(GL_ARRAY_BUFFER, size * sizeof(GLfloat), &(m_allFlags[start]), GL_STATIC_DRAW);
-      }
-      glVertexAttribPointer(attr_flags, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      m_batchVBOs[i]->bind(GL_ELEMENT_ARRAY_BUFFER, 5);
-      if (m_dataChanged) {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, size * 6 / 4 * sizeof(GLuint), m_indexs.data(), GL_STATIC_DRAW);
-      }
-
-      glDrawElements(GL_TRIANGLES, size * 6 / 4, GL_UNSIGNED_INT, nullptr);
-
-      glBindBuffer(GL_ARRAY_BUFFER, 0);
-      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-      glDisableVertexAttribArray(attr_p0);
-      glDisableVertexAttribArray(attr_p1);
-      if (!m_useTextureColor) {
-        glDisableVertexAttribArray(attr_p0color);
-        glDisableVertexAttribArray(attr_p1color);
-      }
-      glDisableVertexAttribArray(attr_flags);
-    }
-
-    m_dataChanged = false;
   }
-
+  shader.setLineWidthUniform(m_lineWidth);
+  const auto& c0 = picking ? m_smoothLinePickingColors : m_smoothLineP0Colors;
+  const auto& c1 = picking ? m_smoothLinePickingColors : m_smoothLineP1Colors;
+  using Attribute = Z3DInstancedArrays::Attribute;
+  m_instances.draw(
+    picking,
+    count,
+    m_segmentBudget,
+    4,
+    kInstanceQuadCorners,
+    kInstanceQuadIndices,
+    {
+      {0, m_smoothLineP0s},
+      {1, m_smoothLineP1s}
+  },
+    {m_useTextureColor ? Attribute(2) : Attribute(2, c0), m_useTextureColor ? Attribute(3) : Attribute(3, c1)});
   m_smoothLineShaderGrp1->release();
 }
-
-void Z3DLineRenderer::renderSmoothPicking(Z3DEye eye)
-{
-  const size_t batchVertexBudget =
-    std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_line_preferred_segment_budget_per_segment))) *
-    kWideLineVerticesPerSegment;
-  updateLineWidth();
-
-  m_smoothLineShaderGrp1->bind();
-  Z3DShaderProgram& shader = m_smoothLineShaderGrp1->get();
-  m_rendererBase.setGlobalShaderParameters(shader, eye);
-  setPickingShaderParameters(shader);
-  shader.setLineWidthUniform(m_lineWidth);
-
-  size_t numBatch = std::ceil(m_smoothLineP0s.size() * 1.0 / batchVertexBudget);
-
-  if (m_useVAO) {
-    if (m_pickingDataChanged) {
-      m_pickingVAOs->resize(numBatch);
-
-      m_batchPickingVBOs.resize(numBatch);
-      for (auto& batchPickingVBO : m_batchPickingVBOs) {
-        if (!batchPickingVBO) {
-          batchPickingVBO = std::make_unique<Z3DVertexBufferObject>(5);
-        } else {
-          batchPickingVBO->resize(5);
-        }
-      }
-
-      // set vertex data
-      auto attr_p0 = shader.p0AttributeLocation();
-      auto attr_p1 = shader.p1AttributeLocation();
-      auto attr_p0color = shader.p0ColorAttributeLocation();
-      auto attr_p1color = shader.p1ColorAttributeLocation();
-      auto attr_flags = shader.flagsAttributeLocation();
-
-      for (size_t i = 0; i < numBatch; ++i) {
-        m_pickingVAOs->bind(i);
-        size_t size = batchVertexBudget;
-        if (i == numBatch - 1) {
-          size = m_smoothLineP0s.size() - (numBatch - 1) * batchVertexBudget;
-        }
-        size_t start = batchVertexBudget * i;
-
-        glEnableVertexAttribArray(attr_p0);
-        if (m_dataChanged) {
-          m_batchPickingVBOs[i]->bind(GL_ARRAY_BUFFER, 0);
-          glBufferData(GL_ARRAY_BUFFER, size * 3 * sizeof(GLfloat), &(m_smoothLineP0s[start]), GL_STATIC_DRAW);
-        } else {
-          m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 0);
-        }
-        glVertexAttribPointer(attr_p0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_p1);
-        if (m_dataChanged) {
-          m_batchPickingVBOs[i]->bind(GL_ARRAY_BUFFER, 1);
-          glBufferData(GL_ARRAY_BUFFER, size * 3 * sizeof(GLfloat), &(m_smoothLineP1s[start]), GL_STATIC_DRAW);
-        } else {
-          m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 1);
-        }
-        glVertexAttribPointer(attr_p1, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_p0color);
-        m_batchPickingVBOs[i]->bind(GL_ARRAY_BUFFER, 2);
-        glBufferData(GL_ARRAY_BUFFER, size * 4 * sizeof(GLfloat), &(m_smoothLinePickingColors[start]), GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_p0color, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_p1color);
-        glVertexAttribPointer(attr_p1color, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_flags);
-        if (m_dataChanged) {
-          m_batchPickingVBOs[i]->bind(GL_ARRAY_BUFFER, 3);
-          glBufferData(GL_ARRAY_BUFFER, size * sizeof(GLfloat), &(m_allFlags[start]), GL_STATIC_DRAW);
-        } else {
-          m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 2);
-        }
-        glVertexAttribPointer(attr_flags, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        if (m_dataChanged) {
-          m_batchPickingVBOs[i]->bind(GL_ELEMENT_ARRAY_BUFFER, 4);
-          glBufferData(GL_ELEMENT_ARRAY_BUFFER, size * 6 / 4 * sizeof(GLuint), m_indexs.data(), GL_STATIC_DRAW);
-        } else {
-          m_batchVBOs[i]->bind(GL_ELEMENT_ARRAY_BUFFER, 5);
-        }
-
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        m_pickingVAOs->release();
-      }
-
-      m_pickingDataChanged = false;
-    }
-
-    for (size_t i = 0; i < numBatch; ++i) {
-      size_t size = batchVertexBudget;
-      if (i == numBatch - 1) {
-        size = m_smoothLineP0s.size() - (numBatch - 1) * batchVertexBudget;
-      }
-      m_pickingVAOs->bind(i);
-      glDrawElements(GL_TRIANGLES, size * 6 / 4, GL_UNSIGNED_INT, nullptr);
-      m_pickingVAOs->release();
-    }
-
-  } else {
-    if (m_pickingDataChanged) {
-      m_batchPickingVBOs.resize(numBatch);
-      for (auto& batchPickingVBO : m_batchPickingVBOs) {
-        if (!batchPickingVBO) {
-          batchPickingVBO = std::make_unique<Z3DVertexBufferObject>(5);
-        } else {
-          batchPickingVBO->resize(5);
-        }
-      }
-    }
-
-    // set vertex data
-    auto attr_p0 = shader.p0AttributeLocation();
-    auto attr_p1 = shader.p1AttributeLocation();
-    auto attr_p0color = shader.p0ColorAttributeLocation();
-    auto attr_p1color = shader.p1ColorAttributeLocation();
-    auto attr_flags = shader.flagsAttributeLocation();
-
-    for (size_t i = 0; i < numBatch; ++i) {
-      size_t size = batchVertexBudget;
-      if (i == numBatch - 1) {
-        size = m_smoothLineP0s.size() - (numBatch - 1) * batchVertexBudget;
-      }
-      size_t start = batchVertexBudget * i;
-
-      glEnableVertexAttribArray(attr_p0);
-      if (m_dataChanged) {
-        m_batchPickingVBOs[i]->bind(GL_ARRAY_BUFFER, 0);
-        if (m_pickingDataChanged) {
-          glBufferData(GL_ARRAY_BUFFER, size * 3 * sizeof(GLfloat), &(m_smoothLineP0s[start]), GL_STATIC_DRAW);
-        }
-      } else {
-        m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 0);
-      }
-      glVertexAttribPointer(attr_p0, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_p1);
-      if (m_dataChanged) {
-        m_batchPickingVBOs[i]->bind(GL_ARRAY_BUFFER, 1);
-        if (m_pickingDataChanged) {
-          glBufferData(GL_ARRAY_BUFFER, size * 3 * sizeof(GLfloat), &(m_smoothLineP1s[start]), GL_STATIC_DRAW);
-        }
-      } else {
-        m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 1);
-      }
-      glVertexAttribPointer(attr_p1, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_p0color);
-      m_batchPickingVBOs[i]->bind(GL_ARRAY_BUFFER, 2);
-      glBufferData(GL_ARRAY_BUFFER, size * 4 * sizeof(GLfloat), &(m_smoothLinePickingColors[start]), GL_STATIC_DRAW);
-      glVertexAttribPointer(attr_p0color, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_p1color);
-      glVertexAttribPointer(attr_p1color, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_flags);
-      if (m_dataChanged) {
-        m_batchPickingVBOs[i]->bind(GL_ARRAY_BUFFER, 3);
-        if (m_pickingDataChanged) {
-          glBufferData(GL_ARRAY_BUFFER, size * sizeof(GLfloat), &(m_allFlags[start]), GL_STATIC_DRAW);
-        }
-      } else {
-        m_batchVBOs[i]->bind(GL_ARRAY_BUFFER, 2);
-      }
-      glVertexAttribPointer(attr_flags, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      if (m_dataChanged) {
-        m_batchPickingVBOs[i]->bind(GL_ELEMENT_ARRAY_BUFFER, 4);
-        if (m_pickingDataChanged) {
-          glBufferData(GL_ELEMENT_ARRAY_BUFFER, size * 6 / 4 * sizeof(GLuint), m_indexs.data(), GL_STATIC_DRAW);
-        }
-      } else {
-        m_batchVBOs[i]->bind(GL_ELEMENT_ARRAY_BUFFER, 5);
-      }
-
-      glDrawElements(GL_TRIANGLES, size * 6 / 4, GL_UNSIGNED_INT, nullptr);
-
-      glBindBuffer(GL_ARRAY_BUFFER, 0);
-      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-      glDisableVertexAttribArray(attr_p0);
-      glDisableVertexAttribArray(attr_p1);
-      glDisableVertexAttribArray(attr_p0color);
-      glDisableVertexAttribArray(attr_p1color);
-      glDisableVertexAttribArray(attr_flags);
-    }
-
-    m_pickingDataChanged = false;
-  }
-
-  m_smoothLineShaderGrp1->release();
-}
-
-// void Z3DLineRenderer::enableLineSmooth()
-//{
-// #if defined(_WIN32) || defined(_WIN64)
-//   if (Z3DGpuInfoInstance.getGpuVendor() == Z3DGpuInfo::GPU_VENDOR_ATI) {
-//     return;
-//   }
-// #endif
-//   return;
-//   if (m_rendererBase->getShaderHookType() == Z3DRendererBase::Normal) {
-//     glPushAttrib(GL_ALL_ATTRIB_BITS);
-//     glDisable(GL_MULTISAMPLE);
-//     glEnable(GL_LINE_SMOOTH);
-//     glEnable(GL_BLEND);
-//     glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-//   } else {
-//     glPushAttrib(GL_LINE_BIT);
-//     glDisable(GL_MULTISAMPLE);
-//     glEnable(GL_LINE_SMOOTH);
-//   }
-// }
-
-// void Z3DLineRenderer::disableLineSmooth()
-//{
-// #if defined(_WIN32) || defined(_WIN64)
-//   if (Z3DGpuInfoInstance.getGpuVendor() == Z3DGpuInfo::GPU_VENDOR_ATI) {
-//     return;
-//   }
-// #endif
-//   return;
-//   glPopAttrib();
-// }
 
 } // namespace nim

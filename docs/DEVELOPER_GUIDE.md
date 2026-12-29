@@ -1051,7 +1051,7 @@ Vulkan Pipeline Invariants
     - `--atlas_cone_preferred_instance_budget_per_segment`
     - `--atlas_ellipsoid_preferred_instance_budget_per_segment`
     - `--atlas_line_preferred_segment_budget_per_segment`
-  - Sphere / cone / ellipsoid budgets count logical instances. Line budgets count logical line segments; the default `1,000,000` matches the historical wide-line OpenGL batching policy of `4,000,000` expanded vertices.
+  - Sphere, cone and ellipsoid budgets count instances. Line budgets count logical segments, including adjacent pairs in a strip.
   - The backend hard byte limit remains a validator/backstop. If a preferred mesh unit or packed batch would still exceed `maxMonolithicGeometryStreamBytes()`, the renderer must split further rather than hand Vulkan an oversized monolithic stream.
   - Vulkan treats those renderer-emitted segments as the authoritative upload/promote unit. The backend may still validate that a segment fits its hard limit, but normal operation should not pay for a second round of backend-local splitting.
   - Segmented payloads must carry a stable segment ordinal alongside `streamKey` so Vulkan static caches, pending upload reuse, and secondary caches do not alias different segments from the same renderer.
@@ -1091,8 +1091,17 @@ Vulkan Pipeline Invariants
   - Appearance cache keys still keep `picking` and any material-layout dimension (for example `dynamicMaterial`) because those streams genuinely differ between passes.
   - Cone endpoints with identical colors share one allocation bound twice. Recheck the color
     layout on reuse, since a gradient can replace a solid color without changing the vertex count.
+  - Spheres, cones and smooth lines share indexed geometry across instances. Only corner
+    flags advance per vertex. Keep the instance count in cached and indirect draws because
+    the index count stays fixed when a batch grows or shrinks. Native thin lines use their
+    original vertices.
+  - Keep strip endpoints continuous across batches. Smooth lines interpolate endpoint
+    colors for display and use the first endpoint's ID for picking. Truncating either
+    color array invalidates its cache even if the next edit restores the vertex count.
   - Draws may bind mixed sources in one submission: static geometry with upload-backed appearance, upload-backed geometry with static appearance, or both static. This preserves correctness while avoiding duplicate geometry uploads during picking warmup.
-  - If one pass in the current submission has already queued upload->static copies for a geometry or appearance key, later passes reuse the remembered upload slices for that key until the deferred copies flush. This avoids rebinding stale statics or restaging the same sub-stream twice before the next submission.
+  - While a static copy is pending, reuse matching upload slices across passes. If the
+    data changes, draw from fresh upload slices and keep the static entry's metadata
+    tied to the copy in flight.
   - Before growing a new device-local static arena segment, the backend consults the best-effort device-local heap budget and may evict cold cached `streamKey`s from the mesh/line/cone/sphere/ellipsoid static caches. Streams already touched in the current submission are protected from pressure eviction so recording does not invalidate work already bound this frame.
   - Static-arena growth failure is treated as an external resource failure. Promotion attempts fail cleanly and pipelines continue from upload-backed geometry when possible; the broker may later repromote cold streams when budget becomes available.
 - Backend validates that the pipeline’s attachment formats match the currently active dynamic rendering segment; mismatches are logged at VLOG(1) and the batch is skipped.

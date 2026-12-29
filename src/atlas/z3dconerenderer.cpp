@@ -5,7 +5,12 @@
 #include "z3dshaderprogram.h"
 
 #include "zcommandlineflags.h"
+
+#include <algorithm>
+#include <array>
 #include <limits>
+#include <span>
+#include <utility>
 
 ABSL_FLAG(uint64_t,
           atlas_cone_preferred_instance_budget_per_segment,
@@ -15,11 +20,37 @@ ABSL_FLAG(uint64_t,
 
 namespace nim {
 
+namespace {
+
+// The cone shaders decode one nibble per corner coordinate. Both proxies
+// retain their original winding and triangle order for each instance.
+constexpr std::array<float, 4> kQuadCorners{0, 1 << 4, 1, (1 << 4) | 1};
+constexpr std::array<float, 8> kBoxCorners{0x000, 0x100, 0x110, 0x010, 0x001, 0x101, 0x111, 0x011};
+constexpr std::array<uint32_t, 36> kBoxIndices{0, 2, 1, 2, 0, 3, 1, 6, 5, 6, 1, 2, 0, 1, 5, 5, 4, 0,
+                                               0, 7, 3, 7, 0, 4, 3, 6, 2, 6, 3, 7, 4, 5, 6, 6, 7, 4};
+
+struct ConeProxy
+{
+  std::span<const float> corners;
+  std::span<const uint32_t> indices;
+};
+
+constexpr ConeProxy coneProxy(bool quad)
+{
+  return quad ? ConeProxy{kQuadCorners, kInstanceQuadIndices} : ConeProxy{kBoxCorners, kBoxIndices};
+}
+
+size_t preferredConeBatchSize()
+{
+  return std::max<uint64_t>(1, absl::GetFlag(FLAGS_atlas_cone_preferred_instance_budget_per_segment));
+}
+
+} // namespace
+
 Z3DConeRenderer::Z3DConeRenderer(Z3DRendererBase& rendererBase, FogPolicy fog)
   : Z3DPrimitiveRenderer(rendererBase)
   , m_fogPolicy(fog)
-  , m_dataChanged(false)
-  , m_pickingDataChanged(false)
+  , m_instanceBudget(preferredConeBatchSize())
 {
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   setUseDisplayList(true);
@@ -29,143 +60,61 @@ Z3DConeRenderer::Z3DConeRenderer(Z3DRendererBase& rendererBase, FogPolicy fog)
 
 void Z3DConeRenderer::setData(std::vector<glm::vec4>* baseAndBaseRadius, std::vector<glm::vec4>* axisAndTopRadius)
 {
-  m_baseAndBaseRadius.clear();
-  m_axisAndTopRadius.clear();
-  m_allFlags.clear();
-  m_indexs.clear();
-  const size_t vertices = baseAndBaseRadius->size() * (m_useConeShader2 ? 4u : 8u);
-  m_baseAndBaseRadius.reserve(vertices);
-  m_axisAndTopRadius.reserve(vertices);
-  m_allFlags.reserve(vertices);
-  if (m_useConeShader2) {
-    GLuint indices[6] = {0, 1, 2, 2, 1, 3};
-    m_indexs.reserve(baseAndBaseRadius->size() * std::size(indices));
-    GLuint quadIdx = 0;
-    for (size_t i = 0; i < baseAndBaseRadius->size(); ++i) {
-      m_baseAndBaseRadius.push_back((*baseAndBaseRadius)[i]);
-      m_baseAndBaseRadius.push_back((*baseAndBaseRadius)[i]);
-      m_baseAndBaseRadius.push_back((*baseAndBaseRadius)[i]);
-      m_baseAndBaseRadius.push_back((*baseAndBaseRadius)[i]);
-      m_axisAndTopRadius.push_back((*axisAndTopRadius)[i]);
-      m_axisAndTopRadius.push_back((*axisAndTopRadius)[i]);
-      m_axisAndTopRadius.push_back((*axisAndTopRadius)[i]);
-      m_axisAndTopRadius.push_back((*axisAndTopRadius)[i]);
-      for (auto index : indices) {
-        m_indexs.push_back(index + 4 * quadIdx);
-      }
-      quadIdx++;
-    }
-    size_t rightUpSize = m_allFlags.size();
-    float cornerFlags[4] = {0 << 4 | 0, // (0, 0) left down
-                            1 << 4 | 0, // (1, 0) right down
-                            0 << 4 | 1, // (0, 1) left up
-                            1 << 4 | 1}; // (1, 1) right up
-
-    if (rightUpSize > m_baseAndBaseRadius.size()) {
-      m_allFlags.resize(m_baseAndBaseRadius.size());
-    } else if (rightUpSize < m_baseAndBaseRadius.size()) {
-      m_allFlags.resize(m_baseAndBaseRadius.size());
-      for (size_t i = rightUpSize; i < m_allFlags.size(); i += 4) {
-        m_allFlags[i] = cornerFlags[0];
-        m_allFlags[i + 1] = cornerFlags[1];
-        m_allFlags[i + 2] = cornerFlags[2];
-        m_allFlags[i + 3] = cornerFlags[3];
-      }
-    }
-  } else {
-    GLuint indices[6 * 2 * 3] = {0, 2, 1, 2, 0, 3, 1, 6, 5, 6, 1, 2, 0, 1, 5, 5, 4, 0,
-                                 0, 7, 3, 7, 0, 4, 3, 6, 2, 6, 3, 7, 4, 5, 6, 6, 7, 4};
-    int32_t rightIdx[8] = {0, 1, 1, 0, 0, 1, 1, 0};
-    int32_t upIdx[8] = {0, 0, 1, 1, 0, 0, 1, 1};
-    int32_t outIdx[8] = {0, 0, 0, 0, 1, 1, 1, 1};
-    GLuint coneIdx = 0;
-    m_indexs.reserve(baseAndBaseRadius->size() * std::size(indices));
-    for (size_t i = 0; i < baseAndBaseRadius->size(); ++i) {
-      for (auto k = 0; k < 8; ++k) {
-        m_baseAndBaseRadius.push_back((*baseAndBaseRadius)[i]);
-        m_axisAndTopRadius.push_back((*axisAndTopRadius)[i]);
-        m_allFlags.push_back(rightIdx[k] << 8 | upIdx[k] << 4 | outIdx[k]);
-      }
-      for (auto index : indices) {
-        m_indexs.push_back(index + 8 * coneIdx);
-      }
-      coneIdx++;
-    }
-  }
-
+  CHECK(baseAndBaseRadius);
+  CHECK(axisAndTopRadius);
+  CHECK_EQ(baseAndBaseRadius->size(), axisAndTopRadius->size());
+  m_baseAndBaseRadius = *baseAndBaseRadius;
+  m_axisAndTopRadius = *axisAndTopRadius;
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglRenderer();
   invalidateOpenglPickingRenderer();
 #endif
-  m_dataChanged = true;
-  m_pickingDataChanged = true;
-  // Bump gens for base/axis/flags/index streams
+  m_instances.invalidateGeometry();
   m_baseGen++;
   m_axisGen++;
-  m_flagsGen++;
-  m_indexGen++;
 }
 
 void Z3DConeRenderer::setDataColors(std::vector<glm::vec4>* coneColors)
 {
-  m_coneBaseColors.clear();
+  CHECK(coneColors);
+  m_coneBaseColors = *coneColors;
   m_coneTopColors.clear();
   m_sameColorForBaseAndTop = true;
-  auto dup = m_useConeShader2 ? 4 : 8;
-  m_coneBaseColors.reserve(coneColors->size() * dup);
-  for (auto color : *coneColors) {
-    for (auto k = 0; k < dup; ++k) {
-      m_coneBaseColors.push_back(color);
-    }
-  }
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglRenderer();
 #endif
-  m_dataChanged = true;
-  // Single color source duplicated as base and top colors
+  m_instances.invalidateAppearance(false);
   m_baseColorGen++;
   m_topColorGen++;
 }
 
 void Z3DConeRenderer::setDataColors(std::vector<glm::vec4>* coneBaseColors, std::vector<glm::vec4>* coneTopColors)
 {
-  m_coneBaseColors.clear();
-  m_coneTopColors.clear();
+  CHECK(coneBaseColors);
+  CHECK(coneTopColors);
+  CHECK_EQ(coneBaseColors->size(), coneTopColors->size());
+  m_coneBaseColors = *coneBaseColors;
+  m_coneTopColors = *coneTopColors;
   m_sameColorForBaseAndTop = false;
-  auto dup = m_useConeShader2 ? 4 : 8;
-  m_coneBaseColors.reserve(coneBaseColors->size() * dup);
-  m_coneTopColors.reserve(coneBaseColors->size() * dup);
-  for (size_t i = 0; i < coneBaseColors->size(); ++i) {
-    for (auto k = 0; k < dup; ++k) {
-      m_coneBaseColors.push_back((*coneBaseColors)[i]);
-      m_coneTopColors.push_back((*coneTopColors)[i]);
-    }
-  }
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglRenderer();
 #endif
-  m_dataChanged = true;
+  m_instances.invalidateAppearance(false);
   m_baseColorGen++;
   m_topColorGen++;
 }
 
 void Z3DConeRenderer::setDataPickingColors(std::vector<glm::vec4>* conePickingColors)
 {
-  m_conePickingColors.clear();
-  if (!conePickingColors) {
-    return;
-  }
-  auto dup = m_useConeShader2 ? 4 : 8;
-  m_conePickingColors.reserve(conePickingColors->size() * dup);
-  for (auto color : *conePickingColors) {
-    for (auto k = 0; k < dup; ++k) {
-      m_conePickingColors.push_back(color);
-    }
+  if (conePickingColors) {
+    m_conePickingColors = *conePickingColors;
+  } else {
+    m_conePickingColors.clear();
   }
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglPickingRenderer();
 #endif
-  m_pickingDataChanged = true;
+  m_instances.invalidateAppearance(true);
   m_pickingColorsGen++;
 }
 
@@ -215,8 +164,7 @@ void Z3DConeRenderer::renderUsingOpengl()
   appendDefaultColors();
 
   GLUquadricObj* quadric = gluNewQuadric();
-  auto dup = m_useConeShader2 ? 4 : 8;
-  for (size_t i = 0; i < m_baseAndBaseRadius.size(); i += dup) {
+  for (size_t i = 0; i < m_baseAndBaseRadius.size(); ++i) {
     glColor4fv(glm::value_ptr(glm::vec4(m_coneBaseColors[i].rgb(), m_coneBaseColors[i].a * opacity())));
     glm::vec3 bottomPos = m_baseAndBaseRadius[i].xyz();
     glm::vec3 topPos = m_axisAndTopRadius[i].xyz();
@@ -284,8 +232,7 @@ void Z3DConeRenderer::renderPickingUsingOpengl()
   }
 
   GLUquadricObj* quadric = gluNewQuadric();
-  auto dup = m_useConeShader2 ? 4 : 8;
-  for (size_t i = 0; i < m_baseAndBaseRadius.size(); i += dup) {
+  for (size_t i = 0; i < m_baseAndBaseRadius.size(); ++i) {
     glColor4fv(glm::value_ptr(m_conePickingColors[i]));
     glm::vec3 bottomPos = m_baseAndBaseRadius[i].xyz();
     glm::vec3 topPos = m_axisAndTopRadius[i].xyz();
@@ -337,440 +284,60 @@ void Z3DConeRenderer::renderPickingUsingOpengl()
 
 void Z3DConeRenderer::render(Z3DEye eye)
 {
-  if (m_baseAndBaseRadius.empty()) {
-    return;
-  }
-
-  appendDefaultColors();
-
-  m_coneShaderGrp->bind();
-  Z3DShaderProgram& shader = m_coneShaderGrp->get();
-
-  m_rendererBase.setGlobalShaderParameters(shader, eye);
-  if (m_useConeShader2) {
-    m_rendererBase.setGeometryRayParameters(shader, eye);
-  }
-  setShaderParameters(shader);
-
-  const size_t preferredInstanceBudget =
-    std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_cone_preferred_instance_budget_per_segment)));
-  const size_t verticesPerInstance = m_useConeShader2 ? 4u : 8u;
-  const size_t indicesPerInstance = m_useConeShader2 ? 6u : 36u;
-  const size_t totalInstanceCount = m_baseAndBaseRadius.size() / verticesPerInstance;
-  const size_t numBatch = (totalInstanceCount + preferredInstanceBudget - 1) / preferredInstanceBudget;
-  const bool rebuildNormalBatches = m_dataChanged || (m_VBOs.size() != numBatch);
-
-  if (m_useVAO) {
-    if (rebuildNormalBatches) {
-      m_VAOs->resize(numBatch);
-      m_VBOs.resize(numBatch);
-      for (auto& vbo : m_VBOs) {
-        if (!vbo) {
-          vbo = std::make_unique<Z3DVertexBufferObject>(6);
-        } else {
-          vbo->resize(6);
-        }
-      }
-
-      auto attr_origin = shader.originAttributeLocation();
-      auto attr_axis = shader.axisAttributeLocation();
-      auto attr_flags = shader.flagsAttributeLocation();
-      auto attr_colors = shader.colorAttributeLocation();
-      auto attr_colors2 = shader.color2AttributeLocation();
-      for (size_t batchIndex = 0; batchIndex < numBatch; ++batchIndex) {
-        const size_t instanceStart = batchIndex * preferredInstanceBudget;
-        const size_t batchInstanceCount = std::min(preferredInstanceBudget, totalInstanceCount - instanceStart);
-        const size_t vertexStart = instanceStart * verticesPerInstance;
-        const size_t vertexCount = batchInstanceCount * verticesPerInstance;
-        const size_t indexCount = batchInstanceCount * indicesPerInstance;
-
-        m_VAOs->bind(batchIndex);
-
-        glEnableVertexAttribArray(attr_origin);
-        m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 0);
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_baseAndBaseRadius[vertexStart]),
-                     GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_origin, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_axis);
-        m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 1);
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_axisAndTopRadius[vertexStart]),
-                     GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_axis, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_flags);
-        m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 2);
-        glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(GLfloat), &(m_allFlags[vertexStart]), GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_flags, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_colors);
-        m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 3);
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_coneBaseColors[vertexStart]),
-                     GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_colors, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        if (m_sameColorForBaseAndTop) {
-          glEnableVertexAttribArray(attr_colors2);
-          glVertexAttribPointer(attr_colors2, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-        } else {
-          glEnableVertexAttribArray(attr_colors2);
-          m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 4);
-          glBufferData(GL_ARRAY_BUFFER,
-                       vertexCount * 4 * sizeof(GLfloat),
-                       &(m_coneTopColors[vertexStart]),
-                       GL_STATIC_DRAW);
-          glVertexAttribPointer(attr_colors2, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-        }
-
-        m_VBOs[batchIndex]->bind(GL_ELEMENT_ARRAY_BUFFER, 5);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indexCount * sizeof(GLuint), m_indexs.data(), GL_STATIC_DRAW);
-
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        m_VAOs->release();
-      }
-      m_dataChanged = false;
-    }
-
-    for (size_t batchIndex = 0; batchIndex < numBatch; ++batchIndex) {
-      const size_t instanceStart = batchIndex * preferredInstanceBudget;
-      const size_t batchInstanceCount = std::min(preferredInstanceBudget, totalInstanceCount - instanceStart);
-      const size_t indexCount = batchInstanceCount * indicesPerInstance;
-      m_VAOs->bind(batchIndex);
-      glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr);
-      m_VAOs->release();
-    }
-
-  } else {
-    if (rebuildNormalBatches) {
-      m_VBOs.resize(numBatch);
-      for (auto& vbo : m_VBOs) {
-        if (!vbo) {
-          vbo = std::make_unique<Z3DVertexBufferObject>(6);
-        } else {
-          vbo->resize(6);
-        }
-      }
-    }
-
-    auto attr_origin = shader.originAttributeLocation();
-    auto attr_axis = shader.axisAttributeLocation();
-    auto attr_flags = shader.flagsAttributeLocation();
-    auto attr_colors = shader.colorAttributeLocation();
-    auto attr_colors2 = shader.color2AttributeLocation();
-    for (size_t batchIndex = 0; batchIndex < numBatch; ++batchIndex) {
-      const size_t instanceStart = batchIndex * preferredInstanceBudget;
-      const size_t batchInstanceCount = std::min(preferredInstanceBudget, totalInstanceCount - instanceStart);
-      const size_t vertexStart = instanceStart * verticesPerInstance;
-      const size_t vertexCount = batchInstanceCount * verticesPerInstance;
-      const size_t indexCount = batchInstanceCount * indicesPerInstance;
-
-      glEnableVertexAttribArray(attr_origin);
-      m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 0);
-      if (rebuildNormalBatches) {
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_baseAndBaseRadius[vertexStart]),
-                     GL_STATIC_DRAW);
-      }
-      glVertexAttribPointer(attr_origin, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_axis);
-      m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 1);
-      if (rebuildNormalBatches) {
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_axisAndTopRadius[vertexStart]),
-                     GL_STATIC_DRAW);
-      }
-      glVertexAttribPointer(attr_axis, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_flags);
-      m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 2);
-      if (rebuildNormalBatches) {
-        glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(GLfloat), &(m_allFlags[vertexStart]), GL_STATIC_DRAW);
-      }
-      glVertexAttribPointer(attr_flags, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_colors);
-      m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 3);
-      if (rebuildNormalBatches) {
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_coneBaseColors[vertexStart]),
-                     GL_STATIC_DRAW);
-      }
-      glVertexAttribPointer(attr_colors, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      if (m_sameColorForBaseAndTop) {
-        glEnableVertexAttribArray(attr_colors2);
-        glVertexAttribPointer(attr_colors2, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-      } else {
-        glEnableVertexAttribArray(attr_colors2);
-        m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 4);
-        if (rebuildNormalBatches) {
-          glBufferData(GL_ARRAY_BUFFER,
-                       vertexCount * 4 * sizeof(GLfloat),
-                       &(m_coneTopColors[vertexStart]),
-                       GL_STATIC_DRAW);
-        }
-        glVertexAttribPointer(attr_colors2, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-      }
-
-      m_VBOs[batchIndex]->bind(GL_ELEMENT_ARRAY_BUFFER, 5);
-      if (rebuildNormalBatches) {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indexCount * sizeof(GLuint), m_indexs.data(), GL_STATIC_DRAW);
-      }
-
-      glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr);
-
-      glBindBuffer(GL_ARRAY_BUFFER, 0);
-      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-
-      glDisableVertexAttribArray(attr_origin);
-      glDisableVertexAttribArray(attr_axis);
-      glDisableVertexAttribArray(attr_flags);
-      glDisableVertexAttribArray(attr_colors);
-      glDisableVertexAttribArray(attr_colors2);
-    }
-    m_dataChanged = false;
-  }
-
-  m_coneShaderGrp->release();
+  drawCones(eye, false);
 }
 
 void Z3DConeRenderer::renderPicking(Z3DEye eye)
 {
-  if (m_baseAndBaseRadius.empty()) {
+  drawCones(eye, true);
+}
+
+void Z3DConeRenderer::drawCones(Z3DEye eye, bool picking)
+{
+  if (m_baseAndBaseRadius.empty() || (picking && m_conePickingColors.size() != m_baseAndBaseRadius.size())) {
     return;
   }
-
-  if (m_conePickingColors.empty() || m_conePickingColors.size() != m_baseAndBaseRadius.size()) {
-    return;
+  if (!picking) {
+    appendDefaultColors();
   }
 
   m_coneShaderGrp->bind();
-  Z3DShaderProgram& shader = m_coneShaderGrp->get();
-
+  auto& shader = m_coneShaderGrp->get();
   m_rendererBase.setGlobalShaderParameters(shader, eye);
   if (m_useConeShader2) {
     m_rendererBase.setGeometryRayParameters(shader, eye);
   }
-  setPickingShaderParameters(shader);
-
-  const size_t preferredInstanceBudget =
-    std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_cone_preferred_instance_budget_per_segment)));
-  const size_t verticesPerInstance = m_useConeShader2 ? 4u : 8u;
-  const size_t indicesPerInstance = m_useConeShader2 ? 6u : 36u;
-  const size_t totalInstanceCount = m_baseAndBaseRadius.size() / verticesPerInstance;
-  const size_t numBatch = (totalInstanceCount + preferredInstanceBudget - 1) / preferredInstanceBudget;
-  const bool rebuildNormalBatches = m_dataChanged || (m_VBOs.size() != numBatch);
-  const bool rebuildPickingBatches = m_pickingDataChanged || (m_pickingVBOs.size() != numBatch);
-
-  if (m_useVAO) {
-    if (rebuildPickingBatches || rebuildNormalBatches) {
-      m_pickingVAOs->resize(numBatch);
-      m_pickingVBOs.resize(numBatch);
-      for (auto& vbo : m_pickingVBOs) {
-        if (!vbo) {
-          vbo = std::make_unique<Z3DVertexBufferObject>(5);
-        } else {
-          vbo->resize(5);
-        }
-      }
-
-      auto attr_origin = shader.originAttributeLocation();
-      auto attr_axis = shader.axisAttributeLocation();
-      auto attr_flags = shader.flagsAttributeLocation();
-      auto attr_colors = shader.colorAttributeLocation();
-      auto attr_colors2 = shader.color2AttributeLocation();
-      for (size_t batchIndex = 0; batchIndex < numBatch; ++batchIndex) {
-        const size_t instanceStart = batchIndex * preferredInstanceBudget;
-        const size_t batchInstanceCount = std::min(preferredInstanceBudget, totalInstanceCount - instanceStart);
-        const size_t vertexStart = instanceStart * verticesPerInstance;
-        const size_t vertexCount = batchInstanceCount * verticesPerInstance;
-        const size_t indexCount = batchInstanceCount * indicesPerInstance;
-
-        m_pickingVAOs->bind(batchIndex);
-
-        glEnableVertexAttribArray(attr_origin);
-        if (rebuildNormalBatches) {
-          m_pickingVBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 0);
-          glBufferData(GL_ARRAY_BUFFER,
-                       vertexCount * 4 * sizeof(GLfloat),
-                       &(m_baseAndBaseRadius[vertexStart]),
-                       GL_STATIC_DRAW);
-        } else {
-          m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 0);
-        }
-        glVertexAttribPointer(attr_origin, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_axis);
-        if (rebuildNormalBatches) {
-          m_pickingVBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 1);
-          glBufferData(GL_ARRAY_BUFFER,
-                       vertexCount * 4 * sizeof(GLfloat),
-                       &(m_axisAndTopRadius[vertexStart]),
-                       GL_STATIC_DRAW);
-        } else {
-          m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 1);
-        }
-        glVertexAttribPointer(attr_axis, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_flags);
-        if (rebuildNormalBatches) {
-          m_pickingVBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 2);
-          glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(GLfloat), &(m_allFlags[vertexStart]), GL_STATIC_DRAW);
-        } else {
-          m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 2);
-        }
-        glVertexAttribPointer(attr_flags, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_colors);
-        m_pickingVBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 3);
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_conePickingColors[vertexStart]),
-                     GL_STATIC_DRAW);
-        glVertexAttribPointer(attr_colors, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        glEnableVertexAttribArray(attr_colors2);
-        glVertexAttribPointer(attr_colors2, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-        if (rebuildNormalBatches) {
-          m_pickingVBOs[batchIndex]->bind(GL_ELEMENT_ARRAY_BUFFER, 4);
-          glBufferData(GL_ELEMENT_ARRAY_BUFFER, indexCount * sizeof(GLuint), m_indexs.data(), GL_STATIC_DRAW);
-        } else {
-          m_VBOs[batchIndex]->bind(GL_ELEMENT_ARRAY_BUFFER, 5);
-        }
-
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        m_pickingVAOs->release();
-      }
-      m_pickingDataChanged = false;
-    }
-
-    for (size_t batchIndex = 0; batchIndex < numBatch; ++batchIndex) {
-      const size_t instanceStart = batchIndex * preferredInstanceBudget;
-      const size_t batchInstanceCount = std::min(preferredInstanceBudget, totalInstanceCount - instanceStart);
-      const size_t indexCount = batchInstanceCount * indicesPerInstance;
-      m_pickingVAOs->bind(batchIndex);
-      glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr);
-      m_pickingVAOs->release();
-    }
-
+  if (picking) {
+    setPickingShaderParameters(shader);
   } else {
-    if (rebuildPickingBatches || rebuildNormalBatches) {
-      m_pickingVBOs.resize(numBatch);
-      for (auto& vbo : m_pickingVBOs) {
-        if (!vbo) {
-          vbo = std::make_unique<Z3DVertexBufferObject>(5);
-        } else {
-          vbo->resize(5);
-        }
-      }
-    }
-
-    auto attr_origin = shader.originAttributeLocation();
-    auto attr_axis = shader.axisAttributeLocation();
-    auto attr_flags = shader.flagsAttributeLocation();
-    auto attr_colors = shader.colorAttributeLocation();
-    auto attr_colors2 = shader.color2AttributeLocation();
-    for (size_t batchIndex = 0; batchIndex < numBatch; ++batchIndex) {
-      const size_t instanceStart = batchIndex * preferredInstanceBudget;
-      const size_t batchInstanceCount = std::min(preferredInstanceBudget, totalInstanceCount - instanceStart);
-      const size_t vertexStart = instanceStart * verticesPerInstance;
-      const size_t vertexCount = batchInstanceCount * verticesPerInstance;
-      const size_t indexCount = batchInstanceCount * indicesPerInstance;
-
-      glEnableVertexAttribArray(attr_origin);
-      if (rebuildNormalBatches) {
-        m_pickingVBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 0);
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_baseAndBaseRadius[vertexStart]),
-                     GL_STATIC_DRAW);
-      } else {
-        m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 0);
-      }
-      glVertexAttribPointer(attr_origin, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_axis);
-      if (rebuildNormalBatches) {
-        m_pickingVBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 1);
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_axisAndTopRadius[vertexStart]),
-                     GL_STATIC_DRAW);
-      } else {
-        m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 1);
-      }
-      glVertexAttribPointer(attr_axis, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_flags);
-      if (rebuildNormalBatches) {
-        m_pickingVBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 2);
-        glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(GLfloat), &(m_allFlags[vertexStart]), GL_STATIC_DRAW);
-      } else {
-        m_VBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 2);
-      }
-      glVertexAttribPointer(attr_flags, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_colors);
-      m_pickingVBOs[batchIndex]->bind(GL_ARRAY_BUFFER, 3);
-      if (rebuildPickingBatches) {
-        glBufferData(GL_ARRAY_BUFFER,
-                     vertexCount * 4 * sizeof(GLfloat),
-                     &(m_conePickingColors[vertexStart]),
-                     GL_STATIC_DRAW);
-      }
-      glVertexAttribPointer(attr_colors, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      glEnableVertexAttribArray(attr_colors2);
-      glVertexAttribPointer(attr_colors2, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
-
-      if (rebuildNormalBatches) {
-        m_pickingVBOs[batchIndex]->bind(GL_ELEMENT_ARRAY_BUFFER, 4);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indexCount * sizeof(GLuint), m_indexs.data(), GL_STATIC_DRAW);
-      } else {
-        m_VBOs[batchIndex]->bind(GL_ELEMENT_ARRAY_BUFFER, 5);
-      }
-
-      glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr);
-
-      glBindBuffer(GL_ARRAY_BUFFER, 0);
-      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-
-      glDisableVertexAttribArray(attr_origin);
-      glDisableVertexAttribArray(attr_axis);
-      glDisableVertexAttribArray(attr_flags);
-      glDisableVertexAttribArray(attr_colors);
-      glDisableVertexAttribArray(attr_colors2);
-    }
-    m_pickingDataChanged = false;
+    setShaderParameters(shader);
   }
 
+  const auto& colors = picking ? m_conePickingColors : m_coneBaseColors;
+  const bool separateTop = !picking && !m_sameColorForBaseAndTop;
+  const auto proxy = coneProxy(m_useConeShader2);
+  // Match the fixed input locations in both cone vertex shaders.
+  m_instances.draw(picking,
+                   m_baseAndBaseRadius.size(),
+                   m_instanceBudget,
+                   2,
+                   proxy.corners,
+                   proxy.indices,
+                   {
+                     {0, m_baseAndBaseRadius},
+                     {1, m_axisAndTopRadius }
+  },
+                   {{3, colors}, {4, separateTop ? m_coneTopColors : colors}});
   m_coneShaderGrp->release();
 }
 
 void Z3DConeRenderer::appendDefaultColors()
 {
   if (m_coneBaseColors.size() < m_baseAndBaseRadius.size()) {
-    if (m_sameColorForBaseAndTop) {
-      for (size_t i = m_coneBaseColors.size(); i < m_baseAndBaseRadius.size(); ++i) {
-        m_coneBaseColors.emplace_back(0.f, 0.f, 0.f, 1.f);
-      }
-    } else {
-      for (size_t i = m_coneBaseColors.size(); i < m_baseAndBaseRadius.size(); ++i) {
-        m_coneBaseColors.emplace_back(0.f, 0.f, 0.f, 1.f);
-        m_coneTopColors.emplace_back(0.f, 0.f, 0.f, 1.f);
-      }
-    }
+    m_coneBaseColors.resize(m_baseAndBaseRadius.size(), glm::vec4(0.f, 0.f, 0.f, 1.f));
+  }
+  if (!m_sameColorForBaseAndTop && m_coneTopColors.size() < m_baseAndBaseRadius.size()) {
+    m_coneTopColors.resize(m_baseAndBaseRadius.size(), glm::vec4(0.f, 0.f, 0.f, 1.f));
   }
 }
 
@@ -792,93 +359,40 @@ void Z3DConeRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bo
   const auto* renderBackend = m_rendererBase.backend();
   CHECK(renderBackend != nullptr) << "Cone segmentation requires an active backend";
   const size_t maxStreamBytes = renderBackend->maxMonolithicGeometryStreamBytes();
-  const size_t preferredInstanceBudget =
-    std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_cone_preferred_instance_budget_per_segment)));
-  const size_t verticesPerInstance = m_useConeShader2 ? 4u : 8u;
-  const size_t indicesPerInstance = m_useConeShader2 ? 6u : 36u;
-  const size_t totalInstanceCount = m_baseAndBaseRadius.size() / verticesPerInstance;
-
-  auto rangeFitsHardLimit = [&](size_t instanceCount) {
-    if (maxStreamBytes == std::numeric_limits<size_t>::max()) {
-      return true;
-    }
-    const size_t vertexCount = instanceCount * verticesPerInstance;
-    const size_t indexCount = instanceCount * indicesPerInstance;
-    const size_t maxAttributeBytes = vertexCount * sizeof(glm::vec4);
-    return maxAttributeBytes <= maxStreamBytes && indexCount * sizeof(uint32_t) <= maxStreamBytes;
-  };
-
-  if (totalInstanceCount <= preferredInstanceBudget && rangeFitsHardLimit(totalInstanceCount)) {
-    auto batch = buildRenderBatch(eye, picking);
-    m_rendererBase.appendBatch(std::move(batch));
-    return;
+  const auto proxy = coneProxy(m_useConeShader2);
+  CHECK_GE(maxStreamBytes, proxy.corners.size_bytes());
+  CHECK_GE(maxStreamBytes, proxy.indices.size_bytes());
+  const size_t budget = std::min(
+    {m_instanceBudget, maxStreamBytes / sizeof(glm::vec4), static_cast<size_t>(std::numeric_limits<uint32_t>::max())});
+  CHECK_GT(budget, 0u);
+  uint32_t ordinal = 0;
+  for (size_t start = 0; start < m_baseAndBaseRadius.size();) {
+    const size_t count = std::min(budget, m_baseAndBaseRadius.size() - start);
+    m_rendererBase.appendBatch(buildRenderBatch(eye, picking, start, count, ordinal++));
+    start += count;
   }
-
-  size_t rangeStart = 0;
-  size_t rangeCount = 0;
-  uint32_t streamSegmentOrdinal = 0;
-  auto flushRange = [&](size_t rangeEnd) {
-    if (rangeEnd <= rangeStart) {
-      return;
-    }
-    auto batch = buildRenderBatch(eye, picking, rangeStart, rangeEnd - rangeStart, streamSegmentOrdinal++);
-    m_rendererBase.appendBatch(std::move(batch));
-    rangeStart = rangeEnd;
-    rangeCount = 0;
-  };
-
-  for (size_t instanceIndex = 0; instanceIndex < totalInstanceCount; ++instanceIndex) {
-    const size_t candidateCount = rangeCount + 1;
-    if (instanceIndex > rangeStart &&
-        (candidateCount > preferredInstanceBudget || !rangeFitsHardLimit(candidateCount))) {
-      flushRange(instanceIndex);
-    }
-    rangeCount++;
-    CHECK(rangeFitsHardLimit(rangeCount))
-      << "Renderer-owned cone segmentation produced a segment that still exceeds the backend hard stream limit";
-  }
-  flushRange(totalInstanceCount);
-}
-
-ConePayload Z3DConeRenderer::buildConePayload() const
-{
-  const size_t totalInstanceCount =
-    m_useConeShader2 ? (m_baseAndBaseRadius.size() / 4) : (m_baseAndBaseRadius.size() / 8);
-  return buildConePayload(0, totalInstanceCount, 0u);
 }
 
 ConePayload
 Z3DConeRenderer::buildConePayload(size_t instanceStart, size_t instanceCount, uint32_t streamSegmentOrdinal) const
 {
-  const size_t verticesPerInstance = m_useConeShader2 ? 4u : 8u;
-  const size_t indicesPerInstance = m_useConeShader2 ? 6u : 36u;
-  const size_t vertexStart = instanceStart * verticesPerInstance;
-  const size_t vertexCount = instanceCount * verticesPerInstance;
-  const size_t indexStart = instanceStart * indicesPerInstance;
-  const size_t indexCount = instanceCount * indicesPerInstance;
-
   ConePayload payload;
   payload.streamKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
   payload.streamSegmentOrdinal = streamSegmentOrdinal;
-  payload.indexValueBias = static_cast<uint32_t>(vertexStart);
-  payload.baseAndRadius = subspanOrEmpty(m_baseAndBaseRadius, vertexStart, vertexCount);
-  payload.axisAndTopRadius = subspanOrEmpty(m_axisAndTopRadius, vertexStart, vertexCount);
-  if (m_coneBaseColors.size() >= vertexStart + vertexCount) {
-    payload.baseColors = subspanOrEmpty(m_coneBaseColors, vertexStart, vertexCount);
+  payload.baseAndRadius = subspanOrEmpty(m_baseAndBaseRadius, instanceStart, instanceCount);
+  payload.axisAndTopRadius = subspanOrEmpty(m_axisAndTopRadius, instanceStart, instanceCount);
+  if (m_coneBaseColors.size() >= instanceStart + instanceCount) {
+    payload.baseColors = subspanOrEmpty(m_coneBaseColors, instanceStart, instanceCount);
   }
-  if (m_coneTopColors.size() >= vertexStart + vertexCount) {
-    payload.topColors = subspanOrEmpty(m_coneTopColors, vertexStart, vertexCount);
+  if (m_coneTopColors.size() >= instanceStart + instanceCount) {
+    payload.topColors = subspanOrEmpty(m_coneTopColors, instanceStart, instanceCount);
   }
-  if (m_conePickingColors.size() >= vertexStart + vertexCount) {
-    payload.pickingColors = subspanOrEmpty(m_conePickingColors, vertexStart, vertexCount);
+  if (m_conePickingColors.size() >= instanceStart + instanceCount) {
+    payload.pickingColors = subspanOrEmpty(m_conePickingColors, instanceStart, instanceCount);
   }
-  if (m_allFlags.size() >= vertexStart + vertexCount) {
-    payload.flags = subspanOrEmpty(m_allFlags, vertexStart, vertexCount);
-  }
-  if (indexCount > 0) {
-    CHECK(indexStart + indexCount <= m_indexs.size()) << "Cone segment index range exceeds backing storage";
-    payload.indices = spanFromGLuints(m_indexs).subspan(indexStart, indexCount);
-  }
+  const auto proxy = coneProxy(m_useConeShader2);
+  payload.flags = proxy.corners;
+  payload.indices = proxy.indices;
 
   switch (m_coneCapStyle) {
     case ConeCapStyle::FlatCaps:
@@ -908,20 +422,11 @@ Z3DConeRenderer::buildConePayload(size_t instanceStart, size_t instanceCount, ui
   payload.baseColorGen = m_baseColorGen;
   payload.topColorGen = m_topColorGen;
   payload.pickingColorsGen = m_pickingColorsGen;
-  payload.flagsGen = m_flagsGen;
-  payload.indexGen = m_indexGen;
   payload.params = m_rendererBase.parameterState();
   payload.paramsCaptured = true;
   payload.wantsLighting = needLighting();
   payload.useSceneFog = m_fogPolicy == FogPolicy::Scene;
   return payload;
-}
-
-RenderBatch Z3DConeRenderer::buildRenderBatch(Z3DEye eye, bool picking) const
-{
-  const size_t totalInstanceCount =
-    m_useConeShader2 ? (m_baseAndBaseRadius.size() / 4) : (m_baseAndBaseRadius.size() / 8);
-  return buildRenderBatch(eye, picking, 0, totalInstanceCount, 0u);
 }
 
 RenderBatch Z3DConeRenderer::buildRenderBatch(Z3DEye eye,
@@ -946,7 +451,8 @@ RenderBatch Z3DConeRenderer::buildRenderBatch(Z3DEye eye,
 
   batch.draw.topology = PrimitiveTopology::TriangleList;
   auto payload = buildConePayload(instanceStart, instanceCount, streamSegmentOrdinal);
-  batch.draw.vertexCount = static_cast<uint32_t>(payload.baseAndRadius.size());
+  batch.draw.vertexCount = static_cast<uint32_t>(payload.flags.size());
+  batch.draw.instanceCount = static_cast<uint32_t>(instanceCount);
   batch.draw.indexCount = static_cast<uint32_t>(payload.indices.size());
   payload.pickingPass = picking;
   // GL parity: carry follow flags so Vulkan respects per-renderer toggles
@@ -975,22 +481,13 @@ void Z3DConeRenderer::createResources(RenderBackend backend)
   }
   m_coneShaderGrp->init(allshaders, m_rendererBase.generateHeader() + generateHeader());
 
-  m_VAOs = std::make_unique<Z3DVertexArrayObject>(1);
-  m_pickingVAOs = std::make_unique<Z3DVertexArrayObject>(1);
-  m_VBOs.clear();
-  m_pickingVBOs.clear();
-
-  m_dataChanged = true;
-  m_pickingDataChanged = true;
+  m_instances.clear();
 }
 
 void Z3DConeRenderer::destroyResources()
 {
   m_coneShaderGrp.reset();
-  m_VAOs.reset();
-  m_pickingVAOs.reset();
-  m_VBOs.clear();
-  m_pickingVBOs.clear();
+  m_instances.clear();
 }
 
 void Z3DConeRenderer::setConeCapStyle(ConeCapStyle style)

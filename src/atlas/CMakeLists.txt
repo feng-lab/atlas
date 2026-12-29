@@ -737,6 +737,7 @@ set(SOURCES
     zcolormap.h zcolormap.cpp
     zcolormapeditor.h zcolormapeditor.cpp
     zcolormapwidgetwitheditorwindow.h zcolormapwidgetwitheditorwindow.cpp
+    z3dinstancedarrays.h z3dinstancedarrays.cpp
     z3dvertexarrayobject.h z3dvertexarrayobject.cpp
     z3dvertexbufferobject.h z3dvertexbufferobject.cpp
     z3dpickingmanager.h z3dpickingmanager.cpp

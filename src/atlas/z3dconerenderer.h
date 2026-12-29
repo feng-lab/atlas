@@ -1,5 +1,7 @@
 #pragma once
 
+#include "z3dinstancedarrays.h"
+
 #include "z3dprimitiverenderer.h"
 #include "z3drendercommands.h"
 #include <memory>
@@ -60,8 +62,6 @@ protected:
 
   void appendDefaultColors();
 
-  [[nodiscard]] ConePayload buildConePayload() const;
-  [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye, bool picking) const;
   [[nodiscard]] ConePayload
   buildConePayload(size_t instanceStart, size_t instanceCount, uint32_t streamSegmentOrdinal) const;
   [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye,
@@ -84,25 +84,21 @@ protected:
   int m_cylinderSubdivisionAlongZ = 1;
 
 private:
+  void drawCones(Z3DEye eye, bool picking);
+
   const FogPolicy m_fogPolicy;
+  const size_t m_instanceBudget;
   std::vector<glm::vec4> m_baseAndBaseRadius;
   std::vector<glm::vec4> m_axisAndTopRadius;
   std::vector<glm::vec4> m_coneBaseColors;
   std::vector<glm::vec4> m_coneTopColors;
   std::vector<glm::vec4> m_conePickingColors;
-  std::vector<GLfloat> m_allFlags;
-  std::vector<GLuint> m_indexs;
 
   bool m_sameColorForBaseAndTop = false;
 
   bool m_useConeShader2 = true;
 
-  std::unique_ptr<Z3DVertexArrayObject> m_VAOs;
-  std::unique_ptr<Z3DVertexArrayObject> m_pickingVAOs;
-  std::vector<std::unique_ptr<Z3DVertexBufferObject>> m_VBOs;
-  std::vector<std::unique_ptr<Z3DVertexBufferObject>> m_pickingVBOs;
-  bool m_dataChanged;
-  bool m_pickingDataChanged;
+  Z3DInstancedArrays m_instances;
 
   // Generation counters for Vulkan selective restaging
   uint32_t m_baseGen = 0;
@@ -110,8 +106,6 @@ private:
   uint32_t m_baseColorGen = 0;
   uint32_t m_topColorGen = 0;
   uint32_t m_pickingColorsGen = 0;
-  uint32_t m_flagsGen = 0;
-  uint32_t m_indexGen = 0;
 };
 
 } // namespace nim

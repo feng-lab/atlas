@@ -1,20 +1,10 @@
-#if GLSL_VERSION >= 130
-in vec3 attr_p0;
-in vec3 attr_p1;
+layout(location = 0) in vec3 attr_p0;
+layout(location = 1) in vec3 attr_p1;
 #ifndef USE_1DTEXTURE
-in vec4 attr_p0color;
-in vec4 attr_p1color;
+layout(location = 2) in vec4 attr_p0color;
+layout(location = 3) in vec4 attr_p1color;
 #endif
-in float attr_flags;
-#else
-attribute vec3 attr_p0;
-attribute vec3 attr_p1;
-#ifndef USE_1DTEXTURE
-attribute vec4 attr_p0color;
-attribute vec4 attr_p1color;
-#endif
-attribute float attr_flags;
-#endif
+layout(location = 4) in float attr_flags;
 
 uniform float line_width;
 uniform float size_scale;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "z3dinstancedarrays.h"
+
 #include "z3dprimitiverenderer.h"
 #include "z3drendercommands.h"
 #include <algorithm>
@@ -51,8 +53,6 @@ protected:
 
   void appendDefaultColors();
 
-  [[nodiscard]] SpherePayload buildSpherePayload() const;
-  [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye, bool picking) const;
   [[nodiscard]] SpherePayload
   buildSpherePayload(size_t instanceStart, size_t instanceCount, uint32_t streamSegmentOrdinal) const;
   [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye,
@@ -77,29 +77,21 @@ protected:
   bool m_useDynamicMaterial = true;
 
 private:
+  void drawSpheres(Z3DEye eye, bool picking);
+
+  const size_t m_instanceBudget;
   std::vector<glm::vec4> m_pointAndRadius;
   std::vector<glm::vec4> m_specularAndShininess;
   std::vector<glm::vec4> m_pointColors;
   std::vector<glm::vec4> m_pointPickingColors;
-  std::vector<GLfloat> m_allFlags;
-  std::vector<GLuint> m_indexs;
 
-  // std::vector<GLuint> m_VBOs;
-  // std::vector<GLuint> m_pickingVBOs;
-  std::unique_ptr<Z3DVertexArrayObject> m_VAOs;
-  std::unique_ptr<Z3DVertexArrayObject> m_pickingVAOs;
-  std::vector<std::unique_ptr<Z3DVertexBufferObject>> m_VBOs;
-  std::vector<std::unique_ptr<Z3DVertexBufferObject>> m_pickingVBOs;
-  bool m_dataChanged;
-  bool m_pickingDataChanged;
+  Z3DInstancedArrays m_instances;
 
   // Generation counters for Vulkan selective restaging
   uint32_t m_centersGen = 0;
   uint32_t m_colorsGen = 0;
   uint32_t m_pickingColorsGen = 0;
   uint32_t m_specularGen = 0;
-  uint32_t m_flagsGen = 0;
-  uint32_t m_indexGen = 0;
 };
 
 } // namespace nim

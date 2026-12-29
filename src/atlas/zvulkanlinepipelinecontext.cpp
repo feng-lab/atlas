@@ -71,19 +71,19 @@ vk::PipelineVertexInputStateCreateInfo makeWideVertexInput()
   static const std::array<vk::VertexInputBindingDescription, 5> bindings{
     vk::VertexInputBindingDescription{.binding = 0,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec3)),
-                                      .inputRate = vk::VertexInputRate::eVertex}, // p0
+                                      .inputRate = vk::VertexInputRate::eInstance}, // p0
     vk::VertexInputBindingDescription{.binding = 1,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec3)),
-                                      .inputRate = vk::VertexInputRate::eVertex}, // p1
+                                      .inputRate = vk::VertexInputRate::eInstance}, // p1
     vk::VertexInputBindingDescription{.binding = 2,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eVertex}, // c0
+                                      .inputRate = vk::VertexInputRate::eInstance}, // c0
     vk::VertexInputBindingDescription{.binding = 3,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eVertex}, // c1
+                                      .inputRate = vk::VertexInputRate::eInstance}, // c1
     vk::VertexInputBindingDescription{.binding = 4,
                                       .stride = static_cast<uint32_t>(sizeof(float)),
-                                      .inputRate = vk::VertexInputRate::eVertex}  // flags
+                                      .inputRate = vk::VertexInputRate::eVertex  }  // flags
   };
   static const std::array<vk::VertexInputAttributeDescription, 5> attrs{
     vk::VertexInputAttributeDescription{.location = 0,
@@ -842,34 +842,22 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
   m_wideC1Offset = 0;
   m_wideFlagsOffset = 0;
   m_wideUploadIndexOffset = 0;
+  m_wideUploadIndexCount = 0;
+  m_wideIndexBuffer = nullptr;
 
-  // Determine vertex count from smooth P0/P1 positions.
-  // These streams must be aligned 1:1; mismatches indicate a bug in the CPU
-  // smooth-line generation path.
-  CHECK(payload.smoothP0Positions.size() == payload.smoothP1Positions.size())
-    << "Vulkan wide-line backend skipping batch: smooth position buffers mismatch (p0="
-    << payload.smoothP0Positions.size() << " p1=" << payload.smoothP1Positions.size() << ").";
-  const size_t vertexCount = payload.smoothP0Positions.size();
-  if (vertexCount == 0) {
-    return;
-  }
-
-  // When provided (non-empty), smooth color streams must also match vertexCount.
-  CHECK(payload.smoothP0Colors.empty() || payload.smoothP0Colors.size() == vertexCount)
-    << "Vulkan wide-line backend skipping batch: smooth P0 color buffer mismatch (c0=" << payload.smoothP0Colors.size()
-    << " vtx=" << vertexCount << ").";
-  CHECK(payload.smoothP1Colors.empty() || payload.smoothP1Colors.size() == vertexCount)
-    << "Vulkan wide-line backend skipping batch: smooth P1 color buffer mismatch (c1=" << payload.smoothP1Colors.size()
-    << " vtx=" << vertexCount << ").";
-  CHECK(payload.smoothPickingColors.empty() || payload.smoothPickingColors.size() == vertexCount)
-    << "Vulkan wide-line backend skipping batch: smooth picking color buffer mismatch (pick="
-    << payload.smoothPickingColors.size() << " vtx=" << vertexCount << ").";
-
+  // The endpoint streams advance once per segment. All instances use the same quad.
+  const size_t instanceCount = payload.smoothP0Positions.size();
+  CHECK_EQ(payload.smoothP1Positions.size(), instanceCount);
+  CHECK(payload.smoothP0Colors.empty() || payload.smoothP0Colors.size() == instanceCount);
+  CHECK(payload.smoothP1Colors.empty() || payload.smoothP1Colors.size() == instanceCount);
+  CHECK_EQ(payload.smoothFlags.size(), 4u);
+  CHECK_EQ(payload.smoothIndices.size(), 6u);
   const size_t indexCount = payload.smoothIndices.size();
-  const size_t pBytes = vertexCount * sizeof(glm::vec3);
-  const size_t cBytes = vertexCount * sizeof(glm::vec4);
-  const size_t fBytes = vertexCount * sizeof(float);
-  const uint32_t wideIndexGen = payload.smoothIndicesGen ? payload.smoothIndicesGen : payload.indicesGen;
+  const size_t pBytes = payload.smoothP0Positions.size_bytes();
+  const size_t cBytes = instanceCount * sizeof(glm::vec4);
+  const size_t fBytes = payload.smoothFlags.size_bytes();
+  const size_t idxBytes = payload.smoothIndices.size_bytes();
+  const uint32_t wideIndexGen = payload.smoothIndicesGen;
   const bool hasStreamKey = payload.streamKey != 0;
   const WideGeometryCacheKey geometryKey{payload.streamKey, payload.streamSegmentOrdinal};
   const WideAppearanceCacheKey appearanceKey{payload.streamKey, payload.streamSegmentOrdinal, pickingPass};
@@ -887,13 +875,8 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
     m_wideP1Offset = entry.vbP1.offset;
     m_wideFlagsOffset = entry.vbFlags.offset;
     m_wideUploadIndexCount = entry.indexCount;
-    if (indexCount > 0) {
-      m_wideIndexBuffer = entry.ib.buffer;
-      m_wideUploadIndexOffset = entry.ib.offset;
-    } else {
-      m_wideIndexBuffer = VK_NULL_HANDLE;
-      m_wideUploadIndexOffset = 0;
-    }
+    m_wideIndexBuffer = entry.ib.buffer;
+    m_wideUploadIndexOffset = entry.ib.offset;
     boundGeometryStaticEntry = &entry;
     geometryBound = true;
   };
@@ -910,12 +893,12 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
     if (m_wideGeometryStreamCache.hasPendingCopy(geometryKey)) {
       if (const WidePendingGeometryUploadBinding* pending = m_wideGeometryStreamCache.findPendingUpload(geometryKey);
           pending != nullptr) {
-        const bool sizeSame = pending->vertexCount == vertexCount && pending->indexCount == indexCount;
+        const bool sizeSame = pending->instanceCount == instanceCount && pending->indexCount == indexCount;
         const bool gensSame = pending->p0Gen == payload.smoothP0PositionsGen &&
                               pending->p1Gen == payload.smoothP1PositionsGen &&
                               pending->flagsGen == payload.smoothFlagsGen && pending->indexGen == wideIndexGen;
-        const bool buffersOk = pending->p0.buffer && pending->p1.buffer && pending->flags.buffer &&
-                               ((indexCount == 0) || pending->index.buffer);
+        const bool buffersOk =
+          pending->p0.buffer && pending->p1.buffer && pending->flags.buffer && pending->index.buffer;
         if (sizeSame && gensSame && buffersOk) {
           m_wideP0Buffer = pending->p0.buffer;
           m_wideP1Buffer = pending->p1.buffer;
@@ -924,25 +907,19 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
           m_wideP1Offset = pending->p1.offset;
           m_wideFlagsOffset = pending->flags.offset;
           m_wideUploadIndexCount = pending->indexCount;
-          if (indexCount > 0) {
-            m_wideIndexBuffer = pending->index.buffer;
-            m_wideUploadIndexOffset = pending->index.offset;
-          } else {
-            m_wideIndexBuffer = VK_NULL_HANDLE;
-            m_wideUploadIndexOffset = 0;
-          }
+          m_wideIndexBuffer = pending->index.buffer;
+          m_wideUploadIndexOffset = pending->index.offset;
           geometryBound = true;
         }
       }
     }
     if (!geometryBound && !m_wideGeometryStreamCache.hasPendingCopy(geometryKey)) {
       if (WideGeometryCacheEntry* entry = m_wideGeometryStreamCache.findEntry(geometryKey); entry != nullptr) {
-        const bool sizeSame = (entry->vertexCount == vertexCount) && (entry->indexCount == indexCount);
+        const bool sizeSame = (entry->instanceCount == instanceCount) && (entry->indexCount == indexCount);
         const bool gensSame = (entry->p0Gen == payload.smoothP0PositionsGen) &&
                               (entry->p1Gen == payload.smoothP1PositionsGen) &&
                               (entry->flagsGen == payload.smoothFlagsGen) && (entry->indexGen == wideIndexGen);
-        if (entry->promoted && sizeSame && gensSame && entry->vbP0 && entry->vbP1 && entry->vbFlags &&
-            (indexCount == 0 || entry->ib)) {
+        if (entry->promoted && sizeSame && gensSame && entry->vbP0 && entry->vbP1 && entry->vbFlags && entry->ib) {
           bindGeometryStatic(*entry);
         }
       }
@@ -952,7 +929,7 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
       if (const WidePendingAppearanceUploadBinding* pending =
             m_wideAppearanceStreamCache.findPendingUpload(appearanceKey);
           pending != nullptr) {
-        const bool sizeSame = pending->vertexCount == vertexCount;
+        const bool sizeSame = pending->instanceCount == instanceCount;
         bool gensSame = true;
         if (pickingPass) {
           gensSame = pending->pickGen == payload.smoothPickingColorsGen;
@@ -971,7 +948,7 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
     }
     if (!appearanceBound && !m_wideAppearanceStreamCache.hasPendingCopy(appearanceKey)) {
       if (WideAppearanceCacheEntry* entry = m_wideAppearanceStreamCache.findEntry(appearanceKey); entry != nullptr) {
-        const bool sizeSame = entry->vertexCount == vertexCount;
+        const bool sizeSame = entry->instanceCount == instanceCount;
         bool gensSame = true;
         if (pickingPass) {
           gensSame = entry->pickGen == payload.smoothPickingColorsGen;
@@ -1026,12 +1003,12 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
     touchStaticStream(appearanceKey.streamKey);
   }
   m_backend.reserveUploadSlices({
-    {needGeometryUpload ? pBytes : 0u,                        alignof(glm::vec3)},
-    {needGeometryUpload ? pBytes : 0u,                        alignof(glm::vec3)},
-    {needAppearanceUpload ? cBytes : 0u,                      alignof(glm::vec4)},
-    {needAppearanceUpload ? cBytes : 0u,                      alignof(glm::vec4)},
-    {needGeometryUpload ? fBytes : 0u,                        alignof(float)    },
-    {needGeometryUpload ? indexCount * sizeof(uint32_t) : 0u, alignof(uint32_t) }
+    {needGeometryUpload ? pBytes : 0u,   alignof(glm::vec3)},
+    {needGeometryUpload ? pBytes : 0u,   alignof(glm::vec3)},
+    {needGeometryUpload ? fBytes : 0u,   alignof(float)    },
+    {needGeometryUpload ? idxBytes : 0u, alignof(uint32_t) },
+    {needAppearanceUpload ? cBytes : 0u, alignof(glm::vec4)},
+    {needAppearanceUpload ? cBytes : 0u, alignof(glm::vec4)}
   });
   Z3DRendererVulkanBackend::UploadSlice p0Slice{};
   Z3DRendererVulkanBackend::UploadSlice p1Slice{};
@@ -1043,31 +1020,23 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
     p0Slice = m_backend.suballocateUpload(pBytes, alignof(glm::vec3));
     p1Slice = m_backend.suballocateUpload(pBytes, alignof(glm::vec3));
     flagsSlice = m_backend.suballocateUpload(fBytes, alignof(float));
+    idxSlice = m_backend.suballocateUpload(idxBytes, alignof(uint32_t));
   }
   if (needAppearanceUpload) {
     c0Slice = m_backend.suballocateUpload(cBytes, alignof(glm::vec4));
     c1Slice = m_backend.suballocateUpload(cBytes, alignof(glm::vec4));
   }
-  if (needGeometryUpload && indexCount > 0) {
-    idxSlice = m_backend.suballocateUpload(indexCount * sizeof(uint32_t), alignof(uint32_t));
-  }
-  if ((needGeometryUpload &&
-       (!p0Slice.buffer || !p0Slice.mapped || !p1Slice.buffer || !p1Slice.mapped || !flagsSlice.buffer ||
-        !flagsSlice.mapped || (indexCount > 0 && (!idxSlice.buffer || !idxSlice.mapped)))) ||
+  if ((needGeometryUpload && (!p0Slice.buffer || !p0Slice.mapped || !p1Slice.buffer || !p1Slice.mapped ||
+                              !flagsSlice.buffer || !flagsSlice.mapped || !idxSlice.buffer || !idxSlice.mapped)) ||
       (needAppearanceUpload && (!c0Slice.buffer || !c0Slice.mapped || !c1Slice.buffer || !c1Slice.mapped))) {
     return;
   }
 
-  const bool hasP0Colors = !payload.smoothP0Colors.empty();
-  const bool hasP1Colors = !payload.smoothP1Colors.empty();
-  const glm::vec4 defaultColor(0.f, 0.f, 0.f, 1.f);
   if (needGeometryUpload) {
     std::memcpy(p0Slice.mapped, payload.smoothP0Positions.data(), pBytes);
     std::memcpy(p1Slice.mapped, payload.smoothP1Positions.data(), pBytes);
-    auto* fOut = static_cast<float*>(flagsSlice.mapped);
-    for (size_t i = 0; i < vertexCount; ++i) {
-      fOut[i] = (i < payload.smoothFlags.size()) ? payload.smoothFlags[i] : 0.0f;
-    }
+    std::memcpy(flagsSlice.mapped, payload.smoothFlags.data(), fBytes);
+    std::memcpy(idxSlice.mapped, payload.smoothIndices.data(), idxBytes);
     m_wideP0Buffer = p0Slice.buffer;
     m_wideP1Buffer = p1Slice.buffer;
     m_wideFlagsBuffer = flagsSlice.buffer;
@@ -1075,58 +1044,29 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
     m_wideP1Offset = p1Slice.offset;
     m_wideFlagsOffset = flagsSlice.offset;
     m_wideUploadIndexCount = static_cast<uint32_t>(indexCount);
-    if (indexCount > 0) {
-      auto* out = static_cast<uint32_t*>(idxSlice.mapped);
-      CHECK(payload.indexValueBias <= std::numeric_limits<uint32_t>::max())
-        << "Line payload indexValueBias exceeds uint32_t range";
-      const uint32_t indexValueBias = payload.indexValueBias;
-      for (size_t i = 0; i < indexCount; ++i) {
-        CHECK(payload.smoothIndices[i] >= indexValueBias)
-          << "Segmented wide-line index underflow during Vulkan upload rebase";
-        out[i] = payload.smoothIndices[i] - indexValueBias;
-      }
-      m_wideIndexBuffer = idxSlice.buffer;
-      m_wideUploadIndexOffset = idxSlice.offset;
-    } else {
-      m_wideIndexBuffer = VK_NULL_HANDLE;
-      m_wideUploadIndexOffset = 0;
-    }
+    m_wideIndexBuffer = idxSlice.buffer;
+    m_wideUploadIndexOffset = idxSlice.offset;
   }
   if (needAppearanceUpload) {
-    if (pickingPass) {
-      if (!payload.smoothPickingColors.empty()) {
-        const size_t n = std::min(vertexCount, payload.smoothPickingColors.size());
-        std::memcpy(c0Slice.mapped, payload.smoothPickingColors.data(), n * sizeof(glm::vec4));
-        std::memcpy(c1Slice.mapped, payload.smoothPickingColors.data(), n * sizeof(glm::vec4));
-      } else if (!payload.pickingColors.empty()) {
-        auto* c0Out = static_cast<glm::vec4*>(c0Slice.mapped);
-        auto* c1Out = static_cast<glm::vec4*>(c1Slice.mapped);
-        for (size_t i = 0; i < vertexCount; ++i) {
-          const size_t idx = std::min(i, payload.pickingColors.size() - 1);
-          c0Out[i] = payload.pickingColors[idx];
-          c1Out[i] = payload.pickingColors[idx];
-        }
+    auto writeColors = [&](void* destination, std::span<const glm::vec4> colors) {
+      if (colors.empty()) {
+        std::fill_n(static_cast<glm::vec4*>(destination), instanceCount, glm::vec4(0.f, 0.f, 0.f, 1.f));
       } else {
-        return;
+        std::memcpy(destination, colors.data(), cBytes);
       }
-    } else {
-      auto* c0Out = static_cast<glm::vec4*>(c0Slice.mapped);
-      auto* c1Out = static_cast<glm::vec4*>(c1Slice.mapped);
-      for (size_t i = 0; i < vertexCount; ++i) {
-        const glm::vec4 c0 = hasP0Colors ? payload.smoothP0Colors[i] : defaultColor;
-        const glm::vec4 c1 = hasP1Colors ? payload.smoothP1Colors[i] : c0;
-        c0Out[i] = c0;
-        c1Out[i] = c1;
-      }
-    }
+    };
+    const auto c0 = pickingPass ? payload.smoothPickingColors : payload.smoothP0Colors;
+    const auto c1 = pickingPass || payload.smoothP1Colors.empty() ? c0 : payload.smoothP1Colors;
+    writeColors(c0Slice.mapped, c0);
+    writeColors(c1Slice.mapped, c1);
     m_wideC0Buffer = c0Slice.buffer;
     m_wideC1Buffer = c1Slice.buffer;
     m_wideC0Offset = c0Slice.offset;
     m_wideC1Offset = c1Slice.offset;
   }
 
-  const size_t uploadBytesStaged = (needGeometryUpload ? (2 * pBytes + fBytes + indexCount * sizeof(uint32_t)) : 0u) +
-                                   (needAppearanceUpload ? (2 * cBytes) : 0u);
+  const size_t uploadBytesStaged =
+    (needGeometryUpload ? (2 * pBytes + fBytes + idxBytes) : 0u) + (needAppearanceUpload ? (2 * cBytes) : 0u);
   m_backend.addLineBytesStaged(uploadBytesStaged);
 
   if (hasStreamKey) {
@@ -1140,7 +1080,7 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
       binding.p1 = p1Slice;
       binding.flags = flagsSlice;
       binding.index = idxSlice;
-      binding.vertexCount = static_cast<uint32_t>(vertexCount);
+      binding.instanceCount = static_cast<uint32_t>(instanceCount);
       binding.indexCount = static_cast<uint32_t>(indexCount);
       binding.p0Gen = payload.smoothP0PositionsGen;
       binding.p1Gen = payload.smoothP1PositionsGen;
@@ -1155,7 +1095,7 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
       WidePendingAppearanceUploadBinding binding{};
       binding.c0 = c0Slice;
       binding.c1 = c1Slice;
-      binding.vertexCount = static_cast<uint32_t>(vertexCount);
+      binding.instanceCount = static_cast<uint32_t>(instanceCount);
       binding.c0Gen = payload.smoothP0ColorsGen;
       binding.c1Gen = payload.smoothP1ColorsGen;
       binding.pickGen = payload.smoothPickingColorsGen;
@@ -1170,14 +1110,10 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
       size_t stagedBytes = 0;
       if (!vulkan::allocateAndScheduleStaticCopies(m_backend,
                                                    {
-                                                     {&entry.vbP0,    &p0Slice,             pBytes, alignof(glm::vec3), false},
-                                                     {&entry.vbP1,    &p1Slice,             pBytes, alignof(glm::vec3), false},
-                                                     {&entry.vbFlags, &flagsSlice,          fBytes, alignof(float),     false},
-                                                     {&entry.ib,
-                                                      indexCount > 0 ? &idxSlice : nullptr,
-                                                      indexCount * sizeof(uint32_t),
-                                                      alignof(uint32_t),
-                                                      true                                                                   }
+                                                     {&entry.vbP0,    &p0Slice,    pBytes,   alignof(glm::vec3), false},
+                                                     {&entry.vbP1,    &p1Slice,    pBytes,   alignof(glm::vec3), false},
+                                                     {&entry.vbFlags, &flagsSlice, fBytes,   alignof(float),     false},
+                                                     {&entry.ib,      &idxSlice,   idxBytes, alignof(uint32_t),  true }
       },
                                                    &stagedBytes)) {
         return false;
@@ -1187,7 +1123,7 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
                              pBytes,
                              pBytes,
                              fBytes,
-                             indexCount * sizeof(uint32_t));
+                             idxBytes);
       return true;
     };
     auto promoteAppearanceToStatics = [&](WideAppearanceCacheEntry& entry) -> bool {
@@ -1210,20 +1146,21 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
 
     {
       auto [entry, inserted] = m_wideGeometryStreamCache.tryEmplaceEntry(geometryKey);
-      const uint32_t prevVertexCount = entry.vertexCount;
+      const bool copyPending = m_wideGeometryStreamCache.hasPendingCopy(geometryKey);
+      const uint32_t prevInstanceCount = entry.instanceCount;
       const uint32_t prevIndexCount = entry.indexCount;
       const uint32_t prevP0Gen = entry.p0Gen;
       const uint32_t prevP1Gen = entry.p1Gen;
       const uint32_t prevFlagsGen = entry.flagsGen;
       const uint32_t prevIndexGen = entry.indexGen;
-      const bool sizeSame = (prevVertexCount == vertexCount) && (prevIndexCount == indexCount);
+      const bool sizeSame = (prevInstanceCount == instanceCount) && (prevIndexCount == indexCount);
       const bool gensSame = (prevP0Gen == payload.smoothP0PositionsGen) &&
                             (prevP1Gen == payload.smoothP1PositionsGen) && (prevFlagsGen == payload.smoothFlagsGen) &&
                             (prevIndexGen == wideIndexGen);
       entry.unchangedFrames = (!inserted && sizeSame && gensSame) ? (entry.unchangedFrames + 1) : 0;
 
       if (needGeometryUpload) {
-        if (m_wideGeometryStreamCache.hasPendingCopy(geometryKey)) {
+        if (copyPending) {
           rememberPendingGeometryUpload();
         } else if (inserted) {
           if (promoteGeometryToStatics(entry)) {
@@ -1270,9 +1207,9 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
               m_backend.scheduleStaticCopy(entry.vbFlags.buffer, entry.vbFlags.offset, flagsSlice, false);
               restagedBytes += fBytes;
             }
-            if (indexChanged && indexCount > 0) {
+            if (indexChanged) {
               m_backend.scheduleStaticCopy(entry.ib.buffer, entry.ib.offset, idxSlice, true);
-              restagedBytes += indexCount * sizeof(uint32_t);
+              restagedBytes += idxBytes;
             }
             if (restagedBytes > 0) {
               m_backend.addLineBytesStaged(restagedBytes);
@@ -1291,21 +1228,25 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
         }
       }
 
-      entry.vertexCount = static_cast<uint32_t>(vertexCount);
-      entry.indexCount = static_cast<uint32_t>(indexCount);
-      entry.p0Gen = payload.smoothP0PositionsGen;
-      entry.p1Gen = payload.smoothP1PositionsGen;
-      entry.flagsGen = payload.smoothFlagsGen;
-      entry.indexGen = wideIndexGen;
+      // A later upload may supersede the binding, but the scheduled copy still contains the earlier data.
+      if (!copyPending) {
+        entry.instanceCount = static_cast<uint32_t>(instanceCount);
+        entry.indexCount = static_cast<uint32_t>(indexCount);
+        entry.p0Gen = payload.smoothP0PositionsGen;
+        entry.p1Gen = payload.smoothP1PositionsGen;
+        entry.flagsGen = payload.smoothFlagsGen;
+        entry.indexGen = wideIndexGen;
+      }
     }
 
     {
       auto [entry, inserted] = m_wideAppearanceStreamCache.tryEmplaceEntry(appearanceKey);
-      const uint32_t prevVertexCount = entry.vertexCount;
+      const bool copyPending = m_wideAppearanceStreamCache.hasPendingCopy(appearanceKey);
+      const uint32_t prevInstanceCount = entry.instanceCount;
       const uint32_t prevC0Gen = entry.c0Gen;
       const uint32_t prevC1Gen = entry.c1Gen;
       const uint32_t prevPickGen = entry.pickGen;
-      const bool sizeSame = prevVertexCount == vertexCount;
+      const bool sizeSame = prevInstanceCount == instanceCount;
       bool gensSame = true;
       if (pickingPass) {
         gensSame = prevPickGen == payload.smoothPickingColorsGen;
@@ -1315,7 +1256,7 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
       entry.unchangedFrames = (!inserted && sizeSame && gensSame) ? (entry.unchangedFrames + 1) : 0;
 
       if (needAppearanceUpload) {
-        if (m_wideAppearanceStreamCache.hasPendingCopy(appearanceKey)) {
+        if (copyPending) {
           rememberPendingAppearanceUpload();
         } else if (inserted) {
           if (promoteAppearanceToStatics(entry)) {
@@ -1382,10 +1323,12 @@ void ZVulkanLinePipelineContext::uploadWideGeometry(const LinePayload& payload, 
         }
       }
 
-      entry.vertexCount = static_cast<uint32_t>(vertexCount);
-      entry.c0Gen = payload.smoothP0ColorsGen;
-      entry.c1Gen = payload.smoothP1ColorsGen;
-      entry.pickGen = payload.smoothPickingColorsGen;
+      if (!copyPending) {
+        entry.instanceCount = static_cast<uint32_t>(instanceCount);
+        entry.c0Gen = payload.smoothP0ColorsGen;
+        entry.c1Gen = payload.smoothP1ColorsGen;
+        entry.pickGen = payload.smoothPickingColorsGen;
+      }
     }
 
     if (boundGeometryStaticEntry != nullptr) {
@@ -1736,6 +1679,7 @@ void ZVulkanLinePipelineContext::uploadThinGeometry(const LinePayload& payload, 
 
     {
       auto [entry, inserted] = m_thinGeometryStreamCache.tryEmplaceEntry(geometryKey);
+      const bool copyPending = m_thinGeometryStreamCache.hasPendingCopy(geometryKey);
       const uint32_t prevVertexCount = entry.vertexCount;
       const uint32_t prevIndexCount = entry.indexCount;
       const uint32_t prevPositionsGen = entry.positionsGen;
@@ -1745,7 +1689,7 @@ void ZVulkanLinePipelineContext::uploadThinGeometry(const LinePayload& payload, 
       entry.unchangedFrames = (!inserted && sizeSame && gensSame) ? (entry.unchangedFrames + 1) : 0;
 
       if (!geometryBound) {
-        if (m_thinGeometryStreamCache.hasPendingCopy(geometryKey)) {
+        if (copyPending) {
           rememberPendingGeometryUpload();
         } else if (inserted) {
           if (promoteGeometryToStatics(entry)) {
@@ -1802,14 +1746,17 @@ void ZVulkanLinePipelineContext::uploadThinGeometry(const LinePayload& payload, 
         }
       }
 
-      entry.vertexCount = vertexCount;
-      entry.indexCount = expectedIndexCount;
-      entry.positionsGen = payload.positionsGen;
-      entry.indexGen = payload.indicesGen;
+      if (!copyPending) {
+        entry.vertexCount = vertexCount;
+        entry.indexCount = expectedIndexCount;
+        entry.positionsGen = payload.positionsGen;
+        entry.indexGen = payload.indicesGen;
+      }
     }
 
     {
       auto [entry, inserted] = m_thinAppearanceStreamCache.tryEmplaceEntry(appearanceKey);
+      const bool copyPending = m_thinAppearanceStreamCache.hasPendingCopy(appearanceKey);
       const uint32_t prevVertexCount = entry.vertexCount;
       const uint32_t prevColorsGen = entry.colorsGen;
       const bool sizeSame = prevVertexCount == vertexCount;
@@ -1817,7 +1764,7 @@ void ZVulkanLinePipelineContext::uploadThinGeometry(const LinePayload& payload, 
       entry.unchangedFrames = (!inserted && sizeSame && gensSame) ? (entry.unchangedFrames + 1) : 0;
 
       if (!appearanceBound) {
-        if (m_thinAppearanceStreamCache.hasPendingCopy(appearanceKey)) {
+        if (copyPending) {
           rememberPendingAppearanceUpload();
         } else if (inserted) {
           if (promoteAppearanceToStatics(entry)) {
@@ -1863,8 +1810,10 @@ void ZVulkanLinePipelineContext::uploadThinGeometry(const LinePayload& payload, 
         }
       }
 
-      entry.vertexCount = vertexCount;
-      entry.colorsGen = colorGen;
+      if (!copyPending) {
+        entry.vertexCount = vertexCount;
+        entry.colorsGen = colorGen;
+      }
     }
 
     if (boundGeometryStaticEntry != nullptr) {
@@ -1891,17 +1840,11 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
 {
   // Ensure previously used UBOs survive until this submission completes.
   flushRetainedUbos();
-  // No-op if payload empty
-
-  // GL parity: skip if no geometry, and in picking pass skip when picking colors
-  // are absent or mismatched in count.
-  if (payload.positions.empty()) {
+  // Match the picking stream to the segment count for smooth lines and the vertex count for native lines.
+  const size_t count = payload.useSmoothLine ? payload.smoothP0Positions.size() : payload.positions.size();
+  const auto pickingColors = payload.useSmoothLine ? payload.smoothPickingColors : payload.pickingColors;
+  if (count == 0 || (payload.pickingPass && pickingColors.size() != count)) {
     return;
-  }
-  if (payload.pickingPass) {
-    if (payload.pickingColors.empty() || payload.pickingColors.size() != payload.positions.size()) {
-      return;
-    }
   }
 
   const bool pickingPass = payload.pickingPass;
@@ -1978,46 +1921,36 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
   }
 
   if (payload.useSmoothLine) {
+    CHECK_EQ(batch.draw.instanceCount, payload.smoothP0Positions.size());
+    CHECK_EQ(batch.draw.indexCount, payload.smoothIndices.size());
     uploadWideGeometry(payload, pickingPass);
-    if (m_wideP0Buffer == VK_NULL_HANDLE || m_wideUploadIndexCount == 0) {
+    if (!m_wideP0Buffer || !m_wideC0Buffer || !m_wideIndexBuffer) {
       return;
     }
 
-    constexpr uint32_t indicesPerSegment = 6;
     const auto widths = payload.perSegmentWidths;
-    const uint32_t segmentCount = m_wideUploadIndexCount / indicesPerSegment;
-    CHECK(m_wideUploadIndexCount % indicesPerSegment == 0);
+    const uint32_t segmentCount = batch.draw.instanceCount;
     CHECK(widths.empty() || widths.size() == segmentCount);
-    // Uploaded indices already address each quad within this batch. Only the first index advances.
-    auto prepareWideDdpArgs = [&](DDPArgs& args, const char* context) {
-      const bool perSegment = !widths.empty();
-      const uint32_t drawCount = perSegment ? segmentCount : 1u;
-      const uint32_t indexCount = perSegment ? indicesPerSegment : m_wideUploadIndexCount;
-      if (args.widePrepared) {
-        CHECK(args.widePerSegment == perSegment) << context << ": wide args mode mismatch for streamKey";
-        CHECK(args.wideSlots.size() == drawCount) << context << ": wide args table mismatch for streamKey";
-        CHECK(args.wideIndexCount == indexCount) << context << ": wide args index count mismatch for streamKey";
-        return;
+    const uint32_t instancesPerDraw = widths.empty() ? segmentCount : 1u;
+    // Widths are push constants. Variable-width segments share one single-instance indirect command.
+    auto prepareWideDdpArgs = [&](DDPArgs& args) {
+      if (args.widePrepared && args.wideInstanceCount == instancesPerDraw) {
+        return true;
       }
-
-      args.widePerSegment = perSegment;
-      args.wideIndexCount = indexCount;
-      args.wideSlots.reserve(drawCount);
-      for (uint32_t i = 0; i < drawCount; ++i) {
-        args.wideSlots.push_back(
-          m_backend.stageDDPArgs(vk::DrawIndexedIndirectCommand{.indexCount = indexCount,
-                                                                .instanceCount = 1,
-                                                                .firstIndex = i * indicesPerSegment,
-                                                                .vertexOffset = 0,
-                                                                .firstInstance = 0}));
-      }
+      args.wideSlot = m_backend.stageDDPArgs(vk::DrawIndexedIndirectCommand{.indexCount = m_wideUploadIndexCount,
+                                                                            .instanceCount = instancesPerDraw,
+                                                                            .firstIndex = 0,
+                                                                            .vertexOffset = 0,
+                                                                            .firstInstance = 0});
+      args.wideInstanceCount = instancesPerDraw;
       args.widePrepared = true;
+      return false;
     };
 
     if (m_backend.ddpIndirectCountEnabled() && shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit) {
       CHECK(payload.streamKey != 0) << "Line DDP init: missing streamKey";
       auto& ddp = m_ddpArgsByStream[DDPStreamKey{payload.streamKey, payload.streamSegmentOrdinal}];
-      prepareWideDdpArgs(ddp, "Line DDP init");
+      prepareWideDdpArgs(ddp);
     }
 
     ZVulkanPipelineCommandRecorder::GraphicsDrawSpec drawSpec{};
@@ -2055,8 +1988,7 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
                                           m_wideC1Offset,
                                           m_wideFlagsOffset};
       cb.bindVertexBuffers(0, wbufs, woffs);
-      vk::Buffer idxBuf = m_wideIndexBuffer ? m_wideIndexBuffer : m_wideP0Buffer;
-      cb.bindIndexBuffer(idxBuf, m_wideUploadIndexOffset, vk::IndexType::eUint32);
+      cb.bindIndexBuffer(m_wideIndexBuffer, m_wideUploadIndexOffset, vk::IndexType::eUint32);
 
       WideLinePushConstants pc{};
       const glm::mat4 vpMatrix = viewportMatrixFor(batch.pass.viewport);
@@ -2081,12 +2013,34 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
         CHECK(payload.streamKey != 0) << "Line DDP peel: missing streamKey";
         auto& ddp = m_ddpArgsByStream[DDPStreamKey{payload.streamKey, payload.streamSegmentOrdinal}];
         // A new submission stages its first peel here. The copy completes after this raster node.
-        const bool alreadyPrepared = ddp.widePrepared;
-        prepareWideDdpArgs(ddp, "Line DDP peel");
-        if (alreadyPrepared) {
+        if (prepareWideDdpArgs(ddp)) {
           ddpArgs = &ddp;
         }
       }
+      auto draw = [&](float width, uint32_t firstInstance) {
+        pc.line_width = width;
+        cb.pushConstants<WideLinePushConstants>(pipelineLayout,
+                                                vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+                                                0,
+                                                pc);
+        if (ddpArgs != nullptr) {
+          // Keep indirect firstInstance zero without requiring drawIndirectFirstInstance.
+          if (firstInstance != 0) {
+            const vk::DeviceSize positionOffset = firstInstance * sizeof(glm::vec3);
+            const vk::DeviceSize colorOffset = firstInstance * sizeof(glm::vec4);
+            woffs[0] = m_wideP0Offset + positionOffset;
+            woffs[1] = m_wideP1Offset + positionOffset;
+            woffs[2] = m_wideC0Offset + colorOffset;
+            woffs[3] = m_wideC1Offset + colorOffset;
+            cb.bindVertexBuffers(0, wbufs, woffs);
+          }
+          const auto& slot = ddpArgs->wideSlot;
+          const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
+          cb.drawIndexedIndirectCount(slot.buffer, slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
+        } else {
+          cb.drawIndexed(m_wideUploadIndexCount, instancesPerDraw, 0, 0, firstInstance);
+        }
+      };
       if (!widths.empty()) {
         VLOG(1) << fmt::format(
           "VK wide line: segments={} dpr={:.3f} supersample2x2={} sizeScale={:.3f} resolvedLineWidth={:.3f}",
@@ -2096,35 +2050,13 @@ void ZVulkanLinePipelineContext::record(Z3DRendererBase& renderer,
           sizeScale,
           payload.resolvedLineWidth);
         for (uint32_t i = 0; i < segmentCount; ++i) {
-          pc.line_width = widths[i];
-          cb.pushConstants<WideLinePushConstants>(pipelineLayout,
-                                                  vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-                                                  0,
-                                                  pc);
-          if (ddpArgs != nullptr) {
-            const auto& slot = ddpArgs->wideSlots[i];
-            const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
-            cb.drawIndexedIndirectCount(slot.buffer, slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
-          } else {
-            cb.drawIndexed(indicesPerSegment, 1, i * indicesPerSegment, 0, 0);
-          }
+          draw(widths[i], i);
         }
       } else {
-        pc.line_width = payload.resolvedLineWidth;
         VLOG(1) << fmt::format("VK wide line: single width resolvedLineWidth={:.3f} sizeScale={:.3f}",
                                payload.resolvedLineWidth,
                                sizeScale);
-        cb.pushConstants<WideLinePushConstants>(pipelineLayout,
-                                                vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-                                                0,
-                                                pc);
-        if (ddpArgs != nullptr) {
-          const auto& slot = ddpArgs->wideSlots[0];
-          const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
-          cb.drawIndexedIndirectCount(slot.buffer, slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
-        } else {
-          cb.drawIndexed(m_wideUploadIndexCount, 1, 0, 0, 0);
-        }
+        draw(payload.resolvedLineWidth, 0);
       }
     });
     return;

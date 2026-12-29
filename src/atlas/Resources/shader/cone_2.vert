@@ -1,18 +1,11 @@
 // note: this shader requires that base radius is smaller than top radius
 
-#if GLSL_VERSION >= 130
-in vec4 attr_origin;    // base location + base radius
-in vec4 attr_axis;      // axis (= top - base) + top radius
-in float attr_flags;
-in vec4 attr_color;
-in vec4 attr_color2;
-#else
-attribute vec4 attr_origin;    // base location + base radius
-attribute vec4 attr_axis;      // axis (= top - base) + top radius
-attribute float attr_flags;
-attribute vec4 attr_color;
-attribute vec4 attr_color2;
-#endif
+// Share the VAO across passes even if the linker removes an unused input.
+layout(location = 0) in vec4 attr_origin;  // base location + base radius
+layout(location = 1) in vec4 attr_axis;    // axis (= top - base) + top radius
+layout(location = 2) in float attr_flags;
+layout(location = 3) in vec4 attr_color;
+layout(location = 4) in vec4 attr_color2;
 
 uniform float size_scale = 1.0;
 uniform mat4 pos_transform = mat4(1.0);

@@ -1,17 +1,9 @@
-#if GLSL_VERSION >= 130
-in vec4 attr_vertex;
+// Keep the same VAO across passes, including passes that omit an input.
+layout(location = 0) in vec4 attr_vertex;
+layout(location = 1) in vec4 attr_color;
+layout(location = 2) in float attr_flags;
 #ifdef DYNAMIC_MATERIAL_PROPERTY
-in vec4 attr_specular_shininess;
-#endif
-in vec4 attr_color;
-in float attr_flags;
-#else
-attribute vec4 attr_vertex;
-#ifdef DYNAMIC_MATERIAL_PROPERTY
-attribute vec4 attr_specular_shininess;
-#endif
-attribute vec4 attr_color;
-attribute float attr_flags;
+layout(location = 3) in vec4 attr_specular_shininess;
 #endif
 
 uniform mat4 pos_transform = mat4(1.0);

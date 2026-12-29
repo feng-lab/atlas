@@ -109,7 +109,7 @@ ZVulkanConePipelineContext::FormatsKey::from(const vulkan::AttachmentFormats& fo
 
 void ZVulkanConePipelineContext::resetFrame()
 {
-  m_vertexCount = 0;
+  m_instanceCount = 0;
   m_indexCount = 0;
   m_usedStaticVBThisFrame = false;
   m_originBuffer = nullptr;
@@ -255,7 +255,7 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
     return;
   }
 
-  // GL parity: in picking pass, require picking colors sized equal to vertices.
+  // Picking is optional, but requires a color for every instance.
   if (payload.pickingPass) {
     if (payload.pickingColors.empty() || payload.pickingColors.size() != payload.baseAndRadius.size()) {
       return;
@@ -263,17 +263,17 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
   }
 
   uploadGeometry(payload);
-  VLOG(2) << "uploadGeometry -> vertexCount=" << m_vertexCount << " indexCount=" << m_indexCount;
-  if (m_vertexCount == 0) {
+  VLOG(2) << "uploadGeometry -> instanceCount=" << m_instanceCount << " indexCount=" << m_indexCount;
+  if (m_instanceCount == 0) {
     return;
   }
 
   // Per-draw diagnostic; keep behind VLOG(2) so --v=1 remains usable for perf runs.
   VLOG(2) << fmt::format(
-    "VK cone draw: picking={} useShader2={} verts={} idx={} buf(origin={}, axis={}, flags={}, base={}, top={}) offs(o={}, a={}, f={}, b={}, t={})",
+    "VK cone draw: picking={} useShader2={} instances={} idx={} buf(origin={}, axis={}, flags={}, base={}, top={}) offs(o={}, a={}, f={}, b={}, t={})",
     payload.pickingPass,
     payload.useConeShader2,
-    m_vertexCount,
+    m_instanceCount,
     m_indexCount,
     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(m_originBuffer))),
     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(m_axisBuffer))),
@@ -401,15 +401,14 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
                                                     m_topColorOffset};
   drawSpec.vertexBuffers = vertexBuffers;
   drawSpec.vertexOffsets = vertexOffsets;
-  if (m_indexCount > 0 && m_indexUploadBuffer) {
-    drawSpec.indexBuffer = m_indexUploadBuffer;
-    drawSpec.indexOffset = m_indexUploadOffset;
-    drawSpec.indexType = vk::IndexType::eUint32;
-    drawSpec.indexCount = static_cast<uint32_t>(m_indexCount);
-  } else {
-    drawSpec.vertexCount = static_cast<uint32_t>(m_vertexCount);
-  }
-  drawSpec.instanceCount = 1;
+  CHECK(m_indexUploadBuffer);
+  CHECK_EQ(batch.draw.instanceCount, m_instanceCount);
+  CHECK_EQ(batch.draw.indexCount, m_indexCount);
+  drawSpec.indexBuffer = m_indexUploadBuffer;
+  drawSpec.indexOffset = m_indexUploadOffset;
+  drawSpec.indexType = vk::IndexType::eUint32;
+  drawSpec.indexCount = batch.draw.indexCount;
+  drawSpec.instanceCount = batch.draw.instanceCount;
 
   const std::array<uint64_t, 5> vertexBufferSegmentIds{
     m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[0]),
@@ -418,14 +417,10 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
     m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[3]),
     m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[4]),
   };
-  uint64_t indexBufferSegmentId = 0;
-  if (drawSpec.indexCount > 0 && drawSpec.indexBuffer) {
-    indexBufferSegmentId = m_backend.staticArenaSegmentIdForBuffer(drawSpec.indexBuffer);
-  }
+  const uint64_t indexBufferSegmentId = m_backend.staticArenaSegmentIdForBuffer(drawSpec.indexBuffer);
   const bool allStaticSegments = (vertexBufferSegmentIds[0] != 0) && (vertexBufferSegmentIds[1] != 0) &&
                                  (vertexBufferSegmentIds[2] != 0) && (vertexBufferSegmentIds[3] != 0) &&
-                                 (vertexBufferSegmentIds[4] != 0) &&
-                                 ((drawSpec.indexCount == 0) || (indexBufferSegmentId != 0));
+                                 (vertexBufferSegmentIds[4] != 0) && (indexBufferSegmentId != 0);
 
   if (absl::GetFlag(FLAGS_atlas_vk_cache_draw_secondaries) &&
       m_backend.device().context().supportsInlineAndSecondaryDynamicRendering() && payload.streamKey != 0 &&
@@ -461,7 +456,7 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
     signature.indexBufferSegmentId = indexBufferSegmentId;
     signature.indexType = drawSpec.indexType;
     signature.indexCount = drawSpec.indexCount;
-    signature.vertexCount = drawSpec.vertexCount;
+    signature.instanceCount = drawSpec.instanceCount;
     signature.viewport = viewport;
     signature.scissor = scissor;
 
@@ -521,7 +516,7 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
       if (prev.indexBufferSegmentId != signature.indexBufferSegmentId) {
         mask |= Z3DRendererVulkanBackend::DrawSecondarySignatureMismatchMask::kIndexBufferLifetime;
       }
-      if (prev.indexCount != signature.indexCount || prev.vertexCount != signature.vertexCount) {
+      if (prev.indexCount != signature.indexCount || prev.instanceCount != signature.instanceCount) {
         mask |= Z3DRendererVulkanBackend::DrawSecondarySignatureMismatchMask::kCounts;
       }
       if (prev.viewport.x != signature.viewport.x || prev.viewport.y != signature.viewport.y ||
@@ -604,61 +599,48 @@ void ZVulkanConePipelineContext::record(Z3DRendererBase& renderer,
   }
 
   ZVulkanPipelineCommandRecorder recorder(cmd);
-  auto prepareDdpArgs = [&](DDPArgs& ddp, bool indexed, const char* context) {
+  auto prepareDdpArgs = [&](DDPArgs& ddp) {
     if (ddp.prepared) {
-      CHECK(ddp.indexed == indexed) << context << ": indexed mode mismatch for streamKey";
-      CHECK(ddp.indexCount == drawSpec.indexCount) << context << ": index count mismatch for streamKey";
-      CHECK(ddp.vertexCount == drawSpec.vertexCount) << context << ": vertex count mismatch for streamKey";
+      CHECK_EQ(ddp.indexCount, drawSpec.indexCount);
+      CHECK_EQ(ddp.instanceCount, drawSpec.instanceCount);
       return;
     }
-
-    if (indexed) {
-      ddp.slot = m_backend.stageDDPArgs(vk::DrawIndexedIndirectCommand{.indexCount = drawSpec.indexCount,
-                                                                       .instanceCount = drawSpec.instanceCount,
-                                                                       .firstIndex = drawSpec.firstIndex,
-                                                                       .vertexOffset = drawSpec.vertexOffset,
-                                                                       .firstInstance = drawSpec.firstInstance});
-    } else {
-      ddp.slot = m_backend.stageDDPArgs(vk::DrawIndirectCommand{.vertexCount = drawSpec.vertexCount,
-                                                                .instanceCount = drawSpec.instanceCount,
-                                                                .firstVertex = drawSpec.firstVertex,
-                                                                .firstInstance = drawSpec.firstInstance});
-    }
+    ddp.slot = m_backend.stageDDPArgs(vk::DrawIndexedIndirectCommand{.indexCount = drawSpec.indexCount,
+                                                                     .instanceCount = drawSpec.instanceCount,
+                                                                     .firstIndex = drawSpec.firstIndex,
+                                                                     .vertexOffset = drawSpec.vertexOffset,
+                                                                     .firstInstance = drawSpec.firstInstance});
     ddp.prepared = true;
-    ddp.indexed = indexed;
-    ddp.vertexCount = drawSpec.vertexCount;
+    ddp.instanceCount = drawSpec.instanceCount;
     ddp.indexCount = drawSpec.indexCount;
   };
 
   if (m_backend.ddpIndirectCountEnabled() && shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingInit) {
-    const bool indexed = (drawSpec.indexCount > 0);
+    // Stage the indirect arguments here. Copies are flushed after the init pass.
     CHECK(payload.streamKey != 0) << "Cone DDP init: missing streamKey";
     DDPArgs& ddp = m_ddpArgsByStream[DDPStreamKey{payload.streamKey, payload.streamSegmentOrdinal}];
-    prepareDdpArgs(ddp, indexed, "Cone DDP init");
+    prepareDdpArgs(ddp);
     recorder.recordGraphicsDraw(drawSpec);
   } else if (m_backend.ddpIndirectCountEnabled() &&
              shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel) {
-    const bool indexed = (drawSpec.indexCount > 0);
     CHECK(payload.streamKey != 0) << "Cone DDP peel: missing streamKey";
     DDPArgs& ddp = m_ddpArgsByStream[DDPStreamKey{payload.streamKey, payload.streamSegmentOrdinal}];
     if (!ddp.prepared) {
-      prepareDdpArgs(ddp, indexed, "Cone DDP peel");
+      // First peel in a new DDP chunk/submission prepares args for later peel
+      // passes in the same chunk. The current pass draws directly because the
+      // upload->indirect copy is flushed after this raster node ends.
+      prepareDdpArgs(ddp);
       recorder.recordGraphicsDraw(drawSpec);
       return;
     }
-    CHECK(ddp.indexed == indexed) << "Cone DDP peel: indexed mode mismatch for streamKey";
-    CHECK(ddp.indexCount == drawSpec.indexCount) << "Cone DDP peel: index count mismatch";
-    CHECK(ddp.vertexCount == drawSpec.vertexCount) << "Cone DDP peel: vertex count mismatch";
+    CHECK_EQ(ddp.indexCount, drawSpec.indexCount);
+    CHECK_EQ(ddp.instanceCount, drawSpec.instanceCount);
     recorder.recordGraphicsDraw(drawSpec, [&](vk::raii::CommandBuffer& c) {
       const vk::Buffer argsBuf = ddp.slot.buffer;
       const vk::Buffer cntBuf = m_backend.ddpIndirectCountBuffer();
       CHECK(argsBuf != vk::Buffer{}) << "Cone DDP peel: device args buffer missing";
       CHECK(cntBuf != vk::Buffer{}) << "Cone DDP peel: indirect count buffer missing";
-      if (indexed) {
-        c.drawIndexedIndirectCount(argsBuf, ddp.slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
-      } else {
-        c.drawIndirectCount(argsBuf, ddp.slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndirectCommand));
-      }
+      c.drawIndexedIndirectCount(argsBuf, ddp.slot.offset, cntBuf, 0, 1, sizeof(vk::DrawIndexedIndirectCommand));
     });
   } else {
     recorder.recordGraphicsDraw(drawSpec);
@@ -989,19 +971,19 @@ vk::PipelineVertexInputStateCreateInfo ZVulkanConePipelineContext::makeVertexInp
   static const std::array<vk::VertexInputBindingDescription, 5> bindings{
     vk::VertexInputBindingDescription{.binding = 0,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eVertex}, // origin
+                                      .inputRate = vk::VertexInputRate::eInstance}, // origin
     vk::VertexInputBindingDescription{.binding = 1,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eVertex}, // axis
+                                      .inputRate = vk::VertexInputRate::eInstance}, // axis
     vk::VertexInputBindingDescription{.binding = 2,
                                       .stride = static_cast<uint32_t>(sizeof(float)),
-                                      .inputRate = vk::VertexInputRate::eVertex}, // flags
+                                      .inputRate = vk::VertexInputRate::eVertex  }, // flags
     vk::VertexInputBindingDescription{.binding = 3,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eVertex}, // base color
+                                      .inputRate = vk::VertexInputRate::eInstance}, // base color
     vk::VertexInputBindingDescription{.binding = 4,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eVertex}  // top color
+                                      .inputRate = vk::VertexInputRate::eInstance}  // top color
   };
   static const std::array<vk::VertexInputAttributeDescription, 5> attrs{
     vk::VertexInputAttributeDescription{.location = 0,
@@ -1034,23 +1016,26 @@ vk::PipelineVertexInputStateCreateInfo ZVulkanConePipelineContext::makeVertexInp
 void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
 {
   m_usedStaticVBThisFrame = false;
-  m_vertexCount = payload.baseAndRadius.size();
+  m_instanceCount = payload.baseAndRadius.size();
   m_indexCount = payload.indices.size();
 
-  VLOG(2) << "uploadGeometry begin: vertexCount=" << m_vertexCount << " indexCount=" << m_indexCount
+  VLOG(2) << "uploadGeometry begin: instanceCount=" << m_instanceCount << " indexCount=" << m_indexCount
           << " axisCount=" << payload.axisAndTopRadius.size() << " flagsCount=" << payload.flags.size();
 
-  if (m_vertexCount == 0) {
+  if (m_instanceCount == 0) {
     return;
   }
 
-  CHECK(payload.axisAndTopRadius.size() == m_vertexCount && payload.flags.size() == m_vertexCount)
-    << "Vulkan cone backend skipping batch: attribute buffers are incomplete.";
-  const size_t v4Bytes = m_vertexCount * sizeof(glm::vec4);
+  CHECK_EQ(payload.axisAndTopRadius.size(), m_instanceCount);
+  // The screen-aligned quad and legacy box each share one indexed shape across the segment.
+  CHECK_EQ(payload.flags.size(), payload.useConeShader2 ? 4u : 8u);
+  CHECK_EQ(m_indexCount, payload.useConeShader2 ? 6u : 36u);
+  CHECK_EQ(payload.indexValueBias, 0u);
+  const size_t v4Bytes = m_instanceCount * sizeof(glm::vec4);
   const bool separateTop = !payload.pickingPass && !payload.sameColorForBaseAndTop;
   const size_t topColorBytes = separateTop ? v4Bytes : 0;
-  const size_t fBytes = m_vertexCount * sizeof(float);
-  const size_t idxBytes = m_indexCount * sizeof(uint32_t);
+  const size_t fBytes = payload.flags.size_bytes();
+  const size_t idxBytes = payload.indices.size_bytes();
   const bool hasStreamKey = payload.streamKey != 0;
   const GeometryCacheKey geometryKey{payload.streamKey, payload.streamSegmentOrdinal};
   const AppearanceCacheKey appearanceKey{payload.streamKey, payload.streamSegmentOrdinal, payload.pickingPass};
@@ -1067,13 +1052,8 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
     m_originOffset = entry.vbOrigin.offset;
     m_axisOffset = entry.vbAxis.offset;
     m_flagsOffset = entry.vbFlags.offset;
-    if (m_indexCount > 0) {
-      m_indexUploadBuffer = entry.ib.buffer;
-      m_indexUploadOffset = entry.ib.offset;
-    } else {
-      m_indexUploadBuffer = vk::Buffer{};
-      m_indexUploadOffset = 0;
-    }
+    m_indexUploadBuffer = entry.ib.buffer;
+    m_indexUploadOffset = entry.ib.offset;
     boundGeometryStaticEntry = &entry;
     geometryBound = true;
   };
@@ -1090,11 +1070,11 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
     if (m_geometryStreamCache.hasPendingCopy(geometryKey)) {
       if (const PendingGeometryUploadBinding* pending = m_geometryStreamCache.findPendingUpload(geometryKey);
           pending != nullptr) {
-        const bool sizeSame = pending->vertexCount == m_vertexCount && pending->indexCount == m_indexCount;
+        const bool sizeSame = pending->instanceCount == m_instanceCount && pending->indexCount == m_indexCount;
         const bool gensSame = pending->baseGen == payload.baseGen && pending->axisGen == payload.axisGen &&
                               pending->flagsGen == payload.flagsGen && pending->indexGen == payload.indexGen;
-        const bool buffersOk = pending->origin.buffer && pending->axis.buffer && pending->flags.buffer &&
-                               ((m_indexCount == 0) || pending->index.buffer);
+        const bool buffersOk =
+          pending->origin.buffer && pending->axis.buffer && pending->flags.buffer && pending->index.buffer;
         if (sizeSame && gensSame && buffersOk) {
           m_originBuffer = pending->origin.buffer;
           m_axisBuffer = pending->axis.buffer;
@@ -1102,24 +1082,19 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
           m_originOffset = pending->origin.offset;
           m_axisOffset = pending->axis.offset;
           m_flagsOffset = pending->flags.offset;
-          if (m_indexCount > 0) {
-            m_indexUploadBuffer = pending->index.buffer;
-            m_indexUploadOffset = pending->index.offset;
-          } else {
-            m_indexUploadBuffer = vk::Buffer{};
-            m_indexUploadOffset = 0;
-          }
+          m_indexUploadBuffer = pending->index.buffer;
+          m_indexUploadOffset = pending->index.offset;
           geometryBound = true;
         }
       }
     }
     if (!geometryBound && !m_geometryStreamCache.hasPendingCopy(geometryKey)) {
       if (GeometryCacheEntry* entry = m_geometryStreamCache.findEntry(geometryKey); entry != nullptr) {
-        const bool sizeSame = (entry->vertexCount == m_vertexCount) && (entry->indexCount == m_indexCount);
+        const bool sizeSame = (entry->instanceCount == m_instanceCount) && (entry->indexCount == m_indexCount);
         const bool gensSame = (entry->baseGen == payload.baseGen) && (entry->axisGen == payload.axisGen) &&
                               (entry->flagsGen == payload.flagsGen) && (entry->indexGen == payload.indexGen);
         if (entry->promoted && sizeSame && gensSame && entry->vbOrigin && entry->vbAxis && entry->vbFlags &&
-            (m_indexCount == 0 || entry->ib)) {
+            entry->ib) {
           bindGeometryStatic(*entry);
         }
       }
@@ -1128,7 +1103,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
     if (m_appearanceStreamCache.hasPendingCopy(appearanceKey)) {
       if (const PendingAppearanceUploadBinding* pending = m_appearanceStreamCache.findPendingUpload(appearanceKey);
           pending != nullptr) {
-        const bool sizeSame = pending->vertexCount == m_vertexCount;
+        const bool sizeSame = pending->instanceCount == m_instanceCount;
         const bool colorsSame = payload.pickingPass ? (pending->pickingColorsGen == payload.pickingColorsGen)
                                                     : ((pending->baseColorGen == payload.baseColorGen) &&
                                                        (pending->topColorGen == payload.topColorGen));
@@ -1141,7 +1116,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
     }
     if (!appearanceBound && !m_appearanceStreamCache.hasPendingCopy(appearanceKey)) {
       if (AppearanceCacheEntry* entry = m_appearanceStreamCache.findEntry(appearanceKey); entry != nullptr) {
-        const bool sizeSame = entry->vertexCount == m_vertexCount;
+        const bool sizeSame = entry->instanceCount == m_instanceCount;
         const bool colorsSame = payload.pickingPass ? (entry->pickingColorsGen == payload.pickingColorsGen)
                                                     : ((entry->baseColorGen == payload.baseColorGen) &&
                                                        (entry->topColorGen == payload.topColorGen));
@@ -1228,7 +1203,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
       topColorSlice = m_backend.suballocateUpload(topColorBytes, alignof(glm::vec4));
     }
   }
-  if (needGeometryUpload && idxBytes > 0) {
+  if (needGeometryUpload) {
     indexSlice = m_backend.suballocateUpload(idxBytes, alignof(uint32_t));
   }
 
@@ -1240,56 +1215,39 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
           << ", mapped=" << (baseColorSlice.mapped != nullptr)
           << ") topColor(buf=" << static_cast<bool>(topColorSlice.buffer)
           << ", mapped=" << (topColorSlice.mapped != nullptr) << ")";
-  if ((needGeometryUpload &&
-       (!originSlice.buffer || !originSlice.mapped || !axisSlice.buffer || !axisSlice.mapped || !flagsSlice.buffer ||
-        !flagsSlice.mapped || (idxBytes > 0 && (!indexSlice.buffer || !indexSlice.mapped)))) ||
+  if ((needGeometryUpload && (!originSlice.buffer || !originSlice.mapped || !axisSlice.buffer || !axisSlice.mapped ||
+                              !flagsSlice.buffer || !flagsSlice.mapped || !indexSlice.buffer || !indexSlice.mapped)) ||
       (needAppearanceUpload && (!baseColorSlice.buffer || !baseColorSlice.mapped ||
                                 (separateTop && (!topColorSlice.buffer || !topColorSlice.mapped))))) {
     VLOG(2) << "uploadGeometry: one or more upload slices are invalid (null buffer or mapping). Aborting batch.";
-    m_vertexCount = 0;
+    m_instanceCount = 0;
     m_indexCount = 0;
     return;
   }
 
   if (needGeometryUpload) {
     VLOG(2) << "uploadGeometry: memcpy origins/axis (" << v4Bytes << " bytes each)";
-    auto* originOut = static_cast<glm::vec4*>(originSlice.mapped);
-    auto* axisOut = static_cast<glm::vec4*>(axisSlice.mapped);
-    auto* flagsOut = static_cast<float*>(flagsSlice.mapped);
-    std::memcpy(originOut, payload.baseAndRadius.data(), v4Bytes);
-    std::memcpy(axisOut, payload.axisAndTopRadius.data(), v4Bytes);
-    for (size_t i = 0; i < m_vertexCount; ++i) {
-      flagsOut[i] = (i < payload.flags.size()) ? payload.flags[i] : 0.0f;
-    }
-    if (idxBytes > 0) {
-      auto* dst = static_cast<uint32_t*>(indexSlice.mapped);
-      for (size_t i = 0; i < m_indexCount; ++i) {
-        CHECK(payload.indices[i] >= payload.indexValueBias) << "Cone segment index rebasing underflow";
-        dst[i] = payload.indices[i] - payload.indexValueBias;
-      }
-    }
+    std::memcpy(originSlice.mapped, payload.baseAndRadius.data(), v4Bytes);
+    std::memcpy(axisSlice.mapped, payload.axisAndTopRadius.data(), v4Bytes);
+    std::memcpy(flagsSlice.mapped, payload.flags.data(), fBytes);
+    std::memcpy(indexSlice.mapped, payload.indices.data(), idxBytes);
     m_originBuffer = originSlice.buffer;
     m_axisBuffer = axisSlice.buffer;
     m_flagsBuffer = flagsSlice.buffer;
     m_originOffset = originSlice.offset;
     m_axisOffset = axisSlice.offset;
     m_flagsOffset = flagsSlice.offset;
-    if (idxBytes > 0) {
-      m_indexUploadBuffer = indexSlice.buffer;
-      m_indexUploadOffset = indexSlice.offset;
-    } else {
-      m_indexUploadBuffer = vk::Buffer{};
-      m_indexUploadOffset = 0;
-    }
+    m_indexUploadBuffer = indexSlice.buffer;
+    m_indexUploadOffset = indexSlice.offset;
   }
 
   if (needAppearanceUpload) {
     auto* baseColorOut = static_cast<glm::vec4*>(baseColorSlice.mapped);
     if (payload.pickingPass) {
-      std::copy_n(payload.pickingColors.begin(), m_vertexCount, baseColorOut);
+      std::copy_n(payload.pickingColors.begin(), m_instanceCount, baseColorOut);
     } else {
       auto* topColorOut = static_cast<glm::vec4*>(topColorSlice.mapped);
-      for (size_t i = 0; i < m_vertexCount; ++i) {
+      for (size_t i = 0; i < m_instanceCount; ++i) {
         baseColorOut[i] = i < payload.baseColors.size() ? payload.baseColors[i] : glm::vec4(1.0f);
         if (separateTop) {
           topColorOut[i] = i < payload.topColors.size() ? payload.topColors[i] : baseColorOut[i];
@@ -1319,7 +1277,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
       binding.axis = axisSlice;
       binding.flags = flagsSlice;
       binding.index = indexSlice;
-      binding.vertexCount = static_cast<uint32_t>(m_vertexCount);
+      binding.instanceCount = static_cast<uint32_t>(m_instanceCount);
       binding.indexCount = static_cast<uint32_t>(m_indexCount);
       binding.baseGen = payload.baseGen;
       binding.axisGen = payload.axisGen;
@@ -1334,7 +1292,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
       PendingAppearanceUploadBinding binding{};
       binding.baseColor = baseColorSlice;
       binding.topColor = topColorSlice;
-      binding.vertexCount = static_cast<uint32_t>(m_vertexCount);
+      binding.instanceCount = static_cast<uint32_t>(m_instanceCount);
       binding.baseColorGen = payload.baseColorGen;
       binding.topColorGen = payload.topColorGen;
       binding.pickingColorsGen = payload.pickingColorsGen;
@@ -1346,7 +1304,6 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
       if (!needGeometryUpload) {
         return false;
       }
-      const Z3DRendererVulkanBackend::UploadSlice* idxSrc = idxBytes > 0 ? &indexSlice : nullptr;
       size_t stagedBytes = 0;
       if (!vulkan::allocateAndScheduleStaticCopies(
             m_backend,
@@ -1354,7 +1311,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
               {&entry.vbOrigin, &originSlice, v4Bytes,  alignof(glm::vec4), false},
               {&entry.vbAxis,   &axisSlice,   v4Bytes,  alignof(glm::vec4), false},
               {&entry.vbFlags,  &flagsSlice,  fBytes,   alignof(float),     false},
-              {&entry.ib,       idxSrc,       idxBytes, alignof(uint32_t),  true }
+              {&entry.ib,       &indexSlice,  idxBytes, alignof(uint32_t),  true }
       },
             &stagedBytes)) {
         return false;
@@ -1388,19 +1345,20 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
 
     {
       auto [entry, inserted] = m_geometryStreamCache.tryEmplaceEntry(geometryKey);
-      const uint32_t prevVertexCount = entry.vertexCount;
+      const bool copyPending = m_geometryStreamCache.hasPendingCopy(geometryKey);
+      const uint32_t prevInstanceCount = entry.instanceCount;
       const uint32_t prevIndexCount = entry.indexCount;
       const uint32_t prevBaseGen = entry.baseGen;
       const uint32_t prevAxisGen = entry.axisGen;
       const uint32_t prevFlagsGen = entry.flagsGen;
       const uint32_t prevIndexGen = entry.indexGen;
-      const bool sizeSame = (prevVertexCount == m_vertexCount) && (prevIndexCount == m_indexCount);
+      const bool sizeSame = (prevInstanceCount == m_instanceCount) && (prevIndexCount == m_indexCount);
       const bool gensSame = (prevBaseGen == payload.baseGen) && (prevAxisGen == payload.axisGen) &&
                             (prevFlagsGen == payload.flagsGen) && (prevIndexGen == payload.indexGen);
       entry.unchangedFrames = (!inserted && sizeSame && gensSame) ? (entry.unchangedFrames + 1) : 0;
 
       if (needGeometryUpload) {
-        if (m_geometryStreamCache.hasPendingCopy(geometryKey)) {
+        if (copyPending) {
           rememberPendingGeometryUpload();
         } else if (inserted) {
           if (promoteGeometryToStatics(entry)) {
@@ -1426,7 +1384,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
           const bool originChanged = prevBaseGen != payload.baseGen;
           const bool axisChanged = prevAxisGen != payload.axisGen;
           const bool flagsChanged = prevFlagsGen != payload.flagsGen;
-          const bool indexChanged = (prevIndexGen != payload.indexGen) && (idxBytes > 0);
+          const bool indexChanged = prevIndexGen != payload.indexGen;
           const bool anyChanged = originChanged || axisChanged || flagsChanged || indexChanged;
           if (anyChanged && !entry.usedStaticOnce) {
             vulkan::releaseStaticSlices(m_backend, {&entry.vbOrigin, &entry.vbAxis, &entry.vbFlags, &entry.ib});
@@ -1465,29 +1423,29 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
             m_geometryStreamCache.markPendingCopy(geometryKey);
             rememberPendingGeometryUpload();
           }
-        } else if (m_geometryStreamCache.hasPendingCopy(geometryKey)) {
-          rememberPendingGeometryUpload();
         }
       }
 
-      entry.vertexCount = static_cast<uint32_t>(m_vertexCount);
-      entry.indexCount = static_cast<uint32_t>(m_indexCount);
-      entry.baseGen = payload.baseGen;
-      entry.axisGen = payload.axisGen;
-      entry.flagsGen = payload.flagsGen;
-      entry.indexGen = payload.indexGen;
+      if (!copyPending) {
+        entry.instanceCount = static_cast<uint32_t>(m_instanceCount);
+        entry.indexCount = static_cast<uint32_t>(m_indexCount);
+        entry.baseGen = payload.baseGen;
+        entry.axisGen = payload.axisGen;
+        entry.flagsGen = payload.flagsGen;
+        entry.indexGen = payload.indexGen;
+      }
     }
 
     {
       auto [entry, inserted] = m_appearanceStreamCache.tryEmplaceEntry(appearanceKey);
-      const uint32_t prevVertexCount = entry.vertexCount;
+      const uint32_t prevInstanceCount = entry.instanceCount;
       const uint32_t prevBaseColorGen = entry.baseColorGen;
       const uint32_t prevTopColorGen = entry.topColorGen;
       const uint32_t prevPickingColorsGen = entry.pickingColorsGen;
       const bool copyPending = m_appearanceStreamCache.hasPendingCopy(appearanceKey);
-      // A single-color/gradient switch changes the allocation even at fixed vertex count.
+      // A single-color/gradient switch changes the allocation even at fixed instance count.
       const bool sizeSame =
-        prevVertexCount == m_vertexCount && (!entry.promoted || bool(entry.vbTopColor) == separateTop);
+        prevInstanceCount == m_instanceCount && (!entry.promoted || bool(entry.vbTopColor) == separateTop);
       const bool colorsSame =
         payload.pickingPass ? (prevPickingColorsGen == payload.pickingColorsGen)
                             : ((prevBaseColorGen == payload.baseColorGen) && (prevTopColorGen == payload.topColorGen));
@@ -1556,7 +1514,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
       // A later draw can use a fresh upload while the first copy is pending.
       // Only the scheduled copy describes the contents of the static slices.
       if (!copyPending) {
-        entry.vertexCount = static_cast<uint32_t>(m_vertexCount);
+        entry.instanceCount = static_cast<uint32_t>(m_instanceCount);
         entry.baseColorGen = payload.baseColorGen;
         entry.topColorGen = payload.topColorGen;
         entry.pickingColorsGen = payload.pickingColorsGen;
