@@ -6,6 +6,7 @@
 #include "zimgcache.h"
 #include "zimgregioncache.h"
 #include "zlog.h"
+#include "zvulkancontext.h"
 #include "zvulkandevice.h"
 #include "zvulkanframeexecutor.h"
 #include "zvulkantexture.h"
@@ -86,20 +87,65 @@ std::unique_ptr<ZVulkanTexture> createPagedImageCacheTexture(ZVulkanDevice& devi
   return std::make_unique<ZVulkanTexture>(device, info);
 }
 
-std::unique_ptr<ZVulkanTexture> createDenseVolumeTexture(ZVulkanDevice& device, glm::uvec3 size)
-{
-  CHECK(size.x > 0u && size.y > 0u && size.z > 0u) << "Dense volume texture size must be non-zero";
+constexpr auto kDenseVolumeUsage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
 
+vk::Format denseVolumeFormat(uint32_t channels)
+{
+  CHECK_GE(channels, 1u);
+  CHECK_LE(channels, 4u);
+  if (channels == 1u) {
+    return vk::Format::eR8Unorm;
+  }
+  return channels == 2u ? vk::Format::eR8G8Unorm : vk::Format::eR8G8B8A8Unorm;
+}
+
+// A packed texture can exceed an individual allocation limit even when each
+// R8 plane fits. Probe the actual padded size before choosing a layout.
+uint64_t packedAllocationSize(ZVulkanDevice& device, glm::uvec3 size, uint32_t channels, uint64_t limit)
+{
+  const auto& physical = device.context().physicalDevice();
+  const auto format = denseVolumeFormat(channels);
+  const auto features = physical.getFormatProperties(format).optimalTilingFeatures;
+  if (!(features & vk::FormatFeatureFlagBits::eSampledImageFilterLinear)) {
+    return 0;
+  }
+
+  vk::ImageFormatProperties properties;
+  try {
+    properties =
+      physical.getImageFormatProperties(format, vk::ImageType::e3D, vk::ImageTiling::eOptimal, kDenseVolumeUsage);
+  }
+  catch (const vk::FormatNotSupportedError&) {
+    return 0;
+  }
+  const auto extent = properties.maxExtent;
+  if (size.x > extent.width || size.y > extent.height || size.z > extent.depth) {
+    return 0;
+  }
+  limit = std::min<uint64_t>(limit, properties.maxResourceSize);
+  if (uint64_t(size.x) * size.y * size.z * (channels == 2u ? 2u : 4u) > limit) {
+    return 0;
+  }
+
+  const vk::ImageCreateInfo info{
+    .imageType = vk::ImageType::e3D,
+    .format = format,
+    .extent = vk::Extent3D{size.x, size.y, size.z},
+    .mipLevels = 1,
+    .arrayLayers = 1,
+    .samples = vk::SampleCountFlagBits::e1,
+    .tiling = vk::ImageTiling::eOptimal,
+    .usage = kDenseVolumeUsage
+  };
+  const vk::raii::Image probe(device.context().device(), info);
+  const auto bytes = probe.getMemoryRequirements().size;
+  return bytes <= limit ? bytes : 0;
+}
+
+std::unique_ptr<ZVulkanTexture> createDenseVolumeTexture(ZVulkanDevice& device, glm::uvec3 size, uint32_t channels)
+{
   auto info =
-    ZVulkanTexture::CreateInfo::make3D(size.x,
-                                       size.y,
-                                       size.z,
-                                       vk::Format::eR8Unorm,
-                                       vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
-                                       vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                       1u,
-                                       true,
-                                       vk::ImageLayout::eShaderReadOnlyOptimal);
+    ZVulkanTexture::CreateInfo::make3D(size.x, size.y, size.z, denseVolumeFormat(channels), kDenseVolumeUsage);
   info.residencyClassHint = ZVulkanTexture::ResidencyClassHint::DenseVolumeTexture;
   return std::make_unique<ZVulkanTexture>(device, info);
 }
@@ -129,22 +175,10 @@ uint64_t pagedImageCacheByteSizeFor(const ZVulkanTexture& texture)
   return static_cast<uint64_t>(extent.width) * extent.height * std::max<uint32_t>(1u, extent.depth);
 }
 
-uint64_t denseR8VolumeByteSizeFor(glm::uvec3 size)
-{
-  CHECK(size.x > 0u && size.y > 0u && size.z > 0u) << "Dense volume texture size must be non-zero";
-  return static_cast<uint64_t>(size.x) * size.y * std::max<uint32_t>(1u, size.z);
-}
-
-uint64_t denseR8ImageByteSizeFor(glm::uvec3 size)
-{
-  CHECK(size.x > 0u && size.y > 0u && size.z > 0u) << "Dense image texture size must be non-zero";
-  return static_cast<uint64_t>(size.x) * size.y * std::max<uint32_t>(1u, size.z);
-}
-
 bool isHostBackedDenseTextureKind(ZVulkanResidencyManager::TextureKind kind)
 {
   switch (kind) {
-    case ZVulkanResidencyManager::TextureKind::DenseVolumeR8:
+    case ZVulkanResidencyManager::TextureKind::DenseVolume:
     case ZVulkanResidencyManager::TextureKind::DenseImage2DR8:
       return true;
     case ZVulkanResidencyManager::TextureKind::PagedImageCacheR8:
@@ -170,8 +204,8 @@ const char* textureKindName(ZVulkanResidencyManager::TextureKind kind)
   switch (kind) {
     case ZVulkanResidencyManager::TextureKind::PagedImageCacheR8:
       return "paged_image_cache_r8";
-    case ZVulkanResidencyManager::TextureKind::DenseVolumeR8:
-      return "dense_volume_r8";
+    case ZVulkanResidencyManager::TextureKind::DenseVolume:
+      return "dense_volume";
     case ZVulkanResidencyManager::TextureKind::DenseImage2DR8:
       return "dense_image_2d_r8";
   }
@@ -183,26 +217,13 @@ ZVulkanResidencyManager::ResourceClass resourceClassForTextureKind(ZVulkanReside
   switch (kind) {
     case ZVulkanResidencyManager::TextureKind::PagedImageCacheR8:
       return ZVulkanResidencyManager::ResourceClass::PagedImageCacheR8;
-    case ZVulkanResidencyManager::TextureKind::DenseVolumeR8:
+    case ZVulkanResidencyManager::TextureKind::DenseVolume:
       return ZVulkanResidencyManager::ResourceClass::DenseVolumeTexture;
     case ZVulkanResidencyManager::TextureKind::DenseImage2DR8:
       return ZVulkanResidencyManager::ResourceClass::DenseImageTexture;
   }
   CHECK(false) << "Unknown managed texture kind";
   return ZVulkanResidencyManager::ResourceClass::DenseVolumeTexture;
-}
-
-uint64_t residentByteEstimateForKind(ZVulkanResidencyManager::TextureKind kind, glm::uvec3 size)
-{
-  switch (kind) {
-    case ZVulkanResidencyManager::TextureKind::DenseVolumeR8:
-    case ZVulkanResidencyManager::TextureKind::DenseImage2DR8:
-      return denseR8ImageByteSizeFor(size);
-    case ZVulkanResidencyManager::TextureKind::PagedImageCacheR8:
-      return static_cast<uint64_t>(size.x) * size.y * std::max<uint32_t>(1u, size.z);
-  }
-  CHECK(false) << "Unknown managed texture kind";
-  return 0u;
 }
 
 uint64_t saturatingAdd(uint64_t lhs, uint64_t rhs)
@@ -328,6 +349,11 @@ void preparePagedImageCache(ZVulkanDevice& device, ZVulkanTexture& texture)
 
 ZVulkanResidencyManager::ZVulkanResidencyManager(ZVulkanDevice& device)
   : m_device(device)
+  // Layout cannot change between stage planning and recording, or on a later
+  // range edit. Leave fluctuating memory pressure to the residency broker.
+  , m_packedVolumeLimit(strictResidencyBudgetActive() ? 0u
+                                                      : std::min<uint64_t>(device.maxMemoryAllocationSize(),
+                                                                           device.deviceLocalBudget().budgetBytes))
   , m_aliveFlag(std::make_shared<std::atomic_bool>(true))
 {}
 
@@ -411,8 +437,7 @@ void ZVulkanResidencyManager::resetRecordForSizeLocked(ManagedTexture& record, g
     record.texture.reset();
   }
   record.logicalSize = cacheSize;
-  record.sourceImage.reset();
-  record.sourceGeneration = 0;
+  record.source = {};
   record.hasUploadedBlocks = false;
   record.lastUsedTick = 0;
 }
@@ -592,42 +617,45 @@ ZVulkanTexture* ZVulkanResidencyManager::pagedImageCacheTexture(Z3DImg& owner, u
   return record.texture.get();
 }
 
-ZVulkanTexture* ZVulkanResidencyManager::denseVolumeTexture(Z3DImg& owner,
-                                                            uint32_t channel,
-                                                            std::shared_ptr<const ZImg> image,
-                                                            uint64_t generation)
+uint64_t ZVulkanResidencyManager::packedVolumeBytes(const Z3DImg& owner) const
 {
-  CHECK(image != nullptr) << "denseVolumeTexture called with null image";
-  CHECK(image->info().bytesPerVoxel == 1u) << "Dense Vulkan volume residency currently expects R8 source data";
-  CHECK(image->width() > 0 && image->height() > 0 && image->depth() > 0) << "Dense Vulkan volume has empty extent";
-  CHECK(image->numChannels() == 1u) << "Dense Vulkan volume source must be a single-channel ZImg view";
-  const glm::uvec3 volumeSize{static_cast<uint32_t>(image->width()),
-                              static_cast<uint32_t>(image->height()),
-                              static_cast<uint32_t>(image->depth())};
-  const uint64_t neededBytes = denseR8VolumeByteSizeFor(volumeSize);
-
-  TextureKey key{};
-  key.owner = &owner;
-  key.kind = TextureKind::DenseVolumeR8;
-  key.index = channel;
-
-  bool needsAllocation = false;
-  {
-    std::scoped_lock lock(m_mutex);
-    registerImageOwnerDestructionCallbackLocked(owner);
-    auto& record = ensureRecordLocked(key);
-    needsAllocation = !record.texture || !record.texture->resident() || record.logicalSize != volumeSize;
+  if (m_packedVolumeLimit == 0u || !owner.is3DData() || owner.isVolumeDownsampled() || owner.numChannels() < 2u ||
+      owner.numChannels() > 4u) {
+    return 0;
   }
 
-  if (needsAllocation) {
-    reclaimBeforeManagedTextureAllocation(ResourceClass::DenseVolumeTexture, neededBytes, "dense_volume_preallocate");
-  }
-
+  const auto size = owner.dimensions();
+  const auto channels = static_cast<uint32_t>(owner.numChannels());
+  const std::array key{size.x, size.y, size.z, channels};
   std::scoped_lock lock(m_mutex);
-  registerImageOwnerDestructionCallbackLocked(owner);
-  auto& record = ensureRecordLocked(key);
-  ensureDenseImageResidentLocked(key, record, std::move(image), generation);
-  return record.texture.get();
+  const auto it = m_packedVolumeBytes.find(key);
+  if (it != m_packedVolumeBytes.end()) {
+    return it->second;
+  }
+  const auto bytes = packedAllocationSize(m_device, size, channels, m_packedVolumeLimit);
+  m_packedVolumeBytes.emplace(key, bytes);
+  return bytes;
+}
+
+bool ZVulkanResidencyManager::usesPackedVolume(const Z3DImg& owner) const
+{
+  return packedVolumeBytes(owner) != 0;
+}
+
+ZVulkanTexture* ZVulkanResidencyManager::denseVolumeTexture(Z3DImg& owner, uint32_t channel)
+{
+  CHECK_LT(channel, owner.numChannels());
+  DenseSource source;
+  source.allocationBytes = packedVolumeBytes(owner);
+  if (source.allocationBytes != 0) {
+    source.count = static_cast<uint32_t>(owner.numChannels());
+    channel = 0;
+  }
+  for (uint32_t i = 0; i < source.count; ++i) {
+    source.planes[i] = owner.channelImageShared(channel + i);
+    source.generations[i] = owner.volumeGeneration(channel + i);
+  }
+  return denseTexture(owner, {&owner, TextureKind::DenseVolume, channel}, std::move(source));
 }
 
 ZVulkanTexture* ZVulkanResidencyManager::denseImage2DTexture(Z3DImg& owner,
@@ -635,34 +663,42 @@ ZVulkanTexture* ZVulkanResidencyManager::denseImage2DTexture(Z3DImg& owner,
                                                              std::shared_ptr<const ZImg> image,
                                                              uint64_t generation)
 {
-  CHECK(image != nullptr) << "denseImage2DTexture called with null image";
-  CHECK(image->info().bytesPerVoxel == 1u) << "Dense Vulkan 2D image residency currently expects R8 source data";
-  CHECK(image->width() > 0 && image->height() > 0 && image->depth() == 1) << "Dense Vulkan 2D image has invalid extent";
-  CHECK(image->numChannels() == 1u) << "Dense Vulkan 2D image source must be a single-channel ZImg view";
-  const glm::uvec3 imageSize{static_cast<uint32_t>(image->width()), static_cast<uint32_t>(image->height()), 1u};
-  const uint64_t neededBytes = denseR8ImageByteSizeFor(imageSize);
+  DenseSource source;
+  source.planes[0] = std::move(image);
+  source.generations[0] = generation;
+  return denseTexture(owner, {&owner, TextureKind::DenseImage2DR8, channel}, std::move(source));
+}
 
-  TextureKey key{};
-  key.owner = &owner;
-  key.kind = TextureKind::DenseImage2DR8;
-  key.index = channel;
+ZVulkanTexture* ZVulkanResidencyManager::denseTexture(Z3DImg& owner, TextureKey key, DenseSource source)
+{
+  const auto& image = source.planes.front();
+  CHECK(image);
+  const glm::uvec3 size{image->width(), image->height(), image->depth()};
+  CHECK(size.x && size.y && size.z);
+  CHECK(key.kind != TextureKind::DenseImage2DR8 || size.z == 1u);
+  if (source.count == 1u) {
+    source.allocationBytes = image->byteNumber();
+  }
 
-  bool needsAllocation = false;
+  bool needsAllocation;
   {
     std::scoped_lock lock(m_mutex);
     registerImageOwnerDestructionCallbackLocked(owner);
     auto& record = ensureRecordLocked(key);
-    needsAllocation = !record.texture || !record.texture->resident() || record.logicalSize != imageSize;
+    resetRecordForSizeLocked(record, size);
+    needsAllocation = !record.texture || !record.texture->resident();
   }
-
   if (needsAllocation) {
-    reclaimBeforeManagedTextureAllocation(ResourceClass::DenseImageTexture, neededBytes, "dense_image_2d_preallocate");
+    reclaimBeforeManagedTextureAllocation(resourceClassForTextureKind(key.kind),
+                                          source.allocationBytes,
+                                          "dense_image_preallocate");
   }
 
   std::scoped_lock lock(m_mutex);
   registerImageOwnerDestructionCallbackLocked(owner);
   auto& record = ensureRecordLocked(key);
-  ensureDenseImageResidentLocked(key, record, std::move(image), generation);
+  resetRecordForSizeLocked(record, size);
+  ensureDenseImageResidentLocked(record, std::move(source));
   return record.texture.get();
 }
 
@@ -888,7 +924,8 @@ bool ZVulkanResidencyManager::ensureResidentIfManaged(ZVulkanTexture* texture, s
     CHECK(record.logicalSize.x > 0u && record.logicalSize.y > 0u && record.logicalSize.z > 0u)
       << "Managed texture has no logical size for residency restore";
     resourceClass = resourceClassForTextureKind(key.kind);
-    neededBytes = residentByteEstimateForKind(key.kind, record.logicalSize);
+    neededBytes =
+      isHostBackedDenseTextureKind(key.kind) ? record.source.allocationBytes : pagedImageCacheByteSizeFor(*texture);
   }
 
   reclaimBeforeManagedTextureAllocation(resourceClass,
@@ -906,7 +943,7 @@ bool ZVulkanResidencyManager::ensureResidentIfManaged(ZVulkanTexture* texture, s
   }
 
   if (isHostBackedDenseTextureKind(key.kind)) {
-    if (!record.sourceImage) {
+    if (!record.source.planes.front()) {
       throw ZException(
         fmt::format("VK managed dense image restore source unavailable: kind={} owner={} idx={} reason='{}'",
                     textureKindName(key.kind),
@@ -914,7 +951,7 @@ bool ZVulkanResidencyManager::ensureResidentIfManaged(ZVulkanTexture* texture, s
                     key.index,
                     reason.empty() ? "<unspecified>" : std::string(reason)));
     }
-    ensureDenseImageResidentLocked(key, record, record.sourceImage, record.sourceGeneration);
+    ensureDenseImageResidentLocked(record, record.source);
     return true;
   }
 
@@ -1037,7 +1074,7 @@ ZVulkanResidencyManager::ReclaimStats ZVulkanResidencyManager::reclaimMemory(con
       if (pinCount > 0u || textureProtectedLocked(rec)) {
         continue;
       }
-      const bool restoreAvailable = key.kind == TextureKind::PagedImageCacheR8 || rec.sourceImage != nullptr;
+      const bool restoreAvailable = key.kind == TextureKind::PagedImageCacheR8 || rec.source.planes.front() != nullptr;
       if (!restoreAvailable) {
         continue;
       }
@@ -1828,50 +1865,44 @@ void ZVulkanResidencyManager::ensurePagedImageCacheResidentLocked(const TextureK
   }
 }
 
-void ZVulkanResidencyManager::ensureDenseImageResidentLocked(const TextureKey& key,
-                                                             ManagedTexture& record,
-                                                             std::shared_ptr<const ZImg> image,
-                                                             uint64_t generation)
+void ZVulkanResidencyManager::ensureDenseImageResidentLocked(ManagedTexture& record, DenseSource source)
 {
   DeviceAllocationRecoveryScope allocationRecoveryScope(m_device);
-  CHECK(record.key == key);
-  CHECK(isHostBackedDenseTextureKind(key.kind)) << "ensureDenseImageResidentLocked called for wrong texture kind";
-  CHECK(image != nullptr) << "Dense Vulkan image source image missing";
-  CHECK(image->info().bytesPerVoxel == 1u) << "Dense Vulkan image source must be R8";
-  CHECK(image->numChannels() == 1u) << "Dense Vulkan image source must be a single-channel ZImg";
-
-  const glm::uvec3 size{static_cast<uint32_t>(image->width()),
-                        static_cast<uint32_t>(image->height()),
-                        key.kind == TextureKind::DenseImage2DR8 ? 1u : static_cast<uint32_t>(image->depth())};
-  CHECK(size.x > 0u && size.y > 0u && size.z > 0u) << "Dense Vulkan image source has empty extent";
-  CHECK(key.kind != TextureKind::DenseImage2DR8 || image->depth() == 1)
-    << "Dense Vulkan 2D image source must have depth=1";
-  const uint64_t neededBytes = denseR8ImageByteSizeFor(size);
-  const size_t byteSize = image->byteNumber();
-  CHECK(static_cast<uint64_t>(byteSize) == neededBytes)
-    << "Dense Vulkan image byte count does not match R8 extent: bytes=" << byteSize << " expected=" << neededBytes;
-  const uint8_t* data = image->channelData<uint8_t>(0);
-  CHECK(data != nullptr) << "Dense Vulkan image source data missing";
-
-  const bool sizeChanged = record.logicalSize != size;
-  if (sizeChanged) {
-    CHECK(record.pinCount == 0u) << "Attempted to resize managed dense image while pinned (in-flight use)";
-    if (record.texture) {
-      m_reverse.erase(record.texture.get());
-      record.texture.reset();
-    }
-    record.logicalSize = size;
-    record.sourceGeneration = 0;
-  }
-
-  record.sourceImage = std::move(image);
+  const TextureKey key = record.key;
+  CHECK(isHostBackedDenseTextureKind(key.kind));
+  const auto size = record.logicalSize;
+  const auto neededBytes = source.allocationBytes;
   record.lastUsedTick = m_usageTick++;
 
+  const bool replacingR8Volume =
+    key.kind == TextureKind::DenseVolume && source.count == 1u && record.texture && record.texture->resident();
   auto uploadSource = [&]() {
-    CHECK(record.texture != nullptr);
-    CHECK(record.texture->resident()) << "Dense Vulkan image upload requires resident texture";
-    record.texture->uploadData(data, byteSize, vk::ImageLayout::eShaderReadOnlyOptimal);
-    record.sourceGeneration = generation;
+    CHECK(record.texture && record.texture->resident());
+    std::array<const uint8_t*, 4> planes{};
+    for (uint32_t i = 0; i < source.count; ++i) {
+      const auto& image = source.planes[i];
+      CHECK(image && image->numChannels() == 1u && image->info().bytesPerVoxel == 1u);
+      CHECK(image->width() == size.x && image->height() == size.y && image->depth() == size.z);
+      CHECK_EQ(image->byteNumber(), uint64_t(size.x) * size.y * size.z);
+      planes[i] = image->channelData<uint8_t>(0);
+      CHECK(planes[i]);
+    }
+    if (replacingR8Volume) {
+      // The GPU reads staging. Drop the previous CPU image during the copy,
+      // then let the upload scope wait before publishing the new generation.
+      ZVulkanTexture::R8Uploads uploads(*record.texture);
+      const ZVulkanTexture::R8BlockUpload volume{
+        {0, 0, 0},
+        {planes[0], source.planes[0]->byteNumber()}
+      };
+      uploads.upload({size.x, size.y, size.z}, std::span(&volume, 1));
+      record.source.planes[0].reset();
+    } else if (source.count == 1u) {
+      record.texture->uploadData(planes[0], source.planes[0]->byteNumber(), vk::ImageLayout::eShaderReadOnlyOptimal);
+    } else {
+      record.texture->uploadPackedVolume(std::span(planes).first(source.count));
+    }
+    record.source = std::move(source);
   };
 
   const ResourceClass resourceClass = resourceClassForTextureKind(key.kind);
@@ -1883,8 +1914,9 @@ void ZVulkanResidencyManager::ensureDenseImageResidentLocked(const TextureKey& k
     uint32_t attempt = 0;
     while (true) {
       try {
-        record.texture = key.kind == TextureKind::DenseImage2DR8 ? createDenseImage2DTexture(m_device, size)
-                                                                 : createDenseVolumeTexture(m_device, size);
+        record.texture = key.kind == TextureKind::DenseImage2DR8
+                           ? createDenseImage2DTexture(m_device, size)
+                           : createDenseVolumeTexture(m_device, size, source.count);
         CHECK(record.texture != nullptr) << "Failed to create Vulkan dense image texture";
         enforceBudgetAfterManagedAllocationLocked(resourceClass, neededBytes, "dense_image_create_postallocate");
         m_reverse.emplace(record.texture.get(), key);
@@ -1937,9 +1969,20 @@ void ZVulkanResidencyManager::ensureDenseImageResidentLocked(const TextureKey& k
     }
   }
 
-  if (record.sourceGeneration != generation) {
-    CHECK(record.pinCount == 0u) << "Attempted to reupload managed dense image while pinned (in-flight use)";
+  CHECK_EQ(record.source.count, source.count);
+  if (record.source.generations == source.generations) {
+    // CPU ownership may change even if the converted pixels are unchanged.
+    record.source = std::move(source);
+    return;
+  }
+  CHECK(record.pinCount == 0u) << "Attempted to reupload managed dense image while pinned (in-flight use)";
+  try {
     uploadSource();
+  }
+  catch (...) {
+    // A failed slab transfer may have replaced only part of the old image.
+    record.texture->releaseDeviceResources();
+    throw;
   }
 }
 

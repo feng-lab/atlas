@@ -9,6 +9,8 @@
 // Ray modes: 0=DVR, 1=MIP, 2=ISO, 3=XRAY
 layout(constant_id = 80) const int RAY_MODE = 0;
 layout(constant_id = 81) const bool LOCAL_MIP = false;
+layout(constant_id = 83) const int VOLUME_CHANNELS = 1;
+layout(constant_id = 84) const uint VOLUME_COMPONENT = 0u;
 layout(constant_id = 51) const bool RESULT_OPAQUE = false;
 
 // Push constants for ray params
@@ -21,7 +23,8 @@ layout(push_constant) uniform RayParams {
 
   uint ray_entry_exit_tex_coord;
   uint volume_1;
-  uint transfer_function_1;
+  uint first_visible;
+  uvec4 transfer_functions;
 } rp;
 
 #include "include/analytic_ray_setup.glslinc"
@@ -29,6 +32,7 @@ layout(push_constant) uniform RayParams {
 layout(location = 0) out vec4 FragData0;
 
 #include "volume_dvr.glslinc"
+#include "include/packed_volume.glslinc"
 
 vec4 compositeISO(vec4 curResult, vec4 color, float currentRayLength, inout float rayDepth)
 {
@@ -51,7 +55,7 @@ vec4 compositeXRay(vec4 curResult, vec4 color, float currentRayLength, inout flo
 float sampleDVRVoxel(vec3 startPos, vec3 exitPos, float t)
 {
   vec3 samplePos = mix(startPos, exitPos, t);
-  return textureLod(atlas_bindlessSampler3DLinearBorderZero(rp.volume_1), samplePos, 0.0).r;
+  return textureLod(atlas_bindlessSampler3DLinearBorderZero(rp.volume_1), samplePos, 0.0)[VOLUME_COMPONENT];
 }
 
 void main()
@@ -73,6 +77,11 @@ void main()
   float numVoxel = max(max(numVoxels.x, numVoxels.y), numVoxels.z);
   float stepSize = 1.0 / (rp.sampling_rate * numVoxel);
 
+  if (VOLUME_CHANNELS > 1) {
+    tracePackedVolume(entryTexCoordAndZ, exitTexCoordAndZ, stepSize);
+    return;
+  }
+
   float currentRayLength = 0.0;
   float rayDepth = -1.0;
   bool finished = false;
@@ -93,7 +102,7 @@ void main()
         }
       } else {
         vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-        voxel = texture(atlas_bindlessSampler3DLinearBorderZero(rp.volume_1), samplePos).r;
+        voxel = texture(atlas_bindlessSampler3DLinearBorderZero(rp.volume_1), samplePos)[VOLUME_COMPONENT];
       }
 
       if (RAY_MODE == 1) { // MIP
@@ -105,7 +114,7 @@ void main()
           finished = ch1V >= 1.0;
         }
       } else {
-        vec4 color = texture(atlas_bindlessSampler2DLinear(rp.transfer_function_1), vec2(voxel, 0.5));
+        vec4 color = texture(atlas_bindlessSampler2DLinear(rp.transfer_functions.x), vec2(voxel, 0.5));
         if (color.a > 0.0) {
           color.a = atlasRaySampleOpacity(color.a, rp.sampling_rate);
           if (RAY_MODE == 2) result = compositeISO(result, color, currentRayLength, rayDepth);
@@ -120,7 +129,7 @@ void main()
     }
   }
 
-  if (RAY_MODE == 1) result = texture(atlas_bindlessSampler2DLinear(rp.transfer_function_1), vec2(ch1V, 0.5));
+  if (RAY_MODE == 1) result = texture(atlas_bindlessSampler2DLinear(rp.transfer_functions.x), vec2(ch1V, 0.5));
   if (RESULT_OPAQUE) result.a = 1.0;
 
   // Depth

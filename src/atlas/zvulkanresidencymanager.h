@@ -2,9 +2,11 @@
 
 #include "zglmutils.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,7 +37,7 @@ public:
   enum class TextureKind : uint8_t
   {
     PagedImageCacheR8 = 0,
-    DenseVolumeR8,
+    DenseVolume,
     DenseImage2DR8,
   };
 
@@ -227,11 +229,10 @@ public:
                                                                            const glm::uvec4& pageTableEntryKey,
                                                                            glm::uvec3 extent);
 
-  // Ensure a dense, host-backed R8 3D volume texture is resident. The returned
-  // pointer is owned by the manager and remains stable across eviction/recreate
-  // cycles for the same owner/channel/extent.
-  [[nodiscard]] ZVulkanTexture*
-  denseVolumeTexture(Z3DImg& owner, uint32_t channel, std::shared_ptr<const ZImg> image, uint64_t generation);
+  // Packed volumes share one texture with a fixed lane per source channel,
+  // independent of visibility. Other volumes use one R8 texture per channel.
+  [[nodiscard]] bool usesPackedVolume(const Z3DImg& owner) const;
+  [[nodiscard]] ZVulkanTexture* denseVolumeTexture(Z3DImg& owner, uint32_t channel);
 
   // Ensure a host-backed R8 2D image texture is resident. This uses the same
   // broker-managed lifetime as dense volume textures, so 2D image rendering is
@@ -284,6 +285,14 @@ private:
     size_t operator()(const TextureKey& key) const noexcept;
   };
 
+  struct DenseSource
+  {
+    std::array<std::shared_ptr<const ZImg>, 4> planes;
+    std::array<uint64_t, 4> generations{};
+    uint32_t count = 1;
+    uint64_t allocationBytes = 0;
+  };
+
   struct ManagedTexture
   {
     struct PagedBlockKey
@@ -325,8 +334,7 @@ private:
     glm::uvec3 logicalSize{0u};
     std::unique_ptr<ZVulkanTexture> texture;
 
-    std::shared_ptr<const ZImg> sourceImage;
-    uint64_t sourceGeneration = 0;
+    DenseSource source;
     // Only the current GPU allocation counts. Host shadows can survive eviction.
     bool hasUploadedBlocks = false;
     uint64_t lastUsedTick = 0;
@@ -343,10 +351,9 @@ private:
   [[nodiscard]] uint64_t effectiveResidencyBudgetBytesLocked() const;
   [[nodiscard]] uint64_t managedResidentBytesLocked() const;
   void ensurePagedImageCacheResidentLocked(const TextureKey& key, ManagedTexture& record, glm::uvec3 cacheSize);
-  void ensureDenseImageResidentLocked(const TextureKey& key,
-                                      ManagedTexture& record,
-                                      std::shared_ptr<const ZImg> image,
-                                      uint64_t generation);
+  [[nodiscard]] uint64_t packedVolumeBytes(const Z3DImg& owner) const;
+  [[nodiscard]] ZVulkanTexture* denseTexture(Z3DImg& owner, TextureKey key, DenseSource source);
+  void ensureDenseImageResidentLocked(ManagedTexture& record, DenseSource source);
 
   void evictForBudgetLocked(const TextureKey& excludeKey,
                             ResourceClass requestClass,
@@ -371,6 +378,8 @@ private:
   reclaimBeforeManagedTextureAllocation(ResourceClass requestClass, uint64_t allocationBytes, std::string_view reason);
 
   ZVulkanDevice& m_device;
+  const uint64_t m_packedVolumeLimit;
+  mutable std::map<std::array<uint32_t, 4>, uint64_t> m_packedVolumeBytes;
   std::shared_ptr<std::atomic_bool> m_aliveFlag;
   mutable std::mutex m_mutex;
   std::unordered_map<TextureKey, ManagedTexture, TextureKeyHash> m_textures;

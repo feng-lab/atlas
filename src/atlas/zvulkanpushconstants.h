@@ -154,11 +154,11 @@ struct RaycasterFastVolumePushConstants
   float ze_to_zw_b = 0.0f;
   uint32_t ray_entry_exit_tex_coord = 0u;
   uint32_t volume_1 = 0u;
-  uint32_t transfer_function_1 = 0u;
+  uint32_t first_visible = 0u;
+  glm::uvec4 transfer_functions{0u};
 };
 
-static_assert(sizeof(RaycasterFastVolumePushConstants) == 32u,
-              "Raycaster fast volume push constants must match GLSL packing (5 floats + 3 uints)");
+static_assert(sizeof(RaycasterFastVolumePushConstants) == 48u);
 
 struct BlockIdDiscoveryPushConstants
 {

@@ -401,21 +401,21 @@ void ZVulkanImgRaycasterPipelineContext::preRecordBindlessWarmup(const BindlessW
     }
   }
 
+  const bool packedVolume = desc.wantsVolume3D && m_backend.device().residencyManager().usesPackedVolume(image);
   for (size_t channelIndex : desc.channels) {
     CHECK_LT(channelIndex, image.numChannels()) << "Raycaster bindless warmup: channel index out of range";
     ChannelResources& resources = ensureChannelResources(channelIndex);
 
-    auto channelImage = image.channelImageShared(channelIndex);
-    CHECK(channelImage != nullptr) << "Raycaster bindless warmup: missing channel image";
-    const uint64_t generation = image.volumeGeneration(channelIndex);
-
     if (desc.wants2D) {
-      ZVulkanTexture& img2d = ensureImage2DTexture(image, channelIndex, generation, channelImage);
+      ZVulkanTexture& img2d = ensureImage2DTexture(image,
+                                                   channelIndex,
+                                                   image.volumeGeneration(channelIndex),
+                                                   image.channelImageShared(channelIndex));
       (void)m_backend.bindlessRegisterSampledImageAuto(img2d, "raycaster_image2d");
     }
 
-    if (desc.wantsVolume3D) {
-      ZVulkanTexture& vol = ensureVolumeTexture(image, channelIndex, generation, channelImage);
+    if (desc.wantsVolume3D && (!packedVolume || channelIndex == desc.channels.front())) {
+      ZVulkanTexture& vol = ensureVolumeTexture(image, channelIndex);
       (void)m_backend.bindlessRegisterSampledImageAuto(vol, "raycaster_volume");
     }
 
@@ -643,10 +643,7 @@ ZVulkanImgRaycasterPipelineContext::ensurePreparedProgressiveRound(Z3DRendererBa
 
   ChannelResources& resources = ensureChannelResources(prep.channelIndex);
 
-  auto channelImage = payload.image->channelImageShared(prep.channelIndex);
-  CHECK(channelImage != nullptr) << "Raycaster progressive path missing channel image";
-  const uint64_t volGen = payload.image->volumeGeneration(prep.channelIndex);
-  ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, prep.channelIndex, volGen, channelImage);
+  ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, prep.channelIndex);
 
   CHECK(payload.transferFunctions != nullptr)
     << "Raycaster progressive path: payload missing transferFunctions vector (fatal)";
@@ -794,10 +791,7 @@ ZVulkanImgRaycasterPipelineContext::preparePlanarPagedInputs(Z3DRendererBase& re
   CHECK(inputs.pageDirectory && inputs.pageTable && inputs.imageCache)
     << "Planar paged path missing paging textures for channel " << channelIndex;
 
-  auto channelImage = payload.image->channelImageShared(channelIndex);
-  CHECK(channelImage != nullptr) << "Planar paged draw missing channel image";
-  const uint64_t volGen = payload.image->volumeGeneration(channelIndex);
-  inputs.volumeTexture = &ensureVolumeTexture(*payload.image, channelIndex, volGen, channelImage);
+  inputs.volumeTexture = &ensureVolumeTexture(*payload.image, channelIndex);
 
   CHECK(payload.transferFunctions != nullptr) << "Planar paged draw missing transfer function vector";
   const auto& transferList = *payload.transferFunctions;
@@ -1185,7 +1179,10 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastDirect(Z3DRendererBase& 
     << "Raycaster fast path: payload missing transferFunctions vector (fatal)";
 
   const size_t channelCount = payload.visibleChannels.size();
-  CHECK_EQ(channelCount, 1u) << "FastDirect stage expects a single-channel payload";
+  CHECK_GT(channelCount, 0u);
+  if (channelCount > 1u) {
+    CHECK(!planarGeometry && m_backend.device().residencyManager().usesPackedVolume(*payload.image));
+  }
   const size_t channelIndex = payload.visibleChannels.front();
 
   const auto& transferFunctions = *payload.transferFunctions;
@@ -1215,12 +1212,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastDirect(Z3DRendererBase& 
     auto* entryTexture = payload.entryExitLease ? payload.entryExitLease->colorAttachment(0) : nullptr;
     CHECK(payload.analyticRaySetup.enabled || entryTexture != nullptr) << "Entry/exit texture unavailable";
 
-    ChannelResources& resources = ensureChannelResources(channelIndex);
-    auto channelImage = payload.image->channelImageShared(channelIndex);
-    CHECK(channelImage != nullptr) << "Raycaster fast volume stage missing channel image";
-    const uint64_t volGen = payload.image->volumeGeneration(channelIndex);
-    ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, channelIndex, volGen, channelImage);
-    ZVulkanTexture& transferTex = ensureTransferTexture(resources, *transferFunctions[channelIndex]);
+    ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, channelIndex);
     const ImgRaySetupUBOStd140 raySetup = buildRaySetupUBO(payload.analyticRaySetup);
     const auto raySetupSlice = m_backend.suballocateUniformFor(payload, sizeof(raySetup));
     CHECK(raySetupSlice.mapped != nullptr) << "Raycaster fast volume ray-setup uniform slice mapping missing";
@@ -1243,9 +1235,25 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastDirect(Z3DRendererBase& 
     pc.ray_entry_exit_tex_coord =
       entryTexture ? m_backend.bindlessLookupSampledImageAutoOrCrash(*entryTexture, "ray_fast_entry_exit") : 0u;
     pc.volume_1 = m_backend.bindlessLookupSampledImageAutoOrCrash(volumeTex, "ray_fast_volume");
-    pc.transfer_function_1 = m_backend.bindlessLookupSampledImageAutoOrCrash(transferTex, "ray_fast_transfer");
+    for (size_t channel : payload.visibleChannels) {
+      CHECK_LT(channel, transferFunctions.size());
+      CHECK(transferFunctions[channel]);
+      auto& transfer = ensureTransferTexture(ensureChannelResources(channel), *transferFunctions[channel]);
+      const auto index = m_backend.bindlessLookupSampledImageAutoOrCrash(transfer, "ray_fast_transfer");
+      // Slot zero is reserved. Leave hidden components without a transfer function.
+      CHECK_NE(index, 0u);
+      pc.transfer_functions[channelCount == 1u ? 0u : channel] = index;
+    }
 
     FastPipelineKey pipelineKey;
+    if (channelCount > 1u) {
+      CHECK(composite.maxProjectionMerge || composite.mode == ImgCompositingMode::DirectVolumeRendering);
+      CHECK(!composite.localMip);
+      pipelineKey.volumeChannels = static_cast<uint32_t>(payload.image->numChannels());
+      pc.first_visible = volumeTex.volumeComponent(channelIndex);
+    } else {
+      pipelineKey.volumeComponent = volumeTex.volumeComponent(channelIndex);
+    }
     pipelineKey.variant = FastPipelineVariant::Volume;
     pipelineKey.linearDvrOpacity = usesLinearDvrOpacity(composite.mode);
     pipelineKey.mode = composite.mode;
@@ -1369,10 +1377,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastDirect(Z3DRendererBase& 
 
   const glm::mat4 viewMatrix = eyeState.viewMatrix;
   ChannelResources& resources = ensureChannelResources(channelIndex);
-  auto channelImage = payload.image->channelImageShared(channelIndex);
-  CHECK(channelImage != nullptr) << "Raycaster fast slice stage missing channel image";
-  const uint64_t volGen = payload.image->volumeGeneration(channelIndex);
-  ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, channelIndex, volGen, channelImage);
+  ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, channelIndex);
   ZVulkanTexture& transferTex = ensureTransferTexture(resources, *transferFunctions[channelIndex]);
 
   RaycasterSingleChannelBindlessUBOStd140 ubo{};
@@ -1388,6 +1393,7 @@ void ZVulkanImgRaycasterPipelineContext::recordStageFastDirect(Z3DRendererBase& 
 
   FastPipelineKey pipelineKey;
   pipelineKey.variant = FastPipelineVariant::Slice2D;
+  pipelineKey.volumeComponent = volumeTex.volumeComponent(channelIndex);
   pipelineKey.mode = composite.mode;
   pipelineKey.resultOpaque = composite.resultOpaque;
   pipelineKey.depthEnabled = formats.depthFormat.has_value();
@@ -1950,10 +1956,7 @@ void ZVulkanImgRaycasterPipelineContext::recordFastVolumeLayersOnly(Z3DRendererB
     << "Missing transfer function for channel " << channelIndex;
 
   ChannelResources& resources = ensureChannelResources(channelIndex);
-  auto channelImage = payload.image->channelImageShared(channelIndex);
-  CHECK(channelImage != nullptr) << "Raycaster fast layers stage missing channel image";
-  const uint64_t volGen = payload.image->volumeGeneration(channelIndex);
-  ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, channelIndex, volGen, channelImage);
+  ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, channelIndex);
   ZVulkanTexture& transferTex = ensureTransferTexture(resources, *transferFunctions[channelIndex]);
   const ImgRaySetupUBOStd140 raySetup = buildRaySetupUBO(payload.analyticRaySetup);
   const auto raySetupSlice = m_backend.suballocateUniformFor(payload, sizeof(raySetup));
@@ -1972,12 +1975,13 @@ void ZVulkanImgRaycasterPipelineContext::recordFastVolumeLayersOnly(Z3DRendererB
   pcL.ray_entry_exit_tex_coord =
     entryTexture ? m_backend.bindlessLookupSampledImageAutoOrCrash(*entryTexture, "ray_fast_layers_entry_exit") : 0u;
   pcL.volume_1 = m_backend.bindlessLookupSampledImageAutoOrCrash(volumeTex, "ray_fast_layers_volume");
-  pcL.transfer_function_1 = m_backend.bindlessLookupSampledImageAutoOrCrash(transferTex, "ray_fast_layers_transfer");
+  pcL.transfer_functions.x = m_backend.bindlessLookupSampledImageAutoOrCrash(transferTex, "ray_fast_layers_transfer");
 
   const auto layerFormats = vulkan::extractAttachmentFormats(batch);
 
   FastPipelineKey layerKey;
   layerKey.variant = FastPipelineVariant::Volume;
+  layerKey.volumeComponent = volumeTex.volumeComponent(channelIndex);
   layerKey.linearDvrOpacity = usesLinearDvrOpacity(composite.mode);
   layerKey.mode = composite.mode;
   layerKey.resultOpaque = composite.resultOpaque;
@@ -2130,10 +2134,7 @@ void ZVulkanImgRaycasterPipelineContext::recordFastPlanarLayersOnly(Z3DRendererB
 
   const glm::mat4 viewMatrix = eyeState.viewMatrix;
   ChannelResources& resources = ensureChannelResources(channelIndex);
-  auto channelImage = payload.image->channelImageShared(channelIndex);
-  CHECK(channelImage != nullptr) << "Raycaster fast layers slice stage missing channel image";
-  const uint64_t volGen = payload.image->volumeGeneration(channelIndex);
-  ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, channelIndex, volGen, channelImage);
+  ZVulkanTexture& volumeTex = ensureVolumeTexture(*payload.image, channelIndex);
   ZVulkanTexture& transferTex = ensureTransferTexture(resources, *transferFunctions[channelIndex]);
 
   RaycasterSingleChannelBindlessUBOStd140 ubo{};
@@ -2150,6 +2151,7 @@ void ZVulkanImgRaycasterPipelineContext::recordFastPlanarLayersOnly(Z3DRendererB
 
   FastPipelineKey pipelineKey;
   pipelineKey.variant = FastPipelineVariant::Slice2D;
+  pipelineKey.volumeComponent = volumeTex.volumeComponent(channelIndex);
   pipelineKey.mode = composite.mode;
   pipelineKey.resultOpaque = composite.resultOpaque;
   pipelineKey.depthEnabled = formats.depthFormat.has_value();
@@ -2600,7 +2602,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
   const size_t channel = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)];
   const auto first =
     request->firstRound && !payload.image->hasKnownEmptyBlocks(channel) ? request->firstRound : nullptr;
-  const bool reuse = first && first->reusable(payload.image->maxCachedImages());
+  const bool reuse = first && first->reusableForCompute();
   if (reuse) {
     VLOG(1) << "VK reusing first-round block IDs for channel " << channel;
     prepared = {};
@@ -2890,11 +2892,27 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
         image.numCachedImages(channelIndex));
     }
 
+    void fillFirstRound()
+    {
+      CHECK_EQ(key.roundIndexRaw, 0);
+      const auto capacity = image.maxCachedImages();
+      if (first->ids.size() > capacity &&
+          volume_refinement::canSpendFirstMipRound(first->computeCounts, mipRoundsRemaining)) {
+        // Only this channel's copy may prefer its current residents. Other
+        // channels and later views must start from the original sorted IDs.
+        auto ordered = first->ids;
+        image.preferResidentMipBlocks(ordered, channelIndex);
+        fillPages(ordered, first->complete);
+      } else {
+        fillPages(first->ids, first->complete);
+      }
+    }
+
     folly::coro::Task<void> operator()(Z3DRendererVulkanBackend& backend)
     {
       const auto roundIndex = static_cast<uint32_t>(key.roundIndexRaw);
       if (reuse) {
-        fillPages(first->ids, first->complete);
+        fillFirstRound();
         co_return;
       }
       CHECK_EQ(tickets.size(), recordedCompactions.size()) << "Compaction ticket/output count mismatch";
@@ -3085,12 +3103,15 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
 
       auto& missingBlocks = productionIt->blockIds;
       const auto counts = std::span(productionIt->counts).first(attCount);
+      if (first) {
+        CHECK(computeDiscovery);
+        first->rememberCompute(std::move(missingBlocks), counts);
+        fillFirstRound();
+        co_return;
+      }
       // Compute reports how many of each group's four slots a ray used.
       // Raster totals can prove completion only with an unused attachment.
       const bool complete = computeDiscovery ? counts.back() < 4u : std::ranges::find(counts, 0u) != counts.end();
-      if (first) {
-        first->remember(missingBlocks, complete, image.maxCachedImages());
-      }
       if (roundIndex == 0 && volume_refinement::canSpendFirstMipRound(counts, mipRoundsRemaining)) {
         image.preferResidentMipBlocks(missingBlocks, channelIndex);
       }
@@ -3767,18 +3788,12 @@ ZVulkanImgRaycasterPipelineContext::ensureChannelResources(size_t channelIndex)
   return m_channelResources[channelIndex];
 }
 
-ZVulkanTexture& ZVulkanImgRaycasterPipelineContext::ensureVolumeTexture(Z3DImg& owner,
-                                                                        size_t channelIndex,
-                                                                        uint64_t generation,
-                                                                        std::shared_ptr<const ZImg> image)
+ZVulkanTexture& ZVulkanImgRaycasterPipelineContext::ensureVolumeTexture(Z3DImg& owner, size_t channelIndex)
 {
   CHECK(channelIndex <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
     << "Raycaster channel index exceeds Vulkan residency key range";
   ZVulkanTexture* texture =
-    m_backend.device().residencyManager().denseVolumeTexture(owner,
-                                                             static_cast<uint32_t>(channelIndex),
-                                                             std::move(image),
-                                                             generation);
+    m_backend.device().residencyManager().denseVolumeTexture(owner, static_cast<uint32_t>(channelIndex));
   CHECK(texture != nullptr) << "Raycaster: managed 3D volume texture missing";
   m_backend.pinTextureForActiveSubmission(texture);
   return *texture;
@@ -3925,16 +3940,23 @@ ZVulkanImgRaycasterPipelineContext::ensureFastPipeline(const FastPipelineKey& ke
                                     .offset = 0,
                                     .size = static_cast<uint32_t>(sizeof(RaycasterFastVolumePushConstants))};
 
-      std::array<vk::SpecializationMapEntry, 4> entries{
+      std::array<vk::SpecializationMapEntry, 6> entries{
         vk::SpecializationMapEntry{.constantID = 80, .offset = 0 * sizeof(uint32_t), .size = sizeof(uint32_t)},
         vk::SpecializationMapEntry{.constantID = 81, .offset = 1 * sizeof(uint32_t), .size = sizeof(uint32_t)},
         vk::SpecializationMapEntry{.constantID = 51, .offset = 2 * sizeof(uint32_t), .size = sizeof(uint32_t)},
-        vk::SpecializationMapEntry{.constantID = 82, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)}
+        vk::SpecializationMapEntry{.constantID = 82, .offset = 3 * sizeof(uint32_t), .size = sizeof(uint32_t)},
+        vk::SpecializationMapEntry{.constantID = 83, .offset = 4 * sizeof(uint32_t), .size = sizeof(uint32_t)},
+        vk::SpecializationMapEntry{.constantID = 84, .offset = 5 * sizeof(uint32_t), .size = sizeof(uint32_t)}
       };
       const uint32_t rayMode = rayModeConstant(key.mode);
       const uint32_t localMip = usesLocalMip(key.mode) ? 1u : 0u;
       const uint32_t opaque = key.resultOpaque ? 1u : 0u;
-      std::array<uint32_t, 4> values{rayMode, localMip, opaque, key.linearDvrOpacity ? 1u : 0u};
+      std::array<uint32_t, 6> values{rayMode,
+                                     localMip,
+                                     opaque,
+                                     key.linearDvrOpacity ? 1u : 0u,
+                                     key.volumeChannels,
+                                     key.volumeComponent};
       std::vector<uint8_t> data(sizeof(values));
       std::memcpy(data.data(), values.data(), sizeof(values));
       instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment,
@@ -4052,11 +4074,14 @@ ZVulkanImgRaycasterPipelineContext::ensureFastPipeline(const FastPipelineKey& ke
                                     .offset = 0,
                                     .size = static_cast<uint32_t>(sizeof(ImageTransformPushConstants))};
 
-      vk::SpecializationMapEntry entry{.constantID = 51, .offset = 0, .size = sizeof(uint32_t)};
-      uint32_t value = key.resultOpaque ? 1u : 0u;
-      std::vector<uint8_t> data(sizeof(uint32_t));
-      std::memcpy(data.data(), &value, sizeof(uint32_t));
-      instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment, std::vector{entry}, data);
+      const std::vector<vk::SpecializationMapEntry> entries{
+        {.constantID = 51, .offset = 0,                .size = sizeof(uint32_t)},
+        {.constantID = 83, .offset = sizeof(uint32_t), .size = sizeof(uint32_t)}
+      };
+      const std::array<uint32_t, 2> values{key.resultOpaque ? 1u : 0u, key.volumeComponent};
+      std::vector<uint8_t> data(sizeof(values));
+      std::memcpy(data.data(), values.data(), sizeof(values));
+      instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment, entries, data);
       setCommonState(vertexInput,
                      std::span(&blend, 1),
                      std::span(&pcRange, 1),
@@ -4070,7 +4095,7 @@ ZVulkanImgRaycasterPipelineContext::ensureFastPipeline(const FastPipelineKey& ke
                              key.depthEnabled,
                              key.colorFormats.empty() ? -1 : static_cast<int>(key.colorFormats.front()),
                              key.depthFormat ? static_cast<int>(*key.depthFormat) : -1,
-                             value);
+                             values[0]);
       break;
     }
   }

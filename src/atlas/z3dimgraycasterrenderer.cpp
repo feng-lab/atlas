@@ -319,6 +319,12 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   common.compositingMode = m_compositingModeValue;
   common.fastPathOnly = m_fastRendering || !m_img->isVolumeDownsampled() || (planarGeometry && !pagedPlanarGeometry);
   common.visibleChannels = visibleChannels;
+  const bool packedMode = common.compositingMode == ImgCompositingMode::MIPOpaque ||
+                          common.compositingMode == ImgCompositingMode::MaximumIntensityProjection ||
+                          common.compositingMode == ImgCompositingMode::DirectVolumeRendering;
+  const bool packedDraw = common.fastPathOnly && !planarGeometry && packedMode && visibleChannels.size() > 1u &&
+                          m_rendererBase.scratchPool().ensureVulkanDevice().residencyManager().usesPackedVolume(*m_img);
+  const bool needsChannelLayers = visibleChannels.size() > 1u && !packedDraw;
   common.transferFunctions = &m_transferFunctions;
   const uint32_t maxRounds = common.fastPathOnly || planarGeometry ? 1u : volumeRoundLimit();
   common.roundsRemaining = maxRounds - static_cast<uint32_t>(m_round[eye]);
@@ -529,7 +535,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
     }
     common.channelLayerLease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(layerLease.borrowedView());
 
-  } else if (visibleChannels.size() > 1u) {
+  } else if (needsChannelLayers) {
     // Fast multi-channel rendering (volume or planar): render per-channel results into a temporary
     // layer array then merge into the final output (GL parity).
     auto layerLease = pool.acquireLayerArrayRenderTarget(m_outputSize,
@@ -551,7 +557,7 @@ std::vector<ImgRaycasterPayload> Z3DImgRaycasterRenderer::buildVulkanStagePayloa
   }
 
   if (common.fastPathOnly) {
-    if (visibleChannels.size() > 1u) {
+    if (needsChannelLayers) {
       ImgRaycasterPayload layers = common;
       layers.stage = ImgRaycasterPayload::Stage::FastLayers;
       if (planarGeometry) {

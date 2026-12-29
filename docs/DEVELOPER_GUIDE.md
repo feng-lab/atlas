@@ -1819,7 +1819,7 @@ Notes
   - The renderer owns [first-round requests](Atlas_Image_Paging_and_Progressive_Rendering.md)
     per eye. Include any new input to analytic discovery in the reuse check. Vulkan still fills
     each channel at the submission completion safe point when it skips dispatch and readback.
-  - Both volume collectors call `volume_refinement::prioritizeBlockIds` after comparing the sorted discovery results.
+  - In later rounds, both volume collectors apply `volume_refinement::prioritizeBlockIds` to the sorted requests.
     When the request count exceeds twice the number of image slots, alternating between the two ends can leave
     a paused ray waiting forever for a middle ID. Subsequent rounds start one cache capacity farther through the
     ascending IDs, wrapping at the end. The fill reserves space for requests awaiting page-table allocation and
@@ -1990,6 +1990,10 @@ Notes
     along the ray replace the first peak on resume. Completed rays store premultiplied color as usual.
   - A known-empty page must render like the same samples in a mapped brick with zero intensity.
     Zero can end a Local MIP peak or contribute opacity through the current transfer function.
+  - Vulkan can store two to four resident channels in one texture. Keep each channel in a fixed component
+    across visibility changes. Refresh the packed data when any source generation changes. Paged images
+    retain separate caches. In a shared ray traversal, track each visible channel's peak or DVR opacity
+    and depth independently. Preserve the separate draws' layer precision, depth ordering and tie rules.
   - DVR may fetch one voxel ahead. Keep the original step sequence, transfer lookup order and first-hit
     depth. For resident volumes, carry the next voxel across inner loops and include the exit face.
     For paged volumes, finish the pending sample before leaving the brick or pass unless the ray has

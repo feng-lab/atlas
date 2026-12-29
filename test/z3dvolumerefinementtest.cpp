@@ -449,6 +449,30 @@ TEST(Z3DVolumeRefinementTest, ReplayedRayPrefixStillRequiresContinuation)
   EXPECT_TRUE(allMapped.finishVolumeAfterDraw(first.complete));
 }
 
+TEST(Z3DVolumeRefinementTest, ComputeReplayPreservesTheFirstWindowAndItsRoundBudget)
+{
+  FirstRoundBlocks first(glm::uvec2(256, 128), 2u);
+  EXPECT_FALSE(first.reusableForCompute());
+  const std::array counts{3u, 0u};
+  first.rememberCompute({1, 3, 5, 7, 9}, counts);
+  EXPECT_TRUE(first.reusableForCompute());
+  EXPECT_TRUE(first.complete);
+  EXPECT_FALSE(canSpendFirstMipRound(first.computeCounts, 8));
+  EXPECT_TRUE(canSpendFirstMipRound(first.computeCounts, 9));
+  EXPECT_EQ(first.ids, (std::vector<uint32_t>{1, 3, 5, 7, 9}));
+
+  // A full last group can leave rays unfinished. Only an exact analytic
+  // setup may replay this prefix, and the next round must still run.
+  first.rememberCompute({1, 2, 3, 4, 5, 6, 7, 8}, std::array{4u, 4u});
+  EXPECT_FALSE(first.reusableForCompute());
+  first.analytic.emplace();
+  EXPECT_TRUE(first.reusableForCompute());
+  EXPECT_FALSE(first.complete);
+  EXPECT_FALSE(canSpendFirstMipRound(first.computeCounts, 100));
+  first.rememberCompute({}, std::array{0u, 0u});
+  EXPECT_FALSE(first.reusableForCompute());
+}
+
 TEST(Z3DVolumeRefinementTest, FirstRequestsDependOnTheExactRayAndLevelGeometry)
 {
   AnalyticDiscovery key{};

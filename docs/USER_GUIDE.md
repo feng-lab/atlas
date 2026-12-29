@@ -1162,9 +1162,10 @@ intensities are concentrated.
   want to retain and raise its opacity. Add more keys when different intensity bands need different colors or
   visibility.
 
-The **Compositing** choice controls how the channel results become a volume: **Direct Volume Rendering** integrates
-the transfer-function colors and opacity, while MIP-family modes emphasize high intensities. **Apply EM Preset** is a
-shortcut for the common dark-background EM mapping described above.
+Under **Compositing**, **Direct Volume Rendering** accumulates color and opacity separately for each channel,
+then combines the channels using the depth of each channel's first visible sample. A faint foreground signal
+can therefore bring deeper features in the same channel in front of another channel. MIP modes emphasize
+high intensities. **Apply EM Preset** selects the dark-background EM mapping described above.
 
 **Direct Volume Rendering** uses exponential opacity correction to keep uniform regions looking
 consistent when you change **Sampling Rate**. Older scenes and animations may look more opaque.
@@ -1884,7 +1885,7 @@ Use **Help → Shortcuts** in either the 2D or 3D window to open this section di
 | `--atlas_volume_rendering_maximum_round` | Positive paging limit per visible volume channel and eye, default 100. Atlas saves the accumulated result when it reaches the limit. |
 | `--output_tile_size`, `--output_tile_border` | Enable tiled rendering for high-resolution outputs. Animation export defaults to `1080`/`64`. Use `512`/`64` for huge out-of-core or low-VRAM exports where smaller tiles improve page-cache reuse. Scene export uses its built-in still-image defaults unless either flag is provided explicitly. |
 | `--limit_memory_usage_in_gb_to` | Set Atlas' host-memory sizing budget in GiB. The default value of zero uses detected-memory sizing in each process. Multi-process animation divides an explicitly supplied total among active render workers. |
-| `--atlas_vk_paging_upload_batch_bytes` | Target bytes per Vulkan 3D image-cache transfer. The default is 16 MiB (16777216 bytes). Atlas groups whole padded bricks and always transfers at least one, even with a target of zero. Smaller values use less staging space per batch and increase the number of GPU waits. Image quality and paging round limits stay the same. |
+| `--atlas_vk_paging_upload_batch_bytes` | Target staging space per Vulkan upload for paged or packed volumes. The default is 16 MiB (16777216 bytes). Smaller values can reduce temporary memory use at the cost of more GPU waits. Each batch transfers at least one padded brick or one packed XY plane, even when set to zero. |
 | `--atlas_vk_partial_page_table` | By default, Vulkan updates only the changed parts of the page table when possible. Set to `false` to test full uploads if you encounter rendering or performance problems. |
 | `--atlas_vk_log_paging_memory` | Log Vulkan paging transfer times, byte counts, shared host image memory and device residency after each fill. This diagnostic scans the caches and can slow rendering. Off by default. |
 | `--atlas_vk_residency_budget_bytes` | Limit the device-local memory Atlas uses for Vulkan. Lower limits can slow exports. For complex transparent scenes, Atlas may render smaller regions to keep the requested quality. If the required resources still cannot fit, the export stops with an error. |

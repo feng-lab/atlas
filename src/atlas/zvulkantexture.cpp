@@ -1,6 +1,7 @@
 #include "zvulkantexture.h"
 #include "zvulkanimageblockuploader.h"
 #include "z3dperfcollector.h"
+#include "zcommandlineflags.h"
 #include "zvulkanlayoutstate.h"
 #include "zvulkandevice.h"
 #include "zvulkanbuffer.h"
@@ -23,6 +24,8 @@
 #include <type_traits>
 #include <limits>
 #include <utility>
+
+ABSL_DECLARE_FLAG(uint64_t, atlas_vk_paging_upload_batch_bytes);
 
 namespace nim {
 namespace {
@@ -93,6 +96,7 @@ uint64_t bytesPerTexel(vk::Format format)
     case vk::Format::eR8Uint:
     case vk::Format::eR8Sint:
       return 1u;
+    case vk::Format::eR8G8Unorm:
     case vk::Format::eR16Unorm:
     case vk::Format::eR16Sfloat:
       return 2u;
@@ -1721,6 +1725,76 @@ void ZVulkanTexture::uploadInternal(const void* data, size_t size, const UploadR
   submitStagedUpload(submission, stagingBuffer.buffer(), size, std::span(&copy, 1), region.finalLayout);
 }
 
+uint32_t ZVulkanTexture::volumeComponent(size_t channel) const
+{
+  if (format() == vk::Format::eR8Unorm) {
+    return 0u;
+  }
+  CHECK(format() == vk::Format::eR8G8Unorm || format() == vk::Format::eR8G8B8A8Unorm);
+  CHECK_LT(channel, format() == vk::Format::eR8G8Unorm ? 2u : 4u);
+  return static_cast<uint32_t>(channel);
+}
+
+void ZVulkanTexture::uploadPackedVolume(std::span<const uint8_t* const> channels)
+{
+  ScopedManagedTexturePin residencyPin(m_device, *this);
+  CHECK(m_image && m_createInfo.imageType == vk::ImageType::e3D);
+  CHECK(m_extent.width && m_extent.height && m_extent.depth);
+  CHECK(channels.size() >= 2 && channels.size() <= 4);
+  CHECK(m_format == (channels.size() == 2 ? vk::Format::eR8G8Unorm : vk::Format::eR8G8B8A8Unorm));
+  for (const auto* channel : channels) {
+    CHECK(channel);
+  }
+
+  // Interleave directly into staging. Keep a whole XY plane even when it
+  // exceeds the batch target, and fence each slab before reusing its bytes.
+  const size_t planeVoxels = static_cast<size_t>(m_extent.width) * m_extent.height;
+  const size_t planeBytes = planeVoxels * bytesPerTexel(m_format);
+  const uint64_t target =
+    std::min<uint64_t>(absl::GetFlag(FLAGS_atlas_vk_paging_upload_batch_bytes), m_device.maxMemoryAllocationSize());
+  const size_t slabDepth = std::clamp<uint64_t>(target / planeBytes, 1u, m_extent.depth);
+  auto& staging = m_device.immediateUploadStagingBuffer(slabDepth * planeBytes);
+  for (size_t z = 0; z < m_extent.depth; z += slabDepth) {
+    const size_t depth = std::min(slabDepth, m_extent.depth - z);
+    const size_t bytes = depth * planeBytes;
+    const size_t voxels = depth * planeVoxels;
+    const size_t offset = z * planeVoxels;
+    {
+      auto mapped = staging.mapRange(0, bytes);
+      CHECK(mapped.data());
+      auto* dst = mapped.as<uint8_t>();
+      const auto* r = channels[0] + offset;
+      const auto* g = channels[1] + offset;
+      if (channels.size() == 2) {
+        for (size_t i = 0; i < voxels; ++i) {
+          dst[2 * i] = r[i];
+          dst[2 * i + 1] = g[i];
+        }
+      } else {
+        const auto* b = channels[2] + offset;
+        const auto* a = channels.size() == 4 ? channels[3] + offset : nullptr;
+        for (size_t i = 0; i < voxels; ++i) {
+          dst[4 * i] = r[i];
+          dst[4 * i + 1] = g[i];
+          dst[4 * i + 2] = b[i];
+          dst[4 * i + 3] = a ? a[i] : 0u;
+        }
+      }
+    }
+    const vk::BufferImageCopy copy{
+      .imageSubresource = {m_aspectMask, 0u, 0u, 1u},
+      .imageOffset = {0, 0, static_cast<int32_t>(z)},
+      .imageExtent = {m_extent.width, m_extent.height, static_cast<uint32_t>(depth)}
+    };
+    ZVulkanFrameExecutor::ImmediateSubmission submission(m_device.frameExecutor());
+    submitStagedUpload(submission,
+                       staging.buffer(),
+                       bytes,
+                       std::span(&copy, 1),
+                       vk::ImageLayout::eShaderReadOnlyOptimal);
+  }
+}
+
 ZVulkanTexture::R8Uploads::R8Uploads(ZVulkanTexture& texture)
   : m_texture(texture)
   , m_pinned(pinForTransfer(texture.m_device, texture))
@@ -1752,7 +1826,8 @@ void ZVulkanTexture::R8Uploads::upload(vk::Extent3D extent, std::span<const R8Bl
   CHECK(extent.width <= m_texture.m_extent.width && extent.height <= m_texture.m_extent.height &&
         extent.depth <= m_texture.m_extent.depth);
   const size_t blockBytes = static_cast<size_t>(extent.width) * extent.height * extent.depth;
-  CHECK_EQ(blockBytes % 4u, 0u) << "Padded R8 brick offsets must be four-byte aligned";
+  // Only copy offsets need alignment. A single volume can have an odd byte count.
+  CHECK(blocks.size() == 1 || blockBytes % 4u == 0u) << "Padded R8 brick offsets must be four-byte aligned";
   CHECK_LE(blocks.size(), std::numeric_limits<size_t>::max() / blockBytes);
   const size_t bytes = blocks.size() * blockBytes;
 
@@ -1761,7 +1836,7 @@ void ZVulkanTexture::R8Uploads::upload(vk::Extent3D extent, std::span<const R8Bl
   auto& device = m_texture.m_device;
   size_t stagingOffset = 0;
   if (m_staging) {
-    if (bytes <= m_staging->size() - m_pendingEnd) {
+    if (m_pendingEnd % 4u == 0u && bytes <= m_staging->size() - m_pendingEnd) {
       stagingOffset = m_pendingEnd;
     } else if (bytes > m_pendingBegin) {
       wait();

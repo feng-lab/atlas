@@ -1857,6 +1857,177 @@ TEST(ZVulkanImagePagingTest, EvictedChannelShrinksAndRegrowsWithoutLosingKnownEm
   EXPECT_EQ(image.numCachedImages(0), fullSlots);
 }
 
+TEST(ZVulkanImagePagingTest, ResidentRangeEditReplacesTheRestoreSource)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 with a Vulkan ICD to test resident volume uploads";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flagSaver;
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  auto& residency = device->residencyManager();
+
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("resident.tif"));
+  ZImg source(ZImgInfo(17, 13, 5)); // A whole R8 channel need not end on a four-byte boundary.
+  std::fill_n(source.channelData(0), source.byteNumber(), 37);
+  source.save(path, FileFormat::Tiff);
+  ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff));
+  std::vector<glm::dvec2> ranges(1, glm::dvec2(0., 255.));
+  constexpr uint64_t mib = 1024 * 1024;
+  Z3DImg image(pack, glm::vec3(1.f), ranges, {64 * mib, mib});
+  ASSERT_FALSE(image.isVolumeDownsampled());
+  const auto bind = [&] {
+    return residency.denseVolumeTexture(image, 0);
+  };
+  image.setChannelDisplayRanges(ranges);
+  auto* texture = bind();
+  ASSERT_NE(texture, nullptr);
+  std::weak_ptr<const ZImg> original = image.channelImageShared(0);
+  ranges.front().x = 37.;
+  image.setChannelDisplayRanges(ranges);
+  EXPECT_FALSE(original.expired());
+  auto& perf = Z3DPerfCollector::instance();
+  const auto before = perf.immediateStats();
+  EXPECT_EQ(bind(), texture);
+  EXPECT_TRUE(original.expired());
+  EXPECT_EQ(bind(), texture);
+  const auto transfers = perf.immediateStats().since(before);
+  EXPECT_EQ(transfers.submissions, 1u);
+  EXPECT_EQ(transfers.uploadBytes, source.byteNumber());
+
+  // Change the CPU view again without binding it. Eviction must restore
+  // the last uploaded generation until the new view is actually bound.
+  std::weak_ptr<const ZImg> edited = image.channelImageShared(0);
+  ranges.front().x = 0.;
+  image.setChannelDisplayRanges(ranges);
+  using Manager = ZVulkanResidencyManager;
+  const auto reclaimed = residency.reclaimMemory({
+    .requestClass = Manager::ResourceClass::DenseVolumeTexture,
+    .force = true,
+    .reason = "resident_range_test",
+    .scope = Manager::ReclaimScope::RequestedClassOnly,
+  });
+  ASSERT_EQ(reclaimed.resourcesReleased, 1u);
+  ASSERT_TRUE(residency.ensureResidentIfManaged(texture, "resident_range_restore"));
+  EXPECT_FALSE(edited.expired());
+  EXPECT_EQ(bind(), texture);
+  EXPECT_TRUE(edited.expired());
+  EXPECT_EQ(perf.immediateStats().since(before).uploads, 3u);
+}
+
+TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test packed volume residency";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  ASSERT_TRUE(setCommandLineOption("atlas_perf_mode", "light"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", "0"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_ratio", "1"));
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_reserve_bytes", "0"));
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  using Manager = ZVulkanResidencyManager;
+  auto& manager = device->residencyManager();
+  auto& perf = Z3DPerfCollector::instance();
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  constexpr uint32_t width = 17, height = 9, depth = 5;
+  constexpr size_t voxels = width * height * depth;
+  bool testedPacked = false;
+  for (const uint32_t channels : {2u, 3u, 4u, 5u}) {
+    SCOPED_TRACE(channels);
+    ZImg source(ZImgInfo(width, height, depth, channels));
+    for (uint32_t c = 0; c < channels; ++c) {
+      auto* data = source.channelData<uint8_t>(c);
+      for (size_t i = 0; i < voxels; ++i) {
+        data[i] = static_cast<uint8_t>(i + 31 * c);
+      }
+    }
+    const auto path = directory.filePath(QStringLiteral("packed%1.nim").arg(channels));
+    source.save(path, FileFormat::HDF5Img);
+    ZImgPack pack(ZImgSource(path, ZImgRegion(), 0, FileFormat::HDF5Img));
+    std::vector<glm::dvec2> ranges(channels, glm::dvec2(0., 255.));
+    Z3DImg image(pack, glm::vec3(1.f), ranges, {});
+    image.setChannelDisplayRanges(ranges);
+    ASSERT_FALSE(image.isVolumeDownsampled());
+    const bool packed = manager.usesPackedVolume(image);
+    ASSERT_TRUE(channels <= 4 || !packed);
+    if (!packed) {
+      auto* first = manager.denseVolumeTexture(image, 0);
+      EXPECT_EQ(first->format(), vk::Format::eR8Unorm);
+      EXPECT_NE(first, manager.denseVolumeTexture(image, 1));
+      continue;
+    }
+    testedPacked = true;
+    // Two full slabs of two planes followed by a single odd-sized plane.
+    const uint32_t lanes = channels == 2 ? 2u : 4u;
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(2 * width * height * lanes)));
+    auto before = perf.immediateStats();
+    auto* texture = manager.denseVolumeTexture(image, channels - 1);
+    ASSERT_NE(texture, nullptr);
+    EXPECT_EQ(texture->format(), lanes == 2 ? vk::Format::eR8G8Unorm : vk::Format::eR8G8B8A8Unorm);
+    EXPECT_EQ(manager.denseVolumeTexture(image, 0), texture);
+    EXPECT_EQ(perf.immediateStats().since(before).uploads, 3u);
+    const auto generation = texture->imageGeneration();
+    // Request through a different channel after each edit. The second edit
+    // changes the generation tuple without increasing its maximum.
+    for (const auto c : {channels - 1, 0u}) {
+      ranges[c].y = 128.;
+      image.setChannelDisplayRanges(ranges);
+      before = perf.immediateStats();
+      EXPECT_EQ(manager.denseVolumeTexture(image, channels - 1 - c), texture);
+      EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, voxels * lanes);
+      EXPECT_EQ(texture->imageGeneration(), generation);
+    }
+    const auto reclaimed = manager.reclaimMemory({.requestClass = Manager::ResourceClass::DenseVolumeTexture,
+                                                  .force = true,
+                                                  .reason = "packed_volume_test",
+                                                  .scope = Manager::ReclaimScope::RequestedClassOnly});
+    ASSERT_EQ(reclaimed.resourcesReleased, 1u);
+    ASSERT_FALSE(texture->resident());
+    before = perf.immediateStats();
+    ASSERT_TRUE(manager.ensureResidentIfManaged(texture, "packed_volume_test"));
+    EXPECT_GT(texture->imageGeneration(), generation);
+    EXPECT_EQ(manager.denseVolumeTexture(image, 0), texture);
+    EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, voxels * lanes);
+
+    // Production textures only require transfer-destination support. Check
+    // the same packing routine on a readable test texture where supported.
+    auto info = texture->info();
+    info.usage |= vk::ImageUsageFlagBits::eTransferSrc;
+    try {
+      (void)context.physicalDevice().getImageFormatProperties(info.format, info.imageType, info.tiling, info.usage);
+    }
+    catch (const vk::FormatNotSupportedError&) {
+      continue;
+    }
+    std::vector<const uint8_t*> planes;
+    std::vector<uint8_t> expected(voxels * lanes, 0);
+    for (uint32_t c = 0; c < channels; ++c) {
+      planes.push_back(image.channelImageShared(c)->channelData<uint8_t>(0));
+      for (size_t i = 0; i < voxels; ++i) {
+        expected[i * lanes + c] = planes.back()[i];
+      }
+    }
+    auto probe = device->createTexture(info);
+    probe->uploadPackedVolume(planes);
+    std::vector<uint8_t> actual(expected.size());
+    probe->downloadData(actual.data(), actual.size());
+    EXPECT_EQ(actual, expected);
+  }
+  if (!testedPacked) {
+    GTEST_SKIP() << "No tested packed volume format is available";
+  }
+}
+
 TEST(ZVulkanImagePagingTest, R8UploadsJoinAdjacentBricksWithinEachRowAndSlice)
 {
   if (!vulkanSmokeEnabled()) {
@@ -1940,6 +2111,22 @@ TEST(ZVulkanImagePagingTest, R8UploadsJoinAdjacentBricksWithinEachRowAndSlice)
     uploads.upload(volume, std::span(&whole, 1));
   }
   EXPECT_EQ(device->immediateUploadStagingBufferSize(), capacity);
+  texture->downloadData(pixels.data(), pixels.size());
+  EXPECT_EQ(pixels, expected);
+
+  // The second upload cannot start immediately after an odd-sized first copy.
+  {
+    ZVulkanTexture::R8Uploads uploads(*texture);
+    constexpr std::array<uint8_t, 3> odd{31, 32, 33};
+    for (int32_t x : {0, 3}) {
+      const ZVulkanTexture::R8BlockUpload block{
+        {x, 0, 0},
+        odd
+      };
+      uploads.upload({3, 1, 1}, std::span(&block, 1));
+      std::copy(odd.begin(), odd.end(), expected.begin() + x);
+    }
+  }
   texture->downloadData(pixels.data(), pixels.size());
   EXPECT_EQ(pixels, expected);
 }
@@ -2783,6 +2970,125 @@ TEST(ZVulkanImageDepthTest, ResidentDvrPreservesSampleOrderAcrossLoops)
   checkDvrOpacityModes([] {
     runResidentDvrEndpointSmoke(RenderBackend::Vulkan);
   });
+}
+
+void runResidentChannelSmoke(RenderBackend backend)
+{
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flagSaver;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto output = directory.filePath(QStringLiteral("layers.png"));
+
+  // At rate one each two-voxel slab has one full-intensity sample at its
+  // shared face. The outer faces interpolate to at most 0.5 and stay clear.
+  const std::array slabZ{24, 14, 4, 2};
+  const std::array colors{glm::col4(0, 0, 255, 255),
+                          glm::col4(0, 255, 0, 255),
+                          glm::col4(255, 255, 0, 255),
+                          glm::col4(0, 0, 255, 128)};
+  const glm::col4 clear(0, 0, 0, 0), red(255, 0, 0, 128);
+  for (size_t channels = 2; channels <= colors.size(); ++channels) {
+    SCOPED_TRACE(channels);
+    const auto path = directory.filePath(QStringLiteral("layers%1.nim").arg(channels));
+    ZImg volume(ZImgInfo(32, 32, 32, channels));
+    volume.fill(0);
+    std::fill_n(volume.data<uint8_t>(0, 0, 4, 0), 2 * 32 * 32, 160);
+    for (size_t c = 0; c < channels; ++c) {
+      std::fill_n(volume.data<uint8_t>(0, 0, slabZ[c], c), 2 * 32 * 32, 255);
+    }
+    volume.save(path, FileFormat::HDF5Img);
+    ZDoc doc;
+    QString error;
+    const auto id = doc.imgDoc().loadFile(path, error);
+    ASSERT_NE(id, 0u) << error.toStdString();
+    Z3DRenderingEngine engine(doc);
+    engine.init();
+    ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+    engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+    engine.read(json::object{
+      {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+    });
+    json::object state;
+    engine.write(id, state);
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    state["Compositing StringIntOption"] = "Direct Volume Rendering";
+    state["Sampling Rate Float"] = 1.;
+    for (size_t c = 0; c < channels; ++c) {
+      state["Show Channel " + std::to_string(c + 1) + " Bool"] = true;
+      state["Channel " + std::to_string(c + 1) + " Display Range DoubleSpan"] = json::array{0., 255.};
+      Z3DTransferFunctionParameter transfer(QStringLiteral("Transfer Function %1").arg(c + 1));
+      transfer.get().setKeys({ZColorMapKey(0., clear),
+                              ZColorMapKey(0.55, clear),
+                              ZColorMapKey(0.6, red),
+                              ZColorMapKey(0.7, red),
+                              ZColorMapKey(0.9, colors[c]),
+                              ZColorMapKey(1., colors[c])});
+      transfer.write(state);
+    }
+    const auto checkCenter = [&](bool reverse, QColor expected) {
+      SCOPED_TRACE(reverse);
+      engine.read(id, state);
+      auto camera = engine.camera().get();
+      camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+      camera.setCamera({16.f, 16.f, reverse ? 232.f : -200.f}, {16.f, 16.f, 16.f}, {0.f, -1.f, 0.f});
+      camera.setFrustum(glm::radians(5.f), 1.f, 1.f, 1000.f);
+      engine.camera().set(camera);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 65, 65));
+      const QImage image(output);
+      ASSERT_EQ(image.size(), QSize(65, 65));
+      const auto pixel = image.pixelColor(32, 32);
+      EXPECT_NEAR(pixel.red(), expected.red(), 2);
+      EXPECT_NEAR(pixel.green(), expected.green(), 2);
+      EXPECT_NEAR(pixel.blue(), expected.blue(), 2);
+      EXPECT_EQ(pixel.alpha(), 255);
+    };
+
+    // Red over blue completes channel 1 at red's depth, hiding the middle
+    // green slab. Merging samples along the ray would give (128, 127, 0).
+    // Yellow ties red's depth (componentwise max). Half-blue is nearest.
+    const std::array forward{QColor(128, 0, 127), QColor(255, 255, 127), QColor(127, 127, 191)};
+    const std::array hidden{QColor(0, 255, 0), QColor(255, 255, 0), QColor(127, 127, 128)};
+    checkCenter(false, forward[channels - 2]);
+    state["Show Channel 1 Bool"] = false;
+    checkCenter(false, hidden[channels - 2]);
+    state["Show Channel 1 Bool"] = true;
+    checkCenter(true, QColor(0, 0, 255));
+
+    // Green reaches maximum intensity before the rear blue peak. Stopping
+    // the whole ray there would lose blue. Also isolate the last component.
+    state["Compositing StringIntOption"] = "MIP Opaque";
+    checkCenter(false, channels == 2 ? QColor(0, 255, 255) : QColor(255, 255, 255));
+    const auto allChannels = state;
+    for (size_t c = 1; c < channels; ++c) {
+      state["Show Channel " + std::to_string(c) + " Bool"] = false;
+    }
+    const auto last = colors[channels - 1];
+    checkCenter(false, QColor(last.r, last.g, last.b));
+
+    state = allChannels;
+    state["Compositing StringIntOption"] = "Direct Volume Rendering";
+    Z3DTransferFunctionParameter invisible(QStringLiteral("Transfer Function 1"), 0., 1., clear, clear, 256);
+    invisible.write(state);
+    checkCenter(false, hidden[channels - 2]);
+  }
+}
+
+TEST(Z3DImageDepthTest, OpenGLResidentDvrAndMipKeepChannelsIndependent)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test multi-channel DVR and MIP";
+  }
+  runResidentChannelSmoke(RenderBackend::OpenGL);
+}
+
+TEST(ZVulkanImageDepthTest, ResidentDvrAndMipKeepChannelsIndependent)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test multi-channel DVR and MIP";
+  }
+  runResidentChannelSmoke(RenderBackend::Vulkan);
 }
 
 TEST(ZVulkanImagePagingTest, ComputeDiscoveryMatchesRasterAcrossRoundsWithoutBlockIdTargets)

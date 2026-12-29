@@ -225,15 +225,13 @@ void ZVulkanImgSlicePipelineContext::preRecordBindlessWarmup(const BindlessWarmu
   }
   const bool useDenseSlicePushDescriptors = !desc.wantsPaging && supportsDenseSlicePushDescriptors(m_backend.device());
 
+  const bool packedVolume = desc.wantsVolume3D && m_backend.device().residencyManager().usesPackedVolume(image);
   for (size_t channelIndex : desc.channels) {
     CHECK_LT(channelIndex, channelCount) << "Slice bindless warmup: channel index out of range";
     ChannelResources& resources = m_channelResources[channelIndex];
 
-    if (desc.wantsVolume3D) {
-      auto channelImage = image.channelImageShared(channelIndex);
-      CHECK(channelImage != nullptr) << "Slice bindless warmup: missing channel image";
-      const uint64_t generation = image.volumeGeneration(channelIndex);
-      ZVulkanTexture& vol = ensureVolumeTexture(image, channelIndex, generation, channelImage);
+    if (desc.wantsVolume3D && (!packedVolume || channelIndex == desc.channels.front())) {
+      ZVulkanTexture& vol = ensureVolumeTexture(image, channelIndex);
       if (!useDenseSlicePushDescriptors) {
         (void)m_backend.bindlessRegisterSampledImageAuto(vol, "slice_volume");
       }
@@ -421,11 +419,8 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
     const ZColorMap* colorMap = (*payload.colormaps)[channelIndex];
     CHECK(colorMap != nullptr) << "Slice payload has null ZColorMap at channel " << channelIndex;
 
-    auto channelImage = payload.image->channelImageShared(channelIndex);
-    CHECK(channelImage != nullptr) << "Slice payload missing channel image";
-    const uint64_t generation = payload.image->volumeGeneration(channelIndex);
     auto& resources = m_channelResources[channelIndex];
-    inputs.volume = &ensureVolumeTexture(*payload.image, channelIndex, generation, channelImage);
+    inputs.volume = &ensureVolumeTexture(*payload.image, channelIndex);
     inputs.colormap = &ensureColormapTexture(channelIndex, colorMap, resources);
 
     // A dense preview only samples the volume and colormap. Binding the uploader
@@ -870,6 +865,7 @@ void ZVulkanImgSlicePipelineContext::record(Z3DRendererBase& renderer,
       CHECK(inputs.volume && inputs.colormap) << "Slice fast draw missing textures";
 
       sliceKey.levelCount = 1u;
+      sliceKey.component = inputs.volume->volumeComponent(channelIndex);
       PipelineInstance& pipeline = ensureSlicePipeline(sliceKey, formats);
       drawSpec.pipelineHandle = pipeline.pipeline->pipelineHandle();
       drawSpec.pipelineLayoutHandle = pipeline.pipeline->pipelineLayoutHandle();
@@ -1301,17 +1297,12 @@ void ZVulkanImgSlicePipelineContext::uploadSliceGeometry(std::span<const ZMesh> 
   m_vertexBuffer->copyData(vertices.data(), vertices.size() * sizeof(SliceVertex));
 }
 
-ZVulkanTexture& ZVulkanImgSlicePipelineContext::ensureVolumeTexture(Z3DImg& owner,
-                                                                    size_t channel,
-                                                                    uint64_t generation,
-                                                                    std::shared_ptr<const ZImg> image)
+ZVulkanTexture& ZVulkanImgSlicePipelineContext::ensureVolumeTexture(Z3DImg& owner, size_t channel)
 {
   CHECK(channel <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
     << "Slice channel index exceeds Vulkan residency key range";
-  ZVulkanTexture* texture = m_backend.device().residencyManager().denseVolumeTexture(owner,
-                                                                                     static_cast<uint32_t>(channel),
-                                                                                     std::move(image),
-                                                                                     generation);
+  ZVulkanTexture* texture =
+    m_backend.device().residencyManager().denseVolumeTexture(owner, static_cast<uint32_t>(channel));
   CHECK(texture != nullptr) << "Slice: managed 3D volume texture missing";
   m_backend.pinTextureForActiveSubmission(texture);
   return *texture;
@@ -1498,6 +1489,11 @@ ZVulkanImgSlicePipelineContext::ensureSlicePipeline(const SlicePipelineKey& key,
     instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment,
                                                 std::vector(entries.begin(), entries.end()),
                                                 data);
+  } else {
+    vk::SpecializationMapEntry entry{.constantID = 83, .offset = 0, .size = sizeof(uint32_t)};
+    std::vector<uint8_t> data(sizeof(key.component));
+    std::memcpy(data.data(), &key.component, sizeof(key.component));
+    instance.shader->setSpecializationConstants(vk::ShaderStageFlagBits::eFragment, std::vector{entry}, data);
   }
 
   instance.pipeline->create();

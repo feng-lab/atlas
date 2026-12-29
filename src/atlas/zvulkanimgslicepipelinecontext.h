@@ -97,12 +97,13 @@ private:
     bool validInput = true;
     uint32_t levelCount = 1;
     bool hardwareInterpolation = false;
+    uint32_t component = 0u;
     std::vector<vk::Format> colorFormats;
     std::optional<vk::Format> depthFormat;
 
     auto tie() const
     {
-      return std::tuple(validInput, levelCount, hardwareInterpolation, colorFormats, depthFormat);
+      return std::tuple(validInput, levelCount, hardwareInterpolation, component, colorFormats, depthFormat);
     }
 
     bool operator<(const SlicePipelineKey& rhs) const
@@ -224,8 +225,7 @@ private:
   void ensureSliceVertexCapacity(size_t vertexCount);
   void ensureQuadVertexBuffer();
   void uploadSliceGeometry(std::span<const ZMesh> slices);
-  ZVulkanTexture&
-  ensureVolumeTexture(Z3DImg& owner, size_t channel, uint64_t generation, std::shared_ptr<const ZImg> image);
+  ZVulkanTexture& ensureVolumeTexture(Z3DImg& owner, size_t channel);
   ZVulkanTexture& ensureColormapTexture(size_t channel, const ZColorMap* colorMap, ChannelResources& resources);
 
   void ensureDenseSlicePushDescriptorResources();

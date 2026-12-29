@@ -1,0 +1,134 @@
+// One filtered fetch supplies all the channels at the same position. Preserve
+// independent peaks or DVR transmittances until the end of the ray.
+vec4 packedSample(vec3 start, vec3 finish, float t)
+{
+  return textureLod(atlas_bindlessSampler3DLinearBorderZero(rp.volume_1), mix(start, finish, t), 0.0);
+}
+
+vec4 channelColor(uint transfer, float value)
+{
+  return textureLod(atlas_bindlessSampler2DLinear(transfer), vec2(value, 0.5), 0.0);
+}
+
+void accumulateChannel(inout vec4 result, inout float hit, float t, vec4 color)
+{
+  if (result.a < 1.0 && color.a > 0.0) {
+    color.a = atlasRaySampleOpacity(color.a, rp.sampling_rate);
+    result = compositeDVR(result, color, t, hit);
+    result.a = min(result.a, 1.0);
+  }
+}
+
+struct ChannelLayer {
+  vec4 color;
+  float depth;
+};
+
+// Reproduce the layered path's RGBA16 UNORM and depth attachment writes.
+// Empty layers sort behind all hits, including a hit on the far plane.
+ChannelLayer finishChannel(vec4 color, float hit, vec2 eyeZ)
+{
+  if (RESULT_OPAQUE) color.a = 1.0;
+  color.rgb *= color.a;
+  color = vec4(unpackUnorm2x16(packUnorm2x16(color.rg)), unpackUnorm2x16(packUnorm2x16(color.ba)));
+  if (color.a <= 0.0) return ChannelLayer(vec4(0.0), 2.0);
+  float depth = 1.0;
+  if (hit >= 0.0 || RESULT_OPAQUE) {
+    float z = hit >= 0.0 ? mix(eyeZ.x, eyeZ.y, hit) : eyeZ.y;
+    depth = clamp(atlasVolumeDepth(z, rp.ze_to_zw_a, rp.ze_to_zw_b), 0.0, 1.0);
+  }
+  return ChannelLayer(color, depth);
+}
+
+void fartherFirst(inout ChannelLayer a, inout ChannelLayer b)
+{
+  if (b.depth > a.depth) {
+    ChannelLayer tmp = a;
+    a = b;
+    b = tmp;
+  }
+}
+
+void mergeLayer(inout ChannelLayer result, ChannelLayer next)
+{
+  if (RAY_MODE == 1) {
+    result.color = max(result.color, next.color);
+    result.depth = min(result.depth, next.depth);
+  } else {
+    // Match the adjacent depth test in image2d_array_compositor_common.
+    if (abs(result.depth - next.depth) < 1e-6) result.color = max(result.color, next.color);
+    else result.color = next.color + (1.0 - next.color.a) * result.color;
+    result.depth = next.depth;
+  }
+}
+
+void tracePackedVolume(vec4 entry, vec4 exitPoint, float stepSize)
+{
+  vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+  vec4 hit = vec4(-1.0);
+  vec4 peak = vec4(0.0);
+  uvec4 tf = rp.transfer_functions;
+  bvec4 hidden = equal(tf, uvec4(0));
+  // Reuse the first visible descriptor for unused lanes to keep the lookups
+  // branch-free. Hidden lanes never affect termination or the layer merge.
+  tf = mix(tf, uvec4(tf[rp.first_visible]), hidden);
+  float t = 0.0;
+  bool finished = false;
+  vec4 pending = vec4(0.0);
+  if (RAY_MODE == 0) pending = packedSample(entry.xyz, exitPoint.xyz, t);
+
+  for (int outer = 0; !finished && outer < 255; ++outer) {
+    for (int inner = 0; !finished && inner < 255; ++inner) {
+      float nextT = t + stepSize;
+      if (RAY_MODE == 1) {
+        vec4 voxel = packedSample(entry.xyz, exitPoint.xyz, t);
+        hit = mix(hit, vec4(t), greaterThan(voxel, peak));
+        peak = max(peak, voxel);
+        finished = all(greaterThanEqual(mix(peak, vec4(1.0), hidden), vec4(1.0)));
+      } else {
+        vec4 voxel = pending;
+        if (nextT <= 1.0) pending = packedSample(entry.xyz, exitPoint.xyz, nextT);
+        accumulateChannel(c0, hit.x, t, channelColor(tf.x, voxel.x));
+        accumulateChannel(c1, hit.y, t, channelColor(tf.y, voxel.y));
+        if (VOLUME_CHANNELS > 2) accumulateChannel(c2, hit.z, t, channelColor(tf.z, voxel.z));
+        if (VOLUME_CHANNELS > 3) accumulateChannel(c3, hit.w, t, channelColor(tf.w, voxel.w));
+        vec4 opacity = vec4(c0.a, c1.a, c2.a, c3.a);
+        finished = all(greaterThanEqual(mix(opacity, vec4(1.0), hidden), vec4(1.0)));
+      }
+      t = nextT;
+      finished = finished || t > 1.0;
+    }
+  }
+
+  if (RAY_MODE == 1) {
+    c0 = channelColor(tf.x, peak.x);
+    c1 = channelColor(tf.y, peak.y);
+    if (VOLUME_CHANNELS > 2) c2 = channelColor(tf.z, peak.z);
+    if (VOLUME_CHANNELS > 3) c3 = channelColor(tf.w, peak.w);
+  }
+  vec2 eyeZ = vec2(entry.w, exitPoint.w);
+  ChannelLayer empty = ChannelLayer(vec4(0.0), 2.0);
+  ChannelLayer a = hidden.x ? empty : finishChannel(c0, hit.x, eyeZ);
+  ChannelLayer b = hidden.y ? empty : finishChannel(c1, hit.y, eyeZ);
+  ChannelLayer c = hidden.z ? empty : finishChannel(c2, hit.z, eyeZ);
+  ChannelLayer d = hidden.w ? empty : finishChannel(c3, hit.w, eyeZ);
+  if (RAY_MODE == 0) {
+    // Stable insertion sort on named layers. Only exchange adjacent hits.
+    fartherFirst(a, b);
+    if (VOLUME_CHANNELS > 2) {
+      fartherFirst(b, c);
+      fartherFirst(a, b);
+    }
+    if (VOLUME_CHANNELS > 3) {
+      fartherFirst(c, d);
+      fartherFirst(b, c);
+      fartherFirst(a, b);
+    }
+  }
+  mergeLayer(a, b);
+  if (VOLUME_CHANNELS > 2) mergeLayer(a, c);
+  if (VOLUME_CHANNELS > 3) mergeLayer(a, d);
+  if (a.color.a <= 0.0) discard;
+  FragData0 = a.color;
+  gl_FragDepth = a.depth;
+}

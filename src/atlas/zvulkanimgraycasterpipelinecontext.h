@@ -121,6 +121,8 @@ private:
   {
     FastPipelineVariant variant = FastPipelineVariant::Volume;
     bool linearDvrOpacity = false;
+    uint32_t volumeChannels = 1;
+    uint32_t volumeComponent = 0;
     ImgCompositingMode mode = ImgCompositingMode::DirectVolumeRendering;
     bool resultOpaque = false;
     bool depthEnabled = true;
@@ -129,7 +131,15 @@ private:
 
     auto tie() const
     {
-      return std::tuple(variant, linearDvrOpacity, mode, resultOpaque, depthEnabled, colorFormats, depthFormat);
+      return std::tuple(variant,
+                        linearDvrOpacity,
+                        volumeChannels,
+                        volumeComponent,
+                        mode,
+                        resultOpaque,
+                        depthEnabled,
+                        colorFormats,
+                        depthFormat);
     }
 
     bool operator==(const FastPipelineKey& rhs) const
@@ -440,8 +450,7 @@ private:
 
   ChannelResources& ensureChannelResources(size_t channelIndex);
 
-  ZVulkanTexture&
-  ensureVolumeTexture(Z3DImg& owner, size_t channelIndex, uint64_t generation, std::shared_ptr<const ZImg> image);
+  ZVulkanTexture& ensureVolumeTexture(Z3DImg& owner, size_t channelIndex);
   ZVulkanTexture&
   ensureImage2DTexture(Z3DImg& owner, size_t channelIndex, uint64_t generation, std::shared_ptr<const ZImg> image);
   ZVulkanTexture& ensureTransferTexture(ChannelResources& resources, const Z3DTransferFunction& transferFunction);

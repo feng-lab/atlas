@@ -312,7 +312,11 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
 - OpenGL and Vulkan compute can share the sorted first-round requests for one volume and eye.
   Both mapped and unmapped pages generate requests. Skip reuse if either channel knows of
   empty pages, since a ray skips those IDs. Check again before each fill, which can identify
-  new empty pages. Keep only lists below cache capacity, with the same extent and request limit.
+  new empty pages. Match the extent and per-ray request limit.
+  - OpenGL can stop reading attachments at cache capacity, so it reuses only smaller lists.
+    Vulkan compute collects all IDs for the requested groups before selecting a cache window.
+    Retain the sorted IDs and group counts even when demand exceeds capacity. Apply any MIP
+    resident preference to a private copy using the current channel and remaining round budget.
   - Analytic rays can reuse the last list across frames when the ray setup, sampling and level
     geometry match exactly. A per-ray request limit can leave a list incomplete. Preserve that
     status so the next round still discovers the rest of the ray.

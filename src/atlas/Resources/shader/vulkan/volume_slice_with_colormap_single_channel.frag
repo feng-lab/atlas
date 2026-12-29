@@ -11,13 +11,15 @@ layout(std140, set = 1, binding = 0) uniform SliceSingleBindlessUBO {
   uint _pad1;
 } sbubo;
 
+layout(constant_id = 83) const uint VOLUME_COMPONENT = 0u;
+
 layout(location = 0) in vec4 texCoordAndEyeZ;
 layout(location = 0) out vec4 FragData0;
 
 void main()
 {
   vec4 c = texture(atlas_bindlessSampler2DLinear(sbubo.colormap_1),
-                   vec2(texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.volume_1), texCoordAndEyeZ.xyz).r, 0.5));
+                   vec2(texture(atlas_bindlessSampler3DLinearBorderZero(sbubo.volume_1), texCoordAndEyeZ.xyz)[VOLUME_COMPONENT], 0.5));
   c.rgb *= c.a;
   FragData0 = c;
   // With implicit writes, the next pass can sample zero depth on Intel UHD 630 via MoltenVK.

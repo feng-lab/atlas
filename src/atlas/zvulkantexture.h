@@ -135,6 +135,9 @@ public:
 
   void uploadData(const void* data, size_t size, vk::ImageLayout finalLayout);
   void uploadSubImage(const void* data, size_t size, const UploadRegion& region);
+  // Each source is one contiguous R8 volume. RGB uses a zero fourth component.
+  [[nodiscard]] uint32_t volumeComponent(size_t channel) const;
+  void uploadPackedVolume(std::span<const uint8_t* const> channels);
   // Equal-sized, tightly packed bricks in distinct slots of an R8 3D texture.
   struct R8BlockUpload
   {

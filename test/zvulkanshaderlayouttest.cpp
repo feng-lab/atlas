@@ -460,7 +460,8 @@ Block pushBlock(std::string_view block, std::string_view file)
                    FIELD(ze_to_zw_b),
                    FIELD(ray_entry_exit_tex_coord),
                    FIELD(volume_1),
-                   FIELD(transfer_function_1)}
+                   FIELD(first_visible),
+                   FIELD(transfer_functions)}
       };
     }
     using Host = RaycasterProgressivePushConstants;

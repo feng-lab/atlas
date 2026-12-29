@@ -37,7 +37,8 @@ ABSL_DECLARE_FLAG(uint32_t, atlas_3d_paging_queue_poll_interval_ms);
 ABSL_FLAG(uint64_t,
           atlas_vk_paging_upload_batch_bytes,
           16ull * 1024 * 1024,
-          "Target staging bytes per Vulkan page upload. Always upload at least one whole padded brick.");
+          "Target staging bytes per Vulkan volume upload. Each batch contains at least one padded brick "
+          "or one packed XY plane.");
 
 namespace nim {
 

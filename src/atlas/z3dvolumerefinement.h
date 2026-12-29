@@ -12,6 +12,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace nim::volume_refinement {
@@ -54,6 +55,7 @@ struct FirstRoundBlocks
   std::optional<AnalyticDiscovery> analytic;
   std::vector<uint32_t> ids;
   bool complete = false;
+  std::vector<uint32_t> computeCounts;
 
   [[nodiscard]] bool reusable(size_t capacity) const
   {
@@ -62,13 +64,29 @@ struct FirstRoundBlocks
 
   void remember(const std::vector<uint32_t>& requests, bool allDiscovered, size_t capacity)
   {
-    // At capacity the collector may stop early or favor resident pages.
+    // The OpenGL collector can stop reading attachments at capacity.
     // A per-ray limit is different. Replay its exact prefix and let the
     // normal continuation discover the remaining requests after the draw.
     if ((allDiscovered || analytic) && requests.size() < capacity) {
       ids = requests;
       complete = allDiscovered;
     }
+  }
+
+  // Compute reads every group before choosing a cache window. Keep the
+  // ascending IDs and group occupancy independent of any channel's residency.
+  void rememberCompute(std::vector<uint32_t>&& requests, std::span<const uint32_t> counts)
+  {
+    CHECK_EQ(counts.size(), attachments);
+    CHECK(!counts.empty());
+    ids = std::move(requests);
+    complete = counts.back() < 4u;
+    computeCounts.assign(counts.begin(), counts.end());
+  }
+
+  [[nodiscard]] bool reusableForCompute() const
+  {
+    return !ids.empty() && !computeCounts.empty() && (complete || analytic);
   }
 };
 

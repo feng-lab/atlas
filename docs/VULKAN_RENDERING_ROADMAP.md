@@ -3239,6 +3239,186 @@ from 16.79 to 15.54 s and from 16.97 to 15.21 s. Each pair matched all
 50 PNGs, 400 tile visits and 334 paging records. Five additional views
 of the three-channel `0515_3to33` volume matched in both MIP and DVR.
 
+### Sharing work across resident volume channels
+
+Private Vulkan trials against `b6ad7d61` on the M5 Pro used the three-channel
+`slice15_L10_Sum.lsm` at 3840 × 2160. Sharing ray positions while keeping
+three R8 reads reduced median MIP time from 48.42 to 46.52 ms. At steep
+angles that path took 86.12 ms versus 85.16 ms. The larger gain came from
+fetching the channels together. Keep independent strict maxima, depths and
+transfer functions. End a global MIP ray early only when every visible
+channel has saturated.
+
+Median rendering-engine times in ms include completion and readback.
+Each pair ran in opposite orders, excluding two initial frames per run.
+Motion used 38 warm frames, range edits used 24. RG8 used channels 1 and 3.
+
+| Workload | Separate R8 | Packed |
+| --- | ---: | ---: |
+| Two channels, motion | 33.12 | 17.22 |
+| Three channels, motion | 48.40 | 17.34 |
+| Three channels, wider view at sampling rate 1 | 19.91 | 7.99 |
+| Translucent MIP with an opaque slice | 55.22 | 24.00 |
+| Three channels, one range edit per frame, 16 MiB uploads | 59.34 | 37.10 |
+| Same edits in the wider view | 27.88 | 27.22 |
+
+All 182 RG8 and 168 initial RGBA8 MIP buffers matched. The initial
+prototype retained separate textures for slices. A second trial packed
+directly into staging in sections and used one volume allocation. All
+140 buffers matched with 16 or 96 MiB upload limits. Repacking on a range
+edit can consume the entire gain. Visibility and transfer-function changes
+alone should require no upload.
+
+RGBA8 increased this volume from 294 to 392 MiB. One draw avoided 285 MiB
+of logical channel targets at 4K. The pool may retain those targets, and
+smaller views save less. The integrated path uploads whole XY planes in
+batches, checks filtered format support and allocation limits, and leaves
+strict residency budgets and paged images on separate textures.
+
+Sampling the packed texture in three separate DVR draws regressed from
+74.02 to 80.46 ms. One draw with independent opacity accumulation and
+three stable adjacent depth comparisons (1–2, 2–3, 1–2) took 43.20 ms
+against 74.79 ms in three repeated motion sequences. Keep equal depths in
+channel order and apply the existing depth tolerance only during blending.
+
+In a paired repeat of 420 frames, 16 differed with the array-based sort
+inside the combined shader. All matched with the fixed comparisons. Across
+the repeated tests the latter matched 1,281 frames with lookahead and
+156 without. The cause of the intermittent error remains open. We saw
+no such failures in the production compositor. Leave it unchanged.
+
+#### Integrated measurements
+
+Across real and synthetic volumes with one to five channels, the integrated
+Vulkan path matched all 915 reference frames, 352 timing frames and 116
+frames with edits. These include repeated poses. The table covers the
+three-channel volume at 4K on the same M5 Pro, using 11 angles in both
+execution orders. Medians exclude the first two frames of each run and
+include rendering, completion and readback.
+
+| Motion, sampling rate 2 | Separate R8 | Integrated | Time saved |
+| --- | ---: | ---: | ---: |
+| Opaque MIP | 49.03 ms | 18.40 ms | 62.5% |
+| DVR | 75.77 ms | 49.33 ms | 34.9% |
+
+A single-channel synthetic control at 2880 × 1620 stayed within 0.4%
+for both modes after specializing the scalar component. With only one
+channel visible in the three-channel image, MIP went from 17.26 to
+17.83 ms and DVR from 26.06 to 26.96 ms. First use of another component
+coincided with two longer CPU recording times. The same switches in the
+reverse run were quick. With all three display ranges changing, MIP went
+from 82.32 to 54.72 ms and DVR from 108.18 to 83.59 ms. A single edited
+channel still requires uploading the whole packed volume.
+
+#### Resident range edits and upload lifetime
+
+On the Radeon Pro 5600M, the Intel Mac handoff measured about 9% less
+render time on 4K range edits by releasing the old CPU channel while
+the GPU reads its replacement from staging. Apply this to resident R8
+volume replacements. Keep the old packed restore source until every slab
+has succeeded.
+
+On the M5 Pro, the same 24-frame workload with a 4 GiB explicit residency
+budget used separate R8 textures. In both execution orders combined,
+median transfer waits fell from 2.07 to 1.13 ms for one edited channel
+and 6.00 to 3.56 ms for three. Graph times went from 35.87 to 34.70 ms
+and 62.08 to 61.39 ms. The three-channel gain varied by order. All 240
+frames across both layouts, including validation runs, matched by index.
+
+With the automatic budget, a separate native canvas comparison at
+2560 × 1440 measured a median 44 ms to paint one range edit with separate
+textures and 67 ms packed. For 20 steps at 16 ms intervals, the median
+paint counts were 18 and 13 across three launches each. At 8 ms they
+were 10 and 6. Recheck edit latency alongside steady rendering when
+changing packed uploads.
+
+### What a DVR channel represents
+
+Packing lets one fetch supply several signals. Compositing them at each step
+changes which signals obscure others. In a two-channel slab test, a front
+red sample (opacity 128/255) and an opaque rear blue sample belong to one
+channel. An opaque green sample in the other channel lies between them.
+Both OpenGL and Vulkan returned (128, 0, 127) after integrating the channels
+independently. A separate Vulkan experiment combined the signals at each
+position and returned (128, 127, 0). Both methods returned blue in reverse.
+
+For a shared medium, the experiment converted each channel opacity `a` to
+optical depth `-log(1-a)`, weighted colors by optical depth, and applied
+the exponential correction to the sum. Fully opaque contributors shared
+the color equally and suppressed finite contributions at that position.
+This is one possible convention for signals sharing a voxel.
+
+On the same three-channel volume at 1440 × 960, 6° and sampling rate 2,
+this changed 934,632 pixels from independent DVR, including 482,030 with
+an RGB component change above 10 on black. Reversing channel processing
+order changed one component level at one pixel. Sequential alpha compositing
+at each sample changed 376,970 pixels under the same reversal. Component
+maxima were order independent but can assign one marker's opacity to
+another marker's color. These comparisons measure sensitivity to the model.
+Keep independent DVR for existing scenes. Any shared-medium option would
+need consistent semantics across channel counts, backends and paging.
+
+### Sharing traversal across paged channels
+
+Isolated Vulkan draws on the M5 Pro used all three channels of
+`0515_3to33.nim` at 3840 × 2160 and sampling rate 2. Three views
+alternated between a front view, a pan and an oblique view. Each
+configuration ran in both orders. These are median times in ms from
+preview to completed readback over 24 frames with no page transfers.
+The separate preview took about 49 ms for MIP and 76 ms for DVR.
+
+| Mode | Independent draws | Shared traversal, separate R8 caches | Shared traversal, RGBA8 cache |
+| --- | ---: | ---: | ---: |
+| Opaque MIP | 122.15 | 82.84 | 65.53 |
+| DVR | 151.68 | 116.89 | 102.91 |
+
+The shared shaders kept independent channel accumulators. The experiment
+required a complete first fill for every channel, no known empty pages,
+matching sampling grids and unchanged cache generations. The RGBA8 trial
+also checked that all three page directories and tables matched. It built
+an additional texture from the actual uploaded bricks. These timings omit
+its construction. Both trials retained the original submissions and layer
+copies and tested only the final buffer. A production path must preserve
+valid intermediate frames and protect the participating caches together.
+All 152 paired final buffers and 456 channel paging records matched,
+including 32 additional comparisons with Vulkan validation enabled.
+
+The automatic 29 × 25 × 9 grid of padded 64³ bricks needs 4,893.75 MiB for
+three R8 caches or 6,525 MiB for RGBA8 at equal capacity. Raising the
+first channel's display minimum to 120 made 940 of 1,273 requests empty
+in that channel alone. Keep independent caches even for two or four
+channels, where packing avoids padding but still couples empty-page
+tracking and eviction. Evaluate shared traversal
+first for complete, already mapped views. Check cancellation latency and
+the time to the first refined channel as well as time to the final buffer.
+
+### Reusing Vulkan compute discovery under cache pressure
+
+The compute pass reports the full set of requested IDs up to the per-ray
+limit, even when only part of that set fits in memory. Share this first
+list across eligible channels, then choose the fill order separately for
+each channel. This also helps repeated views of a single channel.
+
+On the same M5 Pro and 4K volume, the two panned views requested 1,273
+and 1,197 bricks per channel. A 1,680 MiB residency budget allowed 1,024
+slots per channel. Times below are median ms from the end of preview to
+completed offscreen readback. Both execution orders excluded the first two
+frames, leaving 20 samples per variant for pans and 12 for the fixed view.
+
+| View | Previous | Reuse above capacity |
+| --- | ---: | ---: |
+| Three channels, panning, MIP | 280.32 | 252.46 |
+| Three channels, panning, DVR | 309.11 | 280.38 |
+| One visible channel, fixed view, MIP | 65.96 | 50.75 |
+| Three channels, panning, MIP with automatic budget | 121.42 | 121.55 |
+
+All 184 final buffers and 840 paging records matched the previous path.
+A separate comparison against forced rediscovery matched all 351 ordered
+lists across 71 frames, including truncated ray prefixes, display-range
+changes and resident-first MIP fills. A wide view of the 30 GiB volume
+requested 4,301 bricks for 1,024 slots and required seven rounds in
+both MIP and DVR.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at
