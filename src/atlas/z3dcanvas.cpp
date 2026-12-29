@@ -29,6 +29,7 @@
 #include <QDir>
 #include <QImage>
 #include <QMenu>
+#include <QPainter>
 #include <QPointer>
 #include <QSignalBlocker>
 #include <QThread>
@@ -44,6 +45,67 @@ namespace {
 
 #if !defined(ATLAS_USE_OPENGLWIDGET)
 constexpr qreal kRegionalPixmapZValue = 1.0;
+
+// The source is borrowed until targetSwitchMutex is released. Keep only Qt-owned
+// pixels on the canvas, including when the renderer recycles a mapped Vulkan slot.
+[[nodiscard]] QImage copyCanvasFrame(QGraphicsPixmapItem& item, const Z3DLocalColorBuffer& buffer, size_t guard)
+{
+  constexpr size_t kBytesPerPixel = 4u;
+  CHECK_GT(buffer.width, 2u * guard);
+  CHECK_GT(buffer.height, 2u * guard);
+  CHECK_LE(buffer.width, static_cast<size_t>(std::numeric_limits<int>::max()) / kBytesPerPixel);
+  CHECK_LE(buffer.height, static_cast<size_t>(std::numeric_limits<int>::max()));
+  const bool mapped = buffer.external != nullptr;
+  const size_t rowBytes = buffer.width * kBytesPerPixel;
+  const size_t stride = mapped && buffer.externalStride ? buffer.externalStride : rowBytes;
+  CHECK_GE(stride, rowBytes);
+  CHECK_LE(stride, static_cast<size_t>(std::numeric_limits<int>::max()));
+  if (!mapped) {
+    CHECK_GE(buffer.data.size(), rowBytes * buffer.height);
+  }
+  const uint8_t* const pixels = mapped ? buffer.external : buffer.data.data();
+  const QImage source(pixels + guard * stride + guard * kBytesPerPixel,
+                      static_cast<int>(buffer.width - 2u * guard),
+                      static_cast<int>(buffer.height - 2u * guard),
+                      static_cast<int>(stride),
+                      mapped ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_ARGB32_Premultiplied);
+  CHECK(!source.isNull());
+
+  // Release the item's reference within this UI event. A retained snapshot
+  // must keep its original pixels, so reuse only a unique, same-size image.
+  QImage frame = item.pixmap().toImage();
+  item.setPixmap({});
+  if (frame.size() != source.size() || !frame.isDetached() ||
+      (frame.format() != QImage::Format_ARGB32_Premultiplied && frame.format() != QImage::Format_RGB32)) {
+    if (!mapped) {
+      // OpenGL already uses the display format. Allocate while flipping, but
+      // detach because a one-row flip can still share the renderer's storage.
+      QImage flipped = source.flipped(Qt::Vertical);
+      flipped.detach();
+      return flipped;
+    }
+    frame = QImage(source.size(), QImage::Format_ARGB32_Premultiplied);
+    CHECK(!frame.isNull());
+  } else {
+    // Qt can promote an opaque frame to RGB32. The next frame may have alpha.
+    CHECK(frame.reinterpretAsFormat(QImage::Format_ARGB32_Premultiplied));
+    frame.setDevicePixelRatio(1.0);
+  }
+
+  // Overwrite even fully transparent pixels. Work in physical pixels and
+  // combine any vertical flip with the copy into the display format.
+  {
+    QPainter painter(&frame);
+    CHECK(painter.isActive());
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    if (!mapped || !absl::GetFlag(FLAGS_atlas_vk_copy_yflip_in_shader)) {
+      painter.translate(0, source.height());
+      painter.scale(1, -1);
+    }
+    painter.drawImage(0, 0, source);
+  }
+  return frame;
+}
 #endif
 
 [[nodiscard]] glm::uvec2 physicalCanvasSize(const QSize& logicalSize, qreal devicePixelRatio)
@@ -252,47 +314,27 @@ void Z3DCanvas::renderingFinished()
 #if defined(ATLAS_USE_OPENGLWIDGET)
     m_glWidget->update();
 #else
-    const std::scoped_lock lock(m_engine->targetSwitchMutex());
-    // A queued interactive notification can arrive after an export tile
-    // replaced the ready buffer. Check its presentation flag under the same lock.
-    if (!m_engine->hasNewRenderingFlag()) {
-      return;
+    QImage frame;
+    {
+      const std::scoped_lock lock(m_engine->targetSwitchMutex());
+      // An export tile can replace the ready buffer while this notification is queued.
+      if (!m_engine->hasNewRenderingFlag()) {
+        return;
+      }
+      const auto* const buffer = m_engine->monoReadyLocalBuffer();
+      CHECK(buffer != nullptr);
+      m_engine->clearNewRenderingFlag();
+      // Stereo can finish before a mono frame is available for the pixmap canvas.
+      if (buffer->width == 0u || buffer->height == 0u) {
+        return;
+      }
+      frame = copyCanvasFrame(*m_pixmapItem, *buffer, 0u);
+      VLOG(1) << buffer << " " << buffer->width << " " << buffer->height;
     }
-    auto localBuffer = m_engine->monoReadyLocalBuffer();
-    QImage image;
-    const bool vulkanZeroCopy = localBuffer->external && localBuffer->width > 0 && localBuffer->height > 0;
-    if (vulkanZeroCopy) {
-      // Vulkan zero-copy path: mapped RGBA8 staging
-#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
-      image =
-        QImage(localBuffer->external,
-               static_cast<int>(localBuffer->width),
-               static_cast<int>(localBuffer->height),
-               static_cast<int>(localBuffer->externalStride ? localBuffer->externalStride : localBuffer->width * 4),
-               QImage::Format_RGBA8888_Premultiplied);
-#else
-      image =
-        QImage(localBuffer->external,
-               static_cast<int>(localBuffer->width),
-               static_cast<int>(localBuffer->height),
-               static_cast<int>(localBuffer->externalStride ? localBuffer->externalStride : localBuffer->width * 4),
-               QImage::Format_RGB32); // Fallback; older Qt may lack RGBA8888
-#endif
-    } else {
-      image = QImage(localBuffer->data.data(),
-                     static_cast<int>(localBuffer->width),
-                     static_cast<int>(localBuffer->height),
-                     QImage::Format_ARGB32_Premultiplied);
-    }
-    // If shader y-flip is enabled for Vulkan path, present directly; otherwise flip vertically.
-    auto pixmap = QPixmap::fromImage(
-      (vulkanZeroCopy && absl::GetFlag(FLAGS_atlas_vk_copy_yflip_in_shader)) ? image : image.flipped(Qt::Vertical));
+    auto pixmap = QPixmap::fromImage(std::move(frame));
+    CHECK(!pixmap.isNull());
     pixmap.setDevicePixelRatio(devicePixelRatio());
     m_pixmapItem->setPixmap(pixmap);
-    if (m_engine) {
-      m_engine->clearNewRenderingFlag();
-    }
-    VLOG(1) << localBuffer << " " << localBuffer->width << " " << localBuffer->height;
 #endif
   }
 }
@@ -345,50 +387,23 @@ void Z3DCanvas::presentRegionalRendering(Z3DRenderingEngine* sourceEngine,
     m_regionPixmapItems.push_back(item);
   }
 
-  QPixmap pixmap;
+  QGraphicsPixmapItem* const item = m_regionPixmapItems[regionIndex];
+  CHECK(item != nullptr);
+  QImage frame;
   {
     const std::scoped_lock lock(sourceEngine->targetSwitchMutex());
     const Z3DLocalColorBuffer* const buffer = sourceEngine->monoReadyLocalBuffer();
     CHECK(buffer != nullptr);
     CHECK(buffer->external != nullptr) << "Regional Vulkan presentation requires a mapped color buffer";
-    const uint64_t guardedPixels = 2u * static_cast<uint64_t>(guardPixels);
-    CHECK_GT(buffer->width, guardedPixels);
-    CHECK_GT(buffer->height, guardedPixels);
-    const size_t validWidth = buffer->width - guardedPixels;
-    const size_t validHeight = buffer->height - guardedPixels;
-    CHECK_LE(validWidth, static_cast<size_t>(std::numeric_limits<int>::max()));
-    CHECK_LE(validHeight, static_cast<size_t>(std::numeric_limits<int>::max()));
-    constexpr size_t kBytesPerPixel = 4u;
-    const size_t stride = buffer->externalStride != 0u ? buffer->externalStride : buffer->width * kBytesPerPixel;
-    CHECK_GE(stride, buffer->width * kBytesPerPixel);
-    CHECK_LE(stride, static_cast<size_t>(std::numeric_limits<int>::max()));
-    const size_t guard = guardPixels;
-    const uint8_t* const validPixels = buffer->external + guard * stride + guard * kBytesPerPixel;
-#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
-    const QImage image(validPixels,
-                       static_cast<int>(validWidth),
-                       static_cast<int>(validHeight),
-                       static_cast<int>(stride),
-                       QImage::Format_RGBA8888_Premultiplied);
-#else
-    const QImage image(validPixels,
-                       static_cast<int>(validWidth),
-                       static_cast<int>(validHeight),
-                       static_cast<int>(stride),
-                       QImage::Format_RGB32);
-#endif
-    CHECK(!image.isNull());
-    pixmap =
-      QPixmap::fromImage(absl::GetFlag(FLAGS_atlas_vk_copy_yflip_in_shader) ? image : image.flipped(Qt::Vertical));
+    frame = copyCanvasFrame(*item, *buffer, guardPixels);
   }
 
+  auto pixmap = QPixmap::fromImage(std::move(frame));
   CHECK(!pixmap.isNull());
   const qreal dpr = devicePixelRatio();
   CHECK(std::isfinite(dpr));
   CHECK_GE(dpr, 1.0);
   pixmap.setDevicePixelRatio(dpr);
-  QGraphicsPixmapItem* const item = m_regionPixmapItems[regionIndex];
-  CHECK(item != nullptr);
   item->setPixmap(std::move(pixmap));
   item->setPos(physicalOrigin.x() / dpr, physicalOrigin.y() / dpr);
   item->setVisible(true);

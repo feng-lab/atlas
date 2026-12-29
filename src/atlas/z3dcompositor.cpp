@@ -3878,6 +3878,9 @@ void Z3DCompositor::switchBackend(RenderBackend backendRequest, const std::uniqu
   VLOG(1) << fmt::format("Compositor switching backend to {}", enumToString(backendRequest));
 
   if (previousBackend != backendRequest) {
+    // A queued canvas notification must not consume pixels from the old
+    // backend after its readback mapping or targets have been retired.
+    m_globalParameters.hasNewRendering = false;
     advanceVulkanFinalReadbackOwnerRevision();
     VLOG(1) << "Resetting picking manager render target for backend change";
     m_globalParameters.pickingManager.resetRenderTarget();

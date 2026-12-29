@@ -116,6 +116,7 @@
 
 ABSL_DECLARE_FLAG(nim::RenderBackend, atlas_default_render_backend);
 ABSL_DECLARE_FLAG(bool, atlas_volume_rendering_linear_dvr_opacity);
+ABSL_DECLARE_FLAG(bool, atlas_vk_copy_yflip_in_shader);
 ABSL_DECLARE_FLAG(int32_t, atlas_ddp_max_passes);
 ABSL_DECLARE_FLAG(int32_t, atlas_vk_ddp_cpu_chunk_passes);
 ABSL_DECLARE_FLAG(bool, atlas_vk_ddp_indirect_count);
@@ -252,9 +253,15 @@ TEST(Z3DRenderingEngineTest, VulkanAndOpenGLCanSwitchRepeatedly)
   auto& parameters = engine.globalParas();
   for (int round = 0; round < 2; ++round) {
     for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+      // Leave a frame ready as if the canvas notification were still queued.
+      engine.setOutputSize({128u, 96u});
+      engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+      engine.renderFast();
+      ASSERT_TRUE(engine.hasNewRenderingFlag());
       const auto name = enumToQString(backend);
       parameters.renderBackend.select(name);
       ASSERT_EQ(engine.compositor().rendererBase().activeBackend(), backend);
+      EXPECT_FALSE(engine.hasNewRenderingFlag());
       EXPECT_EQ(Z3DGpuInfo::instance().capsBackend(), backend);
       const auto path = directory.filePath(QStringLiteral("%1-%2.png").arg(name).arg(round));
       ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 128, 96));
@@ -5572,6 +5579,14 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
     QApplication::sendEvent(canvas.viewport(), &event);
     QCoreApplication::sendPostedEvents(&engine, type);
   };
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+  const auto* item = qgraphicsitem_cast<QGraphicsPixmapItem*>(canvas.scene()->items().value(0));
+  ASSERT_NE(item, nullptr);
+  const auto displayed = [&](const QImage& frame) {
+    const bool flip = backend == RenderBackend::OpenGL || !absl::GetFlag(FLAGS_atlas_vk_copy_yflip_in_shader);
+    return (flip ? frame.flipped(Qt::Vertical) : frame).convertToFormat(QImage::Format_ARGB32_Premultiplied);
+  };
+#endif
   const auto preview = [&](QImage& image) {
     frames.clear();
     progress.clear();
@@ -5579,7 +5594,11 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
     ASSERT_FALSE(frames.isEmpty());
     ASSERT_FALSE(progress.isEmpty());
     ASSERT_LT(progress.last().at(0).toInt(), 100);
-    copyReadyFrame(engine, backend, image);
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, image));
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+    EXPECT_EQ(item->pixmap().devicePixelRatio(), canvas.devicePixelRatio());
+    EXPECT_EQ(item->pixmap().toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied), displayed(image));
+#endif
     if (mode == NavigationMode::Immediate) {
       return;
     }
@@ -5601,9 +5620,17 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
     EXPECT_TRUE(errors.isEmpty());
     return;
   }
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+  // A snapshot retained outside the canvas must survive the next same-size update.
+  const QPixmap snapshot = item->pixmap();
+#endif
   mouse(QEvent::MouseMove, 144);
   ASSERT_NO_FATAL_FAILURE(preview(second));
   EXPECT_NE(first, second);
+#if !defined(ATLAS_USE_OPENGLWIDGET)
+  EXPECT_NE(snapshot.cacheKey(), item->pixmap().cacheKey());
+  EXPECT_EQ(snapshot.toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied), displayed(first));
+#endif
   // A final delta on release must update the camera without restarting the motion timer.
   const auto previewEye = engine.camera().get().eye();
   mouse(QEvent::MouseButtonRelease, 152);
@@ -5612,8 +5639,6 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
   ASSERT_TRUE(complete()) << "Release must resume refinement without waiting for the timer";
 
 #if !defined(ATLAS_USE_OPENGLWIDGET)
-  const auto* item = qgraphicsitem_cast<QGraphicsPixmapItem*>(canvas.scene()->items().value(0));
-  ASSERT_NE(item, nullptr);
   ASSERT_FALSE(item->pixmap().isNull());
   const auto originalKey = item->pixmap().cacheKey();
 #endif

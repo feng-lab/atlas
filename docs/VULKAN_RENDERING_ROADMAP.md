@@ -2149,6 +2149,28 @@ fell from 63 to 48 ms and release to final paint rose from 16 to 21 ms. The pagi
 OpenGL controls showed little change in paint rate. All 20 paired keyboard gestures matched
 in final pose and image. These figures exclude an earlier PPLL pair that overlapped GPU tests.
 
+### Qt presentation during 4K camera motion
+
+On the M5 Pro, four paired runs in both orders used a native 3840 × 2160 canvas
+at 2× display scale. Each run panned at 16 and 8 ms input intervals. Times are
+the median of run medians in ms from renderer publication to the end of Qt paint.
+They exclude rendering and display scanout. The volume was the three-channel
+LSM from `testscene4.scene`. Geometry used `testscene2.scene` with PPLL on Vulkan
+and weighted average on OpenGL. Compare within each row.
+
+| Workload | Fresh image | Reuse unshared image |
+| --- | ---: | ---: |
+| Vulkan MIP | 5.54 | 3.86 |
+| Vulkan geometry | 5.00 | 3.13 |
+| OpenGL MIP | 5.22 | 3.21 |
+| OpenGL geometry | 4.57 | 2.53 |
+
+All 48 paired settled images matched. Presentation latency fell in all 16
+pairs. Paint rates during motion changed little. First-frame results were mixed
+on OpenGL. Keep Qt's opacity detection because skipping it made opaque geometry
+more expensive to paint. Repeat on other window systems and on distinct GPUs
+for regional presentation.
+
 ### Stereo refinement and capture
 
 On the M5 Pro, switching from mono to full side-by-side and back at 960 × 540 per eye

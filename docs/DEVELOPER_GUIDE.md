@@ -1607,12 +1607,12 @@ Canvas and Lifecycle
 - The UI thread owns every `QGraphicsPixmapItem` mutation. Direct presentation uses the existing full-frame pixmap.
   Fixed-region Vulkan presentation uses one persistent pixmap item per observed region index, overlaid on the latest direct
   pixmap so regions without a current result retain a full-frame underlay.
+- Direct and regional presentation copy the valid pixels into canvas-owned storage under the source engine's
+  target-switch mutex. The renderer may reuse the readback buffer as soon as the copy finishes. Backend switches
+  clear pending frame readiness under the same lock before retiring the old buffers.
+- The UI thread creates and installs the pixmap after unlocking. Reuse only unshared storage and overwrite every
+  pixel, including transparent ones. Keep replacement within one UI event so a paint cannot see a cleared item.
 - A regional completion notification carries an attached presentation source, region index, and fixed-region geometry.
-  While regional presentation and the source remain attached, the UI thread locks the source engine's existing
-  target-switch mutex, crops the guard from the current mapped ready buffer, creates a temporary `QImage` view, and converts
-  it to the region's `QPixmap`. `QImage` and `QPixmap` remain canvas-owned presentation details; the rendering engine stores
-  neither. The conversion completes while the buffer is protected, and the resulting pixmap owns its pixels. The engine and
-  worker pool retain no presentation image or full-frame assembly.
   Different regions may temporarily show different sizes, progressive levels, or successive render states. Before resize,
   stereo, capture, or another nonregional operation reuses those source buffers with different geometry, the rendering
   thread retires the current presentation attachment. Queued old notifications drop, an in-progress conversion completes,
