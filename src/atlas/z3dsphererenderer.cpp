@@ -40,6 +40,8 @@ void Z3DSphereRenderer::setData(std::vector<glm::vec4>* pointAndRadiusInput,
   m_pointAndRadius.clear();
   m_specularAndShininess.clear();
   m_indexs.clear();
+  m_pointAndRadius.reserve(pointAndRadiusInput->size() * kSphereVerticesPerInstance);
+  m_indexs.reserve(pointAndRadiusInput->size() * kSphereIndicesPerInstance);
   GLuint indices[6] = {0, 1, 2, 2, 1, 3};
   GLuint quadIdx = 0;
   for (auto pr : *pointAndRadiusInput) {
@@ -53,6 +55,7 @@ void Z3DSphereRenderer::setData(std::vector<glm::vec4>* pointAndRadiusInput,
     quadIdx++;
   }
   if (specularAndShininessInput) {
+    m_specularAndShininess.reserve(specularAndShininessInput->size() * kSphereVerticesPerInstance);
     for (auto ss : *specularAndShininessInput) {
       m_specularAndShininess.push_back(ss);
       m_specularAndShininess.push_back(ss);
@@ -93,6 +96,7 @@ void Z3DSphereRenderer::setData(std::vector<glm::vec4>* pointAndRadiusInput,
 void Z3DSphereRenderer::setDataColors(std::vector<glm::vec4>* pointColorsInput)
 {
   m_pointColors.clear();
+  m_pointColors.reserve(pointColorsInput->size() * kSphereVerticesPerInstance);
   for (auto color : *pointColorsInput) {
     m_pointColors.push_back(color);
     m_pointColors.push_back(color);
@@ -112,6 +116,7 @@ void Z3DSphereRenderer::setDataPickingColors(std::vector<glm::vec4>* pointPickin
   if (!pointPickingColorsInput) {
     return;
   }
+  m_pointPickingColors.reserve(pointPickingColorsInput->size() * kSphereVerticesPerInstance);
   for (auto color : *pointPickingColorsInput) {
     m_pointPickingColors.push_back(color);
     m_pointPickingColors.push_back(color);
@@ -699,14 +704,10 @@ void Z3DSphereRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, 
 void Z3DSphereRenderer::appendDefaultColors()
 {
   if (m_pointColors.size() < m_pointAndRadius.size()) {
-    for (size_t i = m_pointColors.size(); i < m_pointAndRadius.size(); ++i) {
-      m_pointColors.emplace_back(0.f, 0.f, 0.f, 1.f);
-    }
+    m_pointColors.resize(m_pointAndRadius.size(), glm::vec4(0.f, 0.f, 0.f, 1.f));
   }
   if (m_useDynamicMaterial && m_specularAndShininess.size() < m_pointAndRadius.size()) {
-    for (size_t i = m_specularAndShininess.size(); i < m_pointAndRadius.size(); ++i) {
-      m_specularAndShininess.emplace_back(1.f, 1.f, 1.f, 10.f);
-    }
+    m_specularAndShininess.resize(m_pointAndRadius.size(), glm::vec4(1.f, 1.f, 1.f, 10.f));
   }
 }
 

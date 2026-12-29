@@ -93,6 +93,13 @@ bool isDedicatedExport()
   return absl::GetFlag(FLAGS_run_export_3d_scene) || absl::GetFlag(FLAGS_run_export_3d_animation);
 }
 
+// Stereo renders left then right without dispatching input between eyes.
+// The single picking target has always described the right eye of the pair.
+bool needsPicking(Z3DEye eye)
+{
+  return eye != LeftEye && !isDedicatedExport();
+}
+
 // Called only between submissions. A refusal here can safely subdivide the
 // export. Once a Vulkan frame is open, a failed submission is never retried.
 void checkTransparencyBudget(Z3DRendererVulkanBackend& backend,
@@ -1807,9 +1814,10 @@ double Z3DCompositor::processGL(Z3DEye eye)
     CHECK_GL_ERROR
   }
 
-  if (!isDedicatedExport()) {
+  if (needsPicking(eye)) {
     ensurePickingTarget(m_monoCurrentTarget->renderTarget->size());
-    if (filters.empty() && !showHandleFilters.empty()) {
+    // Deselecting the last volume handle must also clear its color and depth.
+    if (filters.empty()) {
       pickingManager().bindTarget();
       pickingManager().clearTarget();
       for (auto& showHandleFilter : showHandleFilters) {
@@ -1817,7 +1825,7 @@ double Z3DCompositor::processGL(Z3DEye eye)
         showHandleFilter->renderHandlePicking(eye);
       }
       pickingManager().releaseTarget();
-    } else if (showHandleFilters.empty() && !filters.empty()) {
+    } else if (showHandleFilters.empty()) {
       pickingManager().bindTarget();
       pickingManager().clearTarget();
       for (auto geomFilter : filters) {
@@ -1827,7 +1835,7 @@ double Z3DCompositor::processGL(Z3DEye eye)
         }
       }
       pickingManager().releaseTarget();
-    } else if (!filters.empty() && !showHandleFilters.empty()) {
+    } else {
       auto pickSize = pickingManager().renderTarget().size();
       auto leaseHandles = m_rendererBase.scratchPool().acquireTempRenderTarget2D(pickSize);
       // VLOG(1) << "lease acquired";
@@ -3007,7 +3015,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     renderAxisVulkan(eye, *outLease, script);
   }
 
-  if (!exporting) {
+  if (needsPicking(eye)) {
     // Match GL behavior: picking targets are always output-sized and must not
     // depend on the supersampling mode. When supersampling is enabled, the
     // compositor viewport is temporarily set to the supersampled size; Vulkan

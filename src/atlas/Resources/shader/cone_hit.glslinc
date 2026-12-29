@@ -15,8 +15,6 @@ bool atlasConeHit(vec3 point, vec3 ray, vec3 base, vec3 top, mat3 basis, vec3 sh
   float radius = shape.x + p.z * slope;
   float dr = v.z * slope;
   float a = dot(v.xy, v.xy) - dr * dr;
-  float b = dot(p.xy, v.xy) - radius * dr;
-  float c = dot(p.xy, p.xy) - radius * radius;
   // Expand b² - a*c in terms of perpendicular distances. For a long
   // oblique cylinder the two original terms can dwarf the radius.
   vec2 transverse = radius * v.xy - dr * p.xy;
@@ -31,11 +29,17 @@ bool atlasConeHit(vec3 point, vec3 ray, vec3 base, vec3 top, mat3 basis, vec3 sh
   // When looking down the cone inside its opening angle, the large
   // end hides the side. An axial cylinder ray can only hit a cap.
   bool throughTop = caps != 0 && a <= 0.0 && v.z < 0.0;
+  // Positive a always enters the side test below. Reject its misses before
+  // computing b and c, keeping the cap and linear cases on the original path.
+  if (a > 0.0 && d < 0.0)
+    return false;
+  float b = dot(p.xy, v.xy) - radius * dr;
   if (!throughTop && (a != 0.0 || b != 0.0)) {
     if (d < 0.0)
       return false;
     // Use the product of the roots to avoid subtracting nearly equal
     // terms. A ray parallel to a generator leaves a linear equation.
+    float c = dot(p.xy, p.xy) - radius * radius;
     float root = sqrt(d);
     float t = a == 0.0 ? -0.5 * c / b : (b < 0.0 ? c / (-b + root) : (-b - root) / a);
     float z = p.z + t * v.z;

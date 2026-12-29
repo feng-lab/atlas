@@ -1534,6 +1534,16 @@ changes.
   execution orders improved. These measurements include the per-pixel bounds checks.
   In four Qt drag replays per build at 840 × 632, median input-to-paint time fell
   from 49.6 to 42.4 ms for rotation and 69.9 to 64.5 ms for pan.
+- [x] **Skip unused cone coefficients on misses.** For a positive quadratic
+  coefficient the side test always runs, so a negative discriminant can reject the
+  ray before computing the other two coefficients. On the M5 Pro at 3840 × 2160,
+  mean renderer time in `testscene2.scene` went from 25.09 to 24.86 ms with Vulkan
+  PPLL, a small difference within run variation. With all SWCs at half opacity
+  it went from 35.04 to 34.37 ms. Weighted average on the original scene went from
+  20.61 to 20.25 ms on Vulkan and 24.17 to 23.48 ms on OpenGL. Each comparison
+  used four pairs of runs, two per order, with picking enabled and Qt presentation
+  excluded. All 328 image pairs matched across pans, perspective orbits and
+  orthographic orbits.
 - [x] **Reuse PPLL counters after the scan.** Keeping offsets fixed saves the separate
   cursor buffer and clear. In the M5 Pro mesh scene at 1280 × 960 with 2×2 antialiasing,
   the estimated requirement fell from 401.13 to 382.38 MiB. A 392 MiB budget allowed one
@@ -1588,6 +1598,35 @@ changes.
   allocation shifted the next frame's output attachments into another memory block and changed
   picking time. The final copy was negligible. Dedicated scene and animation exports now skip
   picking on both backends. Desktop screenshots and interactive tiles retain it.
+- [x] **Prepare SWC geometry on first use.** With 201 trees and three meshes in
+  `testscene2.scene`, the initial capacity of SWC drawing vectors fell from 1,133 to
+  346 MiB. Single-color endpoints shared one buffer, saving 69.25 MiB of Vulkan
+  staging across drawing and picking. On the M5 Pro at 3840 × 2160, first-frame
+  renderer medians fell from 383 to 224 ms with Vulkan PPLL and from 653 to 498 ms
+  with OpenGL weighted average. Four pairs per backend alternated execution order,
+  excluding scene loading and Qt presentation. With export picking disabled, first
+  frames fell from 294 to 195 ms and from 534 to 434 ms respectively, excluding file
+  encoding. Warm orbit times changed by less than 0.3 ms. All 112 eye images, 96
+  resolved picking maps and 96 depth maps matched.
+  The first switch of every tree to Line took longer (67 to 95 ms on Vulkan).
+  Across the 24-frame mode and color sequence, total rendering time fell by 24%
+  on Vulkan and 11% on OpenGL in two paired runs. After visiting every mode, the
+  neuron-only scene retained 608 MiB of vector capacity.
+- [x] **Draw the shared stereo picking target once.** The right eye overwrote the
+  left eye before any input could read it. With the cone change held fixed, mean
+  3840 × 2160 per-eye stereo pair time on the M5 Pro fell from 49.27 to 42.53 ms
+  in `testscene2.scene` with Vulkan PPLL and from 47.54 to 43.12 ms with OpenGL
+  weighted average. With all SWCs at half opacity, Vulkan PPLL went from 68.50 to
+  61.90 ms. Each comparison used four paired runs in balanced order without Qt
+  presentation. Mono geometry means changed by less than 0.1 ms. Across 144 orbit
+  views the combined changes preserved all 264 eye images and every picking ID
+  and depth buffer. Clearing stale OpenGL handles on an empty pass cost 0.11 ms
+  per 4K preview of the 30 GiB volume.
+
+  A separate Vulkan cone picking specialization saved 0.25 ms of GPU time.
+  Removing the meshes exposed 15 changed depth samples across 48 tree-only
+  perspective views despite identical object IDs. Keep the shared intersection
+  shader and compare both picking attachments when testing future variants.
 - [ ] Repeat the compact PPLL and local sorting comparisons on a discrete GPU.
   Measure transparency and picking separately and warm every frame in flight.
 - [x] **Compare separate PPLL color, depth and sort arrays.** Keep the 24-byte

@@ -8,6 +8,7 @@
 
 #include "zcommandlineflags.h"
 
+#include <algorithm>
 #include <utility>
 
 ABSL_FLAG(
@@ -24,6 +25,35 @@ namespace {
 
 constexpr size_t kWideLineVerticesPerSegment = 4;
 constexpr size_t kWideLineIndicesPerSegment = 6;
+
+size_t lineSegmentCount(size_t vertices, bool strip)
+{
+  return strip && vertices > 0 ? vertices - 1 : vertices / 2;
+}
+
+// Wide lines use a quad per segment. Its four vertices share the same
+// endpoints. Picking only uses the first endpoint's color.
+template<class T>
+void expandWideLineAttribute(const std::vector<T>& source,
+                             size_t segments,
+                             bool strip,
+                             std::vector<T>& first,
+                             std::vector<T>* second = nullptr)
+{
+  CHECK_LE(segments, lineSegmentCount(source.size(), strip));
+  first.resize(segments * kWideLineVerticesPerSegment);
+  if (second) {
+    second->resize(first.size());
+  }
+  for (size_t i = 0; i < segments; ++i) {
+    const size_t src = strip ? i : 2 * i;
+    const size_t dst = i * kWideLineVerticesPerSegment;
+    std::fill_n(first.data() + dst, kWideLineVerticesPerSegment, source[src]);
+    if (second) {
+      std::fill_n(second->data() + dst, kWideLineVerticesPerSegment, source[src + 1]);
+    }
+  }
+}
 
 } // namespace
 
@@ -144,7 +174,8 @@ void Z3DLineRenderer::setDataColors(std::vector<glm::vec4> lineColorsInput)
   m_hasExplicitColors = !m_lineColors.empty();
 
   ensureLineColorStorage();
-  refreshSmoothLinePayloads();
+  const size_t segments = m_hasExplicitColors ? m_smoothLineP0s.size() / kWideLineVerticesPerSegment : 0;
+  expandWideLineAttribute(m_lineColors, segments, m_isLineStrip, m_smoothLineP0Colors, &m_smoothLineP1Colors);
 
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglRenderer();
@@ -180,7 +211,8 @@ void Z3DLineRenderer::setDataPickingColors(std::vector<glm::vec4> linePickingCol
 {
   m_linePickingColors = std::move(linePickingColorsInput);
   syncPickingColorCount();
-  refreshSmoothLinePayloads();
+  const size_t segments = m_linePickingColors.empty() ? 0 : m_smoothLineP0s.size() / kWideLineVerticesPerSegment;
+  expandWideLineAttribute(m_linePickingColors, segments, m_isLineStrip, m_smoothLinePickingColors);
 
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglPickingRenderer();
@@ -194,13 +226,7 @@ void Z3DLineRenderer::setDataPickingColors(std::vector<glm::vec4> linePickingCol
 
 void Z3DLineRenderer::clearPickingColors()
 {
-  m_linePickingColors.clear();
-  refreshSmoothLinePayloads();
-
-#if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
-  invalidateOpenglPickingRenderer();
-#endif
-  m_pickingDataChanged = true;
+  setDataPickingColors(std::vector<glm::vec4>{});
 }
 
 void Z3DLineRenderer::setRoundCap(bool v)
@@ -318,95 +344,34 @@ void Z3DLineRenderer::refreshSmoothLinePayloads()
     return;
   }
 
-  m_smoothLineP0s.clear();
-  m_smoothLineP1s.clear();
-  m_smoothLineP0Colors.clear();
-  m_smoothLineP1Colors.clear();
-  m_smoothLinePickingColors.clear();
+  const size_t segments = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
+  expandWideLineAttribute(m_linePositions, segments, m_isLineStrip, m_smoothLineP0s, &m_smoothLineP1s);
+  expandWideLineAttribute(m_lineColors,
+                          m_hasExplicitColors ? segments : 0,
+                          m_isLineStrip,
+                          m_smoothLineP0Colors,
+                          &m_smoothLineP1Colors);
+  expandWideLineAttribute(m_linePickingColors,
+                          m_linePickingColors.empty() ? 0 : segments,
+                          m_isLineStrip,
+                          m_smoothLinePickingColors);
+
+  constexpr GLuint quadIndices[kWideLineIndicesPerSegment] = {0, 1, 2, 2, 1, 3};
+  constexpr float cornerFlags[kWideLineVerticesPerSegment] = {0 << 4 | 0, 2 << 4 | 0, 0 << 4 | 2, 2 << 4 | 2};
   m_indexs.clear();
-
-  const size_t vertexCount = m_linePositions.size();
-  if (vertexCount < 2) {
-    m_allFlags.clear();
-    return;
-  }
-
-  ensureLineColorStorage();
-  syncPickingColorCount();
-
-  constexpr GLuint quadIndices[6] = {0, 1, 2, 2, 1, 3};
-  constexpr float cornerFlags[4] = {0 << 4 | 0, 2 << 4 | 0, 0 << 4 | 2, 2 << 4 | 2};
-
-  const bool emitColors = m_hasExplicitColors;
-  const bool emitPicking = !m_linePickingColors.empty();
-
-  GLuint quadIdx = 0;
-  auto pushSegment = [&](size_t idx0, size_t idx1) {
-    const glm::vec3& p0 = m_linePositions[idx0];
-    const glm::vec3& p1 = m_linePositions[idx1];
-
-    m_smoothLineP0s.push_back(p0);
-    m_smoothLineP0s.push_back(p0);
-    m_smoothLineP0s.push_back(p0);
-    m_smoothLineP0s.push_back(p0);
-
-    m_smoothLineP1s.push_back(p1);
-    m_smoothLineP1s.push_back(p1);
-    m_smoothLineP1s.push_back(p1);
-    m_smoothLineP1s.push_back(p1);
-
+  m_indexs.reserve(segments * kWideLineIndicesPerSegment);
+  for (size_t i = 0; i < segments; ++i) {
+    const auto base = static_cast<GLuint>(i * kWideLineVerticesPerSegment);
     for (GLuint idx : quadIndices) {
-      m_indexs.push_back(idx + quadIdx * 4);
-    }
-    ++quadIdx;
-
-    if (emitColors) {
-      const glm::vec4& c0 = m_lineColors[idx0];
-      const glm::vec4& c1 = m_lineColors[idx1];
-      m_smoothLineP0Colors.push_back(c0);
-      m_smoothLineP0Colors.push_back(c0);
-      m_smoothLineP0Colors.push_back(c0);
-      m_smoothLineP0Colors.push_back(c0);
-
-      m_smoothLineP1Colors.push_back(c1);
-      m_smoothLineP1Colors.push_back(c1);
-      m_smoothLineP1Colors.push_back(c1);
-      m_smoothLineP1Colors.push_back(c1);
-    }
-
-    if (emitPicking) {
-      const glm::vec4& pick0 = m_linePickingColors[idx0];
-      m_smoothLinePickingColors.push_back(pick0);
-      m_smoothLinePickingColors.push_back(pick0);
-      m_smoothLinePickingColors.push_back(pick0);
-      m_smoothLinePickingColors.push_back(pick0);
-    }
-  };
-
-  if (m_isLineStrip) {
-    for (size_t i = 1; i < vertexCount; ++i) {
-      pushSegment(i - 1, i);
-    }
-  } else {
-    for (size_t i = 0; i + 1 < vertexCount; i += 2) {
-      pushSegment(i, i + 1);
+      m_indexs.push_back(idx + base);
     }
   }
 
   const size_t targetSize = m_smoothLineP0s.size();
   const size_t previousSize = m_allFlags.size();
   m_allFlags.resize(targetSize);
-  for (size_t i = previousSize; i < targetSize; i += 4) {
-    m_allFlags[i] = cornerFlags[0];
-    if (i + 1 < targetSize) {
-      m_allFlags[i + 1] = cornerFlags[1];
-    }
-    if (i + 2 < targetSize) {
-      m_allFlags[i + 2] = cornerFlags[2];
-    }
-    if (i + 3 < targetSize) {
-      m_allFlags[i + 3] = cornerFlags[3];
-    }
+  for (size_t i = previousSize; i < targetSize; i += kWideLineVerticesPerSegment) {
+    std::copy_n(cornerFlags, kWideLineVerticesPerSegment, m_allFlags.data() + i);
   }
 }
 
@@ -451,8 +416,7 @@ void Z3DLineRenderer::buildWideLineGeometry(std::vector<LineWideVertex>& outVert
 
 LinePayload Z3DLineRenderer::buildLinePayload(bool picking) const
 {
-  const size_t totalSegmentCount =
-    m_isLineStrip ? (m_linePositions.size() > 1 ? (m_linePositions.size() - 1) : 0u) : (m_linePositions.size() / 2);
+  const size_t totalSegmentCount = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
   return buildLinePayload(picking, 0, totalSegmentCount, 0u);
 }
 
@@ -541,8 +505,7 @@ LinePayload Z3DLineRenderer::buildLinePayload(bool picking,
 
 RenderBatch Z3DLineRenderer::buildRenderBatch(Z3DEye eye, bool picking) const
 {
-  const size_t totalSegmentCount =
-    m_isLineStrip ? (m_linePositions.size() > 1 ? (m_linePositions.size() - 1) : 0u) : (m_linePositions.size() / 2);
+  const size_t totalSegmentCount = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
   return buildRenderBatch(eye, picking, 0, totalSegmentCount, 0u);
 }
 
@@ -936,8 +899,7 @@ void Z3DLineRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bo
   const size_t maxStreamBytes = renderBackend->maxMonolithicGeometryStreamBytes();
   const size_t preferredSegmentBudget =
     std::max<size_t>(1, static_cast<size_t>(absl::GetFlag(FLAGS_atlas_line_preferred_segment_budget_per_segment)));
-  const size_t totalSegmentCount =
-    m_isLineStrip ? (m_linePositions.size() > 1 ? (m_linePositions.size() - 1) : 0u) : (m_linePositions.size() / 2);
+  const size_t totalSegmentCount = lineSegmentCount(m_linePositions.size(), m_isLineStrip);
 
   auto rangeFitsHardLimit = [&](size_t segmentCount) {
     if (maxStreamBytes == std::numeric_limits<size_t>::max()) {

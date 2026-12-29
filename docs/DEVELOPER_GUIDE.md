@@ -230,6 +230,10 @@ GUI Integration
     an ID, and rebuilding the node array can reuse an address for a different node.
   - Aliases share the tree and selection. Each view owns its editing mode and coordinate transform.
     End persistent edits on the old view before changing the context menu target to another view.
+  - Build 3D drawing data as each mode needs it. Invalidate every prepared mode and its picking
+    tokens when the tree changes. Only Sphere mode picks individual nodes. Connecting lines and
+    Normal mode spheres pick the tree, including isolated roots. Compare resolved picks across
+    renders because token colors depend on registration order.
   - The SWC node context menu is built from `ZSwcPack` and shared between 2D and 3D views, with view-specific wrappers as needed
     (`src/atlas/zswcpack.*`, `src/atlas/zswcfilter.*`, `src/atlas/z3dcanvas.*`).
 
@@ -1085,6 +1089,8 @@ Vulkan Pipeline Invariants
   - Geometry cache keys are pass-invariant and exclude `picking`, so immutable streams like axes, centers, radii, flags, and indices are shared between normal and picking passes.
   - Thin lines keep `lineStrip` in both geometry and appearance keys because the topology and synthetic index stream differ between strip and segment draws.
   - Appearance cache keys still keep `picking` and any material-layout dimension (for example `dynamicMaterial`) because those streams genuinely differ between passes.
+  - Cone endpoints with identical colors share one allocation bound twice. Recheck the color
+    layout on reuse, since a gradient can replace a solid color without changing the vertex count.
   - Draws may bind mixed sources in one submission: static geometry with upload-backed appearance, upload-backed geometry with static appearance, or both static. This preserves correctness while avoiding duplicate geometry uploads during picking warmup.
   - If one pass in the current submission has already queued upload->static copies for a geometry or appearance key, later passes reuse the remembered upload slices for that key until the deferred copies flush. This avoids rebinding stale statics or restaging the same sub-stream twice before the next submission.
   - Before growing a new device-local static arena segment, the backend consults the best-effort device-local heap budget and may evict cold cached `streamKey`s from the mesh/line/cone/sphere/ellipsoid static caches. Streams already touched in the current submission are protected from pressure eviction so recording does not invalidate work already bound this frame.
@@ -2232,6 +2238,9 @@ Stereo and Screenshots
 - Geometry picking uses top-left widget coordinates. After device scaling, convert to bottom-left
   attachment rows with `height - 1 - y` for object, depth and neighborhood queries. Camera helpers
   use window depth in [0, 1]. Only OpenGL needs a conversion between that range and clip-space Z/W.
+  Stereo shares one picking target for the right eye. The engine completes both eyes before
+  dispatching input. Clear the target to an empty hit and far depth even when the last geometry
+  or transform handle disappears.
 - Select runtime mesh detail once for both eyes before cropping the frame. Include chunks visible to either
   eye and use the finer requested detail where both see a chunk. Resolve parent fallback on that shared
   selection so a coarse parent cannot overlap detail requested by the other eye.

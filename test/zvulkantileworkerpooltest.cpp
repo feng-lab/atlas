@@ -4632,6 +4632,11 @@ void runSwcClippingSmoke(RenderBackend backend)
   ASSERT_EQ(reference.size(), QSize(2 * size, size));
   EXPECT_GT(qAlpha(reference.pixel(center, center)), 0);
   EXPECT_EQ(qAlpha(reference.pixel(size + center, center)), 0);
+  // Stereo has one picking target. It must describe the right eye, even
+  // when the previous mono frame and the left eye both hit the tree.
+  auto& picking = engine.globalParas().pickingManager;
+  EXPECT_EQ(picking.objectAtWidgetPos({center, center}), nullptr);
+  EXPECT_EQ(picking.depthAtWidgetPos({center, center}), 1.f);
   const auto tiled = directory.filePath(QStringLiteral("clipping-tiles.png"));
   ASSERT_TRUE(engine.takeFixedSizeScreenShot(tiled, size, size, stereo, 65, 4));
   EXPECT_EQ(QImage(tiled), reference);
@@ -7476,6 +7481,169 @@ void setOrthographicTestView(Z3DRenderingEngine& engine, float eyeZ)
   engine.camera().set(camera);
 }
 
+void runSwcModeSwitchSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_cone_preferred_instance_budget_per_segment", "1"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  ZSwc swc;
+  auto root = swc.appendRoot(SwcNode(1, 1, 64., 48., 48., 5., -1));
+  swc.appendChild(root, SwcNode(2, 3, 32., 48., 48., 4., 1));
+  swc.appendChild(root, SwcNode(3, 3, 96., 48., 48., 6., 1));
+  const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("switch.swc"));
+  auto& pack = doc.swcDoc().swcPack(id);
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+  setOrthographicTestView(engine, -134.f);
+  engine.globalParas().setDevicePixelRatio(1.f);
+  engine.read(json::object{
+    {"Compositor", json::object{{"Show Axis Bool", false}, {"Show Background Bool", false}}}
+  });
+  json::object state;
+  engine.write(id, state);
+  state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Color Vec4"] = json::array{0., 1., 0., 1.};
+  state["Root Color Vec4"] = json::array{0., 0., 1., 1.};
+  state["Leaf Color Vec4"] = json::array{1., 0., 0., 1.};
+  const auto path = directory.filePath(QStringLiteral("switch.png"));
+  auto& picking = engine.globalParas().pickingManager;
+  const auto draw = [&](const char* mode, const char* colorMode) {
+    SCOPED_TRACE(mode);
+    SCOPED_TRACE(colorMode);
+    state["Rendering Mode StringIntOption"] = mode;
+    state["Color Mode StringIntOption"] = colorMode;
+    engine.read(id, state);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    const QImage first(path);
+    ASSERT_EQ(first.size(), QSize(320, 240));
+    engine.compositor().invalidateResult();
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    EXPECT_EQ(QImage(path), first);
+  };
+
+  // Change the number of color streams at fixed vertex count. The two
+  // segments have opposite radius order, but both leaves must be red.
+  draw("Normal", "Single Color");
+  const QImage reference(path);
+  EXPECT_GT(qGreen(reference.pixel(120, 120)), qRed(reference.pixel(120, 120)));
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack);
+  draw("Normal", "Topology");
+  const QImage gradient(path);
+  for (int sign : {-1, 1}) {
+    const auto inner = gradient.pixel(160 + sign * 20, 120);
+    const auto outer = gradient.pixel(160 + sign * 60, 120);
+    EXPECT_GT(qBlue(inner), qRed(inner));
+    EXPECT_GT(qRed(outer), qBlue(outer));
+  }
+  draw("Normal", "Single Color");
+  EXPECT_EQ(QImage(path), reference);
+  draw("Cylinder", "Single Color");
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({120, 120}).object, &pack);
+  for (const char* mode : {"Line", "Sphere"}) {
+    draw(mode, "Single Color");
+    // The one-pixel connector picks the tree even when nodes are editable.
+    const auto hits = picking.sortPickingObjectsByDistanceToPos({120, 120}, 2);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits.front().object, &pack);
+  }
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack.decomposedNodes().front());
+  draw("Normal", "Single Color");
+  EXPECT_EQ(QImage(path), reference);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack);
+
+  // Revisit the node colors, then replace the tree with one of the same
+  // size. Both the active and inactive modes must forget the previous nodes.
+  draw("Sphere", "Single Color");
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack.decomposedNodes().front());
+  ZSwc moved;
+  auto shifted = moved.appendRoot(SwcNode(1, 1, 64., 72., 48., 5., -1));
+  moved.appendChild(shifted, SwcNode(2, 3, 32., 72., 48., 4., 1));
+  moved.appendChild(shifted, SwcNode(3, 3, 96., 72., 48., 6., 1));
+  pack.replaceSwcWithUndo(QStringLiteral("Move"), std::move(moved));
+  for (const char* mode : {"Sphere", "Normal"}) {
+    draw(mode, "Single Color");
+    EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, nullptr);
+    EXPECT_EQ(qAlpha(QImage(path).pixel(120, 120)), 0);
+  }
+  pack.undoStack()->undo();
+  draw("Normal", "Single Color");
+  EXPECT_EQ(QImage(path), reference);
+}
+
+TEST(Z3DGeometryTest, VulkanSwcModeSwitchPreservesColorsAndPicking)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the SWC mode switch smoke";
+  }
+  runSwcModeSwitchSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, OpenGLSwcModeSwitchPreservesColorsAndPicking)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the SWC mode switch smoke";
+  }
+  runSwcModeSwitchSmoke(RenderBackend::OpenGL);
+}
+
+void runVolumeHandlePickingSmoke(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  ZDoc doc;
+  const auto source = directory.filePath(QStringLiteral("volume.tif"));
+  ZImg volume(ZImgInfo(128, 96, 96));
+  volume.fill(128);
+  volume.save(source, FileFormat::Tiff);
+  QString error;
+  const auto id = doc.imgDoc().loadFile(source, error);
+  ASSERT_NE(id, 0u) << error.toStdString();
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  setOrthographicTestView(engine, -134.f);
+  auto& picking = engine.globalParas().pickingManager;
+  const auto path = directory.filePath(QStringLiteral("volume.png"));
+  // There are no geometry filters. The handle stays registered even when
+  // hidden, so a stale color would still resolve to a live object.
+  for (bool selected : {true, false, true}) {
+    SCOPED_TRACE(selected);
+    doc.setObjSelected(id, selected);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    const glm::ivec2 center(160, 120);
+    EXPECT_EQ(picking.objectAtWidgetPos(center) != nullptr, selected);
+    EXPECT_EQ(picking.sortPickingObjectsByDistanceToPos(center, 0).empty(), !selected);
+    if (selected) {
+      EXPECT_LT(picking.depthAtWidgetPos(center), 1.f);
+    } else {
+      EXPECT_EQ(picking.depthAtWidgetPos(center), 1.f);
+    }
+  }
+}
+
+TEST(Z3DGeometryTest, OpenGLClearsHiddenVolumeHandles)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the volume picking smoke";
+  }
+  runVolumeHandlePickingSmoke(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanClearsHiddenVolumeHandles)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the volume picking smoke";
+  }
+  runVolumeHandlePickingSmoke(RenderBackend::Vulkan);
+}
+
 void runTwoVolumeTransparencySmoke(RenderBackend backend)
 {
   auto ownedApplication = makeSmokeTestApplicationIfNeeded(backend);
@@ -9589,6 +9757,56 @@ TEST(Z3DGeometryTest, VulkanTiledMeshSwitchesClippingAndReusesUploads)
   check(0, true, false, true);
   check(0, true, false, true);
   EXPECT_GT(staged, 0u);
+}
+
+TEST(Z3DGeometryTest, WideLineColorUpdatesPreserveSegmentEndpoints)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the wide line smoke";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded(RenderBackend::Vulkan);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  const std::vector<glm::vec3> points{
+    {1, 2, 3},
+    {4, 5, 6},
+    {7, 8, 9}
+  };
+  const std::vector<glm::vec4> colors{
+    {1, 0, 0, 1},
+    {0, 1, 0, 1},
+    {0, 0, 1, 1}
+  };
+  for (bool strip : {false, true}) {
+    SCOPED_TRACE(strip);
+    Z3DLineRenderer lines(engine.compositor().rendererBase());
+    lines.setLineStrip(strip);
+    lines.setDataColors(colors);
+    lines.setData(points);
+    std::vector<LineWideVertex> vertices;
+    std::vector<uint32_t> indices;
+    const size_t count = strip ? 2 : 1;
+    for (bool recolor : {false, true}) {
+      if (recolor) {
+        lines.setDataColors(std::vector<glm::vec4>{colors[2], colors[1], colors[0]});
+        lines.setDataPickingColors(colors);
+        lines.clearPickingColors();
+      }
+      lines.buildWideLineGeometry(vertices, indices);
+      ASSERT_EQ(vertices.size(), 4 * count);
+      ASSERT_EQ(indices.size(), 6 * count);
+      for (size_t i = 0; i < vertices.size(); ++i) {
+        const size_t start = i / 4;
+        EXPECT_EQ(vertices[i].p0, points[start]);
+        EXPECT_EQ(vertices[i].p1, points[start + 1]);
+        EXPECT_EQ(vertices[i].c0, colors[recolor ? 2 - start : start]);
+        EXPECT_EQ(vertices[i].c1, colors[recolor ? 1 - start : start + 1]);
+      }
+    }
+  }
 }
 
 TEST(Z3DGeometryTest, VulkanWideLinesDrawEachSegmentAtItsOwnWidth)

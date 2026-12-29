@@ -13,7 +13,6 @@ Z3DSwcFilter::Z3DSwcFilter(Z3DGlobalParameters& globalParas, QObject* parent, si
   , m_lineRenderer(m_rendererBase)
   , m_coneRenderer(m_rendererBase)
   , m_sphereRenderer(m_rendererBase)
-  , m_sphereRendererForCone(m_rendererBase)
   , m_renderingPrimitive("Rendering Mode")
   , m_selectSwcEvent("Select Swc", false)
   , m_deleteSelectedNodesEvent("Delete Selected Swc Nodes", true)
@@ -30,7 +29,11 @@ Z3DSwcFilter::Z3DSwcFilter(Z3DGlobalParameters& globalParas, QObject* parent, si
   // rendering primitive
   m_renderingPrimitive.addOptions("Normal", "Line", "Sphere", "Cylinder");
   m_renderingPrimitive.select("Normal");
-  connect(&m_renderingPrimitive, &ZStringIntOptionParameter::valueChanged, this, &Z3DSwcFilter::updateBoundBox);
+  connect(&m_renderingPrimitive, &ZStringIntOptionParameter::valueChanged, this, [this]() {
+    cancelMouseGesture();
+    m_dataIsInvalid = true;
+    updateBoundBox();
+  });
   addParameter(m_renderingPrimitive);
   connect(&m_boundBoxMode, &ZParameter::valueChanged, this, &Z3DSwcFilter::boundBoxChanged);
 
@@ -105,7 +108,6 @@ Z3DSwcFilter::Z3DSwcFilter(Z3DGlobalParameters& globalParas, QObject* parent, si
   addEventListener(m_contextMenuEvent);
 
   m_sphereRenderer.setUseDynamicMaterial(true);
-  m_sphereRendererForCone.setUseDynamicMaterial(true);
 }
 
 Z3DSwcFilter::~Z3DSwcFilter()
@@ -133,51 +135,65 @@ void Z3DSwcFilter::markColorDirty()
   m_colorDirty = true;
 }
 
+bool Z3DSwcFilter::usesCones() const
+{
+  return m_renderingPrimitive.isSelected("Normal") || m_renderingPrimitive.isSelected("Cylinder");
+}
+
+bool Z3DSwcFilter::usesSpheres() const
+{
+  return m_renderingPrimitive.isSelected("Normal") || isNodeRendering();
+}
+
 void Z3DSwcFilter::registerPickingObjects()
 {
-  if (!m_pickingObjectsRegistered) {
-    CHECK(m_swcPack != nullptr);
-    CHECK(m_swcPickingTokens.empty());
+  CHECK(m_swcPack != nullptr);
+  const auto& nodes = m_swcPack->decomposedNodes();
+  const auto edgeCount = m_swcPack->decompsedNodePairs().size();
+  if (m_swcPickingTokens.empty()) {
     m_pickingRevision = m_swcPack->nodeRevision();
-    m_swcPickingColors.clear();
-    m_linePickingColors.clear();
-    m_pointPickingColors.clear();
-    m_swcPickingTokens.reserve(m_swcPack->decomposedNodes().size() + 1u);
-    const glm::col4 swcToken = pickingManager().registerObject(m_swcPack, m_objectId);
-    m_swcPickingTokens.push_back(swcToken);
-    const glm::vec4 swcPickingColor = glm::vec4(swcToken) / 255.f;
-    for (size_t j = 0; j < m_swcPack->decompsedNodePairs().size(); ++j) {
-      m_swcPickingColors.push_back(swcPickingColor);
-      m_linePickingColors.push_back(swcPickingColor);
-      m_linePickingColors.push_back(swcPickingColor);
-    }
-    // A forest can have multiple roots, including isolated nodes. Picking
-    // needs one color per sphere even when there is no corresponding edge.
-    m_sphereForConePickingColors.assign(m_swcPack->decomposedNodes().size(), swcPickingColor);
-    for (auto& tn : m_swcPack->decomposedNodes()) {
-      const glm::col4 nodeToken = pickingManager().registerObject(&tn, m_objectId);
-      m_swcPickingTokens.push_back(nodeToken);
-      m_pointPickingColors.push_back(glm::vec4(nodeToken) / 255.f);
-    }
-
-    m_coneRenderer.setDataPickingColors(&m_swcPickingColors);
-    m_sphereRendererForCone.setDataPickingColors(&m_sphereForConePickingColors);
-    m_lineRenderer.setDataPickingColors(std::move(m_linePickingColors));
-    m_sphereRenderer.setDataPickingColors(&m_pointPickingColors);
+    m_swcPickingTokens.push_back(pickingManager().registerObject(m_swcPack, m_objectId));
+  }
+  const auto treeColor = glm::vec4(m_swcPickingTokens.front()) / 255.f;
+  if (usesCones()) {
+    std::vector<glm::vec4> colors(edgeCount, treeColor);
+    m_coneRenderer.setDataPickingColors(&colors);
+  } else {
+    m_lineRenderer.setDataPickingColors(std::vector<glm::vec4>(2 * edgeCount, treeColor));
   }
 
+  // Only Sphere mode exposes individual nodes. Normal mode uses the tree
+  // identity for every sphere, including roots without an incident edge.
+  if (usesSpheres()) {
+    std::vector<glm::vec4> colors;
+    if (isNodeRendering()) {
+      // Tokens refer to the current decomposition. A display mode switch
+      // changes which colors we draw, but keeps those identities valid.
+      if (m_swcPickingTokens.size() == 1) {
+        m_swcPickingTokens.reserve(nodes.size() + 1);
+        for (const auto& node : nodes) {
+          m_swcPickingTokens.push_back(pickingManager().registerObject(&node, m_objectId));
+        }
+      }
+      CHECK_EQ(m_swcPickingTokens.size(), nodes.size() + 1);
+      colors.reserve(nodes.size());
+      for (size_t i = 1; i < m_swcPickingTokens.size(); ++i) {
+        colors.emplace_back(glm::vec4(m_swcPickingTokens[i]) / 255.f);
+      }
+    } else {
+      colors.assign(nodes.size(), treeColor);
+    }
+    m_sphereRenderer.setDataPickingColors(&colors);
+  }
   m_pickingObjectsRegistered = true;
 }
 
 void Z3DSwcFilter::deregisterPickingObjects()
 {
-  if (m_pickingObjectsRegistered) {
-    for (const glm::col4& token : m_swcPickingTokens) {
-      pickingManager().deregisterObject(token);
-    }
-    m_swcPickingTokens.clear();
+  for (const glm::col4& token : m_swcPickingTokens) {
+    pickingManager().deregisterObject(token);
   }
-
+  m_swcPickingTokens.clear();
   m_pickingObjectsRegistered = false;
 }
 
@@ -273,9 +289,9 @@ void Z3DSwcFilter::renderGeometry(Z3DEye eye)
   }
   if (m_renderingPrimitive.isSelected("Normal")) {
     if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-      m_rendererBase.renderVulkan(eye, m_sphereRendererForCone, m_coneRenderer);
+      m_rendererBase.renderVulkan(eye, m_sphereRenderer, m_coneRenderer);
     } else {
-      m_rendererBase.render(eye, m_sphereRendererForCone, m_coneRenderer);
+      m_rendererBase.render(eye, m_sphereRenderer, m_coneRenderer);
     }
   } else if (m_renderingPrimitive.isSelected("Cylinder")) {
     if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
@@ -308,9 +324,9 @@ void Z3DSwcFilter::renderPicking(Z3DEye eye)
 
   if (m_renderingPrimitive.isSelected("Normal")) {
     if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-      m_rendererBase.renderPickingVulkan(eye, m_coneRenderer, m_sphereRendererForCone);
+      m_rendererBase.renderPickingVulkan(eye, m_coneRenderer, m_sphereRenderer);
     } else {
-      m_rendererBase.renderPicking(eye, m_coneRenderer, m_sphereRendererForCone);
+      m_rendererBase.renderPicking(eye, m_coneRenderer, m_sphereRenderer);
     }
   } else if (m_renderingPrimitive.isSelected("Cylinder")) {
     if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
@@ -558,7 +574,9 @@ void Z3DSwcFilter::prepareGeometry()
   m_axisAndTopRadius.clear();
   m_baseAndBaseRadius.clear();
   m_pointAndRadius.clear();
-  m_lines.clear();
+  m_baseAndBaseRadius.reserve(m_swcPack->decompsedNodePairs().size());
+  m_axisAndTopRadius.reserve(m_swcPack->decompsedNodePairs().size());
+  m_pointAndRadius.reserve(m_swcPack->decomposedNodes().size());
 
   for (const auto& [n1, n2] : m_swcPack->decompsedNodePairs()) {
     glm::vec4 baseAndbRadius, axisAndtRadius;
@@ -572,8 +590,6 @@ void Z3DSwcFilter::prepareGeometry()
     }
     m_baseAndBaseRadius.push_back(baseAndbRadius);
     m_axisAndTopRadius.push_back(axisAndtRadius);
-    m_lines.push_back(baseAndbRadius.xyz());
-    m_lines.push_back(baseAndbRadius.xyz() + axisAndtRadius.xyz());
   }
   for (auto& tn : m_swcPack->decomposedNodes()) {
     m_pointAndRadius.emplace_back(tn->x, tn->y, tn->z, std::max(.5, tn->radius));
@@ -584,12 +600,27 @@ void Z3DSwcFilter::prepareGeometry()
 
 void Z3DSwcFilter::prepareData()
 {
-  deregisterPickingObjects();
+  m_pickingObjectsRegistered = false;
   prepareGeometry();
-  m_coneRenderer.setData(&m_baseAndBaseRadius, &m_axisAndTopRadius);
-  m_lineRenderer.setData(std::move(m_lines));
-  m_sphereRenderer.setData(&m_pointAndRadius);
-  m_sphereRendererForCone.setData(&m_pointAndRadius);
+  const bool cones = usesCones();
+  if (cones && !m_prepared.cones) {
+    m_coneRenderer.setData(&m_baseAndBaseRadius, &m_axisAndTopRadius);
+    m_prepared.cones = true;
+  } else if (!cones && !m_prepared.lines) {
+    std::vector<glm::vec3> lines;
+    lines.reserve(2 * m_baseAndBaseRadius.size());
+    for (size_t i = 0; i < m_baseAndBaseRadius.size(); ++i) {
+      const auto base = m_baseAndBaseRadius[i].xyz();
+      lines.push_back(base);
+      lines.push_back(base + m_axisAndTopRadius[i].xyz());
+    }
+    m_lineRenderer.setData(std::move(lines));
+    m_prepared.lines = true;
+  }
+  if (usesSpheres() && !m_prepared.spheres) {
+    m_sphereRenderer.setData(&m_pointAndRadius);
+    m_prepared.spheres = true;
+  }
   prepareColor();
   m_colorDirty = false;
   m_dataIsInvalid = false;
@@ -598,6 +629,8 @@ void Z3DSwcFilter::prepareData()
 void Z3DSwcFilter::updateData()
 {
   cancelMouseGesture();
+  deregisterPickingObjects();
+  m_prepared = {};
 
   m_hasNodeSelection = !m_swcPack->selectedNodes().empty();
   m_geometryDirty = true;
@@ -660,107 +693,52 @@ void Z3DSwcFilter::addEditingSelectionLines()
 
 void Z3DSwcFilter::prepareColor()
 {
-  m_swcColors1.clear();
-  m_swcColors2.clear();
-  m_lineColors.clear();
-  m_pointColors.clear();
+  const auto& edges = m_swcPack->decompsedNodePairs();
+  const bool cones = usesCones();
+  const bool single = m_swcColorParameters.colorMode.isSelected("Single Color");
+  const auto color = m_swcColorParameters.swcTreeColor.get();
 
-#if 1
-  if (m_swcColorParameters.colorMode.isSelected("Branch Type") ||
-      m_swcColorParameters.colorMode.isSelected("Colormap Branch Type") ||
-      m_swcColorParameters.colorMode.isSelected("Subclass")) {
-    for (auto& [n1, n2] : m_swcPack->decompsedNodePairs()) {
-      glm::vec4 color1 = m_swcColorParameters.colorByType(n1);
-      glm::vec4 color2 = m_swcColorParameters.colorByType(n2);
+  // Cones use separate endpoint streams. Lines interleave the same endpoints.
+  std::vector<glm::vec4> base, top;
+  if (single) {
+    base.assign(cones ? edges.size() : 2 * edges.size(), color);
+  } else {
+    base.reserve(cones ? edges.size() : 2 * edges.size());
+    if (cones) {
+      top.reserve(edges.size());
+    }
+    auto& second = cones ? top : base;
+    for (const auto& [n1, n2] : edges) {
+      auto firstColor = m_swcColorParameters.colorOfNode(n1);
+      auto secondColor = m_swcColorParameters.colorOfNode(n2);
       if (n1->radius > n2->radius) {
-        std::swap(color1, color2);
+        std::swap(firstColor, secondColor);
       }
-
-      m_swcColors1.push_back(color1);
-      m_swcColors2.push_back(color2);
-      m_lineColors.push_back(color1);
-      m_lineColors.push_back(color2);
-    }
-    for (auto& decomposedNode : m_swcPack->decomposedNodes()) {
-      m_pointColors.push_back(m_swcColorParameters.colorByType(decomposedNode));
-    }
-  } else if (m_swcColorParameters.colorMode.isSelected("Single Color")) {
-    glm::vec4 color = m_swcColorParameters.swcTreeColor.get();
-    for (size_t j = 0; j < m_swcPack->decompsedNodePairs().size(); ++j) {
-      m_swcColors1.push_back(color);
-      m_swcColors2.push_back(color);
-      m_lineColors.push_back(color);
-      m_lineColors.push_back(color);
-    }
-    for (size_t j = 0; j < m_swcPack->decomposedNodes().size(); ++j) {
-      m_pointColors.push_back(color);
-    }
-  } else if (m_swcColorParameters.colorMode.isSelected("Topology")) {
-    for (const auto& [n1, n2] : m_swcPack->decompsedNodePairs()) {
-      glm::vec4 color1, color2;
-      if (ZSwc::isRoot(n1)) {
-        color1 = m_swcColorParameters.colorsForDifferentTopology[0]->get();
-      } else if (ZSwc::isBranchNode(n1)) {
-        color1 = m_swcColorParameters.colorsForDifferentTopology[1]->get();
-      } else if (ZSwc::isLeaf(n1)) {
-        color1 = m_swcColorParameters.colorsForDifferentTopology[2]->get();
-      } else {
-        color1 = m_swcColorParameters.colorsForDifferentTopology[3]->get();
-      }
-      if (ZSwc::isRoot(n2)) {
-        color2 = m_swcColorParameters.colorsForDifferentTopology[0]->get();
-      } else if (ZSwc::isBranchNode(n2)) {
-        color2 = m_swcColorParameters.colorsForDifferentTopology[1]->get();
-      } else if (ZSwc::isLeaf(n2)) {
-        color2 = m_swcColorParameters.colorsForDifferentTopology[2]->get();
-      } else {
-        color2 = m_swcColorParameters.colorsForDifferentTopology[3]->get();
-      }
-      if (n1->radius > n2->radius) {
-        std::swap(color1, color2);
-      }
-
-      m_swcColors1.push_back(color1);
-      m_swcColors2.push_back(color2);
-      m_lineColors.push_back(color1);
-      m_lineColors.push_back(color2);
-    }
-    for (auto& n1 : m_swcPack->decomposedNodes()) {
-      glm::vec4 color1;
-      if (ZSwc::isRoot(n1)) {
-        color1 = m_swcColorParameters.colorsForDifferentTopology[0]->get();
-      } else if (ZSwc::isBranchNode(n1)) {
-        color1 = m_swcColorParameters.colorsForDifferentTopology[1]->get();
-      } else if (ZSwc::isLeaf(n1)) {
-        color1 = m_swcColorParameters.colorsForDifferentTopology[2]->get();
-      } else {
-        color1 = m_swcColorParameters.colorsForDifferentTopology[3]->get();
-      }
-      m_pointColors.push_back(color1);
+      base.push_back(firstColor);
+      second.push_back(secondColor);
     }
   }
-#else
-  for (auto& [n1, n2] : m_swcPack->decompsedNodePairs()) {
-    glm::vec4 color1 = m_swcColorParameters.colorOfNode(n1);
-    glm::vec4 color2 = m_swcColorParameters.colorOfNode(n2);
-    if (n1->radius > n2->radius) {
-      std::swap(color1, color2);
+  if (!cones) {
+    m_lineRenderer.setDataColors(std::move(base));
+  } else if (single) {
+    m_coneRenderer.setDataColors(&base);
+  } else {
+    m_coneRenderer.setDataColors(&base, &top);
+  }
+
+  if (usesSpheres()) {
+    const auto& nodes = m_swcPack->decomposedNodes();
+    std::vector<glm::vec4> colors;
+    if (single) {
+      colors.assign(nodes.size(), color);
+    } else {
+      colors.reserve(nodes.size());
+      for (const auto& node : nodes) {
+        colors.push_back(m_swcColorParameters.colorOfNode(node));
+      }
     }
-
-    m_swcColors1.push_back(color1);
-    m_swcColors2.push_back(color2);
-    m_lineColors.push_back(color1);
-    m_lineColors.push_back(color2);
+    m_sphereRenderer.setDataColors(&colors);
   }
-  for (auto& decomposedNode : m_swcPack->decomposedNodes()) {
-    m_pointColors.push_back(m_swcColorParameters.colorOfNode(decomposedNode));
-  }
-#endif
-
-  m_coneRenderer.setDataColors(&m_swcColors1, &m_swcColors2);
-  m_lineRenderer.setDataColors(std::move(m_lineColors));
-  m_sphereRenderer.setDataColors(&m_pointColors);
-  m_sphereRendererForCone.setDataColors(&m_pointColors);
 }
 
 void Z3DSwcFilter::selectSwc(QMouseEvent* e, int w, int h)

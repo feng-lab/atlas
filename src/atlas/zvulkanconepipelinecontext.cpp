@@ -1047,6 +1047,8 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
   CHECK(payload.axisAndTopRadius.size() == m_vertexCount && payload.flags.size() == m_vertexCount)
     << "Vulkan cone backend skipping batch: attribute buffers are incomplete.";
   const size_t v4Bytes = m_vertexCount * sizeof(glm::vec4);
+  const bool separateTop = !payload.pickingPass && !payload.sameColorForBaseAndTop;
+  const size_t topColorBytes = separateTop ? v4Bytes : 0;
   const size_t fBytes = m_vertexCount * sizeof(float);
   const size_t idxBytes = m_indexCount * sizeof(uint32_t);
   const bool hasStreamKey = payload.streamKey != 0;
@@ -1075,13 +1077,13 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
     boundGeometryStaticEntry = &entry;
     geometryBound = true;
   };
-  auto bindAppearanceStatic = [&](AppearanceCacheEntry& entry) {
-    m_baseColorBuffer = entry.vbBaseColor.buffer;
-    m_topColorBuffer = entry.vbTopColor.buffer;
-    m_baseColorOffset = entry.vbBaseColor.offset;
-    m_topColorOffset = entry.vbTopColor.offset;
-    boundAppearanceStaticEntry = &entry;
-    appearanceBound = true;
+  // Identical endpoints use two vertex bindings but own just one slice.
+  auto bindColors = [&](const auto& base, const auto& top) {
+    const auto& second = separateTop ? top : base;
+    m_baseColorBuffer = base.buffer;
+    m_topColorBuffer = second.buffer;
+    m_baseColorOffset = base.offset;
+    m_topColorOffset = second.offset;
   };
 
   if (hasStreamKey) {
@@ -1130,12 +1132,9 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
         const bool colorsSame = payload.pickingPass ? (pending->pickingColorsGen == payload.pickingColorsGen)
                                                     : ((pending->baseColorGen == payload.baseColorGen) &&
                                                        (pending->topColorGen == payload.topColorGen));
-        const bool buffersOk = pending->baseColor.buffer && pending->topColor.buffer;
+        const bool buffersOk = pending->baseColor.buffer && bool(pending->topColor.buffer) == separateTop;
         if (sizeSame && colorsSame && buffersOk) {
-          m_baseColorBuffer = pending->baseColor.buffer;
-          m_topColorBuffer = pending->topColor.buffer;
-          m_baseColorOffset = pending->baseColor.offset;
-          m_topColorOffset = pending->topColor.offset;
+          bindColors(pending->baseColor, pending->topColor);
           appearanceBound = true;
         }
       }
@@ -1146,8 +1145,10 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
         const bool colorsSame = payload.pickingPass ? (entry->pickingColorsGen == payload.pickingColorsGen)
                                                     : ((entry->baseColorGen == payload.baseColorGen) &&
                                                        (entry->topColorGen == payload.topColorGen));
-        if (entry->promoted && sizeSame && colorsSame && entry->vbBaseColor && entry->vbTopColor) {
-          bindAppearanceStatic(*entry);
+        if (entry->promoted && sizeSame && colorsSame && entry->vbBaseColor && bool(entry->vbTopColor) == separateTop) {
+          bindColors(entry->vbBaseColor, entry->vbTopColor);
+          boundAppearanceStaticEntry = entry;
+          appearanceBound = true;
         }
       }
     }
@@ -1198,12 +1199,12 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
   }
 
   m_backend.reserveUploadSlices({
-    {needGeometryUpload ? v4Bytes : 0u,   alignof(glm::vec4)},
-    {needGeometryUpload ? v4Bytes : 0u,   alignof(glm::vec4)},
-    {needGeometryUpload ? fBytes : 0u,    alignof(float)    },
-    {needAppearanceUpload ? v4Bytes : 0u, alignof(glm::vec4)},
-    {needAppearanceUpload ? v4Bytes : 0u, alignof(glm::vec4)},
-    {needGeometryUpload ? idxBytes : 0u,  alignof(uint32_t) }
+    {needGeometryUpload ? v4Bytes : 0u,         alignof(glm::vec4)},
+    {needGeometryUpload ? v4Bytes : 0u,         alignof(glm::vec4)},
+    {needGeometryUpload ? fBytes : 0u,          alignof(float)    },
+    {needAppearanceUpload ? v4Bytes : 0u,       alignof(glm::vec4)},
+    {needAppearanceUpload ? topColorBytes : 0u, alignof(glm::vec4)},
+    {needGeometryUpload ? idxBytes : 0u,        alignof(uint32_t) }
   });
   VLOG(2) << "uploadGeometry allocating: needGeometry=" << needGeometryUpload
           << " needAppearance=" << needAppearanceUpload << " v4Bytes=" << v4Bytes << " fBytes=" << fBytes
@@ -1223,7 +1224,9 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
   }
   if (needAppearanceUpload) {
     baseColorSlice = m_backend.suballocateUpload(v4Bytes, alignof(glm::vec4));
-    topColorSlice = m_backend.suballocateUpload(v4Bytes, alignof(glm::vec4));
+    if (separateTop) {
+      topColorSlice = m_backend.suballocateUpload(topColorBytes, alignof(glm::vec4));
+    }
   }
   if (needGeometryUpload && idxBytes > 0) {
     indexSlice = m_backend.suballocateUpload(idxBytes, alignof(uint32_t));
@@ -1240,8 +1243,8 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
   if ((needGeometryUpload &&
        (!originSlice.buffer || !originSlice.mapped || !axisSlice.buffer || !axisSlice.mapped || !flagsSlice.buffer ||
         !flagsSlice.mapped || (idxBytes > 0 && (!indexSlice.buffer || !indexSlice.mapped)))) ||
-      (needAppearanceUpload &&
-       (!baseColorSlice.buffer || !baseColorSlice.mapped || !topColorSlice.buffer || !topColorSlice.mapped))) {
+      (needAppearanceUpload && (!baseColorSlice.buffer || !baseColorSlice.mapped ||
+                                (separateTop && (!topColorSlice.buffer || !topColorSlice.mapped))))) {
     VLOG(2) << "uploadGeometry: one or more upload slices are invalid (null buffer or mapping). Aborting batch.";
     m_vertexCount = 0;
     m_indexCount = 0;
@@ -1282,28 +1285,18 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
 
   if (needAppearanceUpload) {
     auto* baseColorOut = static_cast<glm::vec4*>(baseColorSlice.mapped);
-    auto* topColorOut = static_cast<glm::vec4*>(topColorSlice.mapped);
     if (payload.pickingPass) {
-      for (size_t i = 0; i < m_vertexCount; ++i) {
-        const glm::vec4 c = (i < payload.pickingColors.size()) ? payload.pickingColors[i] : glm::vec4(0.0f);
-        baseColorOut[i] = c;
-        topColorOut[i] = c;
-      }
+      std::copy_n(payload.pickingColors.begin(), m_vertexCount, baseColorOut);
     } else {
+      auto* topColorOut = static_cast<glm::vec4*>(topColorSlice.mapped);
       for (size_t i = 0; i < m_vertexCount; ++i) {
-        glm::vec4 base = (i < payload.baseColors.size()) ? payload.baseColors[i] : glm::vec4(1.0f);
-        baseColorOut[i] = base;
-        glm::vec4 top = base;
-        if (!payload.sameColorForBaseAndTop && i < payload.topColors.size()) {
-          top = payload.topColors[i];
+        baseColorOut[i] = i < payload.baseColors.size() ? payload.baseColors[i] : glm::vec4(1.0f);
+        if (separateTop) {
+          topColorOut[i] = i < payload.topColors.size() ? payload.topColors[i] : baseColorOut[i];
         }
-        topColorOut[i] = top;
       }
     }
-    m_baseColorBuffer = baseColorSlice.buffer;
-    m_topColorBuffer = topColorSlice.buffer;
-    m_baseColorOffset = baseColorSlice.offset;
-    m_topColorOffset = topColorSlice.offset;
+    bindColors(baseColorSlice, topColorSlice);
   }
 
   auto bufToU64 = [](vk::Buffer b) {
@@ -1382,14 +1375,14 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
       if (!vulkan::allocateAndScheduleStaticCopies(
             m_backend,
             {
-              {&entry.vbBaseColor, &baseColorSlice, v4Bytes, alignof(glm::vec4), false},
-              {&entry.vbTopColor,  &topColorSlice,  v4Bytes, alignof(glm::vec4), false},
+              {&entry.vbBaseColor, &baseColorSlice, v4Bytes,       alignof(glm::vec4), false},
+              {&entry.vbTopColor,  &topColorSlice,  topColorBytes, alignof(glm::vec4), false},
       },
             &stagedBytes)) {
         return false;
       }
       m_backend.addConeBytesStaged(stagedBytes);
-      VLOG(1) << fmt::format("VK cone appearance promote: baseColor={}B topColor={}B", v4Bytes, v4Bytes);
+      VLOG(1) << fmt::format("VK cone appearance promote: baseColor={}B topColor={}B", v4Bytes, topColorBytes);
       return true;
     };
 
@@ -1491,14 +1484,17 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
       const uint32_t prevBaseColorGen = entry.baseColorGen;
       const uint32_t prevTopColorGen = entry.topColorGen;
       const uint32_t prevPickingColorsGen = entry.pickingColorsGen;
-      const bool sizeSame = prevVertexCount == m_vertexCount;
+      const bool copyPending = m_appearanceStreamCache.hasPendingCopy(appearanceKey);
+      // A single-color/gradient switch changes the allocation even at fixed vertex count.
+      const bool sizeSame =
+        prevVertexCount == m_vertexCount && (!entry.promoted || bool(entry.vbTopColor) == separateTop);
       const bool colorsSame =
         payload.pickingPass ? (prevPickingColorsGen == payload.pickingColorsGen)
                             : ((prevBaseColorGen == payload.baseColorGen) && (prevTopColorGen == payload.topColorGen));
       entry.unchangedFrames = (!inserted && sizeSame && colorsSame) ? (entry.unchangedFrames + 1) : 0;
 
       if (needAppearanceUpload) {
-        if (m_appearanceStreamCache.hasPendingCopy(appearanceKey)) {
+        if (copyPending) {
           rememberPendingAppearanceUpload();
         } else if (inserted) {
           if (promoteAppearanceToStatics(entry)) {
@@ -1523,10 +1519,7 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
         } else if (entry.promoted && sizeSame) {
           const bool baseColorChanged = payload.pickingPass ? (prevPickingColorsGen != payload.pickingColorsGen)
                                                             : (prevBaseColorGen != payload.baseColorGen);
-          const bool topColorChanged =
-            payload.pickingPass ? (prevPickingColorsGen != payload.pickingColorsGen)
-                                : ((!payload.sameColorForBaseAndTop && prevTopColorGen != payload.topColorGen) ||
-                                   (payload.sameColorForBaseAndTop && baseColorChanged));
+          const bool topColorChanged = separateTop && prevTopColorGen != payload.topColorGen;
           const bool anyChanged = baseColorChanged || topColorChanged;
           if (anyChanged && !entry.usedStaticOnce) {
             vulkan::releaseStaticSlices(m_backend, {&entry.vbBaseColor, &entry.vbTopColor});
@@ -1557,15 +1550,17 @@ void ZVulkanConePipelineContext::uploadGeometry(const ConePayload& payload)
             m_appearanceStreamCache.markPendingCopy(appearanceKey);
             rememberPendingAppearanceUpload();
           }
-        } else if (m_appearanceStreamCache.hasPendingCopy(appearanceKey)) {
-          rememberPendingAppearanceUpload();
         }
       }
 
-      entry.vertexCount = static_cast<uint32_t>(m_vertexCount);
-      entry.baseColorGen = payload.baseColorGen;
-      entry.topColorGen = payload.topColorGen;
-      entry.pickingColorsGen = payload.pickingColorsGen;
+      // A later draw can use a fresh upload while the first copy is pending.
+      // Only the scheduled copy describes the contents of the static slices.
+      if (!copyPending) {
+        entry.vertexCount = static_cast<uint32_t>(m_vertexCount);
+        entry.baseColorGen = payload.baseColorGen;
+        entry.topColorGen = payload.topColorGen;
+        entry.pickingColorsGen = payload.pickingColorsGen;
+      }
     }
 
     if (boundGeometryStaticEntry != nullptr) {

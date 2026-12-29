@@ -136,6 +136,9 @@ private:
 
   void markColorDirty();
 
+  [[nodiscard]] bool usesCones() const;
+  [[nodiscard]] bool usesSpheres() const;
+
   void addSelectionBox(const std::pair<ZSwc::ConstSwcTreeNode, ZSwc::ConstSwcTreeNode>& nodePair,
                        std::vector<glm::vec3>& lines);
 
@@ -149,7 +152,6 @@ private:
   Z3DLineRenderer m_lineRenderer;
   Z3DConeRenderer m_coneRenderer;
   Z3DSphereRenderer m_sphereRenderer;
-  Z3DSphereRenderer m_sphereRendererForCone;
 
   ZStringIntOptionParameter m_renderingPrimitive;
   ZSwcColorParameters m_swcColorParameters;
@@ -171,20 +173,18 @@ private:
   bool m_hasNodeSelection = false;
   std::vector<glm::vec4> m_baseAndBaseRadius;
   std::vector<glm::vec4> m_axisAndTopRadius;
-  std::vector<glm::vec4> m_swcColors1;
-  std::vector<glm::vec4> m_swcColors2;
-  std::vector<glm::vec4> m_swcPickingColors;
-  std::vector<glm::vec4> m_sphereForConePickingColors;
-  std::vector<glm::vec3> m_lines;
-  std::vector<glm::vec4> m_lineColors;
-  std::vector<glm::vec4> m_linePickingColors;
   std::vector<glm::vec4> m_pointAndRadius;
-  std::vector<glm::vec4> m_pointColors;
-  std::vector<glm::vec4> m_pointPickingColors;
 
   std::shared_ptr<ZWidgetsGroup> m_widgetsGroup;
   bool m_dataIsInvalid;
   bool m_colorDirty = true;
+  // Expanded geometry stays valid across mode switches until the next SWC edit.
+  struct
+  {
+    bool cones = false;
+    bool lines = false;
+    bool spheres = false;
+  } m_prepared;
 
   ZSwcPack* m_swcPack = nullptr;
   std::vector<glm::col4> m_swcPickingTokens;

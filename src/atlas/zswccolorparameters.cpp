@@ -201,13 +201,14 @@ void ZSwcColorParameters::initSubclassTypeColor()
 
 glm::vec4 ZSwcColorParameters::colorByType(const ZSwc::ConstSwcTreeNode& n)
 {
-  if (colorMode.isSelected("Branch Type")) {
+  const auto& mode = colorMode.get();
+  if (mode == QStringLiteral("Branch Type")) {
     if (n->type >= 0 && static_cast<size_t>(n->type) + 1 < colorsForDifferentType.size()) {
       return colorsForDifferentType[n->type]->get();
     } else {
       return colorsForDifferentType.back()->get();
     }
-  } else if (colorMode.isSelected("Subclass")) {
+  } else if (mode == QStringLiteral("Subclass")) {
     if (subclassTypeColorMapper.contains(n->type)) {
       return colorsForSubclassType[subclassTypeColorMapper[n->type]]->get();
     } else {
@@ -225,12 +226,13 @@ glm::vec4 ZSwcColorParameters::colorByDirection(const ZSwc::ConstSwcTreeNode& /*
 
 glm::vec4 ZSwcColorParameters::colorOfNode(const ZSwc::ConstSwcTreeNode& n)
 {
-  if (colorMode.isSelected("Branch Type") || colorMode.isSelected("Colormap Branch Type") ||
-      colorMode.isSelected("Subclass")) {
+  const auto& mode = colorMode.get();
+  if (mode == QStringLiteral("Branch Type") || mode == QStringLiteral("Colormap Branch Type") ||
+      mode == QStringLiteral("Subclass")) {
     return colorByType(n);
-  } else if (colorMode.isSelected("Single Color")) {
+  } else if (mode == QStringLiteral("Single Color")) {
     return swcTreeColor.get();
-  } else if (colorMode.isSelected("Topology")) {
+  } else if (mode == QStringLiteral("Topology")) {
     if (ZSwc::isRoot(n)) {
       return colorsForDifferentTopology[0]->get();
     } else if (ZSwc::isBranchNode(n)) {

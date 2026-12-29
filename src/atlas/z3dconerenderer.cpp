@@ -33,8 +33,13 @@ void Z3DConeRenderer::setData(std::vector<glm::vec4>* baseAndBaseRadius, std::ve
   m_axisAndTopRadius.clear();
   m_allFlags.clear();
   m_indexs.clear();
+  const size_t vertices = baseAndBaseRadius->size() * (m_useConeShader2 ? 4u : 8u);
+  m_baseAndBaseRadius.reserve(vertices);
+  m_axisAndTopRadius.reserve(vertices);
+  m_allFlags.reserve(vertices);
   if (m_useConeShader2) {
     GLuint indices[6] = {0, 1, 2, 2, 1, 3};
+    m_indexs.reserve(baseAndBaseRadius->size() * std::size(indices));
     GLuint quadIdx = 0;
     for (size_t i = 0; i < baseAndBaseRadius->size(); ++i) {
       m_baseAndBaseRadius.push_back((*baseAndBaseRadius)[i]);
@@ -74,6 +79,7 @@ void Z3DConeRenderer::setData(std::vector<glm::vec4>* baseAndBaseRadius, std::ve
     int32_t upIdx[8] = {0, 0, 1, 1, 0, 0, 1, 1};
     int32_t outIdx[8] = {0, 0, 0, 0, 1, 1, 1, 1};
     GLuint coneIdx = 0;
+    m_indexs.reserve(baseAndBaseRadius->size() * std::size(indices));
     for (size_t i = 0; i < baseAndBaseRadius->size(); ++i) {
       for (auto k = 0; k < 8; ++k) {
         m_baseAndBaseRadius.push_back((*baseAndBaseRadius)[i]);
@@ -106,6 +112,7 @@ void Z3DConeRenderer::setDataColors(std::vector<glm::vec4>* coneColors)
   m_coneTopColors.clear();
   m_sameColorForBaseAndTop = true;
   auto dup = m_useConeShader2 ? 4 : 8;
+  m_coneBaseColors.reserve(coneColors->size() * dup);
   for (auto color : *coneColors) {
     for (auto k = 0; k < dup; ++k) {
       m_coneBaseColors.push_back(color);
@@ -126,6 +133,8 @@ void Z3DConeRenderer::setDataColors(std::vector<glm::vec4>* coneBaseColors, std:
   m_coneTopColors.clear();
   m_sameColorForBaseAndTop = false;
   auto dup = m_useConeShader2 ? 4 : 8;
+  m_coneBaseColors.reserve(coneBaseColors->size() * dup);
+  m_coneTopColors.reserve(coneBaseColors->size() * dup);
   for (size_t i = 0; i < coneBaseColors->size(); ++i) {
     for (auto k = 0; k < dup; ++k) {
       m_coneBaseColors.push_back((*coneBaseColors)[i]);
@@ -147,6 +156,7 @@ void Z3DConeRenderer::setDataPickingColors(std::vector<glm::vec4>* conePickingCo
     return;
   }
   auto dup = m_useConeShader2 ? 4 : 8;
+  m_conePickingColors.reserve(conePickingColors->size() * dup);
   for (auto color : *conePickingColors) {
     for (auto k = 0; k < dup; ++k) {
       m_conePickingColors.push_back(color);
