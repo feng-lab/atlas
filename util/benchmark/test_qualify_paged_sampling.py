@@ -411,8 +411,19 @@ class TestSampling(unittest.TestCase):
                 )
 
     def test_diagnostics(self):
-        runner.check_log(runner.BLEND)
+        warning = (
+            "W0101 12:00:00.000000 123 zvulkancontext.cpp:390] "
+            "VK_ERROR_FEATURE_NOT_PRESENT: Blending is enabled for attachment with "
+            "format VK_FORMAT_R32_UINT, which does not support it."
+        )
+        both = warning + "\n" + warning.replace("R32_UINT", "R32G32B32A32_UINT")
+        runner.check_log(both)
+        self.assertEqual(len(runner.KNOWN_BLEND_WARNING.findall(both)), 2)
         for item in (
+            warning.replace("R32_UINT", "R16_UINT"),
+            warning.replace("W0101", "E0101"),
+            warning + " VK_ERROR_DEVICE_LOST",
+            both + "\nValidation Warning",
             "VUID-test",
             "VK_ERROR_DEVICE_LOST",
             "GL_INVALID_VALUE",

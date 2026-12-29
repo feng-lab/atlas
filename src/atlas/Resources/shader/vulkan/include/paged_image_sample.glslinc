@@ -5,17 +5,23 @@ layout(constant_id = 72) const bool PAGED_HARDWARE_INTERPOLATION = false;
 float atlasSamplePagedVoxel(uint cacheIndex, uvec3 slot, uvec3 voxel, uvec3 local,
                             vec3 position)
 {
-  // Keep the interpolation phase independent of the physical slot. Subtract
-  // the clamped voxel so the upper image face retains a phase of one.
-  precise vec3 phase = position - vec3(voxel);
+  // Subtract the clamped voxel so the upper face retains a phase of one.
+  // Multiplication by -1 is exact. Explicit fma keeps this subtraction
+  // separate from the computation of position.
+  precise vec3 phase = fma(vec3(voxel), vec3(-1.0), position);
   const uint halo = 2u;
   uvec3 base = slot + local + halo;
 
   if (PAGED_HARDWARE_INTERPOLATION) {
-    // Snap once in logical space using the grid selected for this device and cache.
+    // Use the two exact binary spacings from Z3DPagedInterpolation. A
+    // runtime division can introduce rounding error even for these grids.
     float stepsPerVoxel = pg.image_address_to_normalized_texture_coord.w;
-    precise vec3 snapped = roundEven(phase * stepsPerVoxel) / stepsPerVoxel;
-    precise vec3 address = (vec3(base) + snapped) * pg.image_address_to_normalized_texture_coord.xyz;
+    float spacing = stepsPerVoxel == 8192.0 ? 1.0 / 8192.0 : 1.0 / 256.0;
+    precise vec3 nearest = roundEven(phase * stepsPerVoxel);
+    // Scaling is exact. Fuse it with slot translation, then normalize
+    // the complete coordinate, especially on irregular caches.
+    precise vec3 translated = fma(nearest, vec3(spacing), vec3(base));
+    vec3 address = translated * pg.image_address_to_normalized_texture_coord.xyz;
     return textureLod(atlas_bindlessSampler3DLinearBorderZero(cacheIndex), address, 0.0).r;
   }
 

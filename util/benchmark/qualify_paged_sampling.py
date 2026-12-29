@@ -31,9 +31,13 @@ TIMING_ORDER = ("auto", "high", "high", "auto")
 TIMING_FRAMES = 9
 WARMUP_FRAMES = 2  # Initial setup and brick discovery.
 SCHEMA = 2
-BLEND = (
-    "VK_ERROR_FEATURE_NOT_PRESENT: Blending is enabled for attachment with format "
-    "VK_FORMAT_R32G32B32A32_UINT, which does not support it."
+# Older MoltenVK warns even with blending disabled on the slice and volume
+# block-ID attachments. Count those exact warnings without suppressing errors.
+KNOWN_BLEND_WARNING = re.compile(
+    r"^(?:W\d{4} [^\n\]]*zvulkancontext\.cpp:\d+\] )?"
+    r"VK_ERROR_FEATURE_NOT_PRESENT: Blending is enabled for attachment with format "
+    r"VK_FORMAT_R32(?:G32B32A32)?_UINT, which does not support it\.$",
+    re.MULTILINE,
 )
 
 
@@ -183,7 +187,7 @@ def check_log(text):
         not re.search(
             r"^[EF]\d{4} |VUID-|Validation (?:Error|Warning)|VK_ERROR_|GL_INVALID|GL_OUT_OF_MEMORY|"
             r"[1-9]\d* failed\)|glMapBuffer failed|^W\d{4} .*uniform",
-            text.replace(BLEND, ""),
+            KNOWN_BLEND_WARNING.sub("", text),
             re.MULTILINE,
         ),
         "Atlas logged a rendering error or a uniform warning",
@@ -644,7 +648,11 @@ def audit_frames(folder, text, backend, scene, mode, poses):
             medianMs=statistics.median(ms[WARMUP_FRAMES:]),
             retainedBlockLoads=reads,
         )
-    result.update(images=hashes, fills=fills, knownBlendWarnings=text.count(BLEND))
+    result.update(
+        images=hashes,
+        fills=fills,
+        knownBlendWarnings=len(KNOWN_BLEND_WARNING.findall(text)),
+    )
     return result
 
 

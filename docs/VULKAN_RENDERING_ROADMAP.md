@@ -3197,6 +3197,48 @@ The same sequence at 1,680 MiB exceeded capacity and the wider view
 found 96 empty bricks. Neither control reused a list. There is no
 measured gain here for camera motion.
 
+### Vulkan paged sampling cost
+
+Against `b05e2eec`, the M5 Pro spent most of the dense view's time
+raycasting. Splitting Vulkan raster passes and timing the image-to-buffer
+copy put layer copy, merge, composition, conversion and readback together
+below 4 ms per MIP update. Reducing the sample rate from 2 to 0.5 cut
+the Vulkan versus OpenGL draw-time gap from 93 to 23 ms.
+
+The SDK's SPIRV-Cross translated precise subtraction, addition and
+multiplication in the sampling loop into separate `optnone` helpers.
+Dropping all three precision qualifiers changed all seven MIP test
+images. Explicit `fma` for phase and translation kept the rounding
+boundaries and avoided the helpers in the generated Metal code. Keep
+normalization after translation. Verify both hardware grids again if
+adding a third spacing to the shared policy.
+
+Median 3840 × 2160 refinement time in ms for the same transfer edits,
+with ordinary raster grouping and 14 transfer-free frames per configuration
+across opposite orders. The last column uses separate diagnostic runs.
+
+| Mode | OpenGL | Vulkan before | Vulkan after | Vulkan raycast GPU before / after |
+| --- | ---: | ---: | ---: | ---: |
+| MIP | 199.65 | 266.33 | 191.93 | 260.65 / 186.01 |
+| DVR | 293.97 | 337.58 | 263.13 | 332.97 / 257.81 |
+
+All 288 Vulkan probe hashes matched, including the deliberately unstable
+controls. The 6,465,231 required relocation comparisons passed. The
+packaged runner matched 77 images and 102 paging records. The installed
+MoltenVK emitted the known integer-attachment warning eight times per
+suite. Count the slice and volume variants separately from validation
+failures.
+
+All 108 paired Vulkan buffers and 199 paging records matched across
+the 4K tests, including camera motion, sparse data, 1,680 MiB, explicit
+interpolation, local MIP, ISO and X-ray. The 50-frame 4K export of
+`zhaohu/test_anim.animation3d` at 5 fps repeated in opposite orders
+with the default tiles. Summed tile rendering time fell from 11.14 to
+9.81 s and from 11.19 to 9.53 s. Wall time without video compression fell
+from 16.79 to 15.54 s and from 16.97 to 15.21 s. Each pair matched all
+50 PNGs, 400 tile visits and 334 paging records. Five additional views
+of the three-channel `0515_3to33` volume matched in both MIP and DVR.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at
