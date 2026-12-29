@@ -56,6 +56,7 @@ public:
     // image/view. This is used by residency-managed scratch textures whose
     // backing VkImage is demand-resident.
     bool deferAllocation = false;
+    vk::ImageCreateFlags flags{};
     std::optional<vk::SamplerCreateInfo> samplerInfo = std::nullopt;
 
     static CreateInfo make1D(uint32_t width,
@@ -137,7 +138,8 @@ public:
   void uploadSubImage(const void* data, size_t size, const UploadRegion& region);
   // Each source is one contiguous R8 volume. RGB uses a zero fourth component.
   [[nodiscard]] uint32_t volumeComponent(size_t channel) const;
-  void uploadPackedVolume(std::span<const uint8_t* const> channels);
+  // Supply a changed component only if the remaining resident bytes are current.
+  void uploadPackedVolume(std::span<const uint8_t* const> channels, std::optional<uint32_t> changed = {});
   // Equal-sized, tightly packed bricks in distinct slots of an R8 3D texture.
   struct R8BlockUpload
   {

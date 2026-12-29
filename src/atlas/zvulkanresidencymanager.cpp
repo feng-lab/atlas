@@ -10,6 +10,7 @@
 #include "zvulkandevice.h"
 #include "zvulkanframeexecutor.h"
 #include "zvulkantexture.h"
+#include "zvulkanpackedvolumeupdater.h"
 
 #include "zcommandlineflags.h"
 
@@ -101,7 +102,8 @@ vk::Format denseVolumeFormat(uint32_t channels)
 
 // A packed texture can exceed an individual allocation limit even when each
 // R8 plane fits. Probe the actual padded size before choosing a layout.
-uint64_t packedAllocationSize(ZVulkanDevice& device, glm::uvec3 size, uint32_t channels, uint64_t limit)
+uint64_t
+packedAllocationSize(ZVulkanDevice& device, glm::uvec3 size, uint32_t channels, uint64_t limit, bool componentUpdates)
 {
   const auto& physical = device.context().physicalDevice();
   const auto format = denseVolumeFormat(channels);
@@ -110,10 +112,19 @@ uint64_t packedAllocationSize(ZVulkanDevice& device, glm::uvec3 size, uint32_t c
     return 0;
   }
 
+  auto usage = kDenseVolumeUsage;
+  vk::ImageCreateFlags flags{};
+  if (componentUpdates) {
+    if (!ZVulkanPackedVolumeUpdater::supported(device, format, {size.x, size.y, size.z})) {
+      return 0;
+    }
+    usage |= vk::ImageUsageFlagBits::eStorage;
+    flags = vk::ImageCreateFlagBits::eMutableFormat;
+  }
+
   vk::ImageFormatProperties properties;
   try {
-    properties =
-      physical.getImageFormatProperties(format, vk::ImageType::e3D, vk::ImageTiling::eOptimal, kDenseVolumeUsage);
+    properties = physical.getImageFormatProperties(format, vk::ImageType::e3D, vk::ImageTiling::eOptimal, usage, flags);
   }
   catch (const vk::FormatNotSupportedError&) {
     return 0;
@@ -128,6 +139,7 @@ uint64_t packedAllocationSize(ZVulkanDevice& device, glm::uvec3 size, uint32_t c
   }
 
   const vk::ImageCreateInfo info{
+    .flags = flags,
     .imageType = vk::ImageType::e3D,
     .format = format,
     .extent = vk::Extent3D{size.x, size.y, size.z},
@@ -135,17 +147,22 @@ uint64_t packedAllocationSize(ZVulkanDevice& device, glm::uvec3 size, uint32_t c
     .arrayLayers = 1,
     .samples = vk::SampleCountFlagBits::e1,
     .tiling = vk::ImageTiling::eOptimal,
-    .usage = kDenseVolumeUsage
+    .usage = usage
   };
   const vk::raii::Image probe(device.context().device(), info);
   const auto bytes = probe.getMemoryRequirements().size;
   return bytes <= limit ? bytes : 0;
 }
 
-std::unique_ptr<ZVulkanTexture> createDenseVolumeTexture(ZVulkanDevice& device, glm::uvec3 size, uint32_t channels)
+std::unique_ptr<ZVulkanTexture>
+createDenseVolumeTexture(ZVulkanDevice& device, glm::uvec3 size, uint32_t channels, bool componentUpdates)
 {
   auto info =
     ZVulkanTexture::CreateInfo::make3D(size.x, size.y, size.z, denseVolumeFormat(channels), kDenseVolumeUsage);
+  if (componentUpdates) {
+    info.flags |= vk::ImageCreateFlagBits::eMutableFormat;
+    info.usage |= vk::ImageUsageFlagBits::eStorage;
+  }
   info.residencyClassHint = ZVulkanTexture::ResidencyClassHint::DenseVolumeTexture;
   return std::make_unique<ZVulkanTexture>(device, info);
 }
@@ -617,37 +634,44 @@ ZVulkanTexture* ZVulkanResidencyManager::pagedImageCacheTexture(Z3DImg& owner, u
   return record.texture.get();
 }
 
-uint64_t ZVulkanResidencyManager::packedVolumeBytes(const Z3DImg& owner) const
+ZVulkanResidencyManager::DenseAllocation ZVulkanResidencyManager::packedVolumeAllocation(const Z3DImg& owner) const
 {
   if (m_packedVolumeLimit == 0u || !owner.is3DData() || owner.isVolumeDownsampled() || owner.numChannels() < 2u ||
       owner.numChannels() > 4u) {
-    return 0;
+    return {};
   }
 
   const auto size = owner.dimensions();
   const auto channels = static_cast<uint32_t>(owner.numChannels());
   const std::array key{size.x, size.y, size.z, channels};
   std::scoped_lock lock(m_mutex);
-  const auto it = m_packedVolumeBytes.find(key);
-  if (it != m_packedVolumeBytes.end()) {
+  const auto it = m_packedVolumeAllocations.find(key);
+  if (it != m_packedVolumeAllocations.end()) {
     return it->second;
   }
-  const auto bytes = packedAllocationSize(m_device, size, channels, m_packedVolumeLimit);
-  m_packedVolumeBytes.emplace(key, bytes);
-  return bytes;
+  // Storage is optional. Preserve the sampled-only packed path if the
+  // mutable image is unsupported or exceeds the allocation budget.
+  DenseAllocation allocation;
+  allocation.bytes = packedAllocationSize(m_device, size, channels, m_packedVolumeLimit, true);
+  allocation.componentUpdates = allocation.bytes != 0;
+  if (!allocation.componentUpdates) {
+    allocation.bytes = packedAllocationSize(m_device, size, channels, m_packedVolumeLimit, false);
+  }
+  m_packedVolumeAllocations.emplace(key, allocation);
+  return allocation;
 }
 
 bool ZVulkanResidencyManager::usesPackedVolume(const Z3DImg& owner) const
 {
-  return packedVolumeBytes(owner) != 0;
+  return packedVolumeAllocation(owner).bytes != 0;
 }
 
 ZVulkanTexture* ZVulkanResidencyManager::denseVolumeTexture(Z3DImg& owner, uint32_t channel)
 {
   CHECK_LT(channel, owner.numChannels());
   DenseSource source;
-  source.allocationBytes = packedVolumeBytes(owner);
-  if (source.allocationBytes != 0) {
+  source.allocation = packedVolumeAllocation(owner);
+  if (source.allocation.bytes != 0) {
     source.count = static_cast<uint32_t>(owner.numChannels());
     channel = 0;
   }
@@ -677,7 +701,7 @@ ZVulkanTexture* ZVulkanResidencyManager::denseTexture(Z3DImg& owner, TextureKey 
   CHECK(size.x && size.y && size.z);
   CHECK(key.kind != TextureKind::DenseImage2DR8 || size.z == 1u);
   if (source.count == 1u) {
-    source.allocationBytes = image->byteNumber();
+    source.allocation.bytes = image->byteNumber();
   }
 
   bool needsAllocation;
@@ -690,7 +714,7 @@ ZVulkanTexture* ZVulkanResidencyManager::denseTexture(Z3DImg& owner, TextureKey 
   }
   if (needsAllocation) {
     reclaimBeforeManagedTextureAllocation(resourceClassForTextureKind(key.kind),
-                                          source.allocationBytes,
+                                          source.allocation.bytes,
                                           "dense_image_preallocate");
   }
 
@@ -925,7 +949,7 @@ bool ZVulkanResidencyManager::ensureResidentIfManaged(ZVulkanTexture* texture, s
       << "Managed texture has no logical size for residency restore";
     resourceClass = resourceClassForTextureKind(key.kind);
     neededBytes =
-      isHostBackedDenseTextureKind(key.kind) ? record.source.allocationBytes : pagedImageCacheByteSizeFor(*texture);
+      isHostBackedDenseTextureKind(key.kind) ? record.source.allocation.bytes : pagedImageCacheByteSizeFor(*texture);
   }
 
   reclaimBeforeManagedTextureAllocation(resourceClass,
@@ -1871,12 +1895,12 @@ void ZVulkanResidencyManager::ensureDenseImageResidentLocked(ManagedTexture& rec
   const TextureKey key = record.key;
   CHECK(isHostBackedDenseTextureKind(key.kind));
   const auto size = record.logicalSize;
-  const auto neededBytes = source.allocationBytes;
+  const auto neededBytes = source.allocation.bytes;
   record.lastUsedTick = m_usageTick++;
 
   const bool replacingR8Volume =
     key.kind == TextureKind::DenseVolume && source.count == 1u && record.texture && record.texture->resident();
-  auto uploadSource = [&]() {
+  auto uploadSource = [&](std::optional<uint32_t> changed = {}) {
     CHECK(record.texture && record.texture->resident());
     std::array<const uint8_t*, 4> planes{};
     for (uint32_t i = 0; i < source.count; ++i) {
@@ -1900,7 +1924,7 @@ void ZVulkanResidencyManager::ensureDenseImageResidentLocked(ManagedTexture& rec
     } else if (source.count == 1u) {
       record.texture->uploadData(planes[0], source.planes[0]->byteNumber(), vk::ImageLayout::eShaderReadOnlyOptimal);
     } else {
-      record.texture->uploadPackedVolume(std::span(planes).first(source.count));
+      record.texture->uploadPackedVolume(std::span(planes).first(source.count), changed);
     }
     record.source = std::move(source);
   };
@@ -1916,7 +1940,7 @@ void ZVulkanResidencyManager::ensureDenseImageResidentLocked(ManagedTexture& rec
       try {
         record.texture = key.kind == TextureKind::DenseImage2DR8
                            ? createDenseImage2DTexture(m_device, size)
-                           : createDenseVolumeTexture(m_device, size, source.count);
+                           : createDenseVolumeTexture(m_device, size, source.count, source.allocation.componentUpdates);
         CHECK(record.texture != nullptr) << "Failed to create Vulkan dense image texture";
         enforceBudgetAfterManagedAllocationLocked(resourceClass, neededBytes, "dense_image_create_postallocate");
         m_reverse.emplace(record.texture.get(), key);
@@ -1976,8 +2000,22 @@ void ZVulkanResidencyManager::ensureDenseImageResidentLocked(ManagedTexture& rec
     return;
   }
   CHECK(record.pinCount == 0u) << "Attempted to reupload managed dense image while pinned (in-flight use)";
+  // Only this path has a complete previous generation in device memory.
+  // Initial uploads and restores always populate all components.
+  std::optional<uint32_t> changed;
+  if (source.allocation.componentUpdates) {
+    for (uint32_t i = 0; i < source.count; ++i) {
+      if (source.generations[i] != record.source.generations[i]) {
+        if (changed) {
+          changed.reset();
+          break;
+        }
+        changed = i;
+      }
+    }
+  }
   try {
-    uploadSource();
+    uploadSource(changed);
   }
   catch (...) {
     // A failed slab transfer may have replaced only part of the old image.

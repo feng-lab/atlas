@@ -285,12 +285,18 @@ private:
     size_t operator()(const TextureKey& key) const noexcept;
   };
 
+  struct DenseAllocation
+  {
+    uint64_t bytes = 0;
+    bool componentUpdates = false;
+  };
+
   struct DenseSource
   {
     std::array<std::shared_ptr<const ZImg>, 4> planes;
     std::array<uint64_t, 4> generations{};
     uint32_t count = 1;
-    uint64_t allocationBytes = 0;
+    DenseAllocation allocation;
   };
 
   struct ManagedTexture
@@ -351,7 +357,7 @@ private:
   [[nodiscard]] uint64_t effectiveResidencyBudgetBytesLocked() const;
   [[nodiscard]] uint64_t managedResidentBytesLocked() const;
   void ensurePagedImageCacheResidentLocked(const TextureKey& key, ManagedTexture& record, glm::uvec3 cacheSize);
-  [[nodiscard]] uint64_t packedVolumeBytes(const Z3DImg& owner) const;
+  [[nodiscard]] DenseAllocation packedVolumeAllocation(const Z3DImg& owner) const;
   [[nodiscard]] ZVulkanTexture* denseTexture(Z3DImg& owner, TextureKey key, DenseSource source);
   void ensureDenseImageResidentLocked(ManagedTexture& record, DenseSource source);
 
@@ -379,7 +385,7 @@ private:
 
   ZVulkanDevice& m_device;
   const uint64_t m_packedVolumeLimit;
-  mutable std::map<std::array<uint32_t, 4>, uint64_t> m_packedVolumeBytes;
+  mutable std::map<std::array<uint32_t, 4>, DenseAllocation> m_packedVolumeAllocations;
   std::shared_ptr<std::atomic_bool> m_aliveFlag;
   mutable std::mutex m_mutex;
   std::unordered_map<TextureKey, ManagedTexture, TextureKeyHash> m_textures;

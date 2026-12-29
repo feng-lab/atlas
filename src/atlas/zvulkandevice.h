@@ -26,6 +26,7 @@ class ZVulkanDescriptorPool;
 class ZVulkanDescriptorSet;
 class ZVulkanBindlessDescriptorSet;
 class ZVulkanResidencyManager;
+class ZVulkanPackedVolumeUpdater;
 
 class ZVulkanDevice
 {
@@ -185,7 +186,8 @@ public:
 
   // Dense and metadata uploads finish synchronously. A paged fill must
   // release the shared staging buffer after its fence and before reuse.
-  ZVulkanBuffer& immediateUploadStagingBuffer(size_t size);
+  ZVulkanBuffer& immediateUploadStagingBuffer(size_t size, vk::BufferUsageFlags extraUsage = {});
+  ZVulkanPackedVolumeUpdater& packedVolumeUpdater();
   void setImmediateUploadPending(bool pending);
 
   [[nodiscard]] size_t immediateUploadStagingBufferSize() const
@@ -223,6 +225,7 @@ private:
   VmaPool m_uploadStagingPool = nullptr;
   VmaPool m_readbackStagingPool = nullptr;
   VmaPool m_deviceLocalPool = nullptr;
+  std::unique_ptr<ZVulkanPackedVolumeUpdater> m_packedVolumeUpdater;
   std::unique_ptr<ZVulkanBuffer> m_immediateUploadStagingBuffer;
   size_t m_immediateUploadStagingBufferSize = 0;
   bool m_immediateUploadPending = false;

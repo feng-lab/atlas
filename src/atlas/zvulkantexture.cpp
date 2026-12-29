@@ -1,5 +1,6 @@
 #include "zvulkantexture.h"
 #include "zvulkanimageblockuploader.h"
+#include "zvulkanpackedvolumeupdater.h"
 #include "z3dperfcollector.h"
 #include "zcommandlineflags.h"
 #include "zvulkanlayoutstate.h"
@@ -1498,7 +1499,7 @@ void ZVulkanTexture::allocateMemory()
   m_device.reclaimBeforeTextureAllocation(m_createInfo, false, "texture_allocate_preallocate");
 
   vk::ImageCreateInfo imageInfo{};
-  imageInfo.flags = createFlagsForView(m_createInfo.viewType);
+  imageInfo.flags = createFlagsForView(m_createInfo.viewType) | m_createInfo.flags;
   imageInfo.imageType = m_createInfo.imageType;
   imageInfo.format = m_format;
   imageInfo.extent = m_extent;
@@ -1735,7 +1736,7 @@ uint32_t ZVulkanTexture::volumeComponent(size_t channel) const
   return static_cast<uint32_t>(channel);
 }
 
-void ZVulkanTexture::uploadPackedVolume(std::span<const uint8_t* const> channels)
+void ZVulkanTexture::uploadPackedVolume(std::span<const uint8_t* const> channels, std::optional<uint32_t> changed)
 {
   ScopedManagedTexturePin residencyPin(m_device, *this);
   CHECK(m_image && m_createInfo.imageType == vk::ImageType::e3D);
@@ -1744,6 +1745,15 @@ void ZVulkanTexture::uploadPackedVolume(std::span<const uint8_t* const> channels
   CHECK(m_format == (channels.size() == 2 ? vk::Format::eR8G8Unorm : vk::Format::eR8G8B8A8Unorm));
   for (const auto* channel : channels) {
     CHECK(channel);
+  }
+
+  if (changed && (m_usage & vk::ImageUsageFlagBits::eStorage) && m_device.descriptorSetWritesAllowed()) {
+    CHECK_LT(*changed, channels.size());
+    CHECK(m_createInfo.flags & vk::ImageCreateFlagBits::eMutableFormat);
+    CHECK(m_currentLayout == vk::ImageLayout::eShaderReadOnlyOptimal);
+    if (m_device.packedVolumeUpdater().tryUpdate(*this, *changed, channels[*changed])) {
+      return;
+    }
   }
 
   // Keep at least one whole XY plane. For a multi-slab image, interleave
@@ -1758,7 +1768,9 @@ void ZVulkanTexture::uploadPackedVolume(std::span<const uint8_t* const> channels
   const size_t secondOffset = (stagingBytes / 2) & ~size_t{3};
   const bool overlap = capacity < m_extent.depth && secondOffset >= planeBytes;
   const size_t slabDepth = overlap ? secondOffset / planeBytes : capacity;
-  auto& staging = m_device.immediateUploadStagingBuffer(stagingBytes);
+  const vk::BufferUsageFlags extra =
+    (m_usage & vk::ImageUsageFlagBits::eStorage) ? vk::BufferUsageFlagBits::eStorageBuffer : vk::BufferUsageFlags{};
+  auto& staging = m_device.immediateUploadStagingBuffer(stagingBytes, extra);
   ZVulkanFrameExecutor::ImmediateSubmission submission(m_device.frameExecutor());
   size_t bufferOffset = 0;
   for (size_t z = 0; z < m_extent.depth; z += slabDepth) {

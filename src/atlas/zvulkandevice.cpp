@@ -1,4 +1,5 @@
 #include "zvulkandevice.h"
+#include "zvulkanpackedvolumeupdater.h"
 #include "zvulkanbuffer.h"
 #include "zvulkanresidencymanager.h"
 #include "zvulkantexture.h"
@@ -295,6 +296,9 @@ void logAllocationFailureReport(ZVulkanDevice& device,
                                 std::string_view reason,
                                 const std::exception& e)
 {
+  // A managed upload can fail while the residency mutex is held. Collecting
+  // provider reports here would try to acquire that same mutex again.
+  const bool recovering = device.allocationRecoveryScopeActive();
   const auto budget = device.deviceLocalBudget();
   LOG(ERROR) << fmt::format(
     "VK allocation failed after broker reclaim: class={} requested={}B usage={}B budget={}B reason='{}' error={} memory_by_class=[{}] memory_by_label=[{}]",
@@ -304,8 +308,8 @@ void logAllocationFailureReport(ZVulkanDevice& device,
     budget.budgetBytes,
     reason.empty() ? "<unspecified>" : std::string(reason),
     e.what(),
-    device.residencyManager().describeMemoryByClass(),
-    device.residencyManager().describeMemoryByLabel());
+    recovering ? "unavailable during recovery" : device.residencyManager().describeMemoryByClass(),
+    recovering ? "unavailable during recovery" : device.residencyManager().describeMemoryByLabel());
 }
 
 } // namespace
@@ -523,6 +527,7 @@ ZVulkanDevice::~ZVulkanDevice()
   // so they must be released before the allocator/pools are torn down.
   m_residencyManager.reset();
   m_frameExecutor.reset();
+  m_packedVolumeUpdater.reset();
   m_immediateUploadStagingBuffer.reset();
   m_immediateUploadStagingBufferSize = 0;
 
@@ -1208,15 +1213,26 @@ void ZVulkanDevice::setImmediateUploadPending(bool pending)
   m_immediateUploadPending = pending;
 }
 
-ZVulkanBuffer& ZVulkanDevice::immediateUploadStagingBuffer(size_t size)
+ZVulkanPackedVolumeUpdater& ZVulkanDevice::packedVolumeUpdater()
+{
+  checkOwnerThread("access packed volume updater");
+  if (!m_packedVolumeUpdater) {
+    m_packedVolumeUpdater = std::make_unique<ZVulkanPackedVolumeUpdater>(*this);
+  }
+  return *m_packedVolumeUpdater;
+}
+
+ZVulkanBuffer& ZVulkanDevice::immediateUploadStagingBuffer(size_t size, vk::BufferUsageFlags extraUsage)
 {
   checkOwnerThread("access immediate upload staging");
   CHECK(!m_immediateUploadPending) << "Cannot overwrite or resize staging while a GPU copy is pending";
   CHECK(size > 0u) << "Immediate upload staging buffer requires a non-empty request";
-  if (m_immediateUploadStagingBuffer == nullptr || m_immediateUploadStagingBufferSize < size) {
+  const auto usage = vk::BufferUsageFlagBits::eTransferSrc | extraUsage;
+  if (!m_immediateUploadStagingBuffer || m_immediateUploadStagingBufferSize < size ||
+      (m_immediateUploadStagingBuffer->usage() & usage) != usage) {
     m_immediateUploadStagingBuffer =
       createBufferInPool(size,
-                         vk::BufferUsageFlagBits::eTransferSrc,
+                         usage,
                          vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                          m_uploadStagingPool);
     m_immediateUploadStagingBufferSize = size;

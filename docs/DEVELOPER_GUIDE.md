@@ -1992,11 +1992,13 @@ Notes
   - A known-empty page must render like the same samples in a mapped brick with zero intensity.
     Zero can end a Local MIP peak or contribute opacity through the current transfer function.
   - Vulkan can store two to four resident channels in one texture. Keep each channel in a fixed component
-    across visibility changes. Refresh the packed data when any source generation changes. Keep writes
-    disjoint from pending transfers and wait for the final copy before publishing the new generation.
-    Paged images retain separate caches. In a shared ray traversal, track each visible channel's peak or
-    DVR opacity and depth independently. Preserve the separate draws' layer precision, depth ordering
-    and tie rules.
+    across visibility changes. Only replace one component when the texture is resident, exactly one
+    source generation changed and the device's update pipeline is ready. Use a compatible integer
+    view to preserve the other bytes. Initial loads, restores and other edits upload all components.
+    Keep staging writes disjoint from pending GPU reads and wait for completion before publishing
+    the new generations. Paged images retain separate caches.
+  - In a shared ray traversal, track each visible channel's peak or DVR opacity and depth independently.
+    Preserve the separate draws' layer precision, depth ordering and tie rules.
   - DVR may fetch one voxel ahead. Keep the original step sequence, transfer lookup order and first-hit
     depth. For resident volumes, carry the next voxel across inner loops and include the exit face.
     For paged volumes, finish the pending sample before leaving the brick or pass unless the ray has

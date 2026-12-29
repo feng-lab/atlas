@@ -505,6 +505,9 @@ foreach(SRC ${ATLAS_VK_SHADER_SOURCES})
   atlas_compile_vulkan_shader(${SRC} ${SRC})
 endforeach()
 
+atlas_compile_vulkan_shader(volume_channel.comp volume_channel_rg.comp -DVOLUME_FORMAT=rg8ui)
+atlas_compile_vulkan_shader(volume_channel.comp volume_channel_rgba.comp -DVOLUME_FORMAT=rgba8ui)
+
 # Mesh depth and shading use different vertex programs, so only specialize
 # single-pass meshes. Quad proxies test cuts in their shared vertex shader.
 set(ATLAS_VK_UNCLIPPED_SHADERS
@@ -924,6 +927,7 @@ set(SOURCES
     zvulkanbuffer.cpp
     zvulkantexture.h
     zvulkantexture.cpp
+    zvulkanpackedvolumeupdater.h zvulkanpackedvolumeupdater.cpp
     zvulkandescriptorpool.h
     zvulkandescriptorpool.cpp
     zvulkandescriptorset.h

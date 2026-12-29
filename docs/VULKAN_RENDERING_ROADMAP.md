@@ -3424,6 +3424,43 @@ parallel interleaving trial cut CPU packing from 7.0 to 3.1 ms, but
 the upload including waits went from 12.9 to 12.3 ms. Much of that
 work already overlaps the copy. Keep the serial interleaving loop.
 
+#### Updating a single resident component
+
+On the M5 Pro, a three-channel 1024 × 1024 × 98 LSM volume required 392 MiB
+per full RGBA8 replacement. Uploading one channel to a compute shader took
+98 MiB of staging traffic in 13 submissions. The shader still reads and
+writes the packed image on the GPU. Its integer view preserves every other
+byte. Using an ordinary sampled view for raycasting keeps the filtering
+and the independent DVR integrations unchanged.
+
+Two diagnostic trials with distinct shaders measured 129 and 176 ms to
+paint the first edit when pipeline creation ran on the rendering thread.
+Preparing the pipeline in the background and using a full upload meanwhile
+measured 70 and 58 ms. Start preparation only on an eligible edit. Check
+first use and subsequent edits separately when comparing devices.
+
+Four 4K animation runs per build in both orders measured the following
+median render times. In each run the first edit started compilation and the
+next five used compute. All 216 frames matched, including a validation run.
+
+| Range changes | Full upload | Component updates enabled |
+| --- | ---: | ---: |
+| First single-channel edit | 27.49 ms | 28.72 ms |
+| Following five single-channel edits | 26.84 ms | 23.73 ms |
+| Three channels together | 43.33 ms | 44.56 ms |
+
+Eight native 4K Qt launches per build measured 35.36 to 39.12 distinct
+paints per second with a 16 ms edit timer and 32.94 to 36.41 with an 8 ms
+timer. Rates use actual elapsed time from the first of 20 edits through
+the last accepted paint. The first isolated edit in each process rose from
+58.88 to 67.48 ms. All 160 settled captures matched. Keep this one-time cost
+in view when evaluating the benefit for users who seldom change ranges.
+
+A separate 4K comparison with no range edits measured moving-camera GPU
+batches of 7.34 vs 7.29 ms for MIP and 19.75 vs 19.67 ms for DVR. Stationary
+MIP varied across launches. Check both modes again on discrete GPUs since
+storage access and mutable image formats can change texture placement.
+
 ### What a DVR channel represents
 
 Packing lets one fetch supply several signals. Compositing them at each step

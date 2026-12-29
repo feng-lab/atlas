@@ -59,6 +59,7 @@
 #include "zvulkanframeexecutor.h"
 #include "zvulkanlinearscript.h"
 #include "zvulkanmeshstreamcoordinator.h"
+#include "zvulkanpackedvolumeupdater.h"
 #include "zvulkanpagedimageblockuploader.h"
 #include "zvulkanpipelinecontext_raii.h"
 #include "zvulkanrenderconversions.h"
@@ -1942,6 +1943,7 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
   constexpr uint32_t width = 17, height = 9, depth = 5;
   constexpr size_t voxels = width * height * depth;
   bool testedPacked = false;
+  bool rgbaReady = false;
   for (const uint32_t channels : {2u, 3u, 4u, 5u}) {
     SCOPED_TRACE(channels);
     ZImg source(ZImgInfo(width, height, depth, channels));
@@ -1979,6 +1981,8 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
     EXPECT_EQ(manager.denseVolumeTexture(image, 0), texture);
     EXPECT_EQ(perf.immediateStats().since(before).uploads, 3u);
     const auto generation = texture->imageGeneration();
+    const bool canUpdate = static_cast<bool>(texture->info().usage & vk::ImageUsageFlagBits::eStorage);
+    bool ready = canUpdate && lanes == 4 && rgbaReady;
     // Request through a different channel after each edit. The second edit
     // changes the generation tuple without increasing its maximum.
     for (const auto c : {channels - 1, 0u}) {
@@ -1986,7 +1990,14 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
       image.setChannelDisplayRanges(ranges);
       before = perf.immediateStats();
       EXPECT_EQ(manager.denseVolumeTexture(image, channels - 1 - c), texture);
-      EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, voxels * lanes);
+      EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, ready ? voxels : voxels * lanes);
+      if (canUpdate && !ready) {
+        // The first edit for each format starts compilation and uploads all
+        // channels. Wait explicitly so the next edit tests the compute path.
+        device->packedVolumeUpdater().waitForCompilation();
+        ready = true;
+        rgbaReady = lanes == 4;
+      }
       EXPECT_EQ(texture->imageGeneration(), generation);
     }
     const auto reclaimed = manager.reclaimMemory({.requestClass = Manager::ResourceClass::DenseVolumeTexture,
@@ -2001,12 +2012,23 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
     EXPECT_EQ(manager.denseVolumeTexture(image, 0), texture);
     EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, voxels * lanes);
 
-    // Production textures only require transfer-destination support. Check
-    // the same packing routine on a readable test texture where supported.
+    // A simultaneous change to two components requires a full upload.
+    ranges.front().y = ranges.back().y = 255.;
+    image.setChannelDisplayRanges(ranges);
+    before = perf.immediateStats();
+    EXPECT_EQ(manager.denseVolumeTexture(image, 0), texture);
+    EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, voxels * lanes);
+
+    // Production textures do not require transfer-source support. Check
+    // the same uploads on a readable test texture where supported.
     auto info = texture->info();
     info.usage |= vk::ImageUsageFlagBits::eTransferSrc;
     try {
-      (void)context.physicalDevice().getImageFormatProperties(info.format, info.imageType, info.tiling, info.usage);
+      (void)context.physicalDevice().getImageFormatProperties(info.format,
+                                                              info.imageType,
+                                                              info.tiling,
+                                                              info.usage,
+                                                              info.flags);
     }
     catch (const vk::FormatNotSupportedError&) {
       continue;
@@ -2025,7 +2047,13 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
       SCOPED_TRACE(capacity);
       const size_t target = capacity * planeBytes;
       ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(target)));
-      auto probe = device->createTexture(info);
+      auto probeInfo = info;
+      if (capacity == 3u) {
+        // Exercise a full replacement even on devices supporting storage images.
+        probeInfo.usage &= ~vk::ImageUsageFlagBits::eStorage;
+        probeInfo.flags = {};
+      }
+      auto probe = device->createTexture(probeInfo);
       const size_t previous = device->immediateUploadStagingBufferSize();
       before = perf.immediateStats();
       probe->uploadPackedVolume(planes);
@@ -2038,6 +2066,30 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
       std::vector<uint8_t> actual(expected.size());
       probe->downloadData(actual.data(), actual.size());
       EXPECT_EQ(actual, expected);
+
+      // Change every component in turn. Each readback must retain all earlier
+      // edits, the untouched channels and the zero padding of RGB volumes.
+      constexpr size_t alignedPlane = (width * height + 3u) & ~size_t{3};
+      const auto editTarget = std::to_string(capacity * alignedPlane);
+      ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", editTarget));
+      const bool expectCompute = static_cast<bool>(probeInfo.usage & vk::ImageUsageFlagBits::eStorage);
+      std::array<std::array<uint8_t, voxels>, 4> edits;
+      auto editedPlanes = planes;
+      auto editedExpected = expected;
+      for (uint32_t c = 0; c < channels; ++c) {
+        SCOPED_TRACE(c);
+        for (size_t i = 0; i < voxels; ++i) {
+          edits[c][i] = static_cast<uint8_t>(255u - planes[c][i]);
+          editedExpected[i * lanes + c] = edits[c][i];
+        }
+        editedPlanes[c] = edits[c].data();
+        before = perf.immediateStats();
+        probe->uploadPackedVolume(editedPlanes, c);
+        EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, expectCompute ? voxels : expected.size());
+        EXPECT_EQ(probe->layout(), vk::ImageLayout::eShaderReadOnlyOptimal);
+        probe->downloadData(actual.data(), actual.size());
+        EXPECT_EQ(actual, editedExpected);
+      }
     }
   }
   if (!testedPacked) {

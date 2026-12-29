@@ -1,0 +1,29 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0, VOLUME_FORMAT) uniform uimage3D volume;
+layout(set = 0, binding = 1, std430) readonly buffer Pixels {
+  uint words[];
+};
+
+layout(push_constant) uniform Update {
+  uint channel;
+  uint firstPlane;
+  uint firstWord;
+};
+
+void main()
+{
+  uvec3 pos = gl_GlobalInvocationID;
+  uvec3 size = uvec3(imageSize(volume));
+  if (pos.x >= size.x || pos.y >= size.y) {
+    return;
+  }
+  uint index = (pos.z * size.y + pos.y) * size.x + pos.x;
+  uint value = words[firstWord + index / 4u] >> (8u * (index % 4u));
+  pos.z += firstPlane;
+  // The integer view preserves all other bytes, including RGB padding.
+  uvec4 voxel = imageLoad(volume, ivec3(pos));
+  voxel[channel] = value & 255u;
+  imageStore(volume, ivec3(pos), voxel);
+}
