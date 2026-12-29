@@ -400,7 +400,8 @@ Neuroglancer Precomputed (HTTP)
     all channels in source units for a given size and time point. Disk-backed previews use the
     dataset fingerprint across reopens. When the original is already in RAM, share only
     downsampled previews of that loaded snapshot, in memory. Replacing the file must not
-    change an open image. Skip previews larger than a cache segment.
+    change an open image. Size the LRU segments from the region budget and CPU concurrency.
+    Skip previews larger than one segment so they cannot evict bricks and then evict themselves.
   - Histogram and upload work can outlive both the image pack and the volume. In `Z3DImg`,
     borrow native-size RAM pixels only during conversion and publish independently owned
     channels. A view of a cached preview must retain its immutable owner. Share the preview
@@ -409,10 +410,10 @@ Neuroglancer Precomputed (HTTP)
     Use the same clipping rule for resident channels, previews and paged bricks. A cached
     block maximum must never round down across the display minimum. When conversion changes
     the stored bytes, version the converted-region key independently of raw previews.
-  - Whole-channel display conversion can split integer lookups across workers. Use the same
-    read-only table for disjoint voxel ranges and finish every write before returning the
-    image. Check cancellation before publishing replacements. Keep individual brick conversions
-    serial because the paging pipeline already processes multiple bricks concurrently.
+  - Whole-channel display conversion can split scaling across disjoint voxel ranges.
+    Finish every write before returning the image and check cancellation before publishing
+    replacements. Keep individual brick conversions serial because paging already processes
+    multiple bricks concurrently.
   - When resizing only X and Y, `ZImg::resized` passes the contiguous planes of each time
     point to Highway together. They share filter weights and finish one plane at a time
     so the temporary memory budget still covers just one plane. Time points can have
@@ -1991,9 +1992,11 @@ Notes
   - A known-empty page must render like the same samples in a mapped brick with zero intensity.
     Zero can end a Local MIP peak or contribute opacity through the current transfer function.
   - Vulkan can store two to four resident channels in one texture. Keep each channel in a fixed component
-    across visibility changes. Refresh the packed data when any source generation changes. Paged images
-    retain separate caches. In a shared ray traversal, track each visible channel's peak or DVR opacity
-    and depth independently. Preserve the separate draws' layer precision, depth ordering and tie rules.
+    across visibility changes. Refresh the packed data when any source generation changes. Keep writes
+    disjoint from pending transfers and wait for the final copy before publishing the new generation.
+    Paged images retain separate caches. In a shared ray traversal, track each visible channel's peak or
+    DVR opacity and depth independently. Preserve the separate draws' layer precision, depth ordering
+    and tie rules.
   - DVR may fetch one voxel ahead. Keep the original step sequence, transfer lookup order and first-hit
     depth. For resident volumes, carry the next voxel across inner loops and include the exit face.
     For paged volumes, finish the pending sample before leaving the brick or pass unless the ray has

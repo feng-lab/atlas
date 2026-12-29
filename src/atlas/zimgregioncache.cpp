@@ -317,9 +317,13 @@ ZImgRegionCache& ZImgRegionCache::instance()
 }
 
 ZImgRegionCache::ZImgRegionCache(bool canSkipDestructor)
-  : ZParentImgRegionCache(ZCpuInfo::instance().nPhysicalRAM *
-                            absl::GetFlag(FLAGS_atlas_image_region_cache_memory_proportion),
-                          ZCpuInfo::instance().nLogicalCores * 2,
+  : ZImgRegionCache(ZCpuInfo::instance().nPhysicalRAM * absl::GetFlag(FLAGS_atlas_image_region_cache_memory_proportion),
+                    canSkipDestructor)
+{}
+
+ZImgRegionCache::ZImgRegionCache(size_t budgetBytes, bool canSkipDestructor)
+  : ZParentImgRegionCache(budgetBytes,
+                          ZPagingMemory::regionCacheSegments(budgetBytes, ZCpuInfo::instance().nLogicalCores),
                           canSkipDestructor)
 {
   if (absl::GetFlag(FLAGS_atlas_disk_cache_imgregion_max_bytes) == 0) {

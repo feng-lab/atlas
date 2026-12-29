@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
@@ -27,6 +28,17 @@ struct ZPagingMemory
   };
 
   [[nodiscard]] static std::optional<ZPagingMemory> sample();
+
+  // A preview must fit in one LRU segment. Keep independent locks for
+  // concurrent brick reads, then add segments as the budget grows. A 512³
+  // preview with four 32-bit channels occupies 2 GiB in source units.
+  [[nodiscard]] static constexpr size_t regionCacheSegments(size_t budgetBytes, size_t logicalCores)
+  {
+    constexpr size_t concurrentSegments = 8;
+    constexpr size_t previewBytes = size_t{2} << 30;
+    const size_t byBudget = std::max(concurrentSegments, budgetBytes / previewBytes);
+    return std::min(byBudget, 2 * std::max<size_t>(1, logicalCores));
+  }
 
   [[nodiscard]] static constexpr uint64_t percentOf(uint64_t physical, uint64_t percent)
   {

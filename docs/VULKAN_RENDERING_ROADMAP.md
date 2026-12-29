@@ -2517,6 +2517,64 @@ faster to 2.0% slower. The 16-bit batches tended to be slightly slower.
 Each build ran six times in alternating orders. All 46,080 padded bricks
 matched their respective scalar references.
 
+### Display conversion for wider source types
+
+On the M5 Pro the same worker split now covers arithmetic scaling. For
+1024 × 1024 × 32 voxels and a fresh R8 output, median conversion fell
+from 15.53 to 2.54 ms for unsigned 32-bit integers and 15.54 to 2.38 ms
+for floats. Each mode had 24 retained samples across three launches.
+All outputs matched serial conversion byte for byte. Splitting a full-range
+8-bit copy did not help with a fresh destination. Keep the ordinary copy.
+
+The native canvas used the three-channel LSM values stored as unsigned
+32-bit integers. Each row covers four launches per mode in both orders at
+2560 × 1440. All 240 settled images matched their per-backend references.
+
+| Source | Single edit to paint, serial → parallel | Paints for 20 steps at 16 ms |
+| --- | ---: | ---: |
+| Vulkan, 80 planes loaded in memory | 72.47 → 52.04 ms | 8 → 16 |
+| Vulkan, all 98 planes from a file-backed image | 162.03 → 143.43 ms | 4 → 4.5 |
+| OpenGL, all 98 planes from a file-backed image | 142.58 → 124.05 ms | 4 → 5 |
+
+#### Region cache contention and preview reuse
+
+The 98-plane raw preview occupied 1,176 MiB. On this machine the region
+cache had 30 segments of about 492 MiB, so no segment could hold it. An
+isolated Vulkan test used ten segments at the same total budget. Median
+source retrieval per edit fell from 64.19 to 0.02 ms, single edit to
+paint from 131.88 to 57.25 ms, and paints for 20 steps at 16 ms rose
+from 5 to 13.5. All 80 settled images matched. This was a separate
+instrumented comparison.
+
+Eight segments left more space for bricks alongside the preview. With
+15 workers on the 30 GiB volume, 32,768 warm 64³ lookups went from 3.86
+to 6.83 ms against 30 segments. Including the brick copy, 1,024 reads
+went from 1.37 to 1.39 ms. For 192 reads of 128³ bricks with copies the
+times were 2.62 and 2.63 ms. Both sizes used four launches per layout.
+
+Skipping LRU updates when a lock was busy sped up lookups in isolation.
+In a separate stress test we filled 80% of the cache with weighted keys,
+reread the older half concurrently, then inserted another 40%. Skipping
+updates lost 39% of those recently read 64³ entries across eight key sets.
+The normal locking policy retained all of them. Keep that policy for
+bricks and previews. A preview can still be displaced by later reads.
+
+The budget-based policy selected eight segments on the same machine.
+Four launches per build and API in both orders used the full 98-plane
+input with parallel scaling enabled. All 160 settled images matched
+their per-API references.
+
+| Native canvas | Single edit to paint, old → new | Paints for 20 steps at 16 ms | At 8 ms |
+| --- | ---: | ---: | ---: |
+| Vulkan | 127.11 → 56.14 ms | 5 → 14.5 | 3 → 7 |
+| OpenGL | 119.10 → 40.29 ms | 5 → 14 | 3 → 8 |
+
+Across 56 Vulkan 4K runs the 400 frame hashes and 1,032 paging records
+agreed by workload and frame, including runs with a 128 MiB region budget
+and thousands of evictions. In the final paired runs, median refinement
+after two warm-up frames varied from 1.7% faster to 1.0% slower across
+stationary MIP, MIP and DVR under pressure, and three-channel MIP.
+
 ### Resident volume uploads during display range edits
 
 On the M5 Pro, the 4K LSM workload above updated 98 MiB per changed
@@ -3332,6 +3390,40 @@ paint counts were 18 and 13 across three launches each. At 8 ms they
 were 10 and 6. Recheck edit latency alongside steady rendering when
 changing packed uploads.
 
+#### Overlapping packed resident uploads
+
+On the same M5 Pro, using alternating regions within the existing 16 MiB
+staging allocation increased the 392 MiB upload from 25 to 49 submissions.
+Across both execution orders the median 4K graph time fell from 30.02 to
+27.77 ms for one changed channel and 45.63 to 44.69 ms for three. All 120
+frames, including the validation run, matched by index. A separate trial
+with two full-size slabs used twice the staging space and showed little
+additional benefit.
+
+At 2560 × 1440, three native launches per build measured 70.8 to 60.7 ms
+for a single edit and 12 to 14 paints for 20 steps at 16 ms. The final
+paint after the last step took 36.3 and 37.4 ms respectively. A short
+stationary MIP sample showed a 2.36 ms increase with no transfers. Longer
+stationary runs with 26 retained frames per mode and build measured 8.91
+and 9.08 ms for MIP, 21.55 and 21.62 ms for DVR. Check the extra submission
+cost on discrete GPUs before generalizing the speedup.
+
+The same native canvas still favored separate R8 textures for single-channel
+edits. Two comparisons, before and after extending parallel scaling to wider
+types, each used four launches per layout in both orders with the automatic
+budget. The input remained 8-bit. All 160 settled images matched by edit.
+
+| Native canvas at 2560 × 1440 | Separate R8 | Packed RGBA8, alternating uploads |
+| --- | ---: | ---: |
+| Single edit to final paint | 38.54 / 43.89 ms | 59.92 / 53.80 ms |
+| Paints for 20 steps at 16 ms | 17.5 / 18 | 14 / 14.5 |
+| Paints for 20 steps at 8 ms | 10 | 8 |
+
+One edit transfers 98 MiB separately or 392 MiB packed. An isolated
+parallel interleaving trial cut CPU packing from 7.0 to 3.1 ms, but
+the upload including waits went from 12.9 to 12.3 ms. Much of that
+work already overlaps the copy. Keep the serial interleaving loop.
+
 ### What a DVR channel represents
 
 Packing lets one fetch supply several signals. Compositing them at each step
@@ -3388,9 +3480,32 @@ three R8 caches or 6,525 MiB for RGBA8 at equal capacity. Raising the
 first channel's display minimum to 120 made 940 of 1,273 requests empty
 in that channel alone. Keep independent caches even for two or four
 channels, where packing avoids padding but still couples empty-page
-tracking and eviction. Evaluate shared traversal
-first for complete, already mapped views. Check cancellation latency and
-the time to the first refined channel as well as time to the final buffer.
+tracking and eviction.
+
+#### Interactive checkpoints with separate paged caches
+
+A second isolated experiment on the same 4K workload withheld intermediate
+outputs inside each group. Times in ms start at the end of the preview.
+The first two columns measure when the rendering engine had a new buffer,
+excluding Qt painting. The last column measures a separate camera change
+with cancellation requested about 12 ms into refinement.
+
+| Traversal | First refinement | Final buffer | Cancellation to next preview |
+| --- | ---: | ---: | ---: |
+| Independent MIP | 49.99 | 121.59 | 69.41 |
+| MIP sharing the last two channels | 50.46 | 101.49 | 66.56 |
+| MIP sharing all three | 81.43 | 81.43 | 94.26 |
+| Independent DVR | 56.99 | 153.69 | 98.51 |
+| DVR sharing all three | 117.36 | 117.36 | 158.42 |
+
+Withholding intermediates alone saved less than 3 ms. The shared
+draws matched every corresponding published buffer in the validation
+sequence. All 60 cancellation trials recovered the expected final image.
+At a later interruption around 50 ms, even the last-pair MIP trial took
+81 ms to the next preview against 64 ms independently. Keep interactive
+refinement independent. A combined draw loses cancellation opportunities
+and requires simultaneous protection of every participating cache. A
+partial DVR merge would also need to preserve global depth ordering.
 
 ### Reusing Vulkan compute discovery under cache pressure
 

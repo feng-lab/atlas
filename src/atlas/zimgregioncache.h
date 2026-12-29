@@ -68,6 +68,9 @@ public:
     const auto bytes = region.cacheBytes();
     return ZParentImgRegionCache::insertOrGet(key, std::move(region), bytes).image;
   }
+
+private:
+  ZImgRegionCache(size_t budgetBytes, bool canSkipDestructor);
 };
 
 } // namespace nim

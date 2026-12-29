@@ -1967,9 +1967,11 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
       continue;
     }
     testedPacked = true;
-    // Two full slabs of two planes followed by a single odd-sized plane.
+    // Four planes of staging hold two alternating two-plane slabs. The
+    // final odd-sized plane must reuse the first half after its fence.
     const uint32_t lanes = channels == 2 ? 2u : 4u;
-    ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(2 * width * height * lanes)));
+    const size_t planeBytes = width * height * lanes;
+    ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(4 * planeBytes)));
     auto before = perf.immediateStats();
     auto* texture = manager.denseVolumeTexture(image, channels - 1);
     ASSERT_NE(texture, nullptr);
@@ -2017,11 +2019,26 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
         expected[i * lanes + c] = planes.back()[i];
       }
     }
-    auto probe = device->createTexture(info);
-    probe->uploadPackedVolume(planes);
-    std::vector<uint8_t> actual(expected.size());
-    probe->downloadData(actual.data(), actual.size());
-    EXPECT_EQ(actual, expected);
+    // Exercise a one-plane minimum, an unaligned RG8 midpoint, both
+    // alternating offsets, a short final slab and a single whole upload.
+    for (const size_t capacity : {0u, 2u, 3u, 4u, depth}) {
+      SCOPED_TRACE(capacity);
+      const size_t target = capacity * planeBytes;
+      ASSERT_TRUE(setCommandLineOption("atlas_vk_paging_upload_batch_bytes", std::to_string(target)));
+      auto probe = device->createTexture(info);
+      const size_t previous = device->immediateUploadStagingBufferSize();
+      before = perf.immediateStats();
+      probe->uploadPackedVolume(planes);
+      const auto transfers = perf.immediateStats().since(before);
+      EXPECT_EQ(transfers.uploadBytes, expected.size());
+      EXPECT_LE(device->immediateUploadStagingBufferSize(), std::max({previous, target, planeBytes}));
+      if (capacity == depth) {
+        EXPECT_EQ(transfers.uploads, 1u);
+      }
+      std::vector<uint8_t> actual(expected.size());
+      probe->downloadData(actual.data(), actual.size());
+      EXPECT_EQ(actual, expected);
+    }
   }
   if (!testedPacked) {
     GTEST_SKIP() << "No tested packed volume format is available";

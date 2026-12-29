@@ -1175,7 +1175,7 @@ public:
     return convertTo<TDesVoxel>(minData, maxData, false);
   }
 
-  // Opt into parallel integer lookups for large images. Block readers
+  // Opt into parallel scaling for large images. Block readers
   // already run concurrently and use the serial overload above.
   template<typename TDesVoxel = uint8_t, typename TRange>
   [[nodiscard]] ZImg convertTo(TRange minData, TRange maxData, bool useMultithreading) const
@@ -2083,7 +2083,14 @@ private:
       }
     }
 
-    // use colormap
+    const auto applyRanges = [useMultithreading, count = src->channelVoxelNumber()](const auto& apply) {
+      if (useMultithreading) {
+        parallelScaleRanges(count, apply);
+      } else {
+        apply(0, count);
+      }
+    };
+
     if constexpr (sizeof(TVoxel) <= 2) { // can not be float
       std::vector<TDesVoxel> colormap;
       buildScaleColormap<TVoxel>(minData, maxData, dataRangeMin, dataRangeMax, colormap);
@@ -2094,16 +2101,11 @@ private:
           const TVoxel* data = src->channelData<TVoxel>(c, t);
           TDesVoxel* desData = des->channelData<TDesVoxel>(c, t);
           // Keep the three pointers local to the loop, including for in-place normalization.
-          const auto apply = [data, desData, table = colormap.data(), colormapMin](size_t first, size_t last) {
+          applyRanges([data, desData, table = colormap.data(), colormapMin](size_t first, size_t last) {
             for (size_t v = first; v < last; ++v) {
               desData[v] = table[data[v] - colormapMin];
             }
-          };
-          if (useMultithreading) {
-            parallelScaleRanges(src->channelVoxelNumber(), apply);
-          } else {
-            apply(0, src->channelVoxelNumber());
-          }
+          });
         }
       }
     } else {
@@ -2120,15 +2122,17 @@ private:
         for (size_t c = 0; c < src->numChannels(); ++c) {
           const TVoxel* data = src->channelData<TVoxel>(c, t);
           TDesVoxel* desData = des->channelData<TDesVoxel>(c, t);
-          for (size_t v = 0; v < src->channelVoxelNumber(); ++v) {
-            if (data[v] <= minData) {
-              desData[v] = dataRangeMin;
-            } else if (data[v] >= maxData) {
-              desData[v] = dataRangeMax;
-            } else {
-              desData[v] = offset(data[v]) * 1.0 / offset(maxData) * dataRangeMax + dataRangeMin;
+          applyRanges([=](size_t first, size_t last) {
+            for (size_t v = first; v < last; ++v) {
+              if (data[v] <= minData) {
+                desData[v] = dataRangeMin;
+              } else if (data[v] >= maxData) {
+                desData[v] = dataRangeMax;
+              } else {
+                desData[v] = offset(data[v]) * 1.0 / offset(maxData) * dataRangeMax + dataRangeMin;
+              }
             }
-          }
+          });
         }
       }
     }

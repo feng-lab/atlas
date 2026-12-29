@@ -271,6 +271,32 @@ TEST(Img, CancelledParentCannotLeavePartiallyConvertedPixels)
   EXPECT_EQ(result, expected);
 }
 
+TEST(Img, ParallelDisplayConversionMatchesSerialArithmetic)
+{
+  using namespace nim;
+  const auto check = []<typename T>(T base, double lower, double upper) {
+    ZImgInfo info(257, 257, 3, 2, 2);
+    info.setVoxelFormat<T>();
+    ZImg source(info);
+    for (size_t t = 0; t < source.numTimes(); ++t) {
+      auto* data = source.timeData<T>(t);
+      for (size_t i = 0; i < source.timeVoxelNumber(); ++i) {
+        data[i] = base + static_cast<T>((i + t) % 8192);
+      }
+    }
+    EXPECT_EQ(source.convertTo<uint8_t>(lower, upper, true), source.convertTo<uint8_t>(lower, upper));
+  };
+  check(uint32_t{0}, 211.25, 3091.5);
+  check(int32_t{-4096}, -2011.5, 3091.25);
+  check(-4096.f, -2011.5, 3091.25);
+  check(-4096., -2011.5, 3091.25);
+  // Adjacent integer values here are closer than one double-precision step.
+  constexpr auto high = std::numeric_limits<uint64_t>::max();
+  constexpr auto low = std::numeric_limits<int64_t>::lowest();
+  check(high - 8191, static_cast<double>(high - 4095), static_cast<double>(high));
+  check(low, static_cast<double>(low), static_cast<double>(low + 4096));
+}
+
 TEST(Img, DisplayConversionFillsClippedAndInteriorVoxelsWithoutLookup)
 {
   using namespace nim;

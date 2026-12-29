@@ -17,6 +17,25 @@ constexpr uint64_t kMiB = 1024u * 1024u;
 constexpr uint64_t kUnlimited = std::numeric_limits<uint64_t>::max();
 constexpr size_t kExcessBlocks = 32u * 32u * 32u + 1u; // More than a 2048³ texture of 64³ bricks can hold.
 
+TEST(ZPagingMemoryTest, RegionCacheSharesItsBudgetAcrossBrickReadersAndWholePreviews)
+{
+  constexpr size_t GiB = 1024 * kMiB;
+  constexpr size_t previewBytes = 1024u * 1024u * 98u * 3u * sizeof(uint32_t);
+  for (const auto cores : {8u, 16u, 64u}) {
+    const size_t budget = ZPagingMemory::percentOf(32 * GiB, ZPagingMemory::regionCachePercent);
+    const auto segments = ZPagingMemory::regionCacheSegments(budget, cores);
+    ASSERT_GT(segments, 1u);
+    EXPECT_GE(budget / segments, previewBytes);
+  }
+  // A large budget can support more concurrency, up to the CPU limit.
+  EXPECT_EQ(ZPagingMemory::regionCacheSegments(64 * GiB, 64), 32u);
+  EXPECT_EQ(ZPagingMemory::regionCacheSegments(64 * GiB, 4), 8u);
+  EXPECT_EQ(ZPagingMemory::regionCacheSegments(64 * GiB, 1), 2u);
+  // Zero segments would ask the LRU cache to pick its own count.
+  EXPECT_GT(ZPagingMemory::regionCacheSegments(0, 0), 0u);
+  EXPECT_EQ(ZPagingMemory::regionCacheSegments(64 * kMiB, 16), 8u);
+}
+
 TEST(ZPagingMemoryTest, LeavesUsefulDataResidentUntilTheProcessNeedsHeadroom)
 {
   ZPagingMemory::PressureHistory history;

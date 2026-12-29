@@ -1746,21 +1746,31 @@ void ZVulkanTexture::uploadPackedVolume(std::span<const uint8_t* const> channels
     CHECK(channel);
   }
 
-  // Interleave directly into staging. Keep a whole XY plane even when it
-  // exceeds the batch target, and fence each slab before reusing its bytes.
+  // Keep at least one whole XY plane. For a multi-slab image, interleave
+  // into the other half of the same staging budget while the GPU copies.
   const size_t planeVoxels = static_cast<size_t>(m_extent.width) * m_extent.height;
   const size_t planeBytes = planeVoxels * bytesPerTexel(m_format);
   const uint64_t target =
     std::min<uint64_t>(absl::GetFlag(FLAGS_atlas_vk_paging_upload_batch_bytes), m_device.maxMemoryAllocationSize());
-  const size_t slabDepth = std::clamp<uint64_t>(target / planeBytes, 1u, m_extent.depth);
-  auto& staging = m_device.immediateUploadStagingBuffer(slabDepth * planeBytes);
+  const size_t capacity = std::clamp<uint64_t>(target / planeBytes, 1u, m_extent.depth);
+  const size_t stagingBytes = capacity * planeBytes;
+  // An odd-sized RG8 plane can end between four-byte copy offsets.
+  const size_t secondOffset = (stagingBytes / 2) & ~size_t{3};
+  const bool overlap = capacity < m_extent.depth && secondOffset >= planeBytes;
+  const size_t slabDepth = overlap ? secondOffset / planeBytes : capacity;
+  auto& staging = m_device.immediateUploadStagingBuffer(stagingBytes);
+  ZVulkanFrameExecutor::ImmediateSubmission submission(m_device.frameExecutor());
+  size_t bufferOffset = 0;
   for (size_t z = 0; z < m_extent.depth; z += slabDepth) {
+    if (!overlap) {
+      submission.wait();
+    }
     const size_t depth = std::min(slabDepth, m_extent.depth - z);
     const size_t bytes = depth * planeBytes;
     const size_t voxels = depth * planeVoxels;
     const size_t offset = z * planeVoxels;
     {
-      auto mapped = staging.mapRange(0, bytes);
+      auto mapped = staging.mapRange(bufferOffset, bytes);
       CHECK(mapped.data());
       auto* dst = mapped.as<uint8_t>();
       const auto* r = channels[0] + offset;
@@ -1782,16 +1792,21 @@ void ZVulkanTexture::uploadPackedVolume(std::span<const uint8_t* const> channels
       }
     }
     const vk::BufferImageCopy copy{
+      .bufferOffset = bufferOffset,
       .imageSubresource = {m_aspectMask, 0u, 0u, 1u},
       .imageOffset = {0, 0, static_cast<int32_t>(z)},
       .imageExtent = {m_extent.width, m_extent.height, static_cast<uint32_t>(depth)}
     };
-    ZVulkanFrameExecutor::ImmediateSubmission submission(m_device.frameExecutor());
+    // submit waits for the preceding copy before reusing its half on the
+    // next iteration. The submission destructor waits for the final copy.
     submitStagedUpload(submission,
                        staging.buffer(),
                        bytes,
                        std::span(&copy, 1),
                        vk::ImageLayout::eShaderReadOnlyOptimal);
+    if (overlap) {
+      bufferOffset = secondOffset - bufferOffset;
+    }
   }
 }
 
