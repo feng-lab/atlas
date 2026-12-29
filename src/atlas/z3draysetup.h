@@ -30,6 +30,8 @@ private:
 
 struct Z3DAnalyticRaySetup
 {
+  bool operator==(const Z3DAnalyticRaySetup&) const = default;
+
   void setView(const Z3DCamera& camera,
                Z3DEye eye,
                const glm::mat4& worldToTex,

@@ -309,14 +309,16 @@ When the volume is downsampled (`Z3DImg::isVolumeDownsampled()`), enabling “Fu
 - Volume discovery starts at ray entry and uses the saved depth to resume unfinished rays.
   Vulkan normally marks a global bitset directly in compute. OpenGL and the
   Vulkan raster path write IDs into RGBA32UI attachments.
-- OpenGL and Vulkan compute can share the sorted requests for the first round of one volume,
-  eye and refinement cycle. All channels start at the same ray positions. Both mapped and
-  unmapped pages generate requests. Only known-empty pages can change which IDs a ray emits.
-  Check each channel before its fill, since the fill itself can identify new empty pages.
-  Reuse requires no known-empty pages in either discovery, the same discovery extent and
-  request limit, a complete list and fewer requests than the cache capacity. Each channel
-  still fills its own pages and checks whether the draw can finish. Later rounds resume from
-  channel-specific depths and always discover their own requests.
+- OpenGL and Vulkan compute can share the sorted first-round requests for one volume and eye.
+  Both mapped and unmapped pages generate requests. Skip reuse if either channel knows of
+  empty pages, since a ray skips those IDs. Check again before each fill, which can identify
+  new empty pages. Keep only lists below cache capacity, with the same extent and request limit.
+  - Analytic rays can reuse the last list across frames when the ray setup, sampling and level
+    geometry match exactly. A per-ray request limit can leave a list incomplete. Preserve that
+    status so the next round still discovers the rest of the ray.
+  - With rasterized entry and exit points, share only complete lists within a refinement cycle.
+  - Always run the usual page fill for each channel, even after a display-range edit or eviction.
+    Later rounds resume from channel-specific depths and always discover their own requests.
 - Vulkan can also populate the bitset from raster targets, including slice and planar requests.
   Both paths emit the same unique ID list. Keep occupancy separate from the set of requested IDs
   when deciding whether another pass is needed. See the [developer guide](DEVELOPER_GUIDE.md)

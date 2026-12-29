@@ -239,12 +239,32 @@ std::shared_ptr<volume_refinement::FirstRoundBlocks> Z3DImgRaycasterRenderer::fi
                                                                                                glm::uvec2 extent,
                                                                                                uint32_t attachments)
 {
-  if (channels < 2 || round != 0 || m_img->hasKnownEmptyBlocks(channel)) {
+  if (round != 0 || m_img->hasKnownEmptyBlocks(channel)) {
     return {};
   }
-  auto& first = m_firstRoundBlocks[eye];
-  if (!first || first->extent != extent || first->attachments != attachments) {
-    first = std::make_shared<volume_refinement::FirstRoundBlocks>(extent, attachments);
+  const auto& rays = m_analyticRaySetup[eye];
+  if (!rays.enabled && channels < 2) {
+    return {};
+  }
+  // Raster entry/exit textures are transient. Only analytic rays have an
+  // exact description that can be compared across refinement cycles.
+  std::optional<volume_refinement::AnalyticDiscovery> analytic;
+  if (rays.enabled) {
+    const auto& view = m_rendererBase.viewState();
+    analytic.emplace(rays,
+                     m_rendererBase.activeBackend(),
+                     view.nearClip,
+                     m_rendererBase.sceneState().devicePixelRatio,
+                     view.eyes[MonoEye].isPerspective,
+                     m_samplingRateValue,
+                     absl::GetFlag(FLAGS_atlas_volume_rendering_sample_lod_transitions),
+                     m_img->imageBlockSize(),
+                     m_img->imageDimensionsLevels(),
+                     m_img->voxelWorldSizesLevels());
+  }
+  auto& first = rays.enabled ? m_analyticFirstRoundBlocks[eye] : m_firstRoundBlocks[eye];
+  if (!first || first->extent != extent || first->attachments != attachments || first->analytic != analytic) {
+    first = std::make_shared<volume_refinement::FirstRoundBlocks>(extent, attachments, std::move(analytic));
   }
   return first;
 }
@@ -1192,6 +1212,8 @@ void Z3DImgRaycasterRenderer::releaseAllRaycastAccumulators()
 
 void Z3DImgRaycasterRenderer::setChannelCount(size_t count)
 {
+  m_analyticFirstRoundBlocks = {};
+  m_firstRoundBlocks = {};
   m_channelVisibilities.assign(count, false);
   m_transferFunctions.assign(count, nullptr);
 }
@@ -1339,6 +1361,8 @@ void Z3DImgRaycasterRenderer::compile()
   if (m_rendererBase.activeBackend() != RenderBackend::OpenGL) {
     return;
   }
+  // A newly compiled discovery program can change traversal specializations.
+  m_analyticFirstRoundBlocks = {};
   DCHECK(m_scRaycasterShader != nullptr);
   DCHECK(m_sc2dImageShader != nullptr);
   DCHECK(m_scVolumeSliceWithTransferfunShader != nullptr);
@@ -2341,8 +2365,8 @@ bool Z3DImgRaycasterRenderer::render3DImageForOneRound(Z3DEye eye,
     exportMode == RaycastExportMode::Display && !shouldBenchmarkZ3DBlockIdCollectors()
       ? firstRoundBlocks(eye, c, round, totalChannels, blockLease.renderTarget->size(), effectiveAttachments)
       : nullptr;
-  const bool reuse = first && !first->ids.empty() && first->ids.size() < capacity;
-  bool lastRound = reuse;
+  const bool reuse = first && first->reusable(capacity);
+  bool lastRound = reuse && first->complete;
   bool needsFill = reuse;
   std::vector<uint32_t> discovered;
   if (reuse) {
@@ -2949,6 +2973,7 @@ void Z3DImgRaycasterRenderer::createResources(RenderBackend backend)
 
 void Z3DImgRaycasterRenderer::destroyResources()
 {
+  m_analyticFirstRoundBlocks = {};
   m_scRaycasterShader.reset();
   m_scBenchmarkRawMIPShader.reset();
   m_scBenchmarkScreenSpaceAuditShader.reset();

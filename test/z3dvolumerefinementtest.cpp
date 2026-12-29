@@ -429,6 +429,84 @@ TEST(Z3DVolumeRefinementTest, InteractiveCapUsesOnlyAvailableAttachments)
   EXPECT_THROW((void)blockIdAttachments(9u, 1u), ZException);
 }
 
+TEST(Z3DVolumeRefinementTest, ReplayedRayPrefixStillRequiresContinuation)
+{
+  const std::vector<uint32_t> requests{1, 3, 5, 7};
+  FirstRoundBlocks first(glm::uvec2(256, 128), 1u);
+  first.remember(requests, false, 8);
+  EXPECT_FALSE(first.reusable(8));
+  first.analytic.emplace();
+  first.remember(requests, false, 4);
+  EXPECT_FALSE(first.reusable(8));
+  first.remember(requests, false, 8);
+  EXPECT_TRUE(first.reusable(8));
+  EXPECT_FALSE(first.reusable(4));
+  EXPECT_EQ(first.ids, requests);
+
+  Z3DImg::PageFillResult allMapped{.filled = true};
+  EXPECT_FALSE(allMapped.finishVolumeAfterDraw(first.complete));
+  first.remember(requests, true, 8);
+  EXPECT_TRUE(allMapped.finishVolumeAfterDraw(first.complete));
+}
+
+TEST(Z3DVolumeRefinementTest, FirstRequestsDependOnTheExactRayAndLevelGeometry)
+{
+  AnalyticDiscovery key{};
+  key.rays.enabled = true;
+  key.rays.clipPlaneCount = 1;
+  key.nearClip = 1.f;
+  key.devicePixelRatio = 1.f;
+  key.samplingRate = 2.f;
+  key.blockSize = glm::uvec3(60);
+  key.dimensions = {glm::uvec3(512), glm::uvec3(256), glm::uvec3(128)};
+  key.voxelSizes = {1.f, 2.f, 4.f};
+  const auto changed = [&](auto edit) {
+    auto next = key;
+    EXPECT_EQ(next, key);
+    edit(next);
+    EXPECT_NE(next, key);
+  };
+  changed([](auto& next) {
+    next.rays.pixelToFar[0][0] = std::nextafter(1.f, 2.f);
+  });
+  changed([](auto& next) {
+    next.rays.pixelScaleOffset.z += 1.f;
+  });
+  changed([](auto& next) {
+    next.rays.boxMaxTex.x = 0.5f;
+  });
+  changed([](auto& next) {
+    next.rays.clipPlanes[0].w = 0.25f;
+  });
+  changed([](auto& next) {
+    next.nearClip = 0.5f;
+  });
+  changed([](auto& next) {
+    next.devicePixelRatio = 2.f;
+  });
+  changed([](auto& next) {
+    next.perspective = true;
+  });
+  changed([](auto& next) {
+    next.samplingRate = 1.f;
+  });
+  changed([](auto& next) {
+    next.sampleLodTransitions = true;
+  });
+  changed([](auto& next) {
+    next.blockSize = glm::uvec3(124);
+  });
+  changed([](auto& next) {
+    next.dimensions[1].z = 128u;
+  });
+  changed([](auto& next) {
+    next.voxelSizes[1] = 1.5f;
+  });
+  changed([](auto& next) {
+    next.backend = RenderBackend::Vulkan;
+  });
+}
+
 TEST(Z3DVolumeRefinementTest, MipReuseRequiresCompleteDiscoveryAndTimeToPassEveryBlocker)
 {
   const std::vector<uint32_t> full{4, 1};

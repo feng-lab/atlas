@@ -2553,6 +2553,18 @@ void runPagedEndpointSmoke(RenderBackend backend, /*nullable*/ PagedEndpointCapt
     const QImage pixels(output);
     ASSERT_EQ(pixels.size(), QSize(size, size));
     EXPECT_NEAR(pixels.pixelColor(size / 2, size / 2).red(), 120, 1);
+    if (!reverse && !capture) {
+      // Keep the rays fixed but invalidate all converted bricks. The first
+      // request list covers just 32 bricks. Replaying it must still upload
+      // the new values and resume to discover the bright 33rd brick.
+      auto edited = state;
+      edited["Channel 1 Display Range DoubleSpan"] = json::array{0., 128.};
+      engine.read(id, edited);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, size, size));
+      EXPECT_EQ(allBricks.count(), 2u);
+      EXPECT_NEAR(QImage(output).pixelColor(size / 2, size / 2).red(), 128, 1);
+      engine.read(id, state);
+    }
     if (capture) {
       (reverse ? capture->reverse : capture->forward) = pixels;
     } else {

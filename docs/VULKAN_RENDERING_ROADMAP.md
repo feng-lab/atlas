@@ -3171,6 +3171,32 @@ voxel crop at 1,680 MiB, five alternating views restored 720, 1,920 and
 3,120 bricks respectively. Each trial matched its own automatic-budget
 images. Defer both approaches given the extra paging and GPU work.
 
+### Repeating a view after transfer-function edits
+
+On the M5 Pro, a dense 4K view of the 30 GiB volume repeated the same
+first 1,296 brick requests on every transfer-function edit. Replaying
+those requests saved the first discovery pass on both backends. These
+are median full-resolution rendering-engine times against `7b087e21`
+at 3840 × 2160, after preview and before Qt presentation. Both execution
+orders contributed eight edits each, excluding the initial load.
+
+| Mode | OpenGL before / after (ms) | Vulkan before / after (ms) |
+| --- | ---: | ---: |
+| MIP | 297.90 / 200.85 | 301.22 / 266.43 |
+| DVR | 393.15 / 294.96 | 372.66 / 337.60 |
+
+The first DVR edit loaded ten more bricks in a later round in both
+builds. A pan gave a stronger counterexample to inferring residency
+from the first pass. All 1,328 initial requests were mapped, but the
+next pass needed 29 new reads. Keep normal page fills and continuation.
+
+All 128 paired output buffers, 137 Vulkan round records and 23 OpenGL
+channel summaries matched on image and paging work. The mixed sequence
+reused requests only on the four unchanged ray setups out of twelve.
+The same sequence at 1,680 MiB exceeded capacity and the wider view
+found 96 empty bricks. Neither control reused a list. There is no
+measured gain here for camera motion.
+
 ## Release checks
 
 After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at

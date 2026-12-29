@@ -2600,7 +2600,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
   const size_t channel = payload.visibleChannels[static_cast<size_t>(payload.channelIndexRaw)];
   const auto first =
     request->firstRound && !payload.image->hasKnownEmptyBlocks(channel) ? request->firstRound : nullptr;
-  const bool reuse = first && !first->ids.empty() && first->ids.size() < payload.image->maxCachedImages();
+  const bool reuse = first && first->reusable(payload.image->maxCachedImages());
   if (reuse) {
     VLOG(1) << "VK reusing first-round block IDs for channel " << channel;
     prepared = {};
@@ -2894,7 +2894,7 @@ void ZVulkanImgRaycasterPipelineContext::recordBlockIdCompaction(const RenderBat
     {
       const auto roundIndex = static_cast<uint32_t>(key.roundIndexRaw);
       if (reuse) {
-        fillPages(first->ids, true);
+        fillPages(first->ids, first->complete);
         co_return;
       }
       CHECK_EQ(tickets.size(), recordedCompactions.size()) << "Compaction ticket/output count mismatch";

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "z3draysetup.h"
 #include "zexception.h"
 #include "zglmutils.h"
 #include "zlog.h"
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -26,20 +28,46 @@ inline constexpr uint32_t maxBlockIdAttachments = 8u;
   return interactiveCap == 0u ? available : std::min(available, interactiveCap);
 }
 
-// One volume, eye and refinement cycle. Before any ray resumes, the only
-// channel-dependent discovery input is which pages are known empty. Only
-// share complete lists below capacity so neither collector can stop early
-// or reorder the requests to favor a channel's resident pages.
+// With analytic rays, these inputs plus the extent and request limit determine
+// the first requests whenever no page is known empty. Scale edits can change
+// voxel sizes even if the number of levels and the cache generation stay fixed.
+struct AnalyticDiscovery
+{
+  Z3DAnalyticRaySetup rays;
+  RenderBackend backend;
+  float nearClip;
+  float devicePixelRatio;
+  bool perspective;
+  float samplingRate;
+  bool sampleLodTransitions;
+  glm::uvec3 blockSize;
+  std::vector<glm::uvec3> dimensions;
+  std::vector<float> voxelSizes;
+
+  bool operator==(const AnalyticDiscovery&) const = default;
+};
+
 struct FirstRoundBlocks
 {
   glm::uvec2 extent;
   uint32_t attachments;
+  std::optional<AnalyticDiscovery> analytic;
   std::vector<uint32_t> ids;
+  bool complete = false;
 
-  void remember(const std::vector<uint32_t>& requests, bool complete, size_t capacity)
+  [[nodiscard]] bool reusable(size_t capacity) const
   {
-    if (complete && requests.size() < capacity) {
+    return !ids.empty() && ids.size() < capacity;
+  }
+
+  void remember(const std::vector<uint32_t>& requests, bool allDiscovered, size_t capacity)
+  {
+    // At capacity the collector may stop early or favor resident pages.
+    // A per-ray limit is different. Replay its exact prefix and let the
+    // normal continuation discover the remaining requests after the draw.
+    if ((allDiscovered || analytic) && requests.size() < capacity) {
       ids = requests;
+      complete = allDiscovered;
     }
   }
 };

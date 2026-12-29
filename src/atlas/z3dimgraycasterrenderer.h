@@ -449,6 +449,7 @@ private:
   int m_round[3] = {0, 0, 0};
   std::array<uint32_t, 3> m_progressiveGeneration{};
   std::array<std::shared_ptr<volume_refinement::FirstRoundBlocks>, 3> m_firstRoundBlocks;
+  std::array<std::shared_ptr<volume_refinement::FirstRoundBlocks>, 3> m_analyticFirstRoundBlocks;
 
   enum class VulkanProgressivePhase : uint8_t
   {
