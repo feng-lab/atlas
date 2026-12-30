@@ -1663,6 +1663,25 @@ changes.
   passes per frame since one tree draws on top. Without meshes, count
   and store still took 5.97 and 8.02 ms. Prioritize work shared by these
   passes and opaque drawing.
+- [x] **Share single colors and whole-tree picking IDs across SWC spheres
+  and cones.** In `testscene2.scene`, initial SWC vector capacity fell from
+  86.57 to 51.94 MiB. After switching through gradients and node editing,
+  retained capacity fell from 183.95 to 175.30 MiB. Initial Vulkan staging
+  for display and picking colors alone fell from 34.63 MiB to 50.25 KiB.
+  All 212 eye images and 200 sets of picking colors, IDs and depths matched.
+
+  In four paired 4K runs on the M5 Pro, recoloring all 201 opaque trees on
+  each frame of an orbit without meshes reduced mean warm renderer time from
+  16.10 to 13.72 ms on Vulkan and 20.94 to 19.13 ms on OpenGL. Camera motion
+  alone changed by less than 0.1 ms on either backend. With the three meshes,
+  median first-frame time fell from 158.3 to 148.5 ms on Vulkan PPLL and
+  434.3 to 420.3 ms on OpenGL Weighted Average. These times include picking
+  and readback and exclude scene loading and Qt presentation.
+
+  Keep the current vertex math. Reusing a sphere tangent saved only 0.03 ms
+  of Vulkan GPU time on the opaque trees. Substituting the view rotation for
+  the inverse transpose in the cone shader changed 21 of 24 images and all
+  24 picking depth buffers across the tree and cylinder tests.
 - [x] **Draw the shared stereo picking target once.** The right eye overwrote the
   left eye before any input could read it. With the cone change held fixed, mean
   3840 × 2160 per-eye stereo pair time on the M5 Pro fell from 49.27 to 42.53 ms

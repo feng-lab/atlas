@@ -646,6 +646,8 @@ struct SpherePayload
   uint32_t streamSegmentOrdinal = 0;
   uint32_t indexValueBias = 0;
   std::span<const glm::vec4> pointsAndRadius;
+  // One display color or picking ID for the whole draw, independent of segmentation.
+  std::optional<glm::vec4> constantColor;
   std::span<const glm::vec4> colors;
   std::span<const glm::vec4> pickingColors;
   std::span<const glm::vec4> specularAndShininess;
@@ -978,6 +980,8 @@ struct ConePayload
   uint32_t indexValueBias = 0;
   std::span<const glm::vec4> baseAndRadius;
   std::span<const glm::vec4> axisAndTopRadius;
+  // When set, both endpoints of every instance use this display color or picking ID.
+  std::optional<glm::vec4> constantColor;
   std::span<const glm::vec4> baseColors;
   std::span<const glm::vec4> topColors;
   std::span<const glm::vec4> pickingColors;

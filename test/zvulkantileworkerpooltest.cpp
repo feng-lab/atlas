@@ -7614,6 +7614,16 @@ void runSwcModeSwitchSmoke(RenderBackend backend)
   const QImage reference(path);
   EXPECT_GT(qGreen(reference.pixel(120, 120)), qRed(reference.pixel(120, 120)));
   EXPECT_EQ(picking.pickingObjectAtWidgetPos({160, 120}).object, &pack);
+  // Recolor an already resident tree. Both cone segments and the independently
+  // batched spheres must update while their shared picking ID stays valid.
+  state["Color Vec4"] = json::array{1., 0., 0., 1.};
+  draw("Normal", "Single Color");
+  const QImage red(path);
+  for (int x : {81, 120, 160, 200, 239}) {
+    EXPECT_GT(qRed(red.pixel(x, 120)), qGreen(red.pixel(x, 120)));
+    EXPECT_EQ(picking.pickingObjectAtWidgetPos({x, 120}).object, &pack);
+  }
+  state["Color Vec4"] = json::array{0., 1., 0., 1.};
   draw("Normal", "Topology");
   const QImage gradient(path);
   for (int sign : {-1, 1}) {

@@ -56,10 +56,23 @@ void Z3DSphereRenderer::setData(std::vector<glm::vec4>* pointAndRadiusInput,
   m_specularGen++;
 }
 
+void Z3DSphereRenderer::setDataColor(const glm::vec4& color)
+{
+  m_constantColor = color;
+  m_pointColors.clear();
+  colorsChanged();
+}
+
 void Z3DSphereRenderer::setDataColors(std::vector<glm::vec4>* pointColorsInput)
 {
   CHECK(pointColorsInput);
+  m_constantColor.reset();
   m_pointColors = *pointColorsInput;
+  colorsChanged();
+}
+
+void Z3DSphereRenderer::colorsChanged()
+{
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglRenderer();
 #endif
@@ -67,13 +80,26 @@ void Z3DSphereRenderer::setDataColors(std::vector<glm::vec4>* pointColorsInput)
   m_colorsGen++;
 }
 
+void Z3DSphereRenderer::setDataPickingColor(const glm::vec4& color)
+{
+  m_constantPickingColor = color;
+  m_pointPickingColors.clear();
+  pickingColorsChanged();
+}
+
 void Z3DSphereRenderer::setDataPickingColors(std::vector<glm::vec4>* pointPickingColorsInput)
 {
+  m_constantPickingColor.reset();
   if (pointPickingColorsInput) {
     m_pointPickingColors = *pointPickingColorsInput;
   } else {
     m_pointPickingColors.clear();
   }
+  pickingColorsChanged();
+}
+
+void Z3DSphereRenderer::pickingColorsChanged()
+{
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglPickingRenderer();
 #endif
@@ -120,7 +146,8 @@ void Z3DSphereRenderer::renderUsingOpengl()
       glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, material.w);
       glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, glm::value_ptr(glm::vec4(material.xyz(), 1.f)));
     }
-    glColor4fv(glm::value_ptr(glm::vec4(m_pointColors[i].rgb(), m_pointColors[i].a * opacity())));
+    const auto& color = m_constantColor ? *m_constantColor : m_pointColors[i];
+    glColor4fv(glm::value_ptr(glm::vec4(color.rgb(), color.a * opacity())));
     gluSphere(quadric, .5, m_sphereSlicesStacks, m_sphereSlicesStacks);
     glMatrixMode(GL_MODELVIEW);
     glPopMatrix();
@@ -133,7 +160,7 @@ void Z3DSphereRenderer::renderPickingUsingOpengl()
   if (m_pointAndRadius.empty()) {
     return;
   }
-  if (m_pointPickingColors.empty() || m_pointAndRadius.size() != m_pointPickingColors.size()) {
+  if (!m_constantPickingColor && m_pointPickingColors.size() != m_pointAndRadius.size()) {
     return;
   }
   GLUquadricObj* quadric = gluNewQuadric();
@@ -144,7 +171,7 @@ void Z3DSphereRenderer::renderPickingUsingOpengl()
     glTranslatef(loc.x, loc.y, loc.z);
     float radius = m_pointAndRadius[i].w * sizeScale();
     glScalef(radius, radius, radius);
-    glColor4fv(glm::value_ptr(m_pointPickingColors[i]));
+    glColor4fv(glm::value_ptr(m_constantPickingColor ? *m_constantPickingColor : m_pointPickingColors[i]));
     gluSphere(quadric, 1., 12, 12 /*m_sphereSlicesStacks.get(), m_sphereSlicesStacks.get()*/);
     glMatrixMode(GL_MODELVIEW);
     glPopMatrix();
@@ -165,7 +192,8 @@ void Z3DSphereRenderer::renderPicking(Z3DEye eye)
 
 void Z3DSphereRenderer::drawSpheres(Z3DEye eye, bool picking)
 {
-  if (m_pointAndRadius.empty() || (picking && m_pointPickingColors.size() != m_pointAndRadius.size())) {
+  if (m_pointAndRadius.empty() ||
+      (picking && !m_constantPickingColor && m_pointPickingColors.size() != m_pointAndRadius.size())) {
     return;
   }
   if (!picking) {
@@ -182,23 +210,28 @@ void Z3DSphereRenderer::drawSpheres(Z3DEye eye, bool picking)
     setShaderParameters(shader);
   }
 
+  const auto& constant = picking ? m_constantPickingColor : m_constantColor;
   const auto& colors = picking ? m_pointPickingColors : m_pointColors;
+  if (constant) {
+    glVertexAttrib4fv(1, glm::value_ptr(*constant));
+  }
   const bool material = !picking && m_useDynamicMaterial && !m_specularAndShininess.empty();
   if (!picking && m_useDynamicMaterial && m_specularAndShininess.empty()) {
     // Disabled arrays read the current attribute. Set it on every draw since it belongs to the context.
     glVertexAttrib4fv(3, glm::value_ptr(kDefaultSphereMaterial));
   }
   using Attribute = Z3DInstancedArrays::Attribute;
-  m_instances.draw(picking,
-                   m_pointAndRadius.size(),
-                   m_instanceBudget,
-                   2,
-                   kInstanceQuadCorners,
-                   kInstanceQuadIndices,
-                   {
-                     {0, m_pointAndRadius}
+  m_instances.draw(
+    picking,
+    m_pointAndRadius.size(),
+    m_instanceBudget,
+    2,
+    kInstanceQuadCorners,
+    kInstanceQuadIndices,
+    {
+      {0, m_pointAndRadius}
   },
-                   {{1, colors}, material ? Attribute(3, m_specularAndShininess) : Attribute(3)});
+    {constant ? Attribute(1) : Attribute(1, colors), material ? Attribute(3, m_specularAndShininess) : Attribute(3)});
   m_sphereShaderGrp->release();
 }
 
@@ -261,6 +294,7 @@ RenderBatch Z3DSphereRenderer::buildRenderBatch(Z3DEye eye,
 
   auto payload = buildSpherePayload(instanceStart, instanceCount, streamSegmentOrdinal);
   payload.pickingPass = picking;
+  payload.constantColor = picking ? m_constantPickingColor : m_constantColor;
   // GL parity: carry follow flags so Vulkan respects per-renderer toggles
   payload.followCoordTransform = m_followCoordTransform;
   payload.followSizeScale = m_followSizeScale;
@@ -286,10 +320,8 @@ void Z3DSphereRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, 
     return;
   }
 
-  if (picking) {
-    if (m_pointPickingColors.empty() || m_pointPickingColors.size() != m_pointAndRadius.size()) {
-      return;
-    }
+  if (picking && !m_constantPickingColor && m_pointPickingColors.size() != m_pointAndRadius.size()) {
+    return;
   }
 
   appendDefaultColors();
@@ -298,6 +330,9 @@ void Z3DSphereRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, 
   const size_t maxStreamBytes = renderBackend->maxMonolithicGeometryStreamBytes();
   CHECK_GE(maxStreamBytes, sizeof(kInstanceQuadCorners));
   CHECK_GE(maxStreamBytes, sizeof(kInstanceQuadIndices));
+  if (picking ? m_constantPickingColor : m_constantColor) {
+    CHECK_GE(maxStreamBytes, kInstanceQuadCorners.size() * sizeof(glm::vec4));
+  }
   const size_t budget = std::min(
     {m_instanceBudget, maxStreamBytes / sizeof(glm::vec4), static_cast<size_t>(std::numeric_limits<uint32_t>::max())});
   CHECK_GT(budget, 0u);
@@ -311,7 +346,7 @@ void Z3DSphereRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, 
 
 void Z3DSphereRenderer::appendDefaultColors()
 {
-  if (m_pointColors.size() < m_pointAndRadius.size()) {
+  if (!m_constantColor && m_pointColors.size() < m_pointAndRadius.size()) {
     m_pointColors.resize(m_pointAndRadius.size(), glm::vec4(0.f, 0.f, 0.f, 1.f));
   }
   if (m_useDynamicMaterial && !m_specularAndShininess.empty() &&

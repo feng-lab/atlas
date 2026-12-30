@@ -1091,6 +1091,10 @@ Vulkan Pipeline Invariants
   - Appearance cache keys still keep `picking` and any material-layout dimension (for example `dynamicMaterial`) because those streams genuinely differ between passes.
   - Cone endpoints with identical colors share one allocation bound twice. Recheck the color
     layout on reuse, since a gradient can replace a solid color without changing the vertex count.
+  - A draw-wide display color or picking ID is independent of the instance count.
+    OpenGL sets the current attribute on every such draw. Vulkan repeats the value for
+    the indexed proxy corners and selects a vertex-rate binding. Keep this layout distinct
+    from per-instance colors in pipelines and cached draws, even at equal instance counts.
   - Spheres with dynamic material enabled and no material array use one shared default
     for the draw. Keep it independent of the renderer's material so editing SWC connectors
     leaves node highlights unchanged. Only nonempty material arrays need per-instance storage.

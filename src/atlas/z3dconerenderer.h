@@ -33,9 +33,13 @@ public:
   // base radius should be smaller than top radius
   void setData(std::vector<glm::vec4>* baseAndBaseRadius, std::vector<glm::vec4>* axisAndTopRadius);
 
+  void setDataColor(const glm::vec4& color);
+
   void setDataColors(std::vector<glm::vec4>* coneColors);
 
   void setDataColors(std::vector<glm::vec4>* coneBaseColors, std::vector<glm::vec4>* coneTopColors);
+
+  void setDataPickingColor(const glm::vec4& color);
 
   void setDataPickingColors(std::vector<glm::vec4>* conePickingColors = nullptr);
 
@@ -84,6 +88,8 @@ protected:
   int m_cylinderSubdivisionAlongZ = 1;
 
 private:
+  void colorsChanged();
+  void pickingColorsChanged();
   void drawCones(Z3DEye eye, bool picking);
 
   const FogPolicy m_fogPolicy;
@@ -98,6 +104,8 @@ private:
 
   bool m_useConeShader2 = true;
 
+  std::optional<glm::vec4> m_constantColor;
+  std::optional<glm::vec4> m_constantPickingColor;
   Z3DInstancedArrays m_instances;
 
   // Generation counters for Vulkan selective restaging

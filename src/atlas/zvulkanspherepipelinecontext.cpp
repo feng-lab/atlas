@@ -213,11 +213,8 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
     return;
   }
 
-  // Picking is optional, but requires a color for every instance.
-  if (payload.pickingPass) {
-    if (payload.pickingColors.empty() || payload.pickingColors.size() != payload.pointsAndRadius.size()) {
-      return;
-    }
+  if (payload.pickingPass && !payload.constantColor && payload.pickingColors.size() != payload.pointsAndRadius.size()) {
+    return;
   }
 
   uploadGeometry(payload);
@@ -286,6 +283,7 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
                         shaderHook == Z3DRendererBase::ShaderHookType::DualDepthPeelingPeel);
   PipelineKey key;
   key.dynamicMaterial = payload.useDynamicMaterial && !pickingPass;
+  key.constantColor = payload.constantColor.has_value();
   key.fogMode =
     vulkan::geometryFogMode(renderer.sceneState().fog.mode, shaderHook, !pickingPass && payload.wantsLighting);
   key.shaderHookType = shaderHook;
@@ -378,6 +376,7 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
     cacheKey.streamSegmentOrdinal = payload.streamSegmentOrdinal;
     cacheKey.picking = pickingPass;
     cacheKey.dynamicMaterial = key.dynamicMaterial;
+    cacheKey.constantColor = key.constantColor;
     cacheKey.shaderHookType = shaderHook;
     cacheKey.eye = batch.eye;
     cacheKey.oitRingIndex = m_backend.sharedOITDescriptorSetRingIndex();
@@ -756,19 +755,22 @@ ZVulkanSpherePipelineContext::PipelineInstance& ZVulkanSpherePipelineContext::en
                                {60, key.dynamicMaterial ? 1u : 0u}
   });
 
+  const auto colorRate = key.constantColor ? vk::VertexInputRate::eVertex : vk::VertexInputRate::eInstance;
+  // The unused specular binding aliases the color slice and must stay within the same range.
+  const auto specularRate = key.dynamicMaterial ? vk::VertexInputRate::eInstance : colorRate;
   const std::array vertexBindings{
     vk::VertexInputBindingDescription{.binding = 0,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
                                       .inputRate = vk::VertexInputRate::eInstance}, // centerRadius
     vk::VertexInputBindingDescription{.binding = 1,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eInstance}, // color
+                                      .inputRate = colorRate                     }, // color
     vk::VertexInputBindingDescription{.binding = 2,
                                       .stride = static_cast<uint32_t>(sizeof(float)),
                                       .inputRate = vk::VertexInputRate::eVertex  }, // flags
     vk::VertexInputBindingDescription{.binding = 3,
                                       .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eInstance}  // specular/shininess
+                                      .inputRate = specularRate                  }  // specular/shininess
   };
   const std::array vertexAttributes{
     vk::VertexInputAttributeDescription{.location = 0,
@@ -908,9 +910,10 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
   CHECK_EQ(m_indexCount, 6u);
   CHECK_EQ(payload.indexValueBias, 0u);
   const size_t crBytes = m_instanceCount * sizeof(glm::vec4);
-  const size_t colBytes = m_instanceCount * sizeof(glm::vec4);
+  const size_t colorCount = payload.constantColor ? payload.flags.size() : m_instanceCount;
+  const size_t colBytes = colorCount * sizeof(glm::vec4);
   const bool dynamicSpecular = !payload.pickingPass && payload.useDynamicMaterial;
-  const size_t spBytes = dynamicSpecular ? colBytes : 0;
+  const size_t spBytes = dynamicSpecular ? m_instanceCount * sizeof(glm::vec4) : 0;
   const size_t flBytes = payload.flags.size_bytes();
   const size_t idxBytes = m_indexCount * sizeof(uint32_t);
   const bool hasStreamKey = payload.streamKey != 0;
@@ -918,7 +921,8 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
   const AppearanceCacheKey appearanceKey{payload.streamKey,
                                          payload.streamSegmentOrdinal,
                                          payload.pickingPass,
-                                         payload.useDynamicMaterial};
+                                         payload.useDynamicMaterial,
+                                         payload.constantColor.has_value()};
   GeometryCacheEntry* boundGeometryStaticEntry = nullptr;
   AppearanceCacheEntry* boundAppearanceStaticEntry = nullptr;
   bool geometryBound = false;
@@ -1094,7 +1098,9 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
 
   if (needAppearanceUpload) {
     auto* cOut = static_cast<glm::vec4*>(colSlice.mapped);
-    if (payload.pickingPass) {
+    if (payload.constantColor) {
+      std::fill_n(cOut, colorCount, *payload.constantColor);
+    } else if (payload.pickingPass) {
       for (size_t i = 0; i < m_instanceCount; ++i) {
         cOut[i] = (i < payload.pickingColors.size()) ? payload.pickingColors[i] : glm::vec4(0.0f);
       }

@@ -19,7 +19,11 @@ public:
   void setData(std::vector<glm::vec4>* pointAndRadiusInput,
                std::vector<glm::vec4>* specularAndShininessInput = nullptr);
 
+  void setDataColor(const glm::vec4& color);
+
   void setDataColors(std::vector<glm::vec4>* pointColorsInput);
+
+  void setDataPickingColor(const glm::vec4& color);
 
   void setDataPickingColors(std::vector<glm::vec4>* pointPickingColorsInput = nullptr);
 
@@ -77,6 +81,8 @@ protected:
   bool m_useDynamicMaterial = true;
 
 private:
+  void colorsChanged();
+  void pickingColorsChanged();
   void drawSpheres(Z3DEye eye, bool picking);
 
   const size_t m_instanceBudget;
@@ -85,6 +91,8 @@ private:
   std::vector<glm::vec4> m_pointColors;
   std::vector<glm::vec4> m_pointPickingColors;
 
+  std::optional<glm::vec4> m_constantColor;
+  std::optional<glm::vec4> m_constantPickingColor;
   Z3DInstancedArrays m_instances;
 
   // Generation counters for Vulkan selective restaging

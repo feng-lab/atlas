@@ -156,8 +156,7 @@ void Z3DSwcFilter::registerPickingObjects()
   }
   const auto treeColor = glm::vec4(m_swcPickingTokens.front()) / 255.f;
   if (usesCones()) {
-    std::vector<glm::vec4> colors(edgeCount, treeColor);
-    m_coneRenderer.setDataPickingColors(&colors);
+    m_coneRenderer.setDataPickingColor(treeColor);
   } else {
     m_lineRenderer.setDataPickingColors(std::vector<glm::vec4>(2 * edgeCount, treeColor));
   }
@@ -165,7 +164,6 @@ void Z3DSwcFilter::registerPickingObjects()
   // Only Sphere mode exposes individual nodes. Normal mode uses the tree
   // identity for every sphere, including roots without an incident edge.
   if (usesSpheres()) {
-    std::vector<glm::vec4> colors;
     if (isNodeRendering()) {
       // Tokens refer to the current decomposition. A display mode switch
       // changes which colors we draw, but keeps those identities valid.
@@ -176,14 +174,15 @@ void Z3DSwcFilter::registerPickingObjects()
         }
       }
       CHECK_EQ(m_swcPickingTokens.size(), nodes.size() + 1);
+      std::vector<glm::vec4> colors;
       colors.reserve(nodes.size());
       for (size_t i = 1; i < m_swcPickingTokens.size(); ++i) {
         colors.emplace_back(glm::vec4(m_swcPickingTokens[i]) / 255.f);
       }
+      m_sphereRenderer.setDataPickingColors(&colors);
     } else {
-      colors.assign(nodes.size(), treeColor);
+      m_sphereRenderer.setDataPickingColor(treeColor);
     }
-    m_sphereRenderer.setDataPickingColors(&colors);
   }
   m_pickingObjectsRegistered = true;
 }
@@ -698,30 +697,36 @@ void Z3DSwcFilter::prepareColor()
   const bool single = m_swcColorParameters.colorMode.isSelected("Single Color");
   const auto color = m_swcColorParameters.swcTreeColor.get();
 
+  if (single) {
+    if (cones) {
+      m_coneRenderer.setDataColor(color);
+    } else {
+      m_lineRenderer.setDataColors(std::vector<glm::vec4>(2 * edges.size(), color));
+    }
+    if (usesSpheres()) {
+      m_sphereRenderer.setDataColor(color);
+    }
+    return;
+  }
+
   // Cones use separate endpoint streams. Lines interleave the same endpoints.
   std::vector<glm::vec4> base, top;
-  if (single) {
-    base.assign(cones ? edges.size() : 2 * edges.size(), color);
-  } else {
-    base.reserve(cones ? edges.size() : 2 * edges.size());
-    if (cones) {
-      top.reserve(edges.size());
+  base.reserve(cones ? edges.size() : 2 * edges.size());
+  if (cones) {
+    top.reserve(edges.size());
+  }
+  auto& second = cones ? top : base;
+  for (const auto& [n1, n2] : edges) {
+    auto firstColor = m_swcColorParameters.colorOfNode(n1);
+    auto secondColor = m_swcColorParameters.colorOfNode(n2);
+    if (n1->radius > n2->radius) {
+      std::swap(firstColor, secondColor);
     }
-    auto& second = cones ? top : base;
-    for (const auto& [n1, n2] : edges) {
-      auto firstColor = m_swcColorParameters.colorOfNode(n1);
-      auto secondColor = m_swcColorParameters.colorOfNode(n2);
-      if (n1->radius > n2->radius) {
-        std::swap(firstColor, secondColor);
-      }
-      base.push_back(firstColor);
-      second.push_back(secondColor);
-    }
+    base.push_back(firstColor);
+    second.push_back(secondColor);
   }
   if (!cones) {
     m_lineRenderer.setDataColors(std::move(base));
-  } else if (single) {
-    m_coneRenderer.setDataColors(&base);
   } else {
     m_coneRenderer.setDataColors(&base, &top);
   }
@@ -729,13 +734,9 @@ void Z3DSwcFilter::prepareColor()
   if (usesSpheres()) {
     const auto& nodes = m_swcPack->decomposedNodes();
     std::vector<glm::vec4> colors;
-    if (single) {
-      colors.assign(nodes.size(), color);
-    } else {
-      colors.reserve(nodes.size());
-      for (const auto& node : nodes) {
-        colors.push_back(m_swcColorParameters.colorOfNode(node));
-      }
+    colors.reserve(nodes.size());
+    for (const auto& node : nodes) {
+      colors.push_back(m_swcColorParameters.colorOfNode(node));
     }
     m_sphereRenderer.setDataColors(&colors);
   }

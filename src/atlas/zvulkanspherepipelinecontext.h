@@ -59,6 +59,7 @@ private:
   struct PipelineKey
   {
     bool dynamicMaterial = true;
+    bool constantColor = false;
     FogMode fogMode = FogMode::None;
     Z3DRendererBase::ShaderHookType shaderHookType = Z3DRendererBase::ShaderHookType::Normal;
     std::vector<vk::Format> colorFormats;
@@ -66,7 +67,7 @@ private:
 
     auto tie() const
     {
-      return std::tie(dynamicMaterial, fogMode, shaderHookType, colorFormats, depthFormat);
+      return std::tie(dynamicMaterial, constantColor, fogMode, shaderHookType, colorFormats, depthFormat);
     }
 
     bool operator<(const PipelineKey& rhs) const
@@ -224,9 +225,10 @@ private:
     uint32_t streamSegmentOrdinal = 0;
     bool picking = false;
     bool dynamicMaterial = true;
+    bool constantColor = false;
     auto tie() const
     {
-      return std::tuple(streamKey, streamSegmentOrdinal, picking, dynamicMaterial);
+      return std::tuple(streamKey, streamSegmentOrdinal, picking, dynamicMaterial, constantColor);
     }
     bool operator<(const AppearanceCacheKey& rhs) const
     {
@@ -283,6 +285,7 @@ private:
     uint32_t streamSegmentOrdinal = 0;
     bool picking = false;
     bool dynamicMaterial = true;
+    bool constantColor = false;
     Z3DRendererBase::ShaderHookType shaderHookType = Z3DRendererBase::ShaderHookType::Normal;
     Z3DEye eye = MonoEye;
     uint32_t oitRingIndex = 0;
@@ -291,8 +294,8 @@ private:
     {
       return frameKey == rhs.frameKey && streamKey == rhs.streamKey &&
              streamSegmentOrdinal == rhs.streamSegmentOrdinal && picking == rhs.picking &&
-             dynamicMaterial == rhs.dynamicMaterial && shaderHookType == rhs.shaderHookType && eye == rhs.eye &&
-             oitRingIndex == rhs.oitRingIndex;
+             dynamicMaterial == rhs.dynamicMaterial && constantColor == rhs.constantColor &&
+             shaderHookType == rhs.shaderHookType && eye == rhs.eye && oitRingIndex == rhs.oitRingIndex;
     }
   };
 
@@ -306,6 +309,7 @@ private:
       h ^= std::hash<uint8_t>{}(static_cast<uint8_t>(key.picking)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^=
         std::hash<uint8_t>{}(static_cast<uint8_t>(key.dynamicMaterial)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      h ^= std::hash<bool>{}(key.constantColor) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^= std::hash<int>{}(static_cast<int>(key.shaderHookType)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^= std::hash<int>{}(static_cast<int>(key.eye)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^= std::hash<uint32_t>{}(key.oitRingIndex) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);

@@ -88,6 +88,7 @@ private:
   struct PipelineKey
   {
     bool dynamicMaterial = true;
+    bool constantColor = false;
     FogMode fogMode = FogMode::None;
     bool useConeShader2 = false;
     int capsMode = 1;
@@ -96,7 +97,7 @@ private:
 
     auto tie() const
     {
-      return std::tie(dynamicMaterial, fogMode, useConeShader2, capsMode, shaderHookType, formats);
+      return std::tie(dynamicMaterial, constantColor, fogMode, useConeShader2, capsMode, shaderHookType, formats);
     }
 
     bool operator<(const PipelineKey& rhs) const
@@ -241,9 +242,11 @@ private:
     uint64_t streamKey = 0;
     uint32_t streamSegmentOrdinal = 0;
     bool picking = false;
+    // Zero for instance colors. Constant color slices must fit the active quad or box.
+    size_t constantColorCorners = 0;
     auto tie() const
     {
-      return std::tuple(streamKey, streamSegmentOrdinal, picking);
+      return std::tuple(streamKey, streamSegmentOrdinal, picking, constantColorCorners);
     }
     bool operator<(const AppearanceCacheKey& rhs) const
     {
@@ -300,6 +303,7 @@ private:
     uint32_t streamSegmentOrdinal = 0;
     bool picking = false;
     bool dynamicMaterial = true;
+    bool constantColor = false;
     bool useConeShader2 = false;
     int capsMode = 1;
     Z3DRendererBase::ShaderHookType shaderHookType = Z3DRendererBase::ShaderHookType::Normal;
@@ -310,9 +314,9 @@ private:
     {
       return frameKey == rhs.frameKey && streamKey == rhs.streamKey &&
              streamSegmentOrdinal == rhs.streamSegmentOrdinal && picking == rhs.picking &&
-             dynamicMaterial == rhs.dynamicMaterial && useConeShader2 == rhs.useConeShader2 &&
-             capsMode == rhs.capsMode && shaderHookType == rhs.shaderHookType && eye == rhs.eye &&
-             oitRingIndex == rhs.oitRingIndex;
+             dynamicMaterial == rhs.dynamicMaterial && constantColor == rhs.constantColor &&
+             useConeShader2 == rhs.useConeShader2 && capsMode == rhs.capsMode && shaderHookType == rhs.shaderHookType &&
+             eye == rhs.eye && oitRingIndex == rhs.oitRingIndex;
     }
   };
 
@@ -326,6 +330,7 @@ private:
       h ^= std::hash<uint8_t>{}(static_cast<uint8_t>(key.picking)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^=
         std::hash<uint8_t>{}(static_cast<uint8_t>(key.dynamicMaterial)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      h ^= std::hash<bool>{}(key.constantColor) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^= std::hash<uint8_t>{}(static_cast<uint8_t>(key.useConeShader2)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^= std::hash<int>{}(key.capsMode) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
       h ^= std::hash<int>{}(static_cast<int>(key.shaderHookType)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -400,7 +405,7 @@ private:
   void
   updateTransformUBO(Z3DRendererBase& renderer, const RenderBatch& batch, const ConePayload& payload, bool pickingPass);
   PipelineInstance& ensurePipeline(const PipelineKey& key, const vulkan::AttachmentFormats& formats);
-  vk::PipelineVertexInputStateCreateInfo makeVertexInputState() const;
+  vk::PipelineVertexInputStateCreateInfo makeVertexInputState(bool constantColor) const;
 
   void uploadGeometry(const ConePayload& payload);
 };

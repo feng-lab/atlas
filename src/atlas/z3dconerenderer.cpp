@@ -74,18 +74,23 @@ void Z3DConeRenderer::setData(std::vector<glm::vec4>* baseAndBaseRadius, std::ve
   m_axisGen++;
 }
 
+void Z3DConeRenderer::setDataColor(const glm::vec4& color)
+{
+  m_constantColor = color;
+  m_coneBaseColors.clear();
+  m_coneTopColors.clear();
+  m_sameColorForBaseAndTop = true;
+  colorsChanged();
+}
+
 void Z3DConeRenderer::setDataColors(std::vector<glm::vec4>* coneColors)
 {
   CHECK(coneColors);
+  m_constantColor.reset();
   m_coneBaseColors = *coneColors;
   m_coneTopColors.clear();
   m_sameColorForBaseAndTop = true;
-#if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
-  invalidateOpenglRenderer();
-#endif
-  m_instances.invalidateAppearance(false);
-  m_baseColorGen++;
-  m_topColorGen++;
+  colorsChanged();
 }
 
 void Z3DConeRenderer::setDataColors(std::vector<glm::vec4>* coneBaseColors, std::vector<glm::vec4>* coneTopColors)
@@ -93,9 +98,15 @@ void Z3DConeRenderer::setDataColors(std::vector<glm::vec4>* coneBaseColors, std:
   CHECK(coneBaseColors);
   CHECK(coneTopColors);
   CHECK_EQ(coneBaseColors->size(), coneTopColors->size());
+  m_constantColor.reset();
   m_coneBaseColors = *coneBaseColors;
   m_coneTopColors = *coneTopColors;
   m_sameColorForBaseAndTop = false;
+  colorsChanged();
+}
+
+void Z3DConeRenderer::colorsChanged()
+{
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglRenderer();
 #endif
@@ -104,13 +115,26 @@ void Z3DConeRenderer::setDataColors(std::vector<glm::vec4>* coneBaseColors, std:
   m_topColorGen++;
 }
 
+void Z3DConeRenderer::setDataPickingColor(const glm::vec4& color)
+{
+  m_constantPickingColor = color;
+  m_conePickingColors.clear();
+  pickingColorsChanged();
+}
+
 void Z3DConeRenderer::setDataPickingColors(std::vector<glm::vec4>* conePickingColors)
 {
+  m_constantPickingColor.reset();
   if (conePickingColors) {
     m_conePickingColors = *conePickingColors;
   } else {
     m_conePickingColors.clear();
   }
+  pickingColorsChanged();
+}
+
+void Z3DConeRenderer::pickingColorsChanged()
+{
 #if !defined(ATLAS_USE_CORE_PROFILE) && defined(ATLAS_SUPPORT_FIXED_PIPELINE)
   invalidateOpenglPickingRenderer();
 #endif
@@ -165,7 +189,8 @@ void Z3DConeRenderer::renderUsingOpengl()
 
   GLUquadricObj* quadric = gluNewQuadric();
   for (size_t i = 0; i < m_baseAndBaseRadius.size(); ++i) {
-    glColor4fv(glm::value_ptr(glm::vec4(m_coneBaseColors[i].rgb(), m_coneBaseColors[i].a * opacity())));
+    const auto& color = m_constantColor ? *m_constantColor : m_coneBaseColors[i];
+    glColor4fv(glm::value_ptr(glm::vec4(color.rgb(), color.a * opacity())));
     glm::vec3 bottomPos = m_baseAndBaseRadius[i].xyz();
     glm::vec3 topPos = m_axisAndTopRadius[i].xyz();
     topPos += bottomPos;
@@ -227,13 +252,13 @@ void Z3DConeRenderer::renderPickingUsingOpengl()
   if (m_baseAndBaseRadius.empty()) {
     return;
   }
-  if (m_conePickingColors.empty() || m_conePickingColors.size() != m_baseAndBaseRadius.size()) {
+  if (!m_constantPickingColor && m_conePickingColors.size() != m_baseAndBaseRadius.size()) {
     return;
   }
 
   GLUquadricObj* quadric = gluNewQuadric();
   for (size_t i = 0; i < m_baseAndBaseRadius.size(); ++i) {
-    glColor4fv(glm::value_ptr(m_conePickingColors[i]));
+    glColor4fv(glm::value_ptr(m_constantPickingColor ? *m_constantPickingColor : m_conePickingColors[i]));
     glm::vec3 bottomPos = m_baseAndBaseRadius[i].xyz();
     glm::vec3 topPos = m_axisAndTopRadius[i].xyz();
     topPos += bottomPos;
@@ -294,7 +319,8 @@ void Z3DConeRenderer::renderPicking(Z3DEye eye)
 
 void Z3DConeRenderer::drawCones(Z3DEye eye, bool picking)
 {
-  if (m_baseAndBaseRadius.empty() || (picking && m_conePickingColors.size() != m_baseAndBaseRadius.size())) {
+  if (m_baseAndBaseRadius.empty() ||
+      (picking && !m_constantPickingColor && m_conePickingColors.size() != m_baseAndBaseRadius.size())) {
     return;
   }
   if (!picking) {
@@ -313,7 +339,13 @@ void Z3DConeRenderer::drawCones(Z3DEye eye, bool picking)
     setShaderParameters(shader);
   }
 
+  const auto& constant = picking ? m_constantPickingColor : m_constantColor;
   const auto& colors = picking ? m_conePickingColors : m_coneBaseColors;
+  using Attribute = Z3DInstancedArrays::Attribute;
+  if (constant) {
+    glVertexAttrib4fv(3, glm::value_ptr(*constant));
+    glVertexAttrib4fv(4, glm::value_ptr(*constant));
+  }
   const bool separateTop = !picking && !m_sameColorForBaseAndTop;
   const auto proxy = coneProxy(m_useConeShader2);
   // Match the fixed input locations in both cone vertex shaders.
@@ -327,13 +359,14 @@ void Z3DConeRenderer::drawCones(Z3DEye eye, bool picking)
                      {0, m_baseAndBaseRadius},
                      {1, m_axisAndTopRadius }
   },
-                   {{3, colors}, {4, separateTop ? m_coneTopColors : colors}});
+                   {constant ? Attribute(3) : Attribute(3, colors),
+                    constant ? Attribute(4) : Attribute(4, separateTop ? m_coneTopColors : colors)});
   m_coneShaderGrp->release();
 }
 
 void Z3DConeRenderer::appendDefaultColors()
 {
-  if (m_coneBaseColors.size() < m_baseAndBaseRadius.size()) {
+  if (!m_constantColor && m_coneBaseColors.size() < m_baseAndBaseRadius.size()) {
     m_coneBaseColors.resize(m_baseAndBaseRadius.size(), glm::vec4(0.f, 0.f, 0.f, 1.f));
   }
   if (!m_sameColorForBaseAndTop && m_coneTopColors.size() < m_baseAndBaseRadius.size()) {
@@ -351,7 +384,7 @@ void Z3DConeRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bo
     return;
   }
 
-  if (picking && (m_conePickingColors.size() < m_baseAndBaseRadius.size())) {
+  if (picking && !m_constantPickingColor && m_conePickingColors.size() < m_baseAndBaseRadius.size()) {
     return;
   }
 
@@ -362,6 +395,9 @@ void Z3DConeRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bo
   const auto proxy = coneProxy(m_useConeShader2);
   CHECK_GE(maxStreamBytes, proxy.corners.size_bytes());
   CHECK_GE(maxStreamBytes, proxy.indices.size_bytes());
+  if (picking ? m_constantPickingColor : m_constantColor) {
+    CHECK_GE(maxStreamBytes, proxy.corners.size() * sizeof(glm::vec4));
+  }
   const size_t budget = std::min(
     {m_instanceBudget, maxStreamBytes / sizeof(glm::vec4), static_cast<size_t>(std::numeric_limits<uint32_t>::max())});
   CHECK_GT(budget, 0u);
@@ -455,6 +491,7 @@ RenderBatch Z3DConeRenderer::buildRenderBatch(Z3DEye eye,
   batch.draw.instanceCount = static_cast<uint32_t>(instanceCount);
   batch.draw.indexCount = static_cast<uint32_t>(payload.indices.size());
   payload.pickingPass = picking;
+  payload.constantColor = picking ? m_constantPickingColor : m_constantColor;
   // GL parity: carry follow flags so Vulkan respects per-renderer toggles
   payload.followCoordTransform = m_followCoordTransform;
   payload.followSizeScale = m_followSizeScale;
