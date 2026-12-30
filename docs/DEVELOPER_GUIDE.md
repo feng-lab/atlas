@@ -879,6 +879,9 @@ Compositor and Rendering
 - Picking color and depth can be reused together when every participating geometry filter opts in and the view,
   target and picking IDs are unchanged. An opted-in filter must invalidate picking on every geometry change, even
   when a display-only edit has already scheduled a redraw. Keep picking IDs stable when skipping offscreen draws.
+- For static mesh draws, test the complete local bounds using the vertex shader's transforms and viewport crop.
+  Keep geometry that touches an edge or crosses the eye plane. Leave layer routing and streaming LOD selection
+  independent of this test.
 - `Z3DGlobalParameters` holds camera, lights, fog, global cuts, and device pixel ratio. It also owns the engine-local
   renderer view/scene state and carries the scratch-pool reference used by that physical pipeline.
 - `Z3DRenderingEngine` owns the scratch pool before constructing global parameters or filters. Its member lifetime order

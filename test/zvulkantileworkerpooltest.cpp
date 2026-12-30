@@ -9483,6 +9483,52 @@ void runWideMeshCoverageSmoke(RenderBackend backend)
     ASSERT_EQ(qAlpha(image.pixel(x, last - 1)), 255) << x;
     ASSERT_EQ(qAlpha(image.pixel(x, last + 1)), 0) << x;
   }
+
+  // Warm the full-view draw and picking buffers. All vertices lie beyond
+  // the left or right edge, but the translated quad crosses the lower half.
+  engine.globalParas().setDevicePixelRatio(1.f);
+  state["Color Mode StringIntOption"] = "Single Color";
+  state["Mesh Color Vec4"] = json::array{1., 0., 0., 1.};
+  state.at("Coord Transform 3DTransform").as_object()["Translation Vec3"] = json::array{0., 230., 0.};
+  engine.read(id, state);
+  const auto pan = [&](float y) {
+    engine.camera().setCamera({0.f, y, 0.f}, {0.f, y, (leftZ + rightZ) / 2.f}, {0.f, -1.f, 0.f});
+    EXPECT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    return QImage(path);
+  };
+  auto& picking = engine.globalParas().pickingManager;
+  const glm::ivec2 hit{160, 210};
+  const auto partial = pan(170.f);
+  ASSERT_EQ(partial.size(), QSize(320, 240));
+  EXPECT_EQ(qAlpha(partial.pixel(160, 60)), 0);
+  EXPECT_EQ(qAlpha(partial.pixel(hit.x, hit.y)), 255);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos(hit).objectId, id);
+  const auto depth = picking.depthAtWidgetPos(hit);
+  EXPECT_LT(depth, 1.f);
+
+  const auto outside = pan(0.f);
+  ASSERT_EQ(outside.size(), partial.size());
+  EXPECT_EQ(qAlpha(outside.pixel(hit.x, hit.y)), 0);
+  EXPECT_EQ(picking.objectAtWidgetPos(hit), nullptr);
+  EXPECT_FLOAT_EQ(picking.depthAtWidgetPos(hit), 1.f);
+
+  EXPECT_EQ(pan(170.f), partial);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos(hit).objectId, id);
+  EXPECT_FLOAT_EQ(picking.depthAtWidgetPos(hit), depth);
+
+  const auto parameters = engine.parametersOfViewSetting(id);
+  const auto color = std::ranges::find(parameters, QStringLiteral("Mesh Color Vec4"), &ZParameter::jsonKey);
+  ASSERT_NE(color, parameters.end());
+  (*color)->readValue(json::array{0., 1., 0., 1.});
+  const bool strictBudget =
+    backend == RenderBackend::Vulkan &&
+    engine.globalParas().scratchPool().ensureVulkanDevice().residencyManager().strictBudgetActive();
+  EXPECT_EQ(picking.canReusePicking(MonoEye, {320, 240}), !strictBudget);
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  const auto pixel = QImage(path).pixel(hit.x, hit.y);
+  EXPECT_GT(qGreen(pixel), qRed(pixel));
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos(hit).objectId, id);
+  EXPECT_FLOAT_EQ(picking.depthAtWidgetPos(hit), depth);
 }
 
 TEST(Z3DGeometryTest, OpenGLWideMeshPreservesProjectedEdges)

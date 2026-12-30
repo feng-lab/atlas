@@ -81,7 +81,8 @@ public:
     m_wireframeColorValue = color;
   }
 
-  // Command list integration helper used by backend implementations.
+  // The local box must enclose the complete mesh list under one transform.
+  [[nodiscard]] bool outsideViewport(Z3DEye eye, const ZBBox<glm::dvec3>& localBounds) const;
 
 protected:
   void compile() override;

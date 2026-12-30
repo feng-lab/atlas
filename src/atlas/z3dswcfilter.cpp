@@ -39,11 +39,10 @@ Z3DSwcFilter::Z3DSwcFilter(Z3DGlobalParameters& globalParas, QObject* parent, si
 
   // Tree colors do not affect the picking pass, which uses registered tokens.
   const auto addColor = [this](ZParameter& color) {
-    addParameter(color, State::Valid);
     connect(&color, &ZParameter::valueChanged, this, [this]() {
       m_colorDirty = true;
-      Z3DBoundedFilter::invalidate(State::AllResultInvalid);
     });
+    addAppearanceParameter(color);
   };
   addColor(m_swcColorParameters.colorMode);
   addColor(m_swcColorParameters.swcTreeColor);

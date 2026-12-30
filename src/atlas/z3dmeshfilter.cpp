@@ -360,7 +360,7 @@ Z3DMeshFilter::Z3DMeshFilter(Z3DGlobalParameters& globalParas,
 
   addParameter(m_colorMode);
 
-  addParameter(m_singleColorForAllMesh);
+  addAppearanceParameter(m_singleColorForAllMesh);
   m_singleColorForAllMesh.setDescription(
     QStringLiteral("Solid RGBA color used when 'Color Mode' is set to 'Single Color'."));
 
@@ -858,8 +858,18 @@ std::shared_ptr<ZWidgetsGroup> Z3DMeshFilter::widgetsGroupForAnnotationFilter()
   return m_widgetsGroup;
 }
 
-void Z3DMeshFilter::renderOpaque(Z3DEye eye)
+bool Z3DMeshFilter::outsideViewport(Z3DEye eye) const
 {
+  // Prepare all buffers on the first full view to avoid uploads mid-pan.
+  return (m_pickingObjectsRegistered || m_rendererBase.viewState().tile) && supportsTightClipping() &&
+         m_triangleListRenderer.outsideViewport(eye, notTransformedBoundBox());
+}
+
+void Z3DMeshFilter::renderGeometry(Z3DEye eye)
+{
+  if (outsideViewport(eye)) {
+    return;
+  }
   if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
     m_rendererBase.renderVulkan(eye, m_triangleListRenderer);
   } else {
@@ -868,18 +878,18 @@ void Z3DMeshFilter::renderOpaque(Z3DEye eye)
   renderBoundBox(eye);
 }
 
+void Z3DMeshFilter::renderOpaque(Z3DEye eye)
+{
+  renderGeometry(eye);
+}
+
 void Z3DMeshFilter::renderTransparent(Z3DEye eye)
 {
   if (m_glow.get()) {
     // Compositor owns glow composition; only render bound box here
     renderBoundBox(eye);
   } else {
-    if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
-      m_rendererBase.renderVulkan(eye, m_triangleListRenderer);
-    } else {
-      m_rendererBase.render(eye, m_triangleListRenderer);
-    }
-    renderBoundBox(eye);
+    renderGeometry(eye);
   }
 }
 
@@ -887,6 +897,8 @@ void Z3DMeshFilter::renderPicking(Z3DEye eye)
 {
   if (!m_pickingObjectsRegistered) {
     registerPickingObjects();
+  } else if (outsideViewport(eye)) {
+    return;
   }
   if (m_rendererBase.activeBackend() == RenderBackend::Vulkan) {
     m_rendererBase.renderPickingVulkan(eye, m_triangleListRenderer);
@@ -1105,12 +1117,17 @@ bool Z3DMeshFilter::prepareClippingGroups()
   return true;
 }
 
-double Z3DMeshFilter::limitNearDepth(const Z3DPerspectiveBounds& view, double nearest)
+bool Z3DMeshFilter::supportsTightClipping() const
 {
   // Streamed geometry can change during rendering. Handles, outlines and
   // glow can contribute pixels beyond the projected triangles.
-  if (isSelected() || hasRuntimeMeshSource() || m_glow.get() || !m_boundBoxMode.isSelected("No Bound Box") ||
-      !m_wireframeMode.isSelected("No Wireframe")) {
+  return !isSelected() && !hasRuntimeMeshSource() && !m_runtimeNgExportActive && m_meshPosTransforms.empty() &&
+         !m_glow.get() && m_boundBoxMode.isSelected("No Bound Box") && m_wireframeMode.isSelected("No Wireframe");
+}
+
+double Z3DMeshFilter::limitNearDepth(const Z3DPerspectiveBounds& view, double nearest)
+{
+  if (!supportsTightClipping()) {
     return 0.;
   }
   const auto transform = coordTransform();

@@ -73,19 +73,44 @@ ZBBox<glm::dvec4> transformMeshBox(const glm::mat4& matrix, const ZBBox<glm::dve
   return {lo - padding, hi + padding};
 }
 
-// With positive w, each side of the tile is a linear half-space in clip
-// coordinates. Keep boxes crossing the eye or touching the boundary.
-bool outsideClipRect(const ZBBox<glm::dvec4>& clip, glm::dvec2 lower, glm::dvec2 upper)
+struct MeshClipRect
 {
-  const auto& lo = clip.minCorner;
-  const auto& hi = clip.maxCorner;
-  if (!(lo.w > 0. && hi.w >= lo.w)) {
-    return false;
+  MeshClipRect(const RendererViewState& view, Z3DEye eye, glm::uvec2 extent)
+    : projectionView(view.eyes[eye].fullProjectionViewMatrix)
+  {
+    // Match the vertex shader's crop, including the tile guard. Keep one
+    // additional pixel at each edge for rasterization.
+    const auto crop = view.meshClipCrop();
+    const glm::dvec2 center(crop.x, crop.y);
+    const auto halfExtent = (1. + 2. / glm::dvec2(extent)) / glm::dvec2(crop.z, crop.w);
+    lower = center - halfExtent;
+    upper = center + halfExtent;
   }
-  const auto minimum = glm::min(lower * lo.w, lower * hi.w);
-  const auto maximum = glm::max(upper * lo.w, upper * hi.w);
-  return hi.x < minimum.x || lo.x > maximum.x || hi.y < minimum.y || lo.y > maximum.y;
-}
+
+  [[nodiscard]] bool excludes(const ZBBox<glm::dvec3>& box, const glm::mat4& model) const
+  {
+    if (box.empty()) {
+      return false;
+    }
+    const auto world = transformMeshBox(model, {glm::dvec4(box.minCorner, 1.), glm::dvec4(box.maxCorner, 1.)});
+    const auto clip = transformMeshBox(projectionView, world);
+    // With positive w each side is a linear half-space. Keep boxes
+    // crossing the eye or touching the boundary.
+    const auto& lo = clip.minCorner;
+    const auto& hi = clip.maxCorner;
+    if (!(lo.w > 0. && hi.w >= lo.w)) {
+      return false;
+    }
+    const auto minimum = glm::min(lower * lo.w, lower * hi.w);
+    const auto maximum = glm::max(upper * lo.w, upper * hi.w);
+    return hi.x < minimum.x || lo.x > maximum.x || hi.y < minimum.y || lo.y > maximum.y;
+  }
+
+private:
+  const glm::mat4& projectionView;
+  glm::dvec2 lower;
+  glm::dvec2 upper;
+};
 
 } // namespace
 
@@ -821,6 +846,14 @@ void Z3DMeshRenderer::renderPickingUsingOpengl()
 }
 #endif
 
+bool Z3DMeshRenderer::outsideViewport(Z3DEye eye, const ZBBox<glm::dvec3>& localBounds) const
+{
+  const auto& view = m_rendererBase.viewState();
+  const auto& viewport = m_rendererBase.frameState().viewport;
+  const auto extent = view.tile ? view.tile->attachmentExtent() : glm::uvec2(viewport.z, viewport.w);
+  return MeshClipRect(view, eye, extent).excludes(localBounds, coordTransform());
+}
+
 std::vector<uint8_t> Z3DMeshRenderer::meshesOutsideTile(Z3DEye eye, size_t start, size_t count, const glm::mat4& coord)
 {
   const auto& view = m_rendererBase.viewState();
@@ -839,24 +872,10 @@ std::vector<uint8_t> Z3DMeshRenderer::meshesOutsideTile(Z3DEye eye, size_t start
     });
   }
 
-  const auto& camera = view.eyes[eye];
-  const auto& tile = *view.tile;
-  // Match the crop used by the vertex shader, including the guard. Keep
-  // one extra output pixel at each edge for rasterization.
-  const auto crop = view.meshClipCrop();
-  const glm::dvec2 center(crop.x, crop.y);
-  const auto halfExtent = (1. + 2. / glm::dvec2(tile.attachmentExtent())) / glm::dvec2(crop.z, crop.w);
+  const MeshClipRect rect(view, eye, view.tile->attachmentExtent());
   std::vector<uint8_t> outside(count);
   for (size_t i = 0; i < count; ++i) {
-    const auto& box = bounds[start + i];
-    if (box.empty()) {
-      continue;
-    }
-    const auto model = coord * (*m_meshPosTransformsPt)[start + i];
-    const auto world = transformMeshBox(model, {glm::dvec4(box.minCorner, 1.), glm::dvec4(box.maxCorner, 1.)});
-    outside[i] = outsideClipRect(transformMeshBox(camera.fullProjectionViewMatrix, world),
-                                 center - halfExtent,
-                                 center + halfExtent);
+    outside[i] = rect.excludes(bounds[start + i], coord * (*m_meshPosTransformsPt)[start + i]);
   }
   return outside;
 }

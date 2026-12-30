@@ -169,6 +169,9 @@ protected:
 
 private:
   [[nodiscard]] bool hasDrawableGeometry() const;
+  [[nodiscard]] bool supportsTightClipping() const;
+  [[nodiscard]] bool outsideViewport(Z3DEye eye) const;
+  void renderGeometry(Z3DEye eye);
 
   [[nodiscard]] bool isObjectLevelPickingObject(/*nullable*/ const void* object) const noexcept;
   [[nodiscard]] ZMesh* resolveExactMeshPickingObject(/*nullable*/ const void* object) const noexcept;

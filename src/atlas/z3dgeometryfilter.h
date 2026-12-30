@@ -60,6 +60,16 @@ public:
   }
 
 protected:
+  // Only for parameters that cannot change picking coverage, depth or IDs.
+  // Connect data updates first so the visible redraw sees the new appearance.
+  void addAppearanceParameter(ZParameter& parameter)
+  {
+    addParameter(parameter, State::Valid);
+    connect(&parameter, &ZParameter::valueChanged, this, [this]() {
+      Z3DBoundedFilter::invalidate(State::AllResultInvalid);
+    });
+  }
+
   double process(Z3DEye) override
   {
     syncRendererState();
