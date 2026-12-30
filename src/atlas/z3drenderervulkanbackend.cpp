@@ -3909,7 +3909,8 @@ void dispatchPPLLScanChunks(vk::raii::CommandBuffer& cmd,
 } // namespace
 
 void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
-                                                   std::optional<uint64_t> storeFragmentCount)
+                                                   std::optional<uint64_t> storeFragmentCount,
+                                                   std::span<const uint32_t> blockPrefixes)
 {
   CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in ensurePPLLResources";
   CHECK(m_activePPLLIndex.has_value()) << "ensurePPLLResources called without an active PPLL ring slot";
@@ -3930,8 +3931,9 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
   CHECK(requestedFragments <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
     << fmt::format("PPLL fragment capacity overflow: fragments={}", requestedFragments);
 
-  // Params SSBO (host-visible).
-  const size_t paramsBytes = sizeof(PPLLParamsStd430);
+  // Reserve the tail during count as well so store can reuse the same binding.
+  CHECK_EQ(blockPrefixes.size(), storeFragmentCount.has_value() ? ppll.blockCount : 0u);
+  const size_t paramsBytes = sizeof(PPLLParamsStd430) + sizeof(uint32_t) * ppll.blockCount;
   if (!ppll.params || ppll.paramsCapacity < paramsBytes) {
     if (ppll.params) {
       // Replacing an OIT buffer invalidates cached secondaries that were
@@ -3954,6 +3956,11 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
     params.fragmentCapacity = static_cast<uint32_t>(requestedFragments);
     auto mapped = ppll.params->mapRange(0, paramsBytes);
     std::memcpy(mapped.data(), &params, sizeof(params));
+    if (!blockPrefixes.empty()) {
+      std::memcpy(static_cast<std::byte*>(mapped.data()) + sizeof(params),
+                  blockPrefixes.data(),
+                  blockPrefixes.size_bytes());
+    }
   }
 
   auto ensureDeviceLocal =
@@ -3983,19 +3990,6 @@ void Z3DRendererVulkanBackend::ensurePPLLResources(const glm::uvec4& viewport,
                     ppll.blockSumsCapacityBytes,
                     blocksBytes,
                     vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc);
-
-  const size_t prefixesBytes = std::max<size_t>(blocksBytes, sizeof(uint32_t));
-  if (!ppll.blockPrefixes || ppll.blockPrefixesCapacityBytes < prefixesBytes) {
-    if (ppll.blockPrefixes) {
-      ++m_oitResourcesRevision;
-    }
-    ppll.blockPrefixes.reset();
-    ppll.blockPrefixes = m_sharedDevice->createBuffer(prefixesBytes,
-                                                      vk::BufferUsageFlagBits::eStorageBuffer,
-                                                      vk::MemoryPropertyFlagBits::eHostVisible |
-                                                        vk::MemoryPropertyFlagBits::eHostCoherent);
-    ppll.blockPrefixesCapacityBytes = prefixesBytes;
-  }
 
   // Fragment storage: grow to requestedFragments (in elements), but never shrink.
   const uint64_t fragBytes64 = storage.fragmentBytes();
@@ -4055,10 +4049,10 @@ void Z3DRendererVulkanBackend::ensureDDPComputePipeline()
   notifyPipelineCreated();
 }
 
-void Z3DRendererVulkanBackend::ensurePPLLComputePipelines()
+void Z3DRendererVulkanBackend::ensurePPLLScanPipeline()
 {
-  CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in ensurePPLLComputePipelines";
-  if (m_ppllScanLocalPipeline && m_ppllScanAddPipeline) {
+  CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in ensurePPLLScanPipeline";
+  if (m_ppllScanLocalPipeline) {
     return;
   }
   auto& device = m_sharedDevice->context().device();
@@ -4067,98 +4061,55 @@ void Z3DRendererVulkanBackend::ensurePPLLComputePipelines()
   // (the shaders use set = 1) while keeping bindless descriptors out of compute
   // stage resource accounting.
   const vk::DescriptorSetLayout emptyLayout = emptyDescriptorSetLayout();
-  CHECK(emptyLayout != vk::DescriptorSetLayout{})
-    << "Empty descriptor set layout missing in ensurePPLLComputePipelines";
+  CHECK(emptyLayout != vk::DescriptorSetLayout{}) << "Empty descriptor set layout missing in ensurePPLLScanPipeline";
 
-  auto loadModule = [&](const QString& spvName) -> vk::raii::ShaderModule {
-    const std::vector<uint32_t> code = ZVulkanShader::readSPIRVFile(ZVulkanShader::spirvResourcePath(spvName));
-    return vk::raii::ShaderModule(
-      device,
-      vk::ShaderModuleCreateInfo{.codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()});
-  };
   const vk::PushConstantRange scanPushConstantRange{.stageFlags = vk::ShaderStageFlagBits::eCompute,
                                                     .offset = 0,
                                                     .size = sizeof(PPLLScanPushConstants)};
 
-  if (!m_ppllScanLocalPipeline) {
-    std::array<vk::DescriptorSetLayoutBinding, 4> bindings{
-      vk::DescriptorSetLayoutBinding{.binding = 0,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute},
-      vk::DescriptorSetLayoutBinding{.binding = 1,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute},
-      vk::DescriptorSetLayoutBinding{.binding = 2,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute},
-      vk::DescriptorSetLayoutBinding{.binding = 3,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute}
-    };
-    m_ppllScanLocalSetLayout.emplace(
-      device,
-      vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
-                                        .pBindings = bindings.data()});
-    const std::array<vk::DescriptorSetLayout, 2> setLayouts{emptyLayout, **m_ppllScanLocalSetLayout};
-    m_ppllScanLocalPipelineLayout.emplace(
-      device,
-      vk::PipelineLayoutCreateInfo{.setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
-                                   .pSetLayouts = setLayouts.data(),
-                                   .pushConstantRangeCount = 1,
-                                   .pPushConstantRanges = &scanPushConstantRange});
+  std::array<vk::DescriptorSetLayoutBinding, 4> bindings{
+    vk::DescriptorSetLayoutBinding{.binding = 0,
+                                   .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                   .descriptorCount = 1,
+                                   .stageFlags = vk::ShaderStageFlagBits::eCompute},
+    vk::DescriptorSetLayoutBinding{.binding = 1,
+                                   .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                   .descriptorCount = 1,
+                                   .stageFlags = vk::ShaderStageFlagBits::eCompute},
+    vk::DescriptorSetLayoutBinding{.binding = 2,
+                                   .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                   .descriptorCount = 1,
+                                   .stageFlags = vk::ShaderStageFlagBits::eCompute},
+    vk::DescriptorSetLayoutBinding{.binding = 3,
+                                   .descriptorType = vk::DescriptorType::eStorageBuffer,
+                                   .descriptorCount = 1,
+                                   .stageFlags = vk::ShaderStageFlagBits::eCompute}
+  };
+  m_ppllScanLocalSetLayout.emplace(
+    device,
+    vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
+                                      .pBindings = bindings.data()});
+  const std::array<vk::DescriptorSetLayout, 2> setLayouts{emptyLayout, **m_ppllScanLocalSetLayout};
+  m_ppllScanLocalPipelineLayout.emplace(
+    device,
+    vk::PipelineLayoutCreateInfo{.setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
+                                 .pSetLayouts = setLayouts.data(),
+                                 .pushConstantRangeCount = 1,
+                                 .pPushConstantRanges = &scanPushConstantRange});
 
-    auto module = loadModule(QStringLiteral("ppll_scan_local.comp.spv"));
-    vk::PipelineShaderStageCreateInfo stage{.stage = vk::ShaderStageFlagBits::eCompute,
-                                            .module = *module,
-                                            .pName = "main"};
-    m_ppllScanLocalPipeline.emplace(
-      device,
-      m_sharedDevice->context().pipelineCache(),
-      vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_ppllScanLocalPipelineLayout});
-    notifyPipelineCreated();
-  }
-
-  if (!m_ppllScanAddPipeline) {
-    std::array<vk::DescriptorSetLayoutBinding, 3> bindings{
-      vk::DescriptorSetLayoutBinding{.binding = 0,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute},
-      vk::DescriptorSetLayoutBinding{.binding = 1,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute},
-      vk::DescriptorSetLayoutBinding{.binding = 2,
-                                     .descriptorType = vk::DescriptorType::eStorageBuffer,
-                                     .descriptorCount = 1,
-                                     .stageFlags = vk::ShaderStageFlagBits::eCompute}
-    };
-    m_ppllScanAddSetLayout.emplace(
-      device,
-      vk::DescriptorSetLayoutCreateInfo{.bindingCount = static_cast<uint32_t>(bindings.size()),
-                                        .pBindings = bindings.data()});
-    const std::array<vk::DescriptorSetLayout, 2> setLayouts{emptyLayout, **m_ppllScanAddSetLayout};
-    m_ppllScanAddPipelineLayout.emplace(
-      device,
-      vk::PipelineLayoutCreateInfo{.setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
-                                   .pSetLayouts = setLayouts.data(),
-                                   .pushConstantRangeCount = 1,
-                                   .pPushConstantRanges = &scanPushConstantRange});
-
-    auto module = loadModule(QStringLiteral("ppll_scan_add.comp.spv"));
-    vk::PipelineShaderStageCreateInfo stage{.stage = vk::ShaderStageFlagBits::eCompute,
-                                            .module = *module,
-                                            .pName = "main"};
-    m_ppllScanAddPipeline.emplace(
-      device,
-      m_sharedDevice->context().pipelineCache(),
-      vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_ppllScanAddPipelineLayout});
-    notifyPipelineCreated();
-  }
+  const auto code =
+    ZVulkanShader::readSPIRVFile(ZVulkanShader::spirvResourcePath(QStringLiteral("ppll_scan_local.comp.spv")));
+  vk::raii::ShaderModule module(
+    device,
+    vk::ShaderModuleCreateInfo{.codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()});
+  vk::PipelineShaderStageCreateInfo stage{.stage = vk::ShaderStageFlagBits::eCompute,
+                                          .module = *module,
+                                          .pName = "main"};
+  m_ppllScanLocalPipeline.emplace(
+    device,
+    m_sharedDevice->context().pipelineCache(),
+    vk::ComputePipelineCreateInfo{.stage = stage, .layout = **m_ppllScanLocalPipelineLayout});
+  notifyPipelineCreated();
 }
 
 bool Z3DRendererVulkanBackend::ddpIndirectCountEnabled() const
@@ -4217,7 +4168,9 @@ bool Z3DRendererVulkanBackend::reuseStrictPPLLFragments(uint64_t fragmentBytes)
   return true;
 }
 
-void Z3DRendererVulkanBackend::primePPLL(const glm::uvec4& viewport, std::optional<uint64_t> storeFragmentCount)
+void Z3DRendererVulkanBackend::primePPLL(const glm::uvec4& viewport,
+                                         std::optional<uint64_t> storeFragmentCount,
+                                         std::span<const uint32_t> blockPrefixes)
 {
   CHECK(m_sharedDevice != nullptr) << "Shared Vulkan device missing in primePPLL";
   CHECK(!isRecording()) << "primePPLL must run before command recording begins";
@@ -4247,18 +4200,18 @@ void Z3DRendererVulkanBackend::primePPLL(const glm::uvec4& viewport, std::option
   CHECK_LT(*m_ppllRingIndex, ringSize);
   m_activePPLLIndex = *m_ppllRingIndex;
 
-  ensurePPLLResources(viewport, storeFragmentCount);
+  ensurePPLLResources(viewport, storeFragmentCount, blockPrefixes);
+  if (storeFragmentCount.has_value()) {
+    return;
+  }
 
-  // Prime compute helper descriptor sets (scan_local/scan_add) now that the
-  // per-frame-ring PPLL buffers are sized. These are bound during recording.
-  ensurePPLLComputePipelines();
+  // Only count dispatches the scan. Prime its bindings before recording.
+  ensurePPLLScanPipeline();
   CHECK(m_ppllScanLocalSetLayout.has_value()) << "PPLL scan_local descriptor set layout missing";
-  CHECK(m_ppllScanAddSetLayout.has_value()) << "PPLL scan_add descriptor set layout missing";
   CHECK(m_activePPLLIndex.has_value()) << "PPLL priming called without an active ring slot";
   CHECK(*m_activePPLLIndex < m_ppllFrameRing.size()) << "PPLL priming ring index out of range";
   auto& ppll = m_ppllFrameRing[*m_activePPLLIndex];
-  CHECK(ppll.params && ppll.counts && ppll.offsets && ppll.blockSums && ppll.blockPrefixes)
-    << "PPLL priming missing required buffers";
+  CHECK(ppll.params && ppll.counts && ppll.offsets && ppll.blockSums) << "PPLL priming missing required buffers";
 
   if (!m_activeFrame->ppllScanLocalComputeDescriptorSet) {
     m_activeFrame->ppllScanLocalComputeDescriptorSet = allocatePersistentDescriptorSet(**m_ppllScanLocalSetLayout);
@@ -4270,16 +4223,6 @@ void Z3DRendererVulkanBackend::primePPLL(const glm::uvec4& viewport, std::option
   m_activeFrame->ppllScanLocalComputeDescriptorSet->updateStorageBuffer(1, *ppll.counts);
   m_activeFrame->ppllScanLocalComputeDescriptorSet->updateStorageBuffer(2, *ppll.offsets);
   m_activeFrame->ppllScanLocalComputeDescriptorSet->updateStorageBuffer(3, *ppll.blockSums);
-
-  if (!m_activeFrame->ppllScanAddComputeDescriptorSet) {
-    m_activeFrame->ppllScanAddComputeDescriptorSet = allocatePersistentDescriptorSet(**m_ppllScanAddSetLayout);
-    CHECK(m_activeFrame->ppllScanAddComputeDescriptorSet != nullptr)
-      << "Failed to allocate PPLL scan_add descriptor set";
-  }
-  // binding 0 = params, 1 = offsets, 2 = blockPrefixes
-  m_activeFrame->ppllScanAddComputeDescriptorSet->updateStorageBuffer(0, *ppll.params);
-  m_activeFrame->ppllScanAddComputeDescriptorSet->updateStorageBuffer(1, *ppll.offsets);
-  m_activeFrame->ppllScanAddComputeDescriptorSet->updateStorageBuffer(2, *ppll.blockPrefixes);
 }
 
 uint32_t Z3DRendererVulkanBackend::ppllPixelCount() const
@@ -4356,35 +4299,6 @@ ZVulkanBuffer* Z3DRendererVulkanBackend::ppllBlockSumsBufferObj()
   CHECK(*m_activePPLLIndex < m_ppllFrameRing.size());
   auto& ppll = m_ppllFrameRing[*m_activePPLLIndex];
   return ppll.blockSums.get();
-}
-
-ZVulkanBuffer* Z3DRendererVulkanBackend::ppllBlockPrefixesBufferObj()
-{
-  CHECK(m_activePPLLIndex.has_value()) << "ppllBlockPrefixesBufferObj called without active PPLL resources";
-  CHECK(*m_activePPLLIndex < m_ppllFrameRing.size());
-  auto& ppll = m_ppllFrameRing[*m_activePPLLIndex];
-  return ppll.blockPrefixes.get();
-}
-
-void Z3DRendererVulkanBackend::ppllWriteBlockPrefixes(const uint32_t* prefixes, size_t count)
-{
-  CHECK(m_activePPLLIndex.has_value()) << "ppllWriteBlockPrefixes called without active PPLL resources";
-  CHECK(*m_activePPLLIndex < m_ppllFrameRing.size());
-  auto& ppll = m_ppllFrameRing[*m_activePPLLIndex];
-
-  if (count == 0u) {
-    return;
-  }
-  CHECK(prefixes != nullptr) << "ppllWriteBlockPrefixes called with null prefixes pointer";
-
-  const size_t bytes = count * sizeof(uint32_t);
-  CHECK(bytes <= ppll.blockPrefixesCapacityBytes)
-    << fmt::format("PPLL blockPrefixes write out of bounds: count={} bytes={} capacity={}",
-                   count,
-                   bytes,
-                   ppll.blockPrefixesCapacityBytes);
-  auto mapped = ppll.blockPrefixes->mapRange(0, bytes);
-  std::memcpy(mapped.data(), prefixes, bytes);
 }
 
 void Z3DRendererVulkanBackend::primeOITDescriptorSet(ZVulkanDescriptorSet& set)
@@ -4623,7 +4537,6 @@ void Z3DRendererVulkanBackend::ppllDispatchScanLocal(vk::raii::CommandBuffer& cm
   if (ppll.blockCount == 0u) {
     return;
   }
-  ensurePPLLComputePipelines();
   CHECK(m_ppllScanLocalPipeline.has_value());
   CHECK(m_ppllScanLocalPipelineLayout.has_value());
   CHECK(m_activeFrame != nullptr) << "ppllDispatchScanLocal requires an active frame";
@@ -4639,42 +4552,6 @@ void Z3DRendererVulkanBackend::ppllDispatchScanLocal(vk::raii::CommandBuffer& cm
                          {});
   dispatchPPLLScanChunks(cmd,
                          **m_ppllScanLocalPipelineLayout,
-                         ppll.blockCount,
-                         device().context().selectedDeviceSupport().maxComputeWorkGroupCountX);
-}
-
-void Z3DRendererVulkanBackend::ppllDispatchScanAdd(vk::raii::CommandBuffer& cmd)
-{
-  CHECK(m_activePPLLIndex.has_value()) << "ppllDispatchScanAdd called without active PPLL resources";
-  CHECK(*m_activePPLLIndex < m_ppllFrameRing.size());
-  auto& ppll = m_ppllFrameRing[*m_activePPLLIndex];
-  if (ppll.blockCount == 0u) {
-    return;
-  }
-  ensurePPLLComputePipelines();
-  CHECK(m_ppllScanAddPipeline.has_value());
-  CHECK(m_ppllScanAddPipelineLayout.has_value());
-  CHECK(m_activeFrame != nullptr) << "ppllDispatchScanAdd requires an active frame";
-  CHECK(m_activeFrame->ppllScanAddComputeDescriptorSet != nullptr)
-    << "ppllDispatchScanAdd requires a pre-record primed descriptor set";
-
-  // The readback covers the block sums. Scan-add also consumes the local offsets.
-  vk::MemoryBarrier2 mb{.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-                        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-                        .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite};
-  vk::DependencyInfo dep{.memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-  cmd.pipelineBarrier2(dep);
-
-  cmd.bindPipeline(vk::PipelineBindPoint::eCompute, **m_ppllScanAddPipeline);
-  notifyPipelineBound(**m_ppllScanAddPipeline);
-  cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
-                         **m_ppllScanAddPipelineLayout,
-                         1,
-                         {m_activeFrame->ppllScanAddComputeDescriptorSet->descriptorSet()},
-                         {});
-  dispatchPPLLScanChunks(cmd,
-                         **m_ppllScanAddPipelineLayout,
                          ppll.blockCount,
                          device().context().selectedDeviceSupport().maxComputeWorkGroupCountX);
 }

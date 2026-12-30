@@ -447,7 +447,6 @@ set(ATLAS_VK_SHADER_SOURCES
     ppll_resolve.frag
     ppll_resolve_push.frag
     ppll_scan_local.comp
-    ppll_scan_add.comp
 
     # DDP helpers
     ddp_count.comp

@@ -1697,7 +1697,28 @@ changes.
   Removing the meshes exposed 15 changed depth samples across 48 tree-only
   perspective views despite identical object IDs. Keep the shared intersection
   shader and compare both picking attachments when testing future variants.
-- [ ] Repeat the compact PPLL and local sorting comparisons on a discrete GPU.
+- [x] **Compute PPLL list offsets on demand.** Adding the block prefix in
+  store and resolve removes a full-screen compute pass. At 3840 × 2160 this
+  avoids reading and rewriting 31.64 MiB of offsets per transparency group.
+  The trade-off is extra reads from the host-visible block prefix array.
+  Across four balanced pairs of 30-frame orbits on the M5 Pro, excluding
+  the first two frames of each run, mean renderer time fell from 2.92 to
+  2.54 ms for one translucent tree, 10.35 to 10.21 ms for three meshes and
+  22.84 to 22.57 ms for the mixed scene. With 201 translucent trees it fell
+  from 24.77 to 24.22 ms without meshes and 32.04 to 31.63 ms with meshes.
+  Eleven overlapping meshes at 1920 × 1080 averaged 19.50 ms in both builds.
+  Measurements include picking and readback and exclude Qt presentation.
+  In two separate profiled runs per build with translucent trees and meshes,
+  the removed pass took 0.60 ms per frame. Store rose from 10.08 to 10.29 ms.
+  Total GPU time fell from 26.72 to 26.42 ms.
+
+  Both push-descriptor and bindless resolve matched the prior build on all
+  150 eye images, 138 sets of picking colors, IDs and depths, and 202 list
+  totals per path. The comparison included stereo and 1921 × 1081 targets.
+  Keep the shared cone hit calculation. Skipping normals and color interpolation
+  during count gave no consistent frame savings across the two translucent
+  tree scenes. Packing sphere and cone varyings also showed little benefit.
+- [ ] Repeat the compact PPLL, on-demand offset and local sorting comparisons on a discrete GPU.
   Measure transparency and picking separately and warm every frame in flight.
 - [x] **Compare separate PPLL color, depth and sort arrays.** Keep the 24-byte
   records. On the M5 Pro, separating the arrays saved one 4-byte write per

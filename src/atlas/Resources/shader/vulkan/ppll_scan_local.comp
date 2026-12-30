@@ -1,28 +1,22 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+
+#define ATLAS_PPLL_SCAN 1
+#include "include/ppll_params.glslinc"
 
 // Local exclusive scan of per-pixel fragment counts.
-// One workgroup handles one block of kBlockSize pixels.
+// One workgroup handles one block of kPPLLBlockSize pixels.
 //
 // Outputs:
 // - offsets[pixel] = exclusive prefix sum within the block
 // - blockSums[block] = total fragment count within the block
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = kPPLLBlockSize, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants
 {
   uint baseBlock;
 } pc;
-
-// set 0 is reserved for Atlas bindless sampled images (see include/bindless.glslinc).
-layout(set = 1, binding = 0, std430) readonly buffer PPLLParams
-{
-  uvec4 viewport;
-  uint pixelCount;
-  uint blockCount;
-  uint storePass;
-  uint fragmentCapacity;
-} params;
 
 layout(set = 1, binding = 1, std430) buffer Counts
 {
@@ -47,7 +41,7 @@ void main()
   const uint lane = gl_LocalInvocationID.x;
   const uint idx = block * gl_WorkGroupSize.x + lane;
 
-  const uint count = idx < params.pixelCount ? inOutCounts.counts[idx] : 0u;
+  const uint count = idx < ppll_params.pixelCount ? inOutCounts.counts[idx] : 0u;
   uint sum = count;
   shData[lane] = count;
 
@@ -67,7 +61,7 @@ void main()
   if (lane == gl_WorkGroupSize.x - 1u) {
     outSums.sums[block] = sum;
   }
-  if (idx < params.pixelCount) {
+  if (idx < ppll_params.pixelCount) {
     outOffsets.offsets[idx] = sum - count;
     inOutCounts.counts[idx] = 0u;
   }

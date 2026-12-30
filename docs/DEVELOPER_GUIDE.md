@@ -1439,11 +1439,10 @@ primaryRecorder.endRenderingSegment(backgroundSegment);
   - For a tracked attachment, the opening transition uses the texture's current layout as `oldLayout` for every load operation, including `Clear`; an untracked attachment uses its explicit `initialLayout`. The barrier covers the texture's full subresource range, while a dynamic-rendering clear affects only the bound view and render area. A newly created tracked texture uses `eUndefined` until its first transition.
   - External resource dependencies are explicit: passes must declare external image/buffer uses in `BackendPassDesc` so Vulkan can insert layout transitions and buffer memory barriers without label/payload heuristics.
 - Frame-completion safe point: after the submission fence signals, the backend reaches `applyPendingArenaReset` and runs after-completion hooks. Anything that depends on “GPU really finished” (scratch reuse, descriptor arena reset, block-ID compaction parsing) must be attached to this safe point.
-- Exact PPLL deliberately uses two submissions: count/scan plus its required CPU prefix readback, then
-  scan-add/store/resolve. Frame-local reset/scan/barrier command nodes stay with adjacent raster work via
-  `commandsInSubmission`; do not turn opaque resource effects into same-submission commands without declaring their
-  resource contracts. The store-to-resolve dependency must explicitly make fragment-shader SSBO writes visible to the
-  resolve fragment shader; do not rely on command order alone for that memory dependency.
+- Exact PPLL uses two submissions. Count and scan finish before the CPU reads the block sums.
+  Store and resolve run together. Keep frame-local reset, scan and barrier nodes with adjacent raster work
+  via `commandsInSubmission`. The readback covers only block sums. Keep the compute-to-fragment barrier for
+  local offsets and cleared counters, then the fragment-to-fragment barrier for stored records and counts.
   Each backend advances its PPLL resource ring exactly once when it observes a new lane-local render-frame token; tokens
   consumed by other rendering lanes do not select that backend's ring slot. PPLL parameters and buffers are reused within
   one render-frame token, so a second invocation must not prime them while the previous store/resolve is pending. The
@@ -2176,8 +2175,10 @@ Transparency Methods
     - PPLL count and store must agree on coverage. Screen-aligned cones share a single pipeline
       so the compiler sees the same intersection calculation in both passes. The pass flag
       distinguishes counting from storing even when the result is empty. The scan saves each
-      pixel's starting offset and clears its counter for store. Each list ends at the next
-      offset or, for the last pixel, the exact scan total. Spare allocation capacity never
+      pixel's offset within its block and clears its counter for store. The CPU appends the
+      exclusive block prefixes to the store parameters. Store and resolve add the corresponding
+      prefix to each offset, including the next pixel's own prefix across a block boundary.
+      The last list ends at the exact scan total. Spare allocation capacity never
       extends a list. Store discards excess writes and resolve skips unwritten records.
     - PPLL atomic appends have unspecified order. Resolve rejects invalid and opaque-occluded
       depths and leaves the color and depth records immutable. Short lists use insertion sort

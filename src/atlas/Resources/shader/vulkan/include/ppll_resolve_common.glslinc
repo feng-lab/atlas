@@ -124,7 +124,7 @@ void main()
     return;
   }
 
-  const uint base = ppll_offsets.offsets[pixelIndex];
+  const uint base = ppllOffset(pixelIndex);
   // A short store leaves unwritten records. Excess attempts did not write past the reservation.
   count = min(count, ppllReservedCount(pixelIndex, base));
   if (count == 0u) {

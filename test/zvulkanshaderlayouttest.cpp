@@ -498,7 +498,7 @@ Block pushBlock(std::string_view block, std::string_view file)
     return {.bytes = sizeof(float), .fields = {field<float>("invHeight", 0)}};
   }
   if (block == "PushConstants") {
-    if (file == "ppll_scan_local.comp" || file == "ppll_scan_add.comp") {
+    if (file == "ppll_scan_local.comp") {
       using Host = PPLLScanPushConstants;
       return {.bytes = sizeof(Host), .fields = {FIELD(baseBlock)}};
     }
@@ -557,7 +557,12 @@ Block ppllParamsBlock()
   using Host = PPLLParamsStd430;
   return {
     .bytes = sizeof(Host),
-    .fields = {FIELD(viewport), FIELD(pixelCount), FIELD(blockCount), FIELD(storePass), FIELD(fragmentCapacity)}
+    .fields = {FIELD(viewport),
+               FIELD(pixelCount),
+               FIELD(blockCount),
+               FIELD(storePass),
+               FIELD(fragmentCapacity),
+               {"blockPrefixes", "uint", sizeof(Host), 0, 0, sizeof(uint32_t), 0}}
   };
 }
 
@@ -593,14 +598,15 @@ void checkArray(const QJsonObject& module, const QJsonObject& member, const Fiel
   const auto dimensions = member["array"].toArray();
   const auto literal = member["array_size_is_literal"].toArray();
   EXPECT_EQ(member["array_stride"].toInt(), host.arrayStride);
-  ASSERT_EQ(dimensions.size(), host.count ? 1 : 0);
+  // Runtime arrays have a stride but contribute zero elements to the fixed header.
+  ASSERT_EQ(dimensions.size(), host.arrayStride ? 1 : 0);
   ASSERT_EQ(literal.size(), dimensions.size());
-  if (!host.count) {
+  if (!host.arrayStride) {
     return;
   }
   if (std::string_view(host.type) != "PageLevelData") {
     EXPECT_TRUE(literal[0].toBool());
-    EXPECT_EQ(dimensions[0].toInt(), host.count);
+    EXPECT_EQ(dimensions[0].toInt(-1), host.count);
     return;
   }
   // A non-literal array dimension is a module-local SPIR-V ID, not a count.
@@ -656,6 +662,15 @@ void checkModule(const QJsonObject& named, const QJsonObject& release, std::stri
   if (file.starts_with("ppll_")) {
     const auto params = ppllParamsBlock();
     for (const auto* module : {&named, &release}) {
+      if (file == "ppll_scan_local.comp") {
+        const auto entry = (*module)["entryPoints"].toArray().first().toObject();
+        const auto size = entry["workgroup_size"].toArray();
+        ASSERT_EQ(size.size(), 3);
+        EXPECT_EQ(size[0].toInteger(-1), ZVulkanPPLLStorage::kBlockSize);
+        EXPECT_EQ(size[1].toInt(-1), 1);
+        EXPECT_EQ(size[2].toInt(-1), 1);
+        EXPECT_EQ(entry["workgroup_size_is_spec_constant_id"].toArray(), (QJsonArray{false, false, false}));
+      }
       const auto buffers = (*module)["ssbos"].toArray();
       const auto found = std::find_if(buffers.begin(), buffers.end(), [](const QJsonValue& entry) {
         return entry["binding"].toInteger(-1) == vkbind::kBindingOITParams;

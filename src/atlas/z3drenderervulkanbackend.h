@@ -1272,7 +1272,6 @@ private:
     // slot's previous submission completed).
     std::unique_ptr<ZVulkanDescriptorSet> ddpCountComputeDescriptorSet;
     std::unique_ptr<ZVulkanDescriptorSet> ppllScanLocalComputeDescriptorSet;
-    std::unique_ptr<ZVulkanDescriptorSet> ppllScanAddComputeDescriptorSet;
 
     // Formats of currently open dynamic rendering segment
     std::optional<vulkan::AttachmentFormats> activeSegmentFormats;
@@ -1443,10 +1442,12 @@ private:
   void rewindUploadArena(FrameResources::UploadArena& arena);
   void ensureDDPGatingResources(FrameResources& frame);
   // PPLL (exact OIT): ensure per-frame buffers exist
-  void ensurePPLLResources(const glm::uvec4& viewport, std::optional<uint64_t> storeFragmentCount);
+  void ensurePPLLResources(const glm::uvec4& viewport,
+                           std::optional<uint64_t> storeFragmentCount,
+                           std::span<const uint32_t> blockPrefixes);
   // DDP indirect-count: ensure shared compute pipeline exists
   void ensureDDPComputePipeline();
-  void ensurePPLLComputePipelines();
+  void ensurePPLLScanPipeline();
   size_t uniformAlignment() const;
   enum class TextureCommandUse : uint8_t
   {
@@ -1499,7 +1500,9 @@ public:
   // beginRender pre-record action so the required buffers (and ring slot) are
   // established before descriptor sets are primed and before recording begins.
   // Only the count pass has no total yet. A store pass may have zero fragments.
-  void primePPLL(const glm::uvec4& viewport, std::optional<uint64_t> storeFragmentCount);
+  void primePPLL(const glm::uvec4& viewport,
+                 std::optional<uint64_t> storeFragmentCount,
+                 std::span<const uint32_t> blockPrefixes);
   [[nodiscard]] uint32_t ppllPixelCount() const;
   [[nodiscard]] uint32_t ppllBlockCount() const;
   class ZVulkanBuffer* ppllParamsBufferObj();
@@ -1507,8 +1510,6 @@ public:
   class ZVulkanBuffer* ppllOffsetsBufferObj();
   class ZVulkanBuffer* ppllFragmentsBufferObj();
   class ZVulkanBuffer* ppllBlockSumsBufferObj();
-  class ZVulkanBuffer* ppllBlockPrefixesBufferObj();
-  void ppllWriteBlockPrefixes(const uint32_t* prefixes, size_t count);
   void primeOITDescriptorSet(class ZVulkanDescriptorSet& set);
   // Monotonic revision that changes ONLY when the underlying OIT (PPLL/DDP)
   // resources are destroyed/recreated (i.e. VkBuffer handles change because a
@@ -1530,7 +1531,6 @@ public:
   void ppllBarrierComputeToFrag(vk::raii::CommandBuffer& cmd);
   void ppllBarrierFragToFrag(vk::raii::CommandBuffer& cmd);
   void ppllDispatchScanLocal(vk::raii::CommandBuffer& cmd);
-  void ppllDispatchScanAdd(vk::raii::CommandBuffer& cmd);
   void ddpResetForPass(vk::raii::CommandBuffer& cmd, bool firstInChunk);
   void ddpBarrierTransferToFrag(vk::raii::CommandBuffer& cmd);
   void ddpBarrierFragToCompute(vk::raii::CommandBuffer& cmd);
@@ -1841,7 +1841,7 @@ public:
     uint32_t blockCount = 0;
     uint64_t requestedFragmentCount = 0;
 
-    // SSBO: viewport + pixelCount + scan metadata (host-visible, host-coherent)
+    // SSBO: fixed PPLL header + block prefixes (host-visible, host-coherent)
     std::unique_ptr<class ZVulkanBuffer> params;
     size_t paramsCapacity = 0;
 
@@ -1858,8 +1858,6 @@ public:
     // SSBO: scan intermediates
     std::unique_ptr<class ZVulkanBuffer> blockSums; // device-local, transfer-src for readback
     size_t blockSumsCapacityBytes = 0;
-    std::unique_ptr<class ZVulkanBuffer> blockPrefixes; // host-visible, host-coherent (CPU writes)
-    size_t blockPrefixesCapacityBytes = 0;
   };
   std::vector<PPLLResources> m_ppllFrameRing;
   // Completed strict exports can lend one unpinned allocation to the next store.
@@ -1890,14 +1888,11 @@ public:
   std::optional<vk::raii::PipelineLayout> m_ddpCountPipelineLayout;
   std::optional<vk::raii::Pipeline> m_ddpCountPipeline;
 
-  // PPLL scan compute pipelines (shared across frames)
+  // PPLL scan compute pipeline (shared across frames)
   std::optional<vk::raii::DescriptorSetLayout> m_ppllScanLocalSetLayout;
   std::optional<vk::raii::PipelineLayout> m_ppllScanLocalPipelineLayout;
   std::optional<vk::raii::Pipeline> m_ppllScanLocalPipeline;
 
-  std::optional<vk::raii::DescriptorSetLayout> m_ppllScanAddSetLayout;
-  std::optional<vk::raii::PipelineLayout> m_ppllScanAddPipelineLayout;
-  std::optional<vk::raii::Pipeline> m_ppllScanAddPipeline;
 
   std::vector<BeginRenderPreRecordAction> m_pendingBeginRenderPreRecordActions;
   std::string m_pendingBeginRenderPreRecordLabel;

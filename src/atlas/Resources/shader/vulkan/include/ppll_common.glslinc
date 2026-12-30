@@ -11,16 +11,7 @@
 #ifndef ATLAS_PPLL_COMMON_GLSLINC
 #define ATLAS_PPLL_COMMON_GLSLINC
 
-layout(set = 3, binding = 0, std430) readonly buffer PPLLParams
-{
-  // x, y, w, h in framebuffer pixel coordinates
-  uvec4 viewport;
-  uint pixelCount;
-  uint blockCount;
-  uint storePass;
-  // Exact reservation total, excluding any placeholder or spare buffer capacity.
-  uint fragmentCapacity;
-} ppll_params;
+#include "ppll_params.glslinc"
 
 layout(set = 3, binding = 2, std430) buffer PPLLCounts
 {
@@ -71,13 +62,19 @@ void ppllCountFragment()
   atomicAdd(ppll_counts.counts[pixelIndex], 1u);
 }
 
-// Exclusive offsets remain immutable during store and resolve. End the final
-// list at the exact scan total, even when its reservation is empty.
+// The scan leaves each offset relative to its block. Add the block prefix
+// only for pixels we visit, including the next pixel across a block boundary.
+uint ppllOffset(uint pixelIndex)
+{
+  return ppll_params.blockPrefixes[pixelIndex / kPPLLBlockSize] + ppll_offsets.offsets[pixelIndex];
+}
+
+// End the final list at the exact scan total, even when its reservation is empty.
 uint ppllReservedCount(uint pixelIndex, uint base)
 {
   uint end = ppll_params.fragmentCapacity;
   if (pixelIndex + 1u < ppll_params.pixelCount) {
-    end = min(end, ppll_offsets.offsets[pixelIndex + 1u]);
+    end = min(end, ppllOffset(pixelIndex + 1u));
   }
   return end > base ? end - base : 0u;
 }
@@ -91,7 +88,7 @@ void ppllStoreFragment(vec4 fragColor, float fragDepth)
 
   // A coverage disagreement must never spill into the next pixel's records.
   const uint slot = atomicAdd(ppll_counts.counts[pixelIndex], 1u);
-  const uint base = ppll_offsets.offsets[pixelIndex];
+  const uint base = ppllOffset(pixelIndex);
   if (slot >= ppllReservedCount(pixelIndex, base)) {
     return;
   }

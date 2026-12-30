@@ -5618,7 +5618,7 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
         script.preRecord("transparency_ppll_prime_count",
                          {},
                          [ppllViewport, sumsBufSlot](Z3DRendererVulkanBackend& be, Z3DRendererBase& /*renderer*/) {
-                           be.primePPLL(ppllViewport, std::nullopt);
+                           be.primePPLL(ppllViewport, std::nullopt, {});
                            sumsBufSlot.set(be.ppllBlockSumsBufferObj());
                          });
 
@@ -5659,16 +5659,14 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   resetHooks();
 
   // CPU prefix sum over block sums (exclusive), producing block prefixes and total fragment count.
-  std::vector<uint32_t> blockPrefixes;
-  blockPrefixes.resize(blockCount, 0u);
+  auto blockPrefixes = std::move(blockSums);
   uint64_t totalFragments64 = 0u;
   uint32_t maxBlockSum = 0u;
   uint32_t maxBlockIdx = 0u;
   for (uint32_t i = 0u; i < blockCount; ++i) {
     CHECK(totalFragments64 <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
       << fmt::format("PPLL fragment count overflow before block {}: total={}", i, totalFragments64);
-    blockPrefixes[i] = static_cast<uint32_t>(totalFragments64);
-    const uint32_t sum = blockSums[i];
+    const uint32_t sum = std::exchange(blockPrefixes[i], static_cast<uint32_t>(totalFragments64));
     if (sum > maxBlockSum) {
       maxBlockSum = sum;
       maxBlockIdx = i;
@@ -5709,13 +5707,14 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   }
 
   // ---------------------------------------------------------------------------
-  // Submission B: scan_add + store fragments + resolve
+  // Submission B: store fragments + resolve
   // ---------------------------------------------------------------------------
+  const auto prefixes = std::make_shared<const std::vector<uint32_t>>(std::move(blockPrefixes));
   const auto segPrimeStore =
     script.preRecord("transparency_ppll_prime_store",
                      {},
-                     [ppllViewport, totalFragments64](Z3DRendererVulkanBackend& be, Z3DRendererBase& /*renderer*/) {
-                       be.primePPLL(ppllViewport, totalFragments64);
+                     [ppllViewport, totalFragments64, prefixes](Z3DRendererVulkanBackend& be, Z3DRendererBase&) {
+                       be.primePPLL(ppllViewport, totalFragments64, *prefixes);
                      });
 
   // Store pass should load the opaque depth buffer (if present). When we capture
@@ -5738,26 +5737,14 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
 
   setPPLLShaderHookOnBatches(Z3DRendererBase::ShaderHookType::PerPixelFragmentListStore);
   {
-    // This is PPLL's second and final submission even under strict residency:
-    // scan-add, store, and resolve share the same PPLL buffers and barriers.
+    // The readback covered only block sums. Store and resolve also need the
+    // local offsets and cleared counters from the count submission.
     [[maybe_unused]] auto submissionGroup = script.scopedSubmissionGroup();
-    auto blockPrefixesShared = std::make_shared<std::vector<uint32_t>>(std::move(blockPrefixes));
-    const auto segScanAdd = script.commandsInSubmission("transparency_ppll_scan_add",
-                                                        {segPrimeStore},
-                                                        [blockPrefixesShared](Z3DRendererVulkanBackend& be) {
-                                                          auto& cmd = be.commandBuffer();
-
-                                                          if (blockPrefixesShared && !blockPrefixesShared->empty()) {
-                                                            be.ppllWriteBlockPrefixes(blockPrefixesShared->data(),
-                                                                                      blockPrefixesShared->size());
-                                                          }
-
-                                                          be.ppllDispatchScanAdd(cmd);
-                                                          be.ppllBarrierComputeToFrag(cmd);
-                                                        });
-
-    // Store geometry fragments (replay transparent draw list).
-    const auto segStore = script.replay("transparency_ppll_store", {segScanAdd}, transparentBatches);
+    const auto segScanBarrier =
+      script.commandsInSubmission("transparency_ppll_barrier_scan", {segPrimeStore}, [](Z3DRendererVulkanBackend& be) {
+        be.ppllBarrierComputeToFrag(be.commandBuffer());
+      });
+    const auto segStore = script.replay("transparency_ppll_store", {segScanBarrier}, transparentBatches);
 
     const auto segFragBarrier =
       script.commandsInSubmission("transparency_ppll_barrier_frag", {segStore}, [](Z3DRendererVulkanBackend& be) {

@@ -4202,6 +4202,19 @@ void runTiledGeometryShadingSmoke(RenderBackend backend)
   EXPECT_EQ(captureAxis(), axis);
 }
 
+void setPpllTestLighting(Z3DRenderingEngine& engine)
+{
+  // Unit diffuse lighting makes each facing triangle contribute its vertex color.
+  auto& params = engine.globalParas();
+  params.fogMode.select(QStringLiteral("None"));
+  params.lightCount.set(1);
+  params.lightPositions.front()->set(glm::vec4(0, 0, 1, 0));
+  params.lightDiffuses.front()->set(glm::vec4(1.f));
+  params.lightAmbients.front()->set(glm::vec4(0.f));
+  params.lightSpeculars.front()->set(glm::vec4(0.f));
+  params.sceneAmbient.set(glm::vec4(0.f));
+}
+
 void runPpllScanSmoke(bool strictExport)
 {
   if (!vulkanSmokeEnabled()) {
@@ -4217,8 +4230,9 @@ void runPpllScanSmoke(bool strictExport)
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
 
-  // Three half-opaque triangles cover every pixel, including the very last list
-  // whose upper bound comes from the scan total rather than the next offset.
+  // The strict memory test needs three half-opaque layers covering every pixel.
+  constexpr float eyeZ = 130.f;
+  const float fov = glm::radians(15.f);
   ZDoc doc;
   ZMesh mesh;
   std::vector<glm::vec3> vertices;
@@ -4229,6 +4243,17 @@ void runPpllScanSmoke(bool strictExport)
                       {100.f,  -100.f, z},
                       {0.f,    100.f,  z}
     });
+  }
+  if (!strictExport) {
+    // Cover two blue layers with red on the left. Project the edge a quarter
+    // of the image height right of center, clear of samples even at 1x1.
+    const float edge = 0.5f * (eyeZ - 2.f) * std::tan(0.5f * fov);
+    vertices[6] = {-100.f, 0.f, 2.f};
+    vertices[7] = {edge, -100.f, 2.f};
+    vertices[8] = {edge, 100.f, 2.f};
+    std::vector<glm::vec4> colors(6, glm::vec4(0, 0, 1, 1));
+    colors.insert(colors.end(), 3, glm::vec4(1, 0, 0, 1));
+    mesh.setColors(colors);
   }
   mesh.setVertices(std::move(vertices));
   mesh.setIndices({0, 1, 2, 3, 4, 5, 6, 7, 8});
@@ -4243,12 +4268,16 @@ void runPpllScanSmoke(bool strictExport)
   engine.write(id, state);
   state["Bound Box StringIntOption"] = "No Bound Box";
   state["Opacity Float"] = 0.5;
+  if (!strictExport) {
+    state["Color Mode StringIntOption"] = "Mesh Color";
+    setPpllTestLighting(engine);
+  }
   engine.read(id, state);
   engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
   engine.globalParas().transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
   auto camera = engine.camera().get();
-  camera.setFieldOfView(glm::radians(15.f));
-  camera.setCamera({0.f, 0.f, 130.f}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
+  camera.setFieldOfView(fov);
+  camera.setCamera({0.f, 0.f, eyeZ}, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f});
   engine.camera().set(camera);
 
   const auto path = directory.filePath(QStringLiteral("layers.png"));
@@ -4312,8 +4341,9 @@ void runPpllScanSmoke(bool strictExport)
     return;
   }
 
-  // 255 and 256 pixels straddle a workgroup boundary. 257² leaves one active
-  // lane in the final block. Shrinking again exercises reuse of larger buffers.
+  // At width 257 each row shifts the color transition by one scan lane.
+  // The final block has just one list, bounded by the scan total. Shrinking
+  // back to one pixel exercises reuse of the larger buffers.
   for (const auto size : {QSize(15, 17), QSize(16, 16), QSize(257, 257), QSize(1, 1)}) {
     SCOPED_TRACE(size.width());
     engine.setOutputSize(glm::uvec2(size.width(), size.height()));
@@ -4322,7 +4352,14 @@ void runPpllScanSmoke(bool strictExport)
     ASSERT_EQ(image.size(), size);
     for (int y = 0; y < size.height(); ++y) {
       for (int x = 0; x < size.width(); ++x) {
-        ASSERT_NEAR(qAlpha(image.pixel(x, y)), 223, 1) << x << ", " << y;
+        const bool redFront = x + 0.5f < 0.5f * size.width() + 0.25f * size.height();
+        const auto pixel = image.pixelColor(x, y);
+        // The red layer contributes 1/2 and the blue layers behind it 3/8.
+        // PNG stores straight RGB, so the red and blue fractions are 4/7 and 3/7.
+        ASSERT_NEAR(pixel.alpha(), redFront ? 223 : 191, 1) << x << ", " << y;
+        ASSERT_NEAR(pixel.red(), redFront ? 146 : 0, 2) << x << ", " << y;
+        ASSERT_NEAR(pixel.blue(), redFront ? 109 : 255, 2) << x << ", " << y;
+        ASSERT_EQ(pixel.green(), 0) << x << ", " << y;
       }
     }
   }
@@ -8913,14 +8950,7 @@ void configurePpllStackScene(Z3DRenderingEngine& engine, size_t id, size_t opaqu
   setOrthographicTestView(engine, -280.f);
   auto& params = engine.globalParas();
   params.transparencyMethod.select(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
-  params.fogMode.select(QStringLiteral("None"));
-  // Unit diffuse lighting makes each facing triangle contribute its vertex color.
-  params.lightCount.set(1);
-  params.lightPositions.front()->set(glm::vec4(0, 0, 1, 0));
-  params.lightDiffuses.front()->set(glm::vec4(1.f));
-  params.lightAmbients.front()->set(glm::vec4(0.f));
-  params.lightSpeculars.front()->set(glm::vec4(0.f));
-  params.sceneAmbient.set(glm::vec4(0.f));
+  setPpllTestLighting(engine);
   params.geometriesAAMode.select(QStringLiteral("None"));
 }
 

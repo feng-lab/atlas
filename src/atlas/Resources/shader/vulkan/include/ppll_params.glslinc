@@ -1,0 +1,21 @@
+// The scan and fragment shaders must agree on the number of pixels per block.
+// The host checks this against ZVulkanPPLLStorage::kBlockSize via reflection.
+const uint kPPLLBlockSize = 256u;
+
+#ifdef ATLAS_PPLL_SCAN
+layout(set = 1, binding = 0, std430)
+#else
+layout(set = 3, binding = 0, std430)
+#endif
+readonly buffer PPLLParams
+{
+  // x, y, w, h in framebuffer pixel coordinates
+  uvec4 viewport;
+  uint pixelCount;
+  uint blockCount;
+  uint storePass;
+  // Exact reservation total, excluding any placeholder or spare buffer capacity.
+  uint fragmentCapacity;
+  // Only store and resolve read the exclusive prefix of each block.
+  uint blockPrefixes[];
+} ppll_params;
