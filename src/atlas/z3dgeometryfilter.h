@@ -15,6 +15,20 @@ public:
 
   virtual void renderPicking(Z3DEye) {}
 
+  void invalidate(State inv) override
+  {
+    // A geometry edit can follow a color edit before the next frame.
+    // Invalidate picking even if the visible redraw is already scheduled.
+    pickingManager().invalidatePicking();
+    Z3DBoundedFilter::invalidate(inv);
+  }
+
+  // Opt in only when every change to picking geometry invalidates the filter.
+  [[nodiscard]] virtual bool supportsPickingReuse() const
+  {
+    return false;
+  }
+
   [[nodiscard]] bool isStayOnTop() const
   {
     return m_stayOnTop.get();

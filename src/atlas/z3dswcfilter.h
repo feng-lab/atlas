@@ -117,10 +117,15 @@ protected:
 
   void renderPicking(Z3DEye eye) override;
 
+  [[nodiscard]] bool supportsPickingReuse() const override
+  {
+    return m_renderingPrimitive.isSelected("Normal");
+  }
+
   void prepareData();
   void prepareGeometry();
   void prepareClippingGroups();
-  [[nodiscard]] bool outsideTile(Z3DEye eye);
+  [[nodiscard]] bool outsideViewport(Z3DEye eye);
   void renderGeometry(Z3DEye eye);
 
   void updateData();
@@ -133,8 +138,6 @@ protected:
 
 private:
   static glm::dvec3 projectPointOnRay(const glm::dvec3& pt, const glm::dvec3& v1, const glm::dvec3& v2);
-
-  void markColorDirty();
 
   [[nodiscard]] bool usesCones() const;
   [[nodiscard]] bool usesSpheres() const;

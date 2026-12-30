@@ -147,6 +147,7 @@ void Z3DPickingManager::setPickingTarget(ZVulkanTexture& color,
                                          ZVulkanTexture& depth,
                                          const glm::uvec2& size)
 {
+  invalidatePicking();
   m_eventPixel.reset();
   m_renderTarget = nullptr;
 
@@ -167,8 +168,31 @@ void Z3DPickingManager::setPickingTarget(ZVulkanTexture& color,
   }
 }
 
+void Z3DPickingManager::rememberPicking(Z3DEye eye)
+{
+  if (hasVulkanTarget()) {
+    m_colorGeneration = m_vkColor->imageGeneration();
+    m_depthGeneration = m_vkDepth->imageGeneration();
+  }
+  m_renderedEye = eye;
+}
+
+bool Z3DPickingManager::canReusePicking(Z3DEye eye, glm::uvec2 size) const
+{
+  if (m_renderedEye != eye) {
+    return false;
+  }
+  if (hasGlTarget()) {
+    return m_renderTarget->size() == size;
+  }
+  // Leased Vulkan textures can lose their backing without changing address.
+  return hasVulkanTarget() && m_vkSize == size && m_vkColor->resident() && m_vkDepth->resident() &&
+         m_vkColor->imageGeneration() == m_colorGeneration && m_vkDepth->imageGeneration() == m_depthGeneration;
+}
+
 glm::col4 Z3DPickingManager::registerObject(const void* obj, size_t objectId)
 {
+  invalidatePicking();
   CHECK(obj != nullptr);
   const PickingObject object{objectId, obj};
   increaseColor();
@@ -179,6 +203,7 @@ glm::col4 Z3DPickingManager::registerObject(const void* obj, size_t objectId)
 
 void Z3DPickingManager::deregisterObject(const glm::col4& col)
 {
+  invalidatePicking();
   const auto colorIt = m_colorToObject.find(col);
   CHECK(colorIt != m_colorToObject.end()) << "Cannot deregister an unknown picking color";
   m_colorToObject.erase(colorIt);
@@ -559,6 +584,7 @@ void Z3DPickingManager::resetRenderTarget()
 
 void Z3DPickingManager::clearVulkanState()
 {
+  invalidatePicking();
   m_eventPixel.reset();
   m_vkColor = nullptr;
   m_vkDepth = nullptr;

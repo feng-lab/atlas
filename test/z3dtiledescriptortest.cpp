@@ -271,7 +271,7 @@ TEST(Z3DTileDescriptorTest, RejectsOnlyBoundsCompletelyOutsideTheGuardedPerspect
 {
   const Z3DTileDescriptor tile({400, 400}, {200, 100}, {100, 200}, 10);
   const auto outside = [&](glm::dvec3 lo, glm::dvec3 hi, float shift = 0.f) {
-    return Z3DPerspectiveBounds::outsideTile({lo, hi}, tile, {1.f, 1.f, shift, 0.f}, 1.);
+    return Z3DPerspectiveBounds::outsideViewport({lo, hi}, tile, {1.f, 1.f, shift, 0.f}, 1.);
   };
   // At depth 100 the guarded tile covers [-5,55] horizontally and [-55,55] vertically.
   EXPECT_TRUE(outside({-9., -1., -100.}, {-6., 1., -100.}));
@@ -286,6 +286,21 @@ TEST(Z3DTileDescriptorTest, RejectsOnlyBoundsCompletelyOutsideTheGuardedPerspect
   EXPECT_FALSE(outside({56., -1., -100.}, {60., 1., -100.}, 0.02f));
   EXPECT_FALSE(outside({56., -1., -100.}, {60., 1., -1.}));
   EXPECT_FALSE(outside({56., -1., -100.}, {60., 1., 5.}));
+}
+
+TEST(Z3DTileDescriptorTest, FullViewportKeepsPerspectiveBoundsTouchingEitherEye)
+{
+  const auto outside = [](glm::dvec3 lo, glm::dvec3 hi, float shift = 0.f) {
+    return Z3DPerspectiveBounds::outsideViewport({lo, hi}, std::nullopt, {1.f, 0.5f, shift, 0.f}, 1.);
+  };
+  EXPECT_TRUE(outside({101., 0., -100.}, {104., 1., -100.}));
+  EXPECT_FALSE(outside({101., 0., -100.}, {104., 1., -100.}, 0.02f));
+  EXPECT_TRUE(outside({-104., 0., -100.}, {-101., 1., -100.}));
+  EXPECT_FALSE(outside({-104., 0., -100.}, {-101., 1., -100.}, -0.02f));
+  EXPECT_TRUE(outside({0., 51., -100.}, {1., 54., -100.}));
+  EXPECT_FALSE(outside({0., 50., -100.}, {1., 54., -100.}));
+  EXPECT_FALSE(outside({0., 51., -102.}, {1., 54., -100.}));
+  EXPECT_FALSE(outside({0., 51., -100.}, {1., 54., -1.}));
 }
 
 TEST(Z3DTileDescriptorTest, StereoUsesCurrentPoseAndFrustumRegardlessOfUpdateOrder)

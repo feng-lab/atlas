@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace nim {
 
@@ -57,18 +58,20 @@ public:
   }
 
   // The full-frame lens maps NDC to eye XY at unit depth, including the stereo shift.
-  // Over the box's depth interval each side of the guarded tile is linear in depth.
+  // Each side of the viewport (or guarded tile) is linear in depth.
   // Reject only when the entire box is strictly beyond the same side.
-  [[nodiscard]] static bool
-  outsideTile(const ZBBox<glm::dvec3>& eyeBox, const Z3DTileDescriptor& tile, const glm::vec4& lens, double nearClip)
+  [[nodiscard]] static bool outsideViewport(const ZBBox<glm::dvec3>& eyeBox,
+                                            const std::optional<Z3DTileDescriptor>& tile,
+                                            const glm::vec4& lens,
+                                            double nearClip)
   {
     const double front = -eyeBox.maxCorner.z;
     const double back = -eyeBox.minCorner.z;
     if (!(front > nearClip && back >= front)) {
       return false;
     }
-    const glm::dvec2 lo(tile.normalizedLeft(), tile.normalizedBottom());
-    const glm::dvec2 hi(tile.normalizedRight(), tile.normalizedTop());
+    const auto lo = tile ? glm::dvec2(tile->normalizedLeft(), tile->normalizedBottom()) : glm::dvec2(0.);
+    const auto hi = tile ? glm::dvec2(tile->normalizedRight(), tile->normalizedTop()) : glm::dvec2(1.);
     const glm::dvec2 scale(lens.x, lens.y);
     const glm::dvec2 offset(lens.z, lens.w);
     const auto leftBottom = (2. * lo - 1.) * scale + offset;

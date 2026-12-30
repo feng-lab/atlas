@@ -145,6 +145,11 @@ protected:
 
   void renderPicking(Z3DEye eye) override;
 
+  [[nodiscard]] bool supportsPickingReuse() const override
+  {
+    return !hasRuntimeMeshSource() && !m_runtimeNgExportActive;
+  }
+
   void updateSize(const glm::uvec2& targetSize) override;
 
   void prepareData();

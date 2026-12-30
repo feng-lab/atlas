@@ -37,35 +37,26 @@ Z3DSwcFilter::Z3DSwcFilter(Z3DGlobalParameters& globalParas, QObject* parent, si
   addParameter(m_renderingPrimitive);
   connect(&m_boundBoxMode, &ZParameter::valueChanged, this, &Z3DSwcFilter::boundBoxChanged);
 
-  connect(&m_swcColorParameters.colorMode,
-          &ZStringIntOptionParameter::valueChanged,
-          this,
-          &Z3DSwcFilter::markColorDirty);
-  addParameter(m_swcColorParameters.colorMode);
-
-  connect(&m_swcColorParameters.swcTreeColor, &ZVec4Parameter::valueChanged, this, &Z3DSwcFilter::markColorDirty);
-  addParameter(m_swcColorParameters.swcTreeColor);
-
+  // Tree colors do not affect the picking pass, which uses registered tokens.
+  const auto addColor = [this](ZParameter& color) {
+    addParameter(color, State::Valid);
+    connect(&color, &ZParameter::valueChanged, this, [this]() {
+      m_colorDirty = true;
+      Z3DBoundedFilter::invalidate(State::AllResultInvalid);
+    });
+  };
+  addColor(m_swcColorParameters.colorMode);
+  addColor(m_swcColorParameters.swcTreeColor);
   for (const auto& color : m_swcColorParameters.colorsForDifferentType) {
-    connect(color.get(), &ZVec4Parameter::valueChanged, this, &Z3DSwcFilter::markColorDirty);
-    addParameter(*color);
+    addColor(*color);
   }
-
   for (const auto& color : m_swcColorParameters.colorsForDifferentTopology) {
-    connect(color.get(), &ZVec4Parameter::valueChanged, this, &Z3DSwcFilter::markColorDirty);
-    addParameter(*color);
+    addColor(*color);
   }
-
   for (const auto& color : m_swcColorParameters.colorsForSubclassType) {
-    connect(color.get(), &ZVec4Parameter::valueChanged, this, &Z3DSwcFilter::markColorDirty);
-    addParameter(*color);
+    addColor(*color);
   }
-
-  addParameter(m_swcColorParameters.colorMapBranchType);
-  connect(&m_swcColorParameters.colorMapBranchType,
-          &ZColorMapParameter::valueChanged,
-          this,
-          &Z3DSwcFilter::markColorDirty);
+  addColor(m_swcColorParameters.colorMapBranchType);
 
   m_selectSwcEvent.listenTo("select swc", Qt::LeftButton, Qt::NoModifier, QEvent::MouseButtonPress);
   m_selectSwcEvent.listenTo("select swc", Qt::LeftButton, Qt::NoModifier, QEvent::MouseButtonRelease);
@@ -128,11 +119,6 @@ double Z3DSwcFilter::process(Z3DEye)
     m_colorDirty = false;
   }
   return 1.;
-}
-
-void Z3DSwcFilter::markColorDirty()
-{
-  m_colorDirty = true;
 }
 
 bool Z3DSwcFilter::usesCones() const
@@ -282,8 +268,7 @@ void Z3DSwcFilter::renderTransparent(Z3DEye eye)
 
 void Z3DSwcFilter::renderGeometry(Z3DEye eye)
 {
-  // Cull only the draw. Layer routing, camera clipping and picking stay independent of the tile.
-  if (outsideTile(eye)) {
+  if (outsideViewport(eye)) {
     return;
   }
   if (m_renderingPrimitive.isSelected("Normal")) {
@@ -319,6 +304,8 @@ void Z3DSwcFilter::renderPicking(Z3DEye eye)
 {
   if (!m_pickingObjectsRegistered) {
     registerPickingObjects();
+  } else if (outsideViewport(eye)) {
+    return;
   }
 
   if (m_renderingPrimitive.isSelected("Normal")) {
@@ -495,11 +482,14 @@ void Z3DSwcFilter::prepareClippingGroups()
   }
 }
 
-bool Z3DSwcFilter::outsideTile(Z3DEye eye)
+bool Z3DSwcFilter::outsideViewport(Z3DEye eye)
 {
   const auto& view = m_rendererBase.viewState();
   const auto& camera = view.eyes[eye];
-  if (!view.tile || !camera.isPerspective || isSelected() || !supportsTightClipping()) {
+  // Let the first full-view draw upload each tree's buffers and register its
+  // picking IDs. Deferring those uploads until the tree enters view stalls pans.
+  if ((!view.tile && !m_pickingObjectsRegistered) || !camera.isPerspective || isSelected() ||
+      !supportsTightClipping()) {
     return false;
   }
 
@@ -511,7 +501,7 @@ bool Z3DSwcFilter::outsideTile(Z3DEye eye)
   }
   const auto world = worldBound(coordTransform(), sizeScale(), m_clippingBounds);
   const auto eyeBox = Z3DPerspectiveBounds::transformedBound(camera.viewMatrix, world);
-  return Z3DPerspectiveBounds::outsideTile(eyeBox, *view.tile, camera.geometryProjection, view.nearClip);
+  return Z3DPerspectiveBounds::outsideViewport(eyeBox, view.tile, camera.geometryProjection, view.nearClip);
 }
 
 std::span<const double> Z3DSwcFilter::clippingGroupDepths(const Z3DPerspectiveBounds& view)

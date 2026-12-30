@@ -876,6 +876,9 @@ Compositor and Rendering
 
 - `Z3DCompositor` orchestrates geometry/image filters and render targets; supports transparency methods and axis/background.
 - `Z3DRenderingEngine` owns a linear filter pipeline (object filters feeding the compositor) and drives progressive updates each frame.
+- Picking color and depth can be reused together when every participating geometry filter opts in and the view,
+  target and picking IDs are unchanged. An opted-in filter must invalidate picking on every geometry change, even
+  when a display-only edit has already scheduled a redraw. Keep picking IDs stable when skipping offscreen draws.
 - `Z3DGlobalParameters` holds camera, lights, fog, global cuts, and device pixel ratio. It also owns the engine-local
   renderer view/scene state and carries the scratch-pool reference used by that physical pipeline.
 - `Z3DRenderingEngine` owns the scratch pool before constructing global parameters or filters. Its member lifetime order

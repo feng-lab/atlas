@@ -7751,7 +7751,43 @@ void runSwcModeSwitchSmoke(RenderBackend backend)
     EXPECT_GT(qRed(red.pixel(x, 120)), qGreen(red.pixel(x, 120)));
     EXPECT_EQ(picking.pickingObjectAtWidgetPos({x, 120}).object, &pack);
   }
+
+  // Edit just the color. Reapplying the whole view also signals a transform change.
+  const auto parameters = engine.parametersOfViewSetting(id);
+  const auto color = std::ranges::find(parameters, QStringLiteral("Color Vec4"), &ZParameter::jsonKey);
+  ASSERT_NE(color, parameters.end());
+  const auto depth = picking.depthAtWidgetPos({81, 120});
   state["Color Vec4"] = json::array{0., 1., 0., 1.};
+  (*color)->read(state);
+  const bool strictBudget =
+    backend == RenderBackend::Vulkan &&
+    engine.globalParas().scratchPool().ensureVulkanDevice().residencyManager().strictBudgetActive();
+  EXPECT_EQ(picking.canReusePicking(MonoEye, {320, 240}), !strictBudget);
+  EXPECT_FALSE(picking.canReusePicking(RightEye, {320, 240}));
+  EXPECT_FALSE(picking.canReusePicking(MonoEye, {640, 480}));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  EXPECT_EQ(QImage(path), reference);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({81, 120}).object, &pack);
+  EXPECT_FLOAT_EQ(picking.depthAtWidgetPos({81, 120}), depth);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({278, 120}).object, nullptr);
+
+  // A second edit before the next frame must still move the picks. Translating
+  // parallel to the image plane keeps the camera and depth range unchanged.
+  const auto transform =
+    std::ranges::find(parameters, QStringLiteral("Coord Transform 3DTransform"), &ZParameter::jsonKey);
+  ASSERT_NE(transform, parameters.end());
+  auto shiftedTransform = state.at("Coord Transform 3DTransform").as_object();
+  shiftedTransform["Translation Vec3"] = json::value_from(glm::vec3(16.f, 0.f, 0.f));
+  (*color)->readValue(json::array{1., 0., 0., 1.});
+  (*transform)->readValue(shiftedTransform);
+  EXPECT_FALSE(picking.canReusePicking(MonoEye, {320, 240}));
+  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+  const QImage translated(path);
+  EXPECT_EQ(qAlpha(translated.pixel(81, 120)), 0);
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({81, 120}).object, nullptr);
+  EXPECT_GT(qRed(translated.pixel(278, 120)), qGreen(translated.pixel(278, 120)));
+  EXPECT_EQ(picking.pickingObjectAtWidgetPos({278, 120}).object, &pack);
+
   draw("Normal", "Topology");
   const QImage gradient(path);
   for (int sign : {-1, 1}) {

@@ -426,6 +426,9 @@ Z3DGlobalParameters::Z3DGlobalParameters(Z3DScratchResourcePool& scratchPool, Re
 void Z3DGlobalParameters::ensureRendererState()
 {
   const bool tileChanged = m_rendererViewState.tile != renderingTile;
+  if (m_rendererSceneStateDirty || m_rendererViewStateDirty || tileChanged) {
+    pickingManager.invalidatePicking();
+  }
   if (m_rendererSceneStateDirty || (tileChanged && m_rendererSceneState.fog.mode != FogMode::None)) {
     m_rendererSceneState = buildSceneState(*this);
     m_rendererSceneStateDirty = false;

@@ -1167,6 +1167,11 @@ void Z3DCompositor::setProgressiveRenderingMode(bool v)
 
 double Z3DCompositor::process(Z3DEye eye)
 {
+  SCOPE_FAIL
+  {
+    pickingManager().invalidatePicking();
+  };
+
   // Mono and right share the same output targets and readback buffers. A
   // mode switch must redraw even when the camera and size are unchanged.
   setFlag(m_state, eye == MonoEye ? State::StereoResultInvalid : State::MonoViewResultInvalid);
@@ -1186,6 +1191,14 @@ double Z3DCompositor::process(Z3DEye eye)
     }
   }
   return processGL(eye);
+}
+
+bool Z3DCompositor::supportsPickingReuse(Z3DEye eye, bool haveHandles) const
+{
+  return needsPicking(eye) && !haveHandles && !m_globalParameters.renderingTile && !m_geometryFilters.empty() &&
+         std::ranges::all_of(m_geometryFilters, [eye](const auto* filter) {
+           return filter && filter->supportsPickingReuse() && filter->isReady(eye);
+         });
 }
 
 double Z3DCompositor::processGL(Z3DEye eye)
@@ -1814,8 +1827,10 @@ double Z3DCompositor::processGL(Z3DEye eye)
     CHECK_GL_ERROR
   }
 
-  if (needsPicking(eye)) {
-    ensurePickingTarget(m_monoCurrentTarget->renderTarget->size());
+  const auto pickSize = m_monoCurrentTarget->renderTarget->size();
+  const bool cachePicking = supportsPickingReuse(eye, !showHandleFilters.empty());
+  if (needsPicking(eye) && !(cachePicking && pickingManager().canReusePicking(eye, pickSize))) {
+    ensurePickingTarget(pickSize);
     // Deselecting the last volume handle must also clear its color and depth.
     if (filters.empty()) {
       pickingManager().bindTarget();
@@ -1836,7 +1851,6 @@ double Z3DCompositor::processGL(Z3DEye eye)
       }
       pickingManager().releaseTarget();
     } else {
-      auto pickSize = pickingManager().renderTarget().size();
       auto leaseHandles = m_rendererBase.scratchPool().acquireTempRenderTarget2D(pickSize);
       // VLOG(1) << "lease acquired";
       auto leaseGeoms = m_rendererBase.scratchPool().acquireTempRenderTarget2D(pickSize);
@@ -1870,6 +1884,9 @@ double Z3DCompositor::processGL(Z3DEye eye)
       m_firstOnTopRenderer.setDepthTexture2(leaseGeoms.renderTarget->depthTexture());
       m_rendererBase.render(eye, m_firstOnTopRenderer);
       pickingManager().releaseTarget();
+    }
+    if (cachePicking) {
+      pickingManager().rememberPicking(eye);
     }
   }
 
@@ -3015,7 +3032,18 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     renderAxisVulkan(eye, *outLease, script);
   }
 
-  if (needsPicking(eye)) {
+  Z3DScratchResourcePool::VulkanScratchProtectionScope pickingProtection;
+  const bool cachePicking =
+    supportsPickingReuse(eye, haveHandles) && !vulkanBackend->device().residencyManager().strictBudgetActive();
+  const bool reusePicking = cachePicking && pickingManager().canReusePicking(eye, outLease->descriptor.size);
+  if (reusePicking) {
+    // Keep both attachments available for input queries across the remaining submissions.
+    const std::array<Z3DScratchResourcePool::VulkanScratchTextureUse, 2> uses{
+      {{m_pickingTargetLease.colorAttachment(0)}, {m_pickingTargetLease.depthAttachmentTexture()}}
+    };
+    pickingProtection = pool.prepareVulkanScratchTexturesForPass(uses, "reuse_picking");
+  } else if (needsPicking(eye)) {
+    pickingManager().invalidatePicking();
     // Match GL behavior: picking targets are always output-sized and must not
     // depend on the supersampling mode. When supersampling is enabled, the
     // compositor viewport is temporarily set to the supersampled size; Vulkan
@@ -3126,7 +3154,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       auto* colorTex = m_pickingTargetLease.colorAttachment(0);
       auto* depthTex = m_pickingTargetLease.depthAttachmentTexture();
       if (colorTex && depthTex) {
-        m_globalParameters.pickingManager.setPickingTarget(*colorTex, *depthTex, m_pickingTargetLease.descriptor.size);
+        pickingManager().setPickingTarget(*colorTex, *depthTex, m_pickingTargetLease.descriptor.size);
       } else {
         m_globalParameters.pickingManager.resetRenderTarget();
       }
@@ -3340,6 +3368,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     const uint64_t readbackOwnerRevision = m_vulkanFinalReadbackOwnerRevision;
     const glm::uvec2 readbackOutputSize = m_outputSize;
     auto enqueueFinalReadbackInActiveFrame = [publishFinalColorReadback,
+                                              rememberPicking = cachePicking && !reusePicking,
                                               readbackOwner,
                                               readbackOwnerRevision,
                                               readbackOutputSize](Z3DRendererVulkanBackend& backend,
@@ -3352,6 +3381,11 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                                                                   bool noCopy) {
       CHECK(localPtr != nullptr) << "VK enqueue final readback requires local color buffer";
       CHECK(targetPtr != nullptr) << "VK enqueue final readback requires output target lease";
+      if (rememberPicking) {
+        // Capture the backing generations after scratch allocation and before
+        // completion can notify listeners that edit the scene.
+        readbackOwner->pickingManager().rememberPicking(eyeCopy);
+      }
       const char* suffix = noCopy ? " (no copy)" : "";
       VLOG(1) << fmt::format("VK enqueue final readback{} tex=0x{:x} size={}x{} eye={}",
                              suffix,

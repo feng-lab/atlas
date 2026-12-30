@@ -50,12 +50,14 @@ public:
   void setGeometryFilters(const std::vector<Z3DGeometryFilter*>& filters)
   {
     m_geometryFilters = filters;
+    pickingManager().invalidatePicking();
     resetVulkanSceneBatchCaches();
   }
 
   void setVolumeFilters(const std::vector<Z3DImgFilter*>& filters)
   {
     m_volumeFilters = filters;
+    pickingManager().invalidatePicking();
     resetVulkanSceneBatchCaches();
   }
 
@@ -265,6 +267,7 @@ private:
   void updateBackgroundSecondColor();
   void updateBackgroundOrientation();
   void ensurePickingTarget(const glm::uvec2& size);
+  [[nodiscard]] bool supportsPickingReuse(Z3DEye eye, bool haveHandles) const;
   void ensurePickingTargetVulkan(const glm::uvec2& size);
   Z3DScratchResourcePool::RenderTargetLease& ensureDDPRenderTarget(const glm::uvec2& size);
   Z3DScratchResourcePool::RenderTargetLease& ensureWARenderTarget(const glm::uvec2& size);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "z3drendertarget.h"
+#include "z3dtypes.h"
 #include "zglmutils.h"
 #include <QScopeGuard>
 #include <cstddef>
@@ -130,6 +131,15 @@ public:
 
   void resetRenderTarget();
 
+  // Invalidation prevents reuse on a later frame. Queries still refer to
+  // the displayed frame until the compositor replaces it.
+  void invalidatePicking()
+  {
+    m_renderedEye.reset();
+  }
+  void rememberPicking(Z3DEye eye);
+  [[nodiscard]] bool canReusePicking(Z3DEye eye, glm::uvec2 size) const;
+
   // The returned color is the registration token and remains valid until it
   // is passed to deregisterObject().
   [[nodiscard]] glm::col4 registerObject(const void* obj, size_t objectId = 0u);
@@ -177,6 +187,7 @@ public:
 
   void bindTarget()
   {
+    invalidatePicking();
     CHECK(m_renderTarget != nullptr) << "Attempted to bind picking target before it was set";
     m_eventPixel.reset();
     m_renderTarget->bind();
@@ -208,6 +219,9 @@ private:
 private:
   boost::unordered_flat_map<glm::col4, PickingObject> m_colorToObject;
   Z3DRenderTarget* m_renderTarget = nullptr;
+  std::optional<Z3DEye> m_renderedEye;
+  uint64_t m_colorGeneration = 0;
+  uint64_t m_depthGeneration = 0;
   glm::col4 m_currentColor{0, 0, 0, 128};
   double m_devicePixelRatio = 1.;
   const QueryOverride* m_queryOverride = nullptr;
