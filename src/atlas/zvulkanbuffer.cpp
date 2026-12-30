@@ -150,6 +150,16 @@ void ZVulkanBuffer::createBuffer()
   } else if (chosenPool != VK_NULL_HANDLE &&
              (chosenPool == m_device.uploadStagingPool() || chosenPool == m_device.readbackStagingPool())) {
     preferDedicated = (sz >= (64ull * 1024ull * 1024ull) / 2); // >= 32 MiB
+    // The device reuses one immediate buffer for packed copies and compute
+    // reads. Isolating it reduces discrete GPU fence waits even at the same
+    // slab size. Leave ordinary transfer buffers and readbacks pooled.
+    const bool packedUpload =
+      m_poolOverride == m_device.uploadStagingPool() &&
+      m_usage == (vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer);
+    if (!preferDedicated && packedUpload &&
+        m_device.context().physicalDevice().getProperties().deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+      preferDedicated = true;
+    }
   } else if (chosenPool != VK_NULL_HANDLE && chosenPool == m_device.uploadTransientPool()) {
     preferDedicated = (sz >= (32ull * 1024ull * 1024ull) / 2); // >= 16 MiB
   }
@@ -161,8 +171,10 @@ void ZVulkanBuffer::createBuffer()
     res = tryCreate(chosenPool, false);
   }
   if (res != VK_SUCCESS) {
-    // Fallback: try dedicated, then no-pool default
-    if (!preferDedicated) {
+    // A preferred dedicated allocation can fail while a pool still has free space.
+    if (preferDedicated) {
+      res = tryCreate(chosenPool, false);
+    } else {
       res = tryCreate(VK_NULL_HANDLE, true);
     }
     if (res != VK_SUCCESS) {

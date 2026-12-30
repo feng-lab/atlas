@@ -1747,12 +1747,18 @@ void ZVulkanTexture::uploadPackedVolume(std::span<const uint8_t* const> channels
     CHECK(channel);
   }
 
-  if (changed && (m_usage & vk::ImageUsageFlagBits::eStorage) && m_device.descriptorSetWritesAllowed()) {
-    CHECK_LT(*changed, channels.size());
+  if ((m_usage & vk::ImageUsageFlagBits::eStorage) && m_device.descriptorSetWritesAllowed()) {
     CHECK(m_createInfo.flags & vk::ImageCreateFlagBits::eMutableFormat);
-    CHECK(m_currentLayout == vk::ImageLayout::eShaderReadOnlyOptimal);
-    if (m_device.packedVolumeUpdater().tryUpdate(*this, *changed, channels[*changed])) {
-      return;
+    auto& updater = m_device.packedVolumeUpdater();
+    if (changed) {
+      CHECK_LT(*changed, channels.size());
+      CHECK(m_currentLayout == vk::ImageLayout::eShaderReadOnlyOptimal);
+      if (updater.tryUpdate(*this, *changed, channels[*changed])) {
+        return;
+      }
+    } else {
+      // Overlap compilation with the first upload so the first edit can use compute.
+      updater.prepare(m_format);
     }
   }
 

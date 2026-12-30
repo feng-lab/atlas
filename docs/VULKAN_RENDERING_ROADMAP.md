@@ -3588,8 +3588,11 @@ and the independent DVR integrations unchanged.
 Two diagnostic trials with distinct shaders measured 129 and 176 ms to
 paint the first edit when pipeline creation ran on the rendering thread.
 Preparing the pipeline in the background and using a full upload meanwhile
-measured 70 and 58 ms. Start preparation only on an eligible edit. Check
-first use and subsequent edits separately when comparing devices.
+measured 70 and 58 ms. Those trials began preparation on the first eligible
+edit. Atlas now starts it during the first compatible packed upload for
+each format. An edit that arrives before compilation finishes still uploads
+all components. Compare initial load, first edit and subsequent edits
+separately, including sessions that never edit the volume.
 
 Four 4K animation runs per build in both orders measured the following
 median render times. In each run the first edit started compilation and the

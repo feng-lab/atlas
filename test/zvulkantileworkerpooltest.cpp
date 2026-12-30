@@ -1951,7 +1951,6 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
   constexpr uint32_t width = 17, height = 9, depth = 5;
   constexpr size_t voxels = width * height * depth;
   bool testedPacked = false;
-  bool rgbaReady = false;
   for (const uint32_t channels : {2u, 3u, 4u, 5u}) {
     SCOPED_TRACE(channels);
     ZImg source(ZImgInfo(width, height, depth, channels));
@@ -1990,7 +1989,11 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
     EXPECT_EQ(perf.immediateStats().since(before).uploads, 3u);
     const auto generation = texture->imageGeneration();
     const bool canUpdate = static_cast<bool>(texture->info().usage & vk::ImageUsageFlagBits::eStorage);
-    bool ready = canUpdate && lanes == 4 && rgbaReady;
+    if (canUpdate) {
+      // Only the test waits. Prove the initial upload already started
+      // compilation and even the first edit can replace one component.
+      device->packedVolumeUpdater().waitForCompilation();
+    }
     // Request through a different channel after each edit. The second edit
     // changes the generation tuple without increasing its maximum.
     for (const auto c : {channels - 1, 0u}) {
@@ -1998,14 +2001,7 @@ TEST(ZVulkanImagePagingTest, PackedVolumeTracksEveryChannelAcrossEviction)
       image.setChannelDisplayRanges(ranges);
       before = perf.immediateStats();
       EXPECT_EQ(manager.denseVolumeTexture(image, channels - 1 - c), texture);
-      EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, ready ? voxels : voxels * lanes);
-      if (canUpdate && !ready) {
-        // The first edit for each format starts compilation and uploads all
-        // channels. Wait explicitly so the next edit tests the compute path.
-        device->packedVolumeUpdater().waitForCompilation();
-        ready = true;
-        rgbaReady = lanes == 4;
-      }
+      EXPECT_EQ(perf.immediateStats().since(before).uploadBytes, canUpdate ? voxels : voxels * lanes);
       EXPECT_EQ(texture->imageGeneration(), generation);
     }
     const auto reclaimed = manager.reclaimMemory({.requestClass = Manager::ResourceClass::DenseVolumeTexture,

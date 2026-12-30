@@ -128,15 +128,25 @@ ZVulkanPackedVolumeUpdater::Program ZVulkanPackedVolumeUpdater::compile(vk::Form
   });
 }
 
-bool ZVulkanPackedVolumeUpdater::tryUpdate(ZVulkanTexture& texture, uint32_t channel, const uint8_t* pixels)
+const ZVulkanPackedVolumeUpdater::Program& ZVulkanPackedVolumeUpdater::ensureProgram(vk::Format format)
 {
   CHECK(m_device.descriptorSetWritesAllowed());
-  const auto format = storageFormat(texture.format());
   auto& pending = format == vk::Format::eR8G8Uint ? m_rg : m_rgba;
   if (!pending.valid()) {
     pending = compile(format);
-    return false;
   }
+  return pending;
+}
+
+void ZVulkanPackedVolumeUpdater::prepare(vk::Format sampledFormat)
+{
+  ensureProgram(storageFormat(sampledFormat));
+}
+
+bool ZVulkanPackedVolumeUpdater::tryUpdate(ZVulkanTexture& texture, uint32_t channel, const uint8_t* pixels)
+{
+  const auto format = storageFormat(texture.format());
+  const auto& pending = ensureProgram(format);
   if (pending.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
     return false;
   }

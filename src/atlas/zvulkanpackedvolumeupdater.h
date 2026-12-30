@@ -16,12 +16,14 @@ public:
   explicit ZVulkanPackedVolumeUpdater(ZVulkanDevice& device);
   static bool supported(ZVulkanDevice& device, vk::Format format, vk::Extent3D extent);
   ~ZVulkanPackedVolumeUpdater();
+  void prepare(vk::Format sampledFormat);
   void waitForCompilation() const;
   // While the driver is compiling, let the caller use the normal full upload.
   [[nodiscard]] bool tryUpdate(ZVulkanTexture& texture, uint32_t channel, const uint8_t* pixels);
 
 private:
   using Program = std::shared_future<vk::raii::Pipeline>;
+  const Program& ensureProgram(vk::Format format);
   Program compile(vk::Format format) const;
 
   ZVulkanDevice& m_device;
