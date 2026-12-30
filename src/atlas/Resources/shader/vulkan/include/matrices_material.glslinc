@@ -35,7 +35,7 @@ layout(set = 2, binding = 1) uniform ObjectTransforms {
   mat3 pos_transform_normal_matrix;
   // parameters.x = sizeScale
   vec4 parameters;
-  ivec4 clip_params; // x=enabled, y=planeCount
+  ivec4 clip_params; // x=enabled, y=planeCount. Grouped quads use z=final instance, w=active quads in it.
   vec4 clip_planes[ATLAS_MAX_CLIP_PLANES];
   vec4 geometry_pixels;
 } xo;

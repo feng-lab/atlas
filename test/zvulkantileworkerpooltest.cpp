@@ -63,6 +63,8 @@
 #include "zvulkanpackedvolumeupdater.h"
 #include "zvulkanpagedimageblockuploader.h"
 #include "zvulkanpipelinecontext_raii.h"
+#include "zvulkanproxyvertexinput.h"
+#include "zvulkanquadgroup.h"
 #include "zvulkanrenderconversions.h"
 #include "zvulkanresidencymanager.h"
 #include "zvulkanshader.h"
@@ -495,6 +497,43 @@ TEST(ZVulkanLinearScriptTest, CancelledPreFrameFlushDiscardsPendingWorkWithoutWa
   releaseCancellationSource.dismiss();
   canonical.reset();
   EXPECT_EQ(currentRenderThreadExecutorOrNull(), nullptr);
+}
+
+TEST(ZVulkanQuadGroupTest, SegmentLimitIncludesPaddingAndTailKeepsLogicalCount)
+{
+  // Eleven records fit, but nine logical primitives would fetch twelve records.
+  EXPECT_EQ(vulkan::quadSegmentCapacity(11 * sizeof(glm::vec4), false), 8u);
+  EXPECT_EQ(vulkan::quadSegmentCapacity(19 * sizeof(glm::vec4), true), 16u);
+
+  glm::ivec4 clip(1, 3, 0, 0);
+  for (uint32_t count = 5; count <= 8; ++count) {
+    EXPECT_EQ(vulkan::quadGroupCount(count), 2u);
+    vulkan::setQuadGroupTail(clip, count);
+    EXPECT_EQ(clip, glm::ivec4(1, 3, 1, count - 4));
+  }
+  // Rounding up the maximum logical segment count must not wrap to zero.
+  constexpr auto largest = std::numeric_limits<uint32_t>::max();
+  EXPECT_EQ(vulkan::quadGroupCount(largest), largest / 4 + 1);
+}
+
+TEST(ZVulkanQuadGroupTest, GroupedColumnsAdvanceOnlyForInstanceRecords)
+{
+  using Rate = vk::VertexInputRate;
+  const ZVulkanProxyVertexInput<4> input(true, {Rate::eInstance, Rate::eInstance, Rate::eVertex, Rate::eVertex});
+  const auto state = input.state();
+  ASSERT_EQ(state.vertexBindingDescriptionCount, 4u);
+  ASSERT_EQ(state.vertexAttributeDescriptionCount, 16u);
+  for (uint32_t i = 0; i < state.vertexAttributeDescriptionCount; ++i) {
+    SCOPED_TRACE(i);
+    const auto& attr = state.pVertexAttributeDescriptions[i];
+    EXPECT_EQ(attr.location, i);
+    ASSERT_EQ(attr.binding, i / 4);
+    const bool constant = attr.binding >= 2;
+    const auto& binding = state.pVertexBindingDescriptions[attr.binding];
+    EXPECT_EQ(binding.inputRate, constant ? Rate::eVertex : Rate::eInstance);
+    EXPECT_EQ(binding.stride, (constant ? 1u : 4u) * sizeof(glm::vec4));
+    EXPECT_EQ(attr.offset, (constant ? 0u : i % 4) * sizeof(glm::vec4));
+  }
 }
 
 TEST(ZVulkanStaticStreamTest, ReclaimSkipsTheStreamBeingUpdatedWithoutChangingItsAge)
@@ -7531,7 +7570,9 @@ void runSphereMaterialSmoke(RenderBackend backend)
   auto app = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flags;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
-  ASSERT_TRUE(setCommandLineOption("atlas_sphere_preferred_instance_budget_per_segment", "2"));
+  // Seven points exercise a full group plus a tail. The next full group
+  // must start at point seven in every stream, including picking and material.
+  ASSERT_TRUE(setCommandLineOption("atlas_sphere_preferred_instance_budget_per_segment", "7"));
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
   ZDoc doc;
@@ -7539,15 +7580,20 @@ void runSphereMaterialSmoke(RenderBackend backend)
   const std::array<col4, 3> colors{
     {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}}
   };
-  for (int i = 0; i < 3; ++i) {
-    auto& point = points.emplace_back(32. + 32. * i, 48., 48., 7.);
-    point.setColor(colors[i]);
-    point.setMaxIntensity(20. + 100. * i);
+  constexpr size_t count = 11;
+  const auto center = [](size_t i) {
+    return glm::vec3(24.f + 8.f * i, 48.f, 48.f);
+  };
+  for (size_t i = 0; i < count; ++i) {
+    const auto p = center(i);
+    auto& point = points.emplace_back(p.x, p.y, p.z, 3.);
+    point.setColor(colors[i % colors.size()]);
+    point.setMaxIntensity(20. + 20. * i);
   }
   const auto id =
     doc.punctaDoc().addPunctaFromExternalSource(ZPuncta(points), QStringLiteral("spheres"), QString{}, json::object{});
   const auto& originals = doc.punctaDoc().punctaPack(id).punctaPts();
-  ASSERT_EQ(originals.size(), 3u);
+  ASSERT_EQ(originals.size(), count);
   Z3DRenderingEngine engine(doc);
   engine.init();
   ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
@@ -7565,14 +7611,14 @@ void runSphereMaterialSmoke(RenderBackend backend)
     const QImage image(path);
     ASSERT_EQ(image.size(), QSize(320, 240));
     auto& picking = engine.globalParas().pickingManager;
-    // Two instances in the first draw, one in the second.
-    for (int i = 0; i < 3; ++i) {
-      const int x = 81 + 79 * i;
+    for (size_t i = 0; i < count; ++i) {
+      SCOPED_TRACE(i);
+      const int x = static_cast<int>(engine.camera().get().worldToScreen(center(i), {0, 0, 320, 240}).x);
       EXPECT_EQ(picking.pickingObjectAtWidgetPos({x, 120}).object, originals[i]);
       const auto pixel = image.pixel(x, 120);
       const std::array<int, 3> rgb{qRed(pixel), qGreen(pixel), qBlue(pixel)};
-      EXPECT_GT(rgb[i], rgb[(i + 1) % 3]);
-      EXPECT_GT(rgb[i], rgb[(i + 2) % 3]);
+      EXPECT_GT(rgb[i % 3], rgb[(i + 1) % 3]);
+      EXPECT_GT(rgb[i % 3], rgb[(i + 2) % 3]);
     }
   };
   draw(true);
@@ -8666,13 +8712,24 @@ void runTranslucentSwcPeelingSmoke(RenderBackend backend)
   auto app = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flags;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_sphere_preferred_instance_budget_per_segment", "6"));
+  ASSERT_TRUE(setCommandLineOption("atlas_cone_preferred_instance_budget_per_segment", "6"));
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
   ZDoc doc;
   ZSwc swc;
-  // Isolate an analytic sphere and a separate tube against transparent black.
-  swc.appendRoot(SwcNode(1, 3, 64., 48., 48., 8., -1));
-  swc.addLine({glm::dvec3(42., 68., 48.), glm::dvec3(86., 68., 48.)}, 4.);
+  // Each row isolates a sphere and a tube. With six primitives per segment,
+  // the 11 tubes and 33 spheres exercise tails of one, two and three quads.
+  constexpr int rows = 11;
+  const auto rowY = [](int i) {
+    return 18.f + 6.f * i;
+  };
+  for (int i = 0; i < rows; ++i) {
+    const auto y = rowY(i);
+    swc.addLine({glm::dvec3(32., y, 48.)}, 2.);
+    const double dx = i % 2 ? -20. : 20.;
+    swc.addLine({glm::dvec3(64. - dx, y, 48.), glm::dvec3(64. + dx, y, 48.)}, 2.);
+  }
   const auto id = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("peel.swc"));
   Z3DRenderingEngine engine(doc);
   engine.init();
@@ -8683,20 +8740,46 @@ void runTranslucentSwcPeelingSmoke(RenderBackend backend)
   engine.write(id, state);
   state["Rendering Mode StringIntOption"] = "Normal";
   state["Bound Box StringIntOption"] = "No Bound Box";
+  state["Color Mode StringIntOption"] = "Topology";
+  state["Root Color Vec4"] = json::array{0., 0., 1., 1.};
+  state["Leaf Color Vec4"] = json::array{1., 0., 0., 1.};
   state["Opacity Float"] = 0.5;
   engine.read(id, state);
   setOrthographicTestView(engine, -134.f);
   auto& params = engine.globalParas();
   params.setDevicePixelRatio(1.f);
   params.geometriesAAMode.select(QStringLiteral("2x2"));
-  params.transparencyMethod.select(QStringLiteral("Dual Depth Peeling"));
   const auto path = directory.filePath(QStringLiteral("peel.png"));
-  ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
-  const QImage image(path);
-  ASSERT_EQ(image.size(), QSize(320, 240));
-  EXPECT_EQ(image.pixelColor(0, 0).alpha(), 0);
-  EXPECT_NEAR(image.pixelColor(160, 120).alpha(), 128, 1);
-  EXPECT_NEAR(image.pixelColor(160, 170).alpha(), 128, 1);
+  const auto pixelAt = [&](float x, float y) {
+    const auto p = engine.camera().get().worldToScreen({x, y, 48.f}, {0, 0, 320, 240});
+    return glm::ivec2(static_cast<int>(p.x), 239 - static_cast<int>(p.y));
+  };
+  const auto checkCoverage = [&](const QString& method) {
+    SCOPED_TRACE(method.toStdString());
+    params.transparencyMethod.select(method);
+    ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
+    const QImage image(path);
+    ASSERT_EQ(image.size(), QSize(320, 240));
+    EXPECT_EQ(image.pixelColor(0, 0).alpha(), 0);
+    for (int i = 0; i < rows; ++i) {
+      SCOPED_TRACE(i);
+      const float y = rowY(i);
+      // Missing lanes or padded copies change coverage even if their colors match.
+      for (const auto& p : {pixelAt(32.f, y), pixelAt(64.f, y)}) {
+        EXPECT_NEAR(image.pixelColor(p.x, p.y).alpha(), 128, 1);
+        EXPECT_EQ(params.pickingManager.pickingObjectAtWidgetPos(p).objectId, id);
+      }
+      const float dx = i % 2 ? -10.f : 10.f;
+      const auto root = pixelAt(64.f - dx, y);
+      const auto leaf = pixelAt(64.f + dx, y);
+      EXPECT_GT(qBlue(image.pixel(root.x, root.y)), qRed(image.pixel(root.x, root.y)));
+      EXPECT_GT(qRed(image.pixel(leaf.x, leaf.y)), qBlue(image.pixel(leaf.x, leaf.y)));
+    }
+  };
+  checkCoverage(QStringLiteral("Dual Depth Peeling"));
+  if (backend == RenderBackend::Vulkan) {
+    checkCoverage(QStringLiteral("Per-Pixel Fragment List (PPLL Exact)"));
+  }
 
   // Start with peeling, then populate the other passes. A header change
   // must invalidate programs that are inactive at the time of the change.
@@ -8704,7 +8787,7 @@ void runTranslucentSwcPeelingSmoke(RenderBackend backend)
                            QStringLiteral("Weighted Average"),
                            QStringLiteral("Weighted Blended"),
                            QStringLiteral("Blend Delayed")};
-  const std::array probes{glm::ivec2(160, 120), glm::ivec2(160, 170)};
+  const std::array probes{pixelAt(32.f, 48.f), pixelAt(64.f, 48.f)};
   std::array<QImage, methods.size()> clear;
   params.fogRange.set({1, 10});
   params.fogTopColor.set({0.f, 1.f, 0.f});
@@ -8717,7 +8800,7 @@ void runTranslucentSwcPeelingSmoke(RenderBackend backend)
       params.transparencyMethod.select(methods[i]);
       ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
       const QImage frame(path);
-      ASSERT_EQ(frame.size(), image.size());
+      ASSERT_EQ(frame.size(), QSize(320, 240));
       if (pass == 0) {
         clear[i] = frame;
       } else if (pass == 2) {

@@ -50,18 +50,6 @@ public:
               vk::raii::CommandBuffer& cmd);
 
 private:
-  struct ConeVertex
-  {
-    glm::vec4 origin{0.0f};
-    glm::vec4 axis{0.0f};
-    glm::vec4 colorBase{0.0f};
-    glm::vec4 colorTop{0.0f};
-    float flags = 0.0f;
-    float pad0 = 0.0f;
-    float pad1 = 0.0f;
-    float pad2 = 0.0f;
-  };
-
   struct FormatsKey
   {
     enum : size_t
@@ -116,18 +104,17 @@ private:
 
   std::map<PipelineKey, PipelineInstance> m_pipelineCache;
 
-  size_t m_instanceCount = 0;
+  // Logical primitives, independent of the number of GPU instances.
+  size_t m_primitiveCount = 0;
   size_t m_indexCount = 0;
   bool m_usedStaticVBThisFrame = false;
   // Upload arena-backed SoA slices
   vk::Buffer m_originBuffer{};
   vk::Buffer m_axisBuffer{};
-  vk::Buffer m_flagsBuffer{};
   vk::Buffer m_baseColorBuffer{};
   vk::Buffer m_topColorBuffer{VK_NULL_HANDLE};
   vk::DeviceSize m_originOffset{0};
   vk::DeviceSize m_axisOffset{0};
-  vk::DeviceSize m_flagsOffset{0};
   vk::DeviceSize m_baseColorOffset{0};
   vk::DeviceSize m_topColorOffset{0};
   vk::Buffer m_indexUploadBuffer{};
@@ -159,6 +146,7 @@ private:
     // Picking, supersampling and tile changes can alter the pixel mapping
     // independently of the object's parameters.
     glm::vec4 geometryPixels{};
+    uint32_t primitiveCount = 0;
     RendererParameterState params{};
     bool followCoordTransform = true;
     bool followSizeScale = true;
@@ -225,14 +213,11 @@ private:
   {
     Z3DRendererVulkanBackend::StaticSlice vbOrigin{};
     Z3DRendererVulkanBackend::StaticSlice vbAxis{};
-    Z3DRendererVulkanBackend::StaticSlice vbFlags{};
     Z3DRendererVulkanBackend::StaticSlice ib{};
-    uint32_t instanceCount = 0;
+    uint32_t primitiveCount = 0;
     uint32_t indexCount = 0;
     uint32_t baseGen = 0;
     uint32_t axisGen = 0;
-    uint32_t flagsGen = 0;
-    uint32_t indexGen = 0;
     int unchangedFrames = 0;
     bool promoted = false;
     bool usedStaticOnce = false;
@@ -242,11 +227,11 @@ private:
     uint64_t streamKey = 0;
     uint32_t streamSegmentOrdinal = 0;
     bool picking = false;
-    // Zero for instance colors. Constant color slices must fit the active quad or box.
-    size_t constantColorCorners = 0;
+    bool grouped = false;
+    bool constantColor = false;
     auto tie() const
     {
-      return std::tuple(streamKey, streamSegmentOrdinal, picking, constantColorCorners);
+      return std::tuple(streamKey, streamSegmentOrdinal, picking, grouped, constantColor);
     }
     bool operator<(const AppearanceCacheKey& rhs) const
     {
@@ -257,7 +242,7 @@ private:
   {
     Z3DRendererVulkanBackend::StaticSlice vbBaseColor{};
     Z3DRendererVulkanBackend::StaticSlice vbTopColor{};
-    uint32_t instanceCount = 0;
+    uint32_t primitiveCount = 0;
     uint32_t baseColorGen = 0;
     uint32_t topColorGen = 0;
     uint32_t pickingColorsGen = 0;
@@ -269,20 +254,17 @@ private:
   {
     Z3DRendererVulkanBackend::UploadSlice origin{};
     Z3DRendererVulkanBackend::UploadSlice axis{};
-    Z3DRendererVulkanBackend::UploadSlice flags{};
     Z3DRendererVulkanBackend::UploadSlice index{};
-    uint32_t instanceCount = 0;
+    uint32_t primitiveCount = 0;
     uint32_t indexCount = 0;
     uint32_t baseGen = 0;
     uint32_t axisGen = 0;
-    uint32_t flagsGen = 0;
-    uint32_t indexGen = 0;
   };
   struct PendingAppearanceUploadBinding
   {
     Z3DRendererVulkanBackend::UploadSlice baseColor{};
     Z3DRendererVulkanBackend::UploadSlice topColor{};
-    uint32_t instanceCount = 0;
+    uint32_t primitiveCount = 0;
     uint32_t baseColorGen = 0;
     uint32_t topColorGen = 0;
     uint32_t pickingColorsGen = 0;
@@ -360,9 +342,9 @@ private:
     // drivers may exhibit undefined behavior.
     uint64_t oitDescriptorGeneration = 0;
     std::array<uint32_t, 4> dynamicOffsets{};
-    std::array<vk::Buffer, 5> vertexBuffers{};
-    std::array<vk::DeviceSize, 5> vertexOffsets{};
-    std::array<uint64_t, 5> vertexBufferSegmentIds{};
+    std::array<vk::Buffer, 4> vertexBuffers{};
+    std::array<vk::DeviceSize, 4> vertexOffsets{};
+    std::array<uint64_t, 4> vertexBufferSegmentIds{};
     vk::Buffer indexBuffer{};
     vk::DeviceSize indexOffset{0};
     uint64_t indexBufferSegmentId = 0;
@@ -405,7 +387,6 @@ private:
   void
   updateTransformUBO(Z3DRendererBase& renderer, const RenderBatch& batch, const ConePayload& payload, bool pickingPass);
   PipelineInstance& ensurePipeline(const PipelineKey& key, const vulkan::AttachmentFormats& formats);
-  vk::PipelineVertexInputStateCreateInfo makeVertexInputState(bool constantColor) const;
 
   void uploadGeometry(const ConePayload& payload);
 };

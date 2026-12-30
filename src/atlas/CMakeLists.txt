@@ -962,6 +962,8 @@ set(SOURCES
     zvulkanmeshstreamcoordinator.cpp
     zvulkanellipsoidpipelinecontext.h
     zvulkanellipsoidpipelinecontext.cpp
+    zvulkanquadgroup.h
+    zvulkanproxyvertexinput.h
     zvulkanspherepipelinecontext.h
     zvulkanspherepipelinecontext.cpp
     zvulkanbackgroundpipelinecontext.h

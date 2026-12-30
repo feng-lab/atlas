@@ -46,16 +46,6 @@ public:
               vk::raii::CommandBuffer& cmd);
 
 private:
-  struct SphereVertex
-  {
-    glm::vec4 centerRadius{0.0f};
-    glm::vec4 color{0.0f};
-    float flags = 0.0f;
-    float pad0 = 0.0f;
-    float pad1 = 0.0f;
-    float pad2 = 0.0f;
-  };
-
   struct PipelineKey
   {
     bool dynamicMaterial = true;
@@ -92,18 +82,17 @@ private:
 
   std::map<PipelineKey, PipelineInstance> m_pipelines;
 
-  size_t m_instanceCount = 0;
+  // Logical primitives, independent of the number of GPU instances.
+  size_t m_primitiveCount = 0;
   size_t m_indexCount = 0;
   bool m_usedStaticVBThisFrame = false; // debug/telemetry: true if bound static VBs after uploadGeometry
   // Upload arena-backed SoA slices (per-attribute buffers)
   vk::Buffer m_centerRadiusBuffer{};
   vk::Buffer m_colorBuffer{};
   vk::Buffer m_specularBuffer{};
-  vk::Buffer m_flagsBuffer{};
   vk::DeviceSize m_centerRadiusOffset{0};
   vk::DeviceSize m_colorOffset{0};
   vk::DeviceSize m_specularOffset{0};
-  vk::DeviceSize m_flagsOffset{0};
   vk::Buffer m_indexUploadBuffer{};
   vk::DeviceSize m_indexUploadOffset{0};
 
@@ -134,6 +123,7 @@ private:
     // Picking, supersampling and tile changes can alter the pixel mapping
     // independently of the object's parameters.
     glm::vec4 geometryPixels{};
+    uint32_t primitiveCount = 0;
     RendererParameterState params{};
     bool followCoordTransform = true;
     bool followSizeScale = true;
@@ -208,13 +198,10 @@ private:
   struct GeometryCacheEntry
   {
     Z3DRendererVulkanBackend::StaticSlice vbCenterRadius{};
-    Z3DRendererVulkanBackend::StaticSlice vbFlags{};
     Z3DRendererVulkanBackend::StaticSlice ib{};
-    uint32_t instanceCount = 0;
+    uint32_t primitiveCount = 0;
     uint32_t indexCount = 0;
     uint32_t centersGen = 0;
-    uint32_t flagsGen = 0;
-    uint32_t indexGen = 0;
     int unchangedFrames = 0;
     bool promoted = false;
     bool usedStaticOnce = false;
@@ -239,7 +226,7 @@ private:
   {
     Z3DRendererVulkanBackend::StaticSlice vbColor{};
     Z3DRendererVulkanBackend::StaticSlice vbSpecular{};
-    uint32_t instanceCount = 0;
+    uint32_t primitiveCount = 0;
     uint32_t colorsGen = 0;
     uint32_t pickingColorsGen = 0;
     uint32_t specularGen = 0;
@@ -250,19 +237,16 @@ private:
   struct PendingGeometryUploadBinding
   {
     Z3DRendererVulkanBackend::UploadSlice centerRadius{};
-    Z3DRendererVulkanBackend::UploadSlice flags{};
     Z3DRendererVulkanBackend::UploadSlice index{};
-    uint32_t instanceCount = 0;
+    uint32_t primitiveCount = 0;
     uint32_t indexCount = 0;
     uint32_t centersGen = 0;
-    uint32_t flagsGen = 0;
-    uint32_t indexGen = 0;
   };
   struct PendingAppearanceUploadBinding
   {
     Z3DRendererVulkanBackend::UploadSlice color{};
     Z3DRendererVulkanBackend::UploadSlice specular{};
-    uint32_t instanceCount = 0;
+    uint32_t primitiveCount = 0;
     uint32_t colorsGen = 0;
     uint32_t pickingColorsGen = 0;
     uint32_t specularGen = 0;
@@ -337,9 +321,9 @@ private:
     // drivers may exhibit undefined behavior.
     uint64_t oitDescriptorGeneration = 0;
     std::array<uint32_t, 4> dynamicOffsets{};
-    std::array<vk::Buffer, 4> vertexBuffers{};
-    std::array<vk::DeviceSize, 4> vertexOffsets{};
-    std::array<uint64_t, 4> vertexBufferSegmentIds{};
+    std::array<vk::Buffer, 3> vertexBuffers{};
+    std::array<vk::DeviceSize, 3> vertexOffsets{};
+    std::array<uint64_t, 3> vertexBufferSegmentIds{};
     vk::Buffer indexBuffer{};
     vk::DeviceSize indexOffset{0};
     uint64_t indexBufferSegmentId = 0;

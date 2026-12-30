@@ -1643,6 +1643,18 @@ changes.
   22.48 to 22.19 ms and 22.05 to 22.07 ms respectively. With the meshes removed
   and all SWCs opaque, Vulkan went from 13.79 to 13.24 ms. Measurements include
   picking and readback and exclude scene loading and Qt presentation.
+- [x] **Group Vulkan sphere and screen-aligned cone quads.** With the 201 SWCs
+  from `testscene2.scene` visible and the meshes hidden at 1920 × 1080, four
+  quads per instance reduced median warm GPU frame time on the Radeon Pro
+  5600M from 5.72 to 3.50 ms. The two runs per layout used opposite mode
+  orders and 72 measured camera frames per mode. Initial sphere and cone
+  uploads grew from 26.01 to 26.12 MiB. A separate expanded-vertex experiment
+  took 3.46 ms and 216.43 MiB. On Apple M5 Pro the mixed 1080p orbit's GPU
+  median changed from 7.85 to 7.92 ms. Across four 4K scenes with picking,
+  mean warm render times stayed within 0.5% over four paired runs. The new
+  sphere and cone pipelines took 91 and 60 ms on first use under validation,
+  then 4 and 4 ms in the next process. Keep the compact grouping for the
+  Radeon benefit and measure cold shader compilation separately.
 - [x] **Profile sphere and cone shading at 4K.** In 12 OpenGL picking passes
   on the M5 Pro, 20% of sphere quad samples and 14% of cone quad samples
   survived the analytic hit test with depth testing disabled. Moving cone

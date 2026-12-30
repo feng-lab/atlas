@@ -5,6 +5,7 @@
 #include "z3dshaderprogram.h"
 
 #include "zcommandlineflags.h"
+#include "zvulkanquadgroup.h"
 
 #include <algorithm>
 #include <array>
@@ -392,14 +393,18 @@ void Z3DConeRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bo
   const auto* renderBackend = m_rendererBase.backend();
   CHECK(renderBackend != nullptr) << "Cone segmentation requires an active backend";
   const size_t maxStreamBytes = renderBackend->maxMonolithicGeometryStreamBytes();
-  const auto proxy = coneProxy(m_useConeShader2);
-  CHECK_GE(maxStreamBytes, proxy.corners.size_bytes());
-  CHECK_GE(maxStreamBytes, proxy.indices.size_bytes());
-  if (picking ? m_constantPickingColor : m_constantColor) {
-    CHECK_GE(maxStreamBytes, proxy.corners.size() * sizeof(glm::vec4));
+  const bool constant = (picking ? m_constantPickingColor : m_constantColor).has_value();
+  size_t capacity = maxStreamBytes / sizeof(glm::vec4);
+  if (m_useConeShader2) {
+    capacity = vulkan::quadSegmentCapacity(maxStreamBytes, constant);
+  } else {
+    CHECK_GE(maxStreamBytes, sizeof(kBoxIndices));
+    if (constant) {
+      CHECK_GE(capacity, kBoxCorners.size());
+    }
   }
-  const size_t budget = std::min(
-    {m_instanceBudget, maxStreamBytes / sizeof(glm::vec4), static_cast<size_t>(std::numeric_limits<uint32_t>::max())});
+  const size_t budget =
+    std::min({m_instanceBudget, capacity, static_cast<size_t>(std::numeric_limits<uint32_t>::max())});
   CHECK_GT(budget, 0u);
   uint32_t ordinal = 0;
   for (size_t start = 0; start < m_baseAndBaseRadius.size();) {
@@ -426,9 +431,8 @@ Z3DConeRenderer::buildConePayload(size_t instanceStart, size_t instanceCount, ui
   if (m_conePickingColors.size() >= instanceStart + instanceCount) {
     payload.pickingColors = subspanOrEmpty(m_conePickingColors, instanceStart, instanceCount);
   }
-  const auto proxy = coneProxy(m_useConeShader2);
-  payload.flags = proxy.corners;
-  payload.indices = proxy.indices;
+  payload.indices =
+    m_useConeShader2 ? std::span<const uint32_t>(vulkan::kQuadGroupIndices) : std::span<const uint32_t>(kBoxIndices);
 
   switch (m_coneCapStyle) {
     case ConeCapStyle::FlatCaps:
@@ -487,8 +491,9 @@ RenderBatch Z3DConeRenderer::buildRenderBatch(Z3DEye eye,
 
   batch.draw.topology = PrimitiveTopology::TriangleList;
   auto payload = buildConePayload(instanceStart, instanceCount, streamSegmentOrdinal);
-  batch.draw.vertexCount = static_cast<uint32_t>(payload.flags.size());
-  batch.draw.instanceCount = static_cast<uint32_t>(instanceCount);
+  batch.draw.vertexCount = m_useConeShader2 ? vulkan::kQuadGroupVertices : kBoxCorners.size();
+  batch.draw.instanceCount =
+    m_useConeShader2 ? vulkan::quadGroupCount(instanceCount) : static_cast<uint32_t>(instanceCount);
   batch.draw.indexCount = static_cast<uint32_t>(payload.indices.size());
   payload.pickingPass = picking;
   payload.constantColor = picking ? m_constantPickingColor : m_constantColor;

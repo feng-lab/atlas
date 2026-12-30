@@ -114,7 +114,7 @@ struct ObjectTransformsUBOStd140
                                                        glm::vec4(0.0f, 0.0f, 1.0f, 0.0f)};
   // parameters.x = sizeScale (global)
   glm::vec4 parameters{1.0f, 0.0f, 0.0f, 0.0f};
-  // x = enabled (0/1), y = planeCount, z/w reserved
+  // x = enabled (0/1), y = planeCount. Grouped quads use z = final instance, w = active quads in it.
   glm::ivec4 clip_params{0, 0, 0, 0};
   std::array<glm::vec4, kVulkanMaxClipPlanes> clip_planes{};
   glm::vec4 geometry_pixels{};

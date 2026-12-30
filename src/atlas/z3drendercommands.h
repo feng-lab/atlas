@@ -644,14 +644,13 @@ struct SpherePayload
 {
   uint64_t streamKey = 0;
   uint32_t streamSegmentOrdinal = 0;
-  uint32_t indexValueBias = 0;
   std::span<const glm::vec4> pointsAndRadius;
   // One display color or picking ID for the whole draw, independent of segmentation.
   std::optional<glm::vec4> constantColor;
   std::span<const glm::vec4> colors;
   std::span<const glm::vec4> pickingColors;
   std::span<const glm::vec4> specularAndShininess;
-  std::span<const float> flags;
+  // Immutable proxy indices shared by all instances in the batch.
   std::span<const uint32_t> indices;
 
   bool useDynamicMaterial = true;
@@ -667,8 +666,6 @@ struct SpherePayload
   uint32_t colorsGen = 0;
   uint32_t pickingColorsGen = 0;
   uint32_t specularGen = 0;
-  uint32_t flagsGen = 0;
-  uint32_t indexGen = 0;
   RendererParameterState params{};
   bool paramsCaptured = false; // originating renderer params snapshot
 };
@@ -977,7 +974,6 @@ struct ConePayload
 {
   uint64_t streamKey = 0;
   uint32_t streamSegmentOrdinal = 0;
-  uint32_t indexValueBias = 0;
   std::span<const glm::vec4> baseAndRadius;
   std::span<const glm::vec4> axisAndTopRadius;
   // When set, both endpoints of every instance use this display color or picking ID.
@@ -985,7 +981,7 @@ struct ConePayload
   std::span<const glm::vec4> baseColors;
   std::span<const glm::vec4> topColors;
   std::span<const glm::vec4> pickingColors;
-  std::span<const float> flags;
+  // Immutable proxy indices shared by all instances in the batch.
   std::span<const uint32_t> indices;
 
   enum class CapStyle
@@ -1014,8 +1010,6 @@ struct ConePayload
   uint32_t baseColorGen = 0;
   uint32_t topColorGen = 0;
   uint32_t pickingColorsGen = 0;
-  uint32_t flagsGen = 0;
-  uint32_t indexGen = 0;
   RendererParameterState params{};
   bool paramsCaptured = false; // originating renderer params snapshot
 };

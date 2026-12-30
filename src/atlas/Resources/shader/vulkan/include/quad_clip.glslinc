@@ -1,3 +1,23 @@
+// Match kQuadGroupIndices and setQuadGroupTail in zvulkanquadgroup.h.
+// Reject unused columns in the final instance before doing any geometry math.
+bool atlasQuadPadding(int lane)
+{
+  return gl_InstanceIndex == xo.clip_params.z && lane >= xo.clip_params.w;
+}
+
+// Each matrix column holds one primitive. Select among fixed columns so
+// the vertex shader can use the input registers directly.
+vec4 atlasQuadRecord(mat4 records, int lane)
+{
+  return lane < 2 ? (lane == 0 ? records[0] : records[1])
+                  : (lane == 2 ? records[2] : records[3]);
+}
+
+vec2 atlasQuadCorner()
+{
+  return 2.0 * vec2(gl_VertexIndex & 1, (gl_VertexIndex >> 1) & 1) - 1.0;
+}
+
 // Each corner of a sphere or screen-aligned cone shares one world-space
 // cut point. Reject all four corners together, before projecting them.
 // The box-based cone uses distinct corner positions and must clip per vertex.

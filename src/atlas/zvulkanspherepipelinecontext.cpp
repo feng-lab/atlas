@@ -13,6 +13,7 @@
 #include "zvulkanrenderconversions.h"
 #include "zvulkanbindings.h"
 #include "zvulkanclipplanes.h"
+#include "zvulkanproxyvertexinput.h"
 #include "zvulkanuniforms.h"
 #include "zvulkanpipelinecontext_raii.h"
 #include "zvulkanstaticpromotionutils.h"
@@ -76,17 +77,15 @@ ZVulkanSpherePipelineContext::~ZVulkanSpherePipelineContext() = default;
 
 void ZVulkanSpherePipelineContext::resetFrame()
 {
-  m_instanceCount = 0;
+  m_primitiveCount = 0;
   m_indexCount = 0;
   m_usedStaticVBThisFrame = false;
   m_centerRadiusBuffer = nullptr;
   m_colorBuffer = nullptr;
   m_specularBuffer = nullptr;
-  m_flagsBuffer = nullptr;
   m_centerRadiusOffset = 0;
   m_colorOffset = 0;
   m_specularOffset = 0;
-  m_flagsOffset = 0;
   m_indexUploadBuffer = nullptr;
   m_indexUploadOffset = 0;
   // Per-stream UBO offsets are cached per frame-slot in the backend's persistent
@@ -106,7 +105,6 @@ void ZVulkanSpherePipelineContext::evictStream(uint64_t streamKey)
 
   m_geometryStreamCache.evictStream(streamKey, [this](GeometryCacheEntry& entry) {
     m_backend.releaseStaticSlice(entry.vbCenterRadius);
-    m_backend.releaseStaticSlice(entry.vbFlags);
     m_backend.releaseStaticSlice(entry.ib);
   });
   m_appearanceStreamCache.evictStream(streamKey, [this](AppearanceCacheEntry& entry) {
@@ -147,7 +145,7 @@ size_t ZVulkanSpherePipelineContext::staticBytesForStream(uint64_t streamKey,
            domain,
            [](const GeometryCacheEntry& entry, Z3DRendererVulkanBackend::StaticPressureDomain cacheDomain) {
              if (cacheDomain == Z3DRendererVulkanBackend::StaticPressureDomain::Vertex) {
-               return staticSliceBytes(entry.vbCenterRadius) + staticSliceBytes(entry.vbFlags);
+               return staticSliceBytes(entry.vbCenterRadius);
              }
              return staticSliceBytes(entry.ib);
            }) +
@@ -218,24 +216,6 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
   }
 
   uploadGeometry(payload);
-  if (m_instanceCount == 0) {
-    return;
-  }
-
-  // Per-draw diagnostic; keep behind VLOG(2) so --v=1 remains usable for perf runs.
-  VLOG(2) << fmt::format(
-    "VK sphere draw: picking={} instances={} idx={} buf(center={}, color={}, spec={}, flags={}) offs(cr={}, c={}, s={}, f={})",
-    payload.pickingPass,
-    m_instanceCount,
-    m_indexCount,
-    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(m_centerRadiusBuffer))),
-    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(m_colorBuffer))),
-    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(m_specularBuffer))),
-    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(m_flagsBuffer))),
-    m_centerRadiusOffset,
-    m_colorOffset,
-    m_specularOffset,
-    m_flagsOffset);
 
   CHECK(batch.shaderHook.captured) << "Sphere batch missing shader hook snapshot";
   const bool pickingPass = payload.pickingPass;
@@ -319,15 +299,12 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
   expectedSets = std::max(expectedSets, vkbind::kSetOIT + 1u);
   drawSpec.expectedDescriptorSetCount = expectedSets;
 
-  const std::array<vk::Buffer, 4> vertexBuffers{m_centerRadiusBuffer, m_colorBuffer, m_flagsBuffer, m_specularBuffer};
-  const std::array<vk::DeviceSize, 4> vertexOffsets{m_centerRadiusOffset,
-                                                    m_colorOffset,
-                                                    m_flagsOffset,
-                                                    m_specularOffset};
+  const std::array<vk::Buffer, 3> vertexBuffers{m_centerRadiusBuffer, m_colorBuffer, m_specularBuffer};
+  const std::array<vk::DeviceSize, 3> vertexOffsets{m_centerRadiusOffset, m_colorOffset, m_specularOffset};
   drawSpec.vertexBuffers = vertexBuffers;
   drawSpec.vertexOffsets = vertexOffsets;
   CHECK(m_indexUploadBuffer);
-  CHECK_EQ(batch.draw.instanceCount, m_instanceCount);
+  CHECK_EQ(batch.draw.instanceCount, vulkan::quadGroupCount(m_primitiveCount));
   CHECK_EQ(batch.draw.indexCount, m_indexCount);
   drawSpec.indexBuffer = m_indexUploadBuffer;
   drawSpec.indexOffset = m_indexUploadOffset;
@@ -335,19 +312,16 @@ void ZVulkanSpherePipelineContext::record(Z3DRendererBase& renderer,
   drawSpec.indexCount = batch.draw.indexCount;
   drawSpec.instanceCount = batch.draw.instanceCount;
 
-  const std::array<uint64_t, 4> vertexBufferSegmentIds{
-    m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[0]),
-    m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[1]),
-    m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[2]),
-    m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[3]),
-  };
-  uint64_t indexBufferSegmentId = 0;
-  if (drawSpec.indexCount > 0 && drawSpec.indexBuffer) {
-    indexBufferSegmentId = m_backend.staticArenaSegmentIdForBuffer(drawSpec.indexBuffer);
+  std::array<uint64_t, vertexBuffers.size()> vertexBufferSegmentIds{};
+  for (size_t i = 0; i < vertexBuffers.size(); ++i) {
+    vertexBufferSegmentIds[i] = m_backend.staticArenaSegmentIdForBuffer(vertexBuffers[i]);
   }
-  const bool allStaticSegments = (vertexBufferSegmentIds[0] != 0) && (vertexBufferSegmentIds[1] != 0) &&
-                                 (vertexBufferSegmentIds[2] != 0) && (vertexBufferSegmentIds[3] != 0) &&
-                                 ((drawSpec.indexCount == 0) || (indexBufferSegmentId != 0));
+  const uint64_t indexBufferSegmentId = m_backend.staticArenaSegmentIdForBuffer(drawSpec.indexBuffer);
+  const bool allStaticSegments =
+    indexBufferSegmentId != 0 && std::ranges::all_of(vertexBufferSegmentIds, [](uint64_t id) {
+      return id != 0;
+    });
+
   // Dynamic offsets order must match set/binding order:
   // - lighting (set1,b0)
   // - frame transforms (set2,b0)
@@ -619,6 +593,7 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
   objectTransforms.geometry_pixels =
     renderer.viewState().geometryPixels(batch.pass.viewport.origin, batch.pass.viewport.extent);
   vulkan::applyBatchClipPlanesToTransforms(batch, objectTransforms);
+  vulkan::setQuadGroupTail(objectTransforms.clip_params, m_primitiveCount);
 
   MaterialUBOStd140 material{};
   material.material_ambient = payload.params.materialAmbient;
@@ -646,8 +621,8 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
         continue;
       }
 
-      if (cached.geometryPixels == objectTransforms.geometry_pixels && cached.params == payload.params &&
-          cached.followCoordTransform == payload.followCoordTransform &&
+      if (cached.primitiveCount == m_primitiveCount && cached.geometryPixels == objectTransforms.geometry_pixels &&
+          cached.params == payload.params && cached.followCoordTransform == payload.followCoordTransform &&
           cached.followSizeScale == payload.followSizeScale && cached.followOpacity == payload.followOpacity &&
           clipPlanesEqual(cached.clipPlanes, batch.clipPlanes)) {
         cached.lastUniformCacheGeneration = cacheGeneration;
@@ -672,6 +647,7 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
 
       reusableEntry->params = payload.params;
       reusableEntry->geometryPixels = objectTransforms.geometry_pixels;
+      reusableEntry->primitiveCount = static_cast<uint32_t>(m_primitiveCount);
       reusableEntry->followCoordTransform = payload.followCoordTransform;
       reusableEntry->followSizeScale = payload.followSizeScale;
       reusableEntry->followOpacity = payload.followOpacity;
@@ -694,6 +670,7 @@ void ZVulkanSpherePipelineContext::updateTransformUBO(Z3DRendererBase& renderer,
     entry.pickingPass = pickingPass;
     entry.params = payload.params;
     entry.geometryPixels = objectTransforms.geometry_pixels;
+    entry.primitiveCount = static_cast<uint32_t>(m_primitiveCount);
     entry.followCoordTransform = payload.followCoordTransform;
     entry.followSizeScale = payload.followSizeScale;
     entry.followOpacity = payload.followOpacity;
@@ -756,43 +733,10 @@ ZVulkanSpherePipelineContext::PipelineInstance& ZVulkanSpherePipelineContext::en
   });
 
   const auto colorRate = key.constantColor ? vk::VertexInputRate::eVertex : vk::VertexInputRate::eInstance;
-  // The unused specular binding aliases the color slice and must stay within the same range.
+  // With a uniform material the unused specular input aliases the color stream.
   const auto specularRate = key.dynamicMaterial ? vk::VertexInputRate::eInstance : colorRate;
-  const std::array vertexBindings{
-    vk::VertexInputBindingDescription{.binding = 0,
-                                      .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = vk::VertexInputRate::eInstance}, // centerRadius
-    vk::VertexInputBindingDescription{.binding = 1,
-                                      .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = colorRate                     }, // color
-    vk::VertexInputBindingDescription{.binding = 2,
-                                      .stride = static_cast<uint32_t>(sizeof(float)),
-                                      .inputRate = vk::VertexInputRate::eVertex  }, // flags
-    vk::VertexInputBindingDescription{.binding = 3,
-                                      .stride = static_cast<uint32_t>(sizeof(glm::vec4)),
-                                      .inputRate = specularRate                  }  // specular/shininess
-  };
-  const std::array vertexAttributes{
-    vk::VertexInputAttributeDescription{.location = 0,
-                                        .binding = 0,
-                                        .format = vk::Format::eR32G32B32A32Sfloat,
-                                        .offset = 0                                                               },
-    vk::VertexInputAttributeDescription{.location = 1,
-                                        .binding = 1,
-                                        .format = vk::Format::eR32G32B32A32Sfloat,
-                                        .offset = 0                                                               },
-    vk::VertexInputAttributeDescription{.location = 2, .binding = 2, .format = vk::Format::eR32Sfloat, .offset = 0},
-    vk::VertexInputAttributeDescription{.location = 3,
-                                        .binding = 3,
-                                        .format = vk::Format::eR32G32B32A32Sfloat,
-                                        .offset = 0                                                               }
-  };
-  vk::PipelineVertexInputStateCreateInfo vertexInput{};
-  vertexInput.vertexBindingDescriptionCount = static_cast<uint32_t>(vertexBindings.size());
-  vertexInput.pVertexBindingDescriptions = vertexBindings.data();
-  vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(vertexAttributes.size());
-  vertexInput.pVertexAttributeDescriptions = vertexAttributes.data();
-
+  const ZVulkanProxyVertexInput<3> inputs(true, {vk::VertexInputRate::eInstance, colorRate, specularRate});
+  auto vertexInput = inputs.state();
   auto pipeline = device.createPipeline(*shader, vertexInput, vk::PrimitiveTopology::eTriangleList);
 
   const vk::DescriptorSetLayout bindlessLayout = m_backend.bindlessSampledImageDescriptorSetLayout();
@@ -899,23 +843,18 @@ ZVulkanSpherePipelineContext::PipelineInstance& ZVulkanSpherePipelineContext::en
 void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
 {
   m_usedStaticVBThisFrame = false;
-  m_instanceCount = payload.pointsAndRadius.size();
+  m_primitiveCount = payload.pointsAndRadius.size();
   m_indexCount = payload.indices.size();
 
-  if (m_instanceCount == 0) {
-    return;
-  }
-
-  CHECK_EQ(payload.flags.size(), 4u);
-  CHECK_EQ(m_indexCount, 6u);
-  CHECK_EQ(payload.indexValueBias, 0u);
-  const size_t crBytes = m_instanceCount * sizeof(glm::vec4);
-  const size_t colorCount = payload.constantColor ? payload.flags.size() : m_instanceCount;
+  CHECK_GT(m_primitiveCount, 0u);
+  CHECK_EQ(m_indexCount, vulkan::kQuadGroupIndices.size());
+  const size_t records = size_t(vulkan::quadGroupCount(m_primitiveCount)) * vulkan::kQuadsPerInstance;
+  const size_t crBytes = records * sizeof(glm::vec4);
+  const size_t colorCount = payload.constantColor ? vulkan::kQuadGroupVertices : records;
   const size_t colBytes = colorCount * sizeof(glm::vec4);
   const bool dynamicSpecular = !payload.pickingPass && payload.useDynamicMaterial;
-  const size_t spBytes = dynamicSpecular ? m_instanceCount * sizeof(glm::vec4) : 0;
-  const size_t flBytes = payload.flags.size_bytes();
-  const size_t idxBytes = m_indexCount * sizeof(uint32_t);
+  const size_t spBytes = dynamicSpecular ? crBytes : 0;
+  const size_t idxBytes = payload.indices.size_bytes();
   const bool hasStreamKey = payload.streamKey != 0;
   const GeometryCacheKey geometryKey{payload.streamKey, payload.streamSegmentOrdinal};
   const AppearanceCacheKey appearanceKey{payload.streamKey,
@@ -930,9 +869,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
 
   auto bindGeometryStatic = [&](GeometryCacheEntry& entry) {
     m_centerRadiusBuffer = entry.vbCenterRadius.buffer;
-    m_flagsBuffer = entry.vbFlags.buffer;
     m_centerRadiusOffset = entry.vbCenterRadius.offset;
-    m_flagsOffset = entry.vbFlags.offset;
     m_indexUploadBuffer = entry.ib.buffer;
     m_indexUploadOffset = entry.ib.offset;
     boundGeometryStaticEntry = &entry;
@@ -956,15 +893,12 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     if (m_geometryStreamCache.hasPendingCopy(geometryKey)) {
       if (const PendingGeometryUploadBinding* pending = m_geometryStreamCache.findPendingUpload(geometryKey);
           pending != nullptr) {
-        const bool sizeSame = pending->instanceCount == m_instanceCount && pending->indexCount == m_indexCount;
-        const bool gensSame = pending->centersGen == payload.centersGen && pending->flagsGen == payload.flagsGen &&
-                              pending->indexGen == payload.indexGen;
-        const bool buffersOk = pending->centerRadius.buffer && pending->flags.buffer && pending->index.buffer;
+        const bool sizeSame = pending->primitiveCount == m_primitiveCount && pending->indexCount == m_indexCount;
+        const bool gensSame = pending->centersGen == payload.centersGen;
+        const bool buffersOk = pending->centerRadius.buffer && pending->index.buffer;
         if (sizeSame && gensSame && buffersOk) {
           m_centerRadiusBuffer = pending->centerRadius.buffer;
-          m_flagsBuffer = pending->flags.buffer;
           m_centerRadiusOffset = pending->centerRadius.offset;
-          m_flagsOffset = pending->flags.offset;
           m_indexUploadBuffer = pending->index.buffer;
           m_indexUploadOffset = pending->index.offset;
           geometryBound = true;
@@ -973,10 +907,9 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     }
     if (!geometryBound && !m_geometryStreamCache.hasPendingCopy(geometryKey)) {
       if (GeometryCacheEntry* entry = m_geometryStreamCache.findEntry(geometryKey); entry != nullptr) {
-        const bool sizeSame = (entry->instanceCount == m_instanceCount) && (entry->indexCount == m_indexCount);
-        const bool gensSame = (entry->centersGen == payload.centersGen) && (entry->flagsGen == payload.flagsGen) &&
-                              (entry->indexGen == payload.indexGen);
-        if (entry->promoted && sizeSame && gensSame && entry->vbCenterRadius && entry->vbFlags && entry->ib) {
+        const bool sizeSame = (entry->primitiveCount == m_primitiveCount) && (entry->indexCount == m_indexCount);
+        const bool gensSame = entry->centersGen == payload.centersGen;
+        if (entry->promoted && sizeSame && gensSame && entry->vbCenterRadius && entry->ib) {
           bindGeometryStatic(*entry);
         }
       }
@@ -985,7 +918,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     if (m_appearanceStreamCache.hasPendingCopy(appearanceKey)) {
       if (const PendingAppearanceUploadBinding* pending = m_appearanceStreamCache.findPendingUpload(appearanceKey);
           pending != nullptr) {
-        const bool sizeSame = pending->instanceCount == m_instanceCount;
+        const bool sizeSame = pending->primitiveCount == m_primitiveCount;
         const bool colorSame = payload.pickingPass ? (pending->pickingColorsGen == payload.pickingColorsGen)
                                                    : (pending->colorsGen == payload.colorsGen);
         const bool specularSame = !dynamicSpecular || (pending->specularGen == payload.specularGen);
@@ -998,7 +931,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     }
     if (!appearanceBound && !m_appearanceStreamCache.hasPendingCopy(appearanceKey)) {
       if (AppearanceCacheEntry* entry = m_appearanceStreamCache.findEntry(appearanceKey); entry != nullptr) {
-        const bool sizeSame = entry->instanceCount == m_instanceCount;
+        const bool sizeSame = entry->primitiveCount == m_primitiveCount;
         const bool colorSame = payload.pickingPass ? (entry->pickingColorsGen == payload.pickingColorsGen)
                                                    : (entry->colorsGen == payload.colorsGen);
         const bool specularSame = !dynamicSpecular || (entry->specularGen == payload.specularGen);
@@ -1014,7 +947,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     if (boundGeometryStaticEntry != nullptr) {
       vulkan::pinStaticSlicesForActiveSubmission(
         m_backend,
-        {&boundGeometryStaticEntry->vbCenterRadius, &boundGeometryStaticEntry->vbFlags, &boundGeometryStaticEntry->ib});
+        {&boundGeometryStaticEntry->vbCenterRadius, &boundGeometryStaticEntry->ib});
       boundGeometryStaticEntry->usedStaticOnce = true;
       touchStaticStream(geometryKey.streamKey);
     }
@@ -1037,7 +970,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
   if (boundGeometryStaticEntry != nullptr) {
     vulkan::pinStaticSlicesForActiveSubmission(
       m_backend,
-      {&boundGeometryStaticEntry->vbCenterRadius, &boundGeometryStaticEntry->vbFlags, &boundGeometryStaticEntry->ib});
+      {&boundGeometryStaticEntry->vbCenterRadius, &boundGeometryStaticEntry->ib});
     boundGeometryStaticEntry->usedStaticOnce = true;
     touchStaticStream(geometryKey.streamKey);
   }
@@ -1052,18 +985,15 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     {needGeometryUpload ? crBytes : 0u,    alignof(glm::vec4)},
     {needAppearanceUpload ? colBytes : 0u, alignof(glm::vec4)},
     {needAppearanceUpload ? spBytes : 0u,  alignof(glm::vec4)},
-    {needGeometryUpload ? flBytes : 0u,    alignof(float)    },
     {needGeometryUpload ? idxBytes : 0u,   alignof(uint32_t) }
   });
 
   Z3DRendererVulkanBackend::UploadSlice crSlice{};
   Z3DRendererVulkanBackend::UploadSlice colSlice{};
   Z3DRendererVulkanBackend::UploadSlice spSlice{};
-  Z3DRendererVulkanBackend::UploadSlice flSlice{};
   Z3DRendererVulkanBackend::UploadSlice indexSlice{};
   if (needGeometryUpload) {
     crSlice = m_backend.suballocateUpload(crBytes, alignof(glm::vec4));
-    flSlice = m_backend.suballocateUpload(flBytes, alignof(float));
   }
   if (needAppearanceUpload) {
     colSlice = m_backend.suballocateUpload(colBytes, alignof(glm::vec4));
@@ -1075,45 +1005,29 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     indexSlice = m_backend.suballocateUpload(idxBytes, alignof(uint32_t));
   }
 
-  if ((needGeometryUpload && (!crSlice.buffer || !crSlice.mapped || !flSlice.buffer || !flSlice.mapped ||
-                              !indexSlice.buffer || !indexSlice.mapped)) ||
-      (needAppearanceUpload &&
-       (!colSlice.buffer || !colSlice.mapped || (dynamicSpecular && (!spSlice.buffer || !spSlice.mapped))))) {
-    m_instanceCount = 0;
-    m_indexCount = 0;
-    return;
-  }
-
   if (needGeometryUpload) {
-    std::memcpy(crSlice.mapped, payload.pointsAndRadius.data(), crBytes);
-    std::memcpy(flSlice.mapped, payload.flags.data(), flBytes);
+    CHECK(crSlice.buffer && crSlice.mapped && indexSlice.buffer && indexSlice.mapped);
+    vulkan::copyProxyStream(crSlice.mapped, payload.pointsAndRadius, crBytes);
     std::memcpy(indexSlice.mapped, payload.indices.data(), idxBytes);
     m_centerRadiusBuffer = crSlice.buffer;
-    m_flagsBuffer = flSlice.buffer;
     m_centerRadiusOffset = crSlice.offset;
-    m_flagsOffset = flSlice.offset;
     m_indexUploadBuffer = indexSlice.buffer;
     m_indexUploadOffset = indexSlice.offset;
   }
 
   if (needAppearanceUpload) {
-    auto* cOut = static_cast<glm::vec4*>(colSlice.mapped);
+    CHECK(colSlice.buffer && colSlice.mapped);
     if (payload.constantColor) {
-      std::fill_n(cOut, colorCount, *payload.constantColor);
-    } else if (payload.pickingPass) {
-      for (size_t i = 0; i < m_instanceCount; ++i) {
-        cOut[i] = (i < payload.pickingColors.size()) ? payload.pickingColors[i] : glm::vec4(0.0f);
-      }
+      std::fill_n(static_cast<glm::vec4*>(colSlice.mapped), colorCount, *payload.constantColor);
     } else {
-      for (size_t i = 0; i < m_instanceCount; ++i) {
-        cOut[i] = (i < payload.colors.size()) ? payload.colors[i] : glm::vec4(1.0f);
-      }
+      const auto colors = payload.pickingPass ? payload.pickingColors : payload.colors;
+      CHECK_EQ(colors.size(), m_primitiveCount);
+      vulkan::copyProxyStream(colSlice.mapped, colors, colBytes);
     }
     if (dynamicSpecular) {
-      auto* spOut = static_cast<glm::vec4*>(spSlice.mapped);
-      for (size_t i = 0; i < m_instanceCount; ++i) {
-        spOut[i] = (i < payload.specularAndShininess.size()) ? payload.specularAndShininess[i] : glm::vec4(0.0f);
-      }
+      CHECK(spSlice.buffer && spSlice.mapped);
+      CHECK_EQ(payload.specularAndShininess.size(), m_primitiveCount);
+      vulkan::copyProxyStream(spSlice.mapped, payload.specularAndShininess, spBytes);
     }
     bindAppearance(colSlice, spSlice);
   }
@@ -1126,13 +1040,10 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
       }
       PendingGeometryUploadBinding binding{};
       binding.centerRadius = crSlice;
-      binding.flags = flSlice;
       binding.index = indexSlice;
-      binding.instanceCount = static_cast<uint32_t>(m_instanceCount);
+      binding.primitiveCount = static_cast<uint32_t>(m_primitiveCount);
       binding.indexCount = static_cast<uint32_t>(m_indexCount);
       binding.centersGen = payload.centersGen;
-      binding.flagsGen = payload.flagsGen;
-      binding.indexGen = payload.indexGen;
       m_geometryStreamCache.rememberPendingUploadBinding(geometryKey, binding);
     };
     auto rememberPendingAppearanceUpload = [&]() {
@@ -1142,7 +1053,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
       PendingAppearanceUploadBinding binding{};
       binding.color = colSlice;
       binding.specular = spSlice;
-      binding.instanceCount = static_cast<uint32_t>(m_instanceCount);
+      binding.primitiveCount = static_cast<uint32_t>(m_primitiveCount);
       binding.colorsGen = payload.colorsGen;
       binding.pickingColorsGen = payload.pickingColorsGen;
       binding.specularGen = payload.specularGen;
@@ -1159,17 +1070,13 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
             m_backend,
             {
               {&entry.vbCenterRadius, &crSlice,    crBytes,  alignof(glm::vec4), false},
-              {&entry.vbFlags,        &flSlice,    flBytes,  alignof(float),     false},
               {&entry.ib,             &indexSlice, idxBytes, alignof(uint32_t),  true }
       },
             &stagedBytes)) {
         return false;
       }
       m_backend.addSphereBytesStaged(stagedBytes);
-      VLOG(1) << fmt::format("VK sphere geometry promote: centerRadius={}B flags={}B idx={}B",
-                             crBytes,
-                             flBytes,
-                             idxBytes);
+      VLOG(1) << fmt::format("VK sphere geometry promote: centerRadius={}B idx={}B", crBytes, idxBytes);
       return true;
     };
     auto promoteAppearanceToStatics = [&](AppearanceCacheEntry& entry) -> bool {
@@ -1193,14 +1100,11 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     {
       auto [entry, inserted] = m_geometryStreamCache.tryEmplaceEntry(geometryKey);
       const bool copyPending = m_geometryStreamCache.hasPendingCopy(geometryKey);
-      const uint32_t prevInstanceCount = entry.instanceCount;
+      const uint32_t prevPrimitiveCount = entry.primitiveCount;
       const uint32_t prevIndexCount = entry.indexCount;
       const uint32_t prevCentersGen = entry.centersGen;
-      const uint32_t prevFlagsGen = entry.flagsGen;
-      const uint32_t prevIndexGen = entry.indexGen;
-      const bool sizeSame = (prevInstanceCount == m_instanceCount) && (prevIndexCount == m_indexCount);
-      const bool gensSame = (prevCentersGen == payload.centersGen) && (prevFlagsGen == payload.flagsGen) &&
-                            (prevIndexGen == payload.indexGen);
+      const bool sizeSame = (prevPrimitiveCount == m_primitiveCount) && (prevIndexCount == m_indexCount);
+      const bool gensSame = prevCentersGen == payload.centersGen;
       entry.unchangedFrames = (!inserted && sizeSame && gensSame) ? (entry.unchangedFrames + 1) : 0;
 
       if (needGeometryUpload) {
@@ -1215,7 +1119,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
             rememberPendingGeometryUpload();
           }
         } else if (entry.promoted && !sizeSame) {
-          vulkan::releaseStaticSlices(m_backend, {&entry.vbCenterRadius, &entry.vbFlags, &entry.ib});
+          vulkan::releaseStaticSlices(m_backend, {&entry.vbCenterRadius, &entry.ib});
           entry.promoted = false;
           entry.usedStaticOnce = false;
           entry.unchangedFrames = 0;
@@ -1226,33 +1130,15 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
             m_geometryStreamCache.markPendingCopy(geometryKey);
             rememberPendingGeometryUpload();
           }
-        } else if (entry.promoted && sizeSame) {
-          const bool centersChanged = prevCentersGen != payload.centersGen;
-          const bool flagsChanged = prevFlagsGen != payload.flagsGen;
-          const bool indexChanged = prevIndexGen != payload.indexGen;
-          const bool anyChanged = centersChanged || flagsChanged || indexChanged;
-          if (anyChanged && !entry.usedStaticOnce) {
-            vulkan::releaseStaticSlices(m_backend, {&entry.vbCenterRadius, &entry.vbFlags, &entry.ib});
+        } else if (entry.promoted && sizeSame && !gensSame) {
+          if (!entry.usedStaticOnce) {
+            vulkan::releaseStaticSlices(m_backend, {&entry.vbCenterRadius, &entry.ib});
             entry.promoted = false;
             entry.usedStaticOnce = false;
             entry.unchangedFrames = 0;
-          } else if (anyChanged) {
-            size_t restagedBytes = 0;
-            if (centersChanged) {
-              m_backend.scheduleStaticCopy(entry.vbCenterRadius.buffer, entry.vbCenterRadius.offset, crSlice, false);
-              restagedBytes += crBytes;
-            }
-            if (flagsChanged) {
-              m_backend.scheduleStaticCopy(entry.vbFlags.buffer, entry.vbFlags.offset, flSlice, false);
-              restagedBytes += flBytes;
-            }
-            if (indexChanged) {
-              m_backend.scheduleStaticCopy(entry.ib.buffer, entry.ib.offset, indexSlice, true);
-              restagedBytes += idxBytes;
-            }
-            if (restagedBytes > 0) {
-              m_backend.addSphereBytesStaged(restagedBytes);
-            }
+          } else {
+            m_backend.scheduleStaticCopy(entry.vbCenterRadius.buffer, entry.vbCenterRadius.offset, crSlice, false);
+            m_backend.addSphereBytesStaged(crBytes);
             m_geometryStreamCache.markPendingCopy(geometryKey);
             rememberPendingGeometryUpload();
           }
@@ -1269,22 +1155,20 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
 
       // A later upload must not relabel an earlier in-flight static copy.
       if (!copyPending) {
-        entry.instanceCount = static_cast<uint32_t>(m_instanceCount);
+        entry.primitiveCount = static_cast<uint32_t>(m_primitiveCount);
         entry.indexCount = static_cast<uint32_t>(m_indexCount);
         entry.centersGen = payload.centersGen;
-        entry.flagsGen = payload.flagsGen;
-        entry.indexGen = payload.indexGen;
       }
     }
 
     {
       auto [entry, inserted] = m_appearanceStreamCache.tryEmplaceEntry(appearanceKey);
       const bool copyPending = m_appearanceStreamCache.hasPendingCopy(appearanceKey);
-      const uint32_t prevInstanceCount = entry.instanceCount;
+      const uint32_t prevPrimitiveCount = entry.primitiveCount;
       const uint32_t prevColorsGen = entry.colorsGen;
       const uint32_t prevPickingColorsGen = entry.pickingColorsGen;
       const uint32_t prevSpecularGen = entry.specularGen;
-      const bool sizeSame = prevInstanceCount == m_instanceCount;
+      const bool sizeSame = prevPrimitiveCount == m_primitiveCount;
       const bool colorSame =
         payload.pickingPass ? (prevPickingColorsGen == payload.pickingColorsGen) : (prevColorsGen == payload.colorsGen);
       const bool specularSame = !dynamicSpecular || (prevSpecularGen == payload.specularGen);
@@ -1351,7 +1235,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
       }
 
       if (!copyPending) {
-        entry.instanceCount = static_cast<uint32_t>(m_instanceCount);
+        entry.primitiveCount = static_cast<uint32_t>(m_primitiveCount);
         entry.colorsGen = payload.colorsGen;
         entry.pickingColorsGen = payload.pickingColorsGen;
         entry.specularGen = payload.specularGen;
@@ -1361,7 +1245,7 @@ void ZVulkanSpherePipelineContext::uploadGeometry(const SpherePayload& payload)
     if (boundGeometryStaticEntry != nullptr) {
       vulkan::pinStaticSlicesForActiveSubmission(
         m_backend,
-        {&boundGeometryStaticEntry->vbCenterRadius, &boundGeometryStaticEntry->vbFlags, &boundGeometryStaticEntry->ib});
+        {&boundGeometryStaticEntry->vbCenterRadius, &boundGeometryStaticEntry->ib});
       boundGeometryStaticEntry->usedStaticOnce = true;
       touchStaticStream(geometryKey.streamKey);
     }

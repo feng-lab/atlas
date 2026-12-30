@@ -1051,7 +1051,7 @@ Vulkan Pipeline Invariants
     - `--atlas_cone_preferred_instance_budget_per_segment`
     - `--atlas_ellipsoid_preferred_instance_budget_per_segment`
     - `--atlas_line_preferred_segment_budget_per_segment`
-  - Sphere, cone and ellipsoid budgets count instances. Line budgets count logical segments, including adjacent pairs in a strip.
+  - Sphere, cone and ellipsoid budgets count logical shapes, independent of GPU grouping. Line budgets count logical segments, including adjacent pairs in a strip.
   - The backend hard byte limit remains a validator/backstop. If a preferred mesh unit or packed batch would still exceed `maxMonolithicGeometryStreamBytes()`, the renderer must split further rather than hand Vulkan an oversized monolithic stream.
   - Vulkan treats those renderer-emitted segments as the authoritative upload/promote unit. The backend may still validate that a segment fits its hard limit, but normal operation should not pay for a second round of backend-local splitting.
   - Segmented payloads must carry a stable segment ordinal alongside `streamKey` so Vulkan static caches, pending upload reuse, and secondary caches do not alias different segments from the same renderer.
@@ -1098,10 +1098,11 @@ Vulkan Pipeline Invariants
   - Spheres with dynamic material enabled and no material array use one shared default
     for the draw. Keep it independent of the renderer's material so editing SWC connectors
     leaves node highlights unchanged. Only nonempty material arrays need per-instance storage.
-  - Spheres, cones and smooth lines share indexed geometry across instances. Only corner
-    flags advance per vertex. Keep the instance count in cached and indirect draws because
-    the index count stays fixed when a batch grows or shrinks. Native thin lines use their
-    original vertices.
+  - Vulkan groups sphere and screen-aligned cone quads into one indexed instance while
+    retaining one record per shape. Keep the logical shape count in the stream and
+    transform caches so the vertex shader can exclude unused records in the last group.
+    Cached commands and indirect draws use the GPU instance count. Smooth lines and
+    box cones keep one proxy per instance. Native thin lines use their original vertices.
   - Keep strip endpoints continuous across batches. Smooth lines interpolate endpoint
     colors for display and use the first endpoint's ID for picking. Truncating either
     color array invalidates its cache even if the next edit restores the vertex count.

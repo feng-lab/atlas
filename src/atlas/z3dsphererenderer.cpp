@@ -5,6 +5,7 @@
 #include "z3dshaderprogram.h"
 
 #include "zcommandlineflags.h"
+#include "zvulkanquadgroup.h"
 
 #include <limits>
 #include <utility>
@@ -251,8 +252,7 @@ Z3DSphereRenderer::buildSpherePayload(size_t instanceStart, size_t instanceCount
   if (m_specularAndShininess.size() >= instanceStart + instanceCount) {
     payload.specularAndShininess = subspanOrEmpty(m_specularAndShininess, instanceStart, instanceCount);
   }
-  payload.flags = kInstanceQuadCorners;
-  payload.indices = kInstanceQuadIndices;
+  payload.indices = vulkan::kQuadGroupIndices;
   payload.useDynamicMaterial = m_useDynamicMaterial && !m_specularAndShininess.empty();
   payload.wantsLighting = needLighting();
   payload.params = m_rendererBase.parameterState();
@@ -303,8 +303,8 @@ RenderBatch Z3DSphereRenderer::buildRenderBatch(Z3DEye eye,
     payload.useDynamicMaterial = false;
   }
 
-  batch.draw.vertexCount = kInstanceQuadCorners.size();
-  batch.draw.instanceCount = static_cast<uint32_t>(instanceCount);
+  batch.draw.vertexCount = vulkan::kQuadGroupVertices;
+  batch.draw.instanceCount = vulkan::quadGroupCount(instanceCount);
   batch.draw.indexCount = static_cast<uint32_t>(payload.indices.size());
   batch.geometry = std::move(payload);
   return batch;
@@ -328,13 +328,10 @@ void Z3DSphereRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend backend, 
   const auto* renderBackend = m_rendererBase.backend();
   CHECK(renderBackend != nullptr) << "Sphere segmentation requires an active backend";
   const size_t maxStreamBytes = renderBackend->maxMonolithicGeometryStreamBytes();
-  CHECK_GE(maxStreamBytes, sizeof(kInstanceQuadCorners));
-  CHECK_GE(maxStreamBytes, sizeof(kInstanceQuadIndices));
-  if (picking ? m_constantPickingColor : m_constantColor) {
-    CHECK_GE(maxStreamBytes, kInstanceQuadCorners.size() * sizeof(glm::vec4));
-  }
-  const size_t budget = std::min(
-    {m_instanceBudget, maxStreamBytes / sizeof(glm::vec4), static_cast<size_t>(std::numeric_limits<uint32_t>::max())});
+  const bool constant = (picking ? m_constantPickingColor : m_constantColor).has_value();
+  const size_t budget = std::min({m_instanceBudget,
+                                  vulkan::quadSegmentCapacity(maxStreamBytes, constant),
+                                  static_cast<size_t>(std::numeric_limits<uint32_t>::max())});
   CHECK_GT(budget, 0u);
   uint32_t ordinal = 0;
   for (size_t start = 0; start < m_pointAndRadius.size();) {

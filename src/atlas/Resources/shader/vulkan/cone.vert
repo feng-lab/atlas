@@ -3,9 +3,8 @@
 // Attributes
 layout(location = 0) in vec4 attr_origin; // base.xyz, base radius
 layout(location = 1) in vec4 attr_axis;   // axis.xyz, top radius
-layout(location = 2) in float attr_flags;
-layout(location = 3) in vec4 attr_color1;
-layout(location = 4) in vec4 attr_color2;
+layout(location = 2) in vec4 attr_color1;
+layout(location = 3) in vec4 attr_color2;
 
 // Varyings
 layout(location = 0) out vec4 v_color1;
@@ -33,10 +32,10 @@ void main()
   v_color1 = attr_color1;
   v_color2 = attr_color2;
 
-  vec3 flags = mod(floor(vec3(attr_flags / 256.0, attr_flags / 16.0, attr_flags)), 16.0);
-  float rightFlag   = flags.x;                         // 0 or 1
-  float upFlag      = flags.y;                         // 0 or 1
-  float forwardFlag = flags.z;                         // 0 or 1
+  // Match kBoxCorners. Each ring uses (0,0), (1,0), (1,1), (0,1) in order.
+  float upFlag      = float((gl_VertexIndex >> 1) & 1);
+  float rightFlag   = float((gl_VertexIndex ^ (gl_VertexIndex >> 1)) & 1);
+  float forwardFlag = float(gl_VertexIndex >> 2);
 
   vec3 scaledAxis   = (xo.pos_transform * vec4(attr_axis.xyz, 1.0)).xyz;
   vec3 scaledOrigin = (xo.pos_transform * vec4(attr_origin.xyz, 1.0)).xyz;
