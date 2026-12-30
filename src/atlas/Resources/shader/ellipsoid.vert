@@ -1,17 +1,9 @@
-#if GLSL_VERSION >= 130
-in mat4 attr_T;    // variance matrix, Xo'QXo = 0, Xp'DXp = 0
-in vec4 attr_color;
-in float attr_flags;
+// The four transform columns occupy locations 0 through 3.
+layout(location = 0) in mat4 attr_T;
+layout(location = 4) in vec4 attr_color;
+layout(location = 5) in float attr_flags;
 #ifdef DYNAMIC_MATERIAL_PROPERTY
-in vec4 attr_specular_shininess;
-#endif
-#else
-attribute mat4 attr_T;    // variance matrix, Xo'QXo = 0, Xp'DXp = 0
-attribute vec4 attr_color;
-attribute float attr_flags;
-#ifdef DYNAMIC_MATERIAL_PROPERTY
-attribute vec4 attr_specular_shininess;
-#endif
+layout(location = 6) in vec4 attr_specular_shininess;
 #endif
 
 uniform float size_scale = 1.0;

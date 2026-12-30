@@ -1103,6 +1103,9 @@ Vulkan Pipeline Invariants
     transform caches so the vertex shader can exclude unused records in the last group.
     Cached commands and indirect draws use the GPU instance count. Smooth lines and
     box cones keep one proxy per instance. Native thin lines use their original vertices.
+  - Ellipsoids use one transform per instance. The center and all three axes share
+    a cache revision. A size edit must update the axes for both display and picking,
+    including subsequent frames that reuse the cached geometry.
   - Keep strip endpoints continuous across batches. Smooth lines interpolate endpoint
     colors for display and use the first endpoint's ID for picking. Truncating either
     color array invalidates its cache even if the next edit restores the vertex count.

@@ -1643,6 +1643,16 @@ changes.
   22.48 to 22.19 ms and 22.05 to 22.07 ms respectively. With the meshes removed
   and all SWCs opaque, Vulkan went from 13.79 to 13.24 ms. Measurements include
   picking and readback and exclude scene loading and Qt presentation.
+- [x] **Instance ellipsoids on both backends.** With 96,000 synthetic
+  anisotropic points at 3840 × 2160 on Apple M5 Pro, Vulkan staged 10.25 MiB
+  for the first display and picking passes, down from 50.54 MiB. Over four
+  paired runs, median first-frame time fell from 62.7 to 55.4 ms on Vulkan
+  and from 54.4 to 45.4 ms on OpenGL. Mean warm rendering time changed
+  from 7.43 to 7.29 ms and 10.63 to 10.59 ms respectively. These times
+  include picking and readback, excluding scene loading and presentation.
+  All 30 reference images, picking maps and depth buffers matched across
+  opaque rendering, depth peeling and Vulkan PPLL. The separate size-edit
+  test caught stale Vulkan axes on the second draw after enabling Use Same Size.
 - [x] **Group Vulkan sphere and screen-aligned cone quads.** With the 201 SWCs
   from `testscene2.scene` visible and the meshes hidden at 1920 × 1080, four
   quads per instance reduced median warm GPU frame time on the Radeon Pro

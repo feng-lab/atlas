@@ -1,5 +1,6 @@
 #pragma once
 
+#include "z3dinstancedarrays.h"
 #include "z3dprimitiverenderer.h"
 #include "z3drendercommands.h"
 #include <algorithm>
@@ -54,11 +55,8 @@ protected:
 
   void enqueueRenderBatches(Z3DEye eye, RenderBackend backend, bool picking) override;
 
-
   void appendDefaultColors();
 
-  [[nodiscard]] EllipsoidPayload buildEllipsoidPayload() const;
-  [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye, bool picking) const;
   [[nodiscard]] EllipsoidPayload
   buildEllipsoidPayload(size_t instanceStart, size_t instanceCount, uint32_t streamSegmentOrdinal) const;
   [[nodiscard]] RenderBatch buildRenderBatch(Z3DEye eye,
@@ -81,6 +79,10 @@ protected:
   bool m_useDynamicMaterial = true;
 
 private:
+  void drawEllipsoids(Z3DEye eye, bool picking);
+
+  const size_t m_instanceBudget;
+  Z3DInstancedArrays m_instances;
   std::vector<glm::vec4> m_axis1;
   std::vector<glm::vec4> m_axis2;
   std::vector<glm::vec4> m_axis3;
@@ -89,24 +91,12 @@ private:
   std::vector<glm::vec4> m_specularAndShininess;
   std::vector<glm::vec4> m_ellipsoidColors;
   std::vector<glm::vec4> m_ellipsoidPickingColors;
-  std::vector<GLfloat> m_allFlags;
-  std::vector<GLuint> m_indexs;
-
-  std::unique_ptr<Z3DVertexArrayObject> m_VAOs;
-  std::unique_ptr<Z3DVertexArrayObject> m_pickingVAOs;
-  std::vector<std::unique_ptr<Z3DVertexBufferObject>> m_VBOs;
-  std::vector<std::unique_ptr<Z3DVertexBufferObject>> m_pickingVBOs;
-  bool m_dataChanged;
-  bool m_pickingDataChanged;
 
   // Generation counters for Vulkan selective restaging
-  uint32_t m_centersGen = 0;
-  uint32_t m_axesGen = 0;
+  uint32_t m_transformGen = 0;
   uint32_t m_colorsGen = 0;
   uint32_t m_pickingColorsGen = 0;
   uint32_t m_specularGen = 0;
-  uint32_t m_flagsGen = 0;
-  uint32_t m_indexGen = 0;
 };
 
 } // namespace nim

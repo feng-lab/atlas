@@ -4,8 +4,7 @@
 // Attributes
 layout(location = 0) in mat4 attr_T; // variance matrix (T)
 layout(location = 4) in vec4 attr_color;
-layout(location = 5) in float attr_flags;
-layout(location = 6) in vec4 attr_specular_shininess;
+layout(location = 5) in vec4 attr_specular_shininess;
 
 // Varyings
 layout(location = 0) out vec4 v_color;

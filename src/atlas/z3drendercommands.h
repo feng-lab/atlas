@@ -944,7 +944,6 @@ struct EllipsoidPayload
 {
   uint64_t streamKey = 0;
   uint32_t streamSegmentOrdinal = 0;
-  uint32_t indexValueBias = 0;
   std::span<const glm::vec4> centers;
   std::span<const glm::vec4> axis1;
   std::span<const glm::vec4> axis2;
@@ -952,20 +951,15 @@ struct EllipsoidPayload
   std::span<const glm::vec4> specularAndShininess;
   std::span<const glm::vec4> colors;
   std::span<const glm::vec4> pickingColors;
-  std::span<const float> flags;
-  std::span<const uint32_t> indices;
 
   bool useDynamicMaterial = true;
   bool wantsLighting = false;
   bool pickingPass = false;
   // Per-stream generation counters
-  uint32_t centersGen = 0;
-  uint32_t axesGen = 0; // any axis change
+  uint32_t transformGen = 0; // The center and three axes form one transform.
   uint32_t colorsGen = 0;
   uint32_t pickingColorsGen = 0;
   uint32_t specularGen = 0;
-  uint32_t flagsGen = 0;
-  uint32_t indexGen = 0;
   RendererParameterState params{};
   bool paramsCaptured = false; // originating renderer params snapshot
 };

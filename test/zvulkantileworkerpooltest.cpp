@@ -7565,14 +7565,16 @@ void setSphereTestView(Z3DRenderingEngine& engine)
   engine.compositor().read(compositor);
 }
 
-void runSphereMaterialSmoke(RenderBackend backend)
+void runPunctaMaterialSmoke(RenderBackend backend, bool ellipsoids)
 {
   auto app = makeSmokeTestApplicationIfNeeded(backend);
   absl::FlagSaver flags;
   absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
-  // Seven points exercise a full group plus a tail. The next full group
-  // must start at point seven in every stream, including picking and material.
-  ASSERT_TRUE(setCommandLineOption("atlas_sphere_preferred_instance_budget_per_segment", "7"));
+  // Split 7 + 4 so the second segment must restart at point seven in every stream.
+  // The first sphere segment also exercises a full group plus a tail.
+  const char* budget = ellipsoids ? "atlas_ellipsoid_preferred_instance_budget_per_segment"
+                                  : "atlas_sphere_preferred_instance_budget_per_segment";
+  ASSERT_TRUE(setCommandLineOption(budget, "7"));
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
   ZDoc doc;
@@ -7587,11 +7589,14 @@ void runSphereMaterialSmoke(RenderBackend backend)
   for (size_t i = 0; i < count; ++i) {
     const auto p = center(i);
     auto& point = points.emplace_back(p.x, p.y, p.z, 3.);
+    if (ellipsoids) {
+      point.setRadii(i % 2 == 0 ? 3.5 : 1.25, i % 2 == 0 ? 1.25 : 3.5, 2.);
+    }
     point.setColor(colors[i % colors.size()]);
     point.setMaxIntensity(20. + 20. * i);
   }
   const auto id =
-    doc.punctaDoc().addPunctaFromExternalSource(ZPuncta(points), QStringLiteral("spheres"), QString{}, json::object{});
+    doc.punctaDoc().addPunctaFromExternalSource(ZPuncta(points), QStringLiteral("puncta"), QString{}, json::object{});
   const auto& originals = doc.punctaDoc().punctaPack(id).punctaPts();
   ASSERT_EQ(originals.size(), count);
   Z3DRenderingEngine engine(doc);
@@ -7602,9 +7607,10 @@ void runSphereMaterialSmoke(RenderBackend backend)
   engine.write(id, state);
   state["Bound Box StringIntOption"] = "No Bound Box";
   state["Color Mode StringIntOption"] = "Original Point Color";
-  const auto path = directory.filePath(QStringLiteral("spheres.png"));
-  const auto draw = [&](bool dynamic) {
+  const auto path = directory.filePath(QStringLiteral("puncta.png"));
+  const auto draw = [&](bool dynamic, bool uniform = false) {
     SCOPED_TRACE(dynamic);
+    state["Use Same Size Bool"] = uniform;
     state["Calculate Material Property From Intensity Bool"] = dynamic;
     engine.read(id, state);
     ASSERT_TRUE(engine.takeFixedSizeScreenShot(path, 320, 240));
@@ -7619,6 +7625,25 @@ void runSphereMaterialSmoke(RenderBackend backend)
       const std::array<int, 3> rgb{qRed(pixel), qGreen(pixel), qBlue(pixel)};
       EXPECT_GT(rgb[i % 3], rgb[(i + 1) % 3]);
       EXPECT_GT(rgb[i % 3], rgb[(i + 2) % 3]);
+      if (ellipsoids) {
+        // The projected radii are about 3 and 9 pixels, so a 5-pixel offset distinguishes them.
+        // Alternating the long axis also tests the transform offset after the split.
+        const glm::ivec2 alongX(x + 5, 120);
+        const glm::ivec2 alongY(x, 125);
+        if (uniform) {
+          // Changing only the axes must also refresh an already resident stream.
+          const glm::ivec2 outside(x + 7, 120);
+          EXPECT_EQ(qAlpha(image.pixel(outside.x, outside.y)), 0);
+          EXPECT_EQ(picking.pickingObjectAtWidgetPos(outside).object, nullptr);
+          continue;
+        }
+        const auto hit = i % 2 == 0 ? alongX : alongY;
+        const auto miss = i % 2 == 0 ? alongY : alongX;
+        EXPECT_GT(qAlpha(image.pixel(hit.x, hit.y)), 0);
+        EXPECT_EQ(qAlpha(image.pixel(miss.x, miss.y)), 0);
+        EXPECT_EQ(picking.pickingObjectAtWidgetPos(hit).object, originals[i]);
+        EXPECT_EQ(picking.pickingObjectAtWidgetPos(miss).object, nullptr);
+      }
     }
   };
   draw(true);
@@ -7627,6 +7652,14 @@ void runSphereMaterialSmoke(RenderBackend backend)
   EXPECT_NE(QImage(path), material);
   draw(true);
   EXPECT_EQ(QImage(path), material);
+  if (ellipsoids) {
+    draw(true, true);
+    // The first draw uploads transient data. The second reads the promoted buffers.
+    draw(true, true);
+    EXPECT_NE(QImage(path), material);
+    draw(true);
+    EXPECT_EQ(QImage(path), material);
+  }
 }
 
 TEST(Z3DGeometryTest, VulkanSegmentedSphereMaterialsAndPicking)
@@ -7634,7 +7667,7 @@ TEST(Z3DGeometryTest, VulkanSegmentedSphereMaterialsAndPicking)
   if (!vulkanSmokeEnabled()) {
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the sphere material smoke";
   }
-  runSphereMaterialSmoke(RenderBackend::Vulkan);
+  runPunctaMaterialSmoke(RenderBackend::Vulkan, false);
 }
 
 TEST(Z3DGeometryTest, OpenGLSegmentedSphereMaterialsAndPicking)
@@ -7642,7 +7675,23 @@ TEST(Z3DGeometryTest, OpenGLSegmentedSphereMaterialsAndPicking)
   if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
     GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the sphere material smoke";
   }
-  runSphereMaterialSmoke(RenderBackend::OpenGL);
+  runPunctaMaterialSmoke(RenderBackend::OpenGL, false);
+}
+
+TEST(Z3DGeometryTest, VulkanSegmentedEllipsoidMaterialsAndPicking)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 for the ellipsoid material smoke";
+  }
+  runPunctaMaterialSmoke(RenderBackend::Vulkan, true);
+}
+
+TEST(Z3DGeometryTest, OpenGLSegmentedEllipsoidMaterialsAndPicking)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 for the ellipsoid material smoke";
+  }
+  runPunctaMaterialSmoke(RenderBackend::OpenGL, true);
 }
 
 void runSwcModeSwitchSmoke(RenderBackend backend)

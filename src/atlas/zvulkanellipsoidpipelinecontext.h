@@ -26,8 +26,6 @@ class Z3DRendererBase;
 class Z3DRendererVulkanBackend;
 class ZVulkanShader;
 class ZVulkanPipeline;
-class ZVulkanBuffer;
-class Z3DEllipsoidRenderer;
 
 class ZVulkanEllipsoidPipelineContext
 {
@@ -49,18 +47,14 @@ public:
               vk::raii::CommandBuffer& cmd);
 
 private:
-  struct EllipsoidVertex
+  // Three axis vectors and the center form the four columns of attr_T.
+  // Display or picking color and the optional material occupy the last two bindings.
+  static constexpr uint32_t kStreamCount = 6;
+  struct VertexStreams
   {
-    glm::vec4 axis1{0.0f};
-    glm::vec4 axis2{0.0f};
-    glm::vec4 axis3{0.0f};
-    glm::vec4 center{0.0f};
-    glm::vec4 color{0.0f};
-    float flags = 0.0f;
-    float pad0 = 0.0f;
-    float pad1 = 0.0f;
-    float pad2 = 0.0f;
-    glm::vec4 specularShininess{0.0f};
+    std::array<vk::Buffer, kStreamCount> buffers{};
+    std::array<vk::DeviceSize, kStreamCount> offsets{};
+    bool allStatic = false;
   };
 
   struct PipelineKey
@@ -96,27 +90,6 @@ private:
 
   std::map<PipelineKey, PipelineInstance> m_pipelineCache;
 
-  size_t m_vertexCount = 0;
-  size_t m_indexCount = 0;
-  bool m_usedStaticVBThisFrame{false};
-  // Upload arena-backed SoA slices (per-attribute buffers)
-  vk::Buffer m_axis1Buffer{VK_NULL_HANDLE};
-  vk::Buffer m_axis2Buffer{VK_NULL_HANDLE};
-  vk::Buffer m_axis3Buffer{VK_NULL_HANDLE};
-  vk::Buffer m_centerBuffer{VK_NULL_HANDLE};
-  vk::Buffer m_colorBuffer{VK_NULL_HANDLE};
-  vk::Buffer m_flagsBuffer{VK_NULL_HANDLE};
-  vk::Buffer m_specularBuffer{VK_NULL_HANDLE};
-  vk::DeviceSize m_axis1Offset{0};
-  vk::DeviceSize m_axis2Offset{0};
-  vk::DeviceSize m_axis3Offset{0};
-  vk::DeviceSize m_centerOffset{0};
-  vk::DeviceSize m_colorOffset{0};
-  vk::DeviceSize m_flagsOffset{0};
-  vk::DeviceSize m_specularOffset{0};
-  vk::Buffer m_indexUploadBuffer{VK_NULL_HANDLE};
-  vk::DeviceSize m_indexUploadOffset{0};
-
   // Dynamic UBO offsets for this draw
   vk::DeviceSize m_dynLightingOffset{0};
   vk::DeviceSize m_dynFrameTransformsOffset{0};
@@ -126,11 +99,8 @@ private:
   // args arena is reset per submission, so resetFrame() clears this map.
   struct DDPArgs
   {
-    bool prepared = false;
-    bool indexed = false;
     Z3DRendererVulkanBackend::DDPArgsSlot slot;
-    uint32_t vertexCount = 0;
-    uint32_t indexCount = 0;
+    uint32_t instanceCount = 0;
   };
   struct DDPStreamKey
   {
@@ -194,14 +164,8 @@ private:
     Z3DRendererVulkanBackend::StaticSlice vbAxis2{};
     Z3DRendererVulkanBackend::StaticSlice vbAxis3{};
     Z3DRendererVulkanBackend::StaticSlice vbCenter{};
-    Z3DRendererVulkanBackend::StaticSlice vbFlags{};
-    Z3DRendererVulkanBackend::StaticSlice ib{};
-    uint32_t vertexCount = 0;
-    uint32_t indexCount = 0;
-    uint32_t centersGen = 0;
-    uint32_t axesGen = 0;
-    uint32_t flagsGen = 0;
-    uint32_t indexGen = 0;
+    uint32_t instanceCount = 0;
+    uint32_t transformGen = 0;
     int unchangedFrames = 0;
     bool promoted = false;
     bool usedStaticOnce = false;
@@ -225,7 +189,7 @@ private:
   {
     Z3DRendererVulkanBackend::StaticSlice vbColor{};
     Z3DRendererVulkanBackend::StaticSlice vbSpecular{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t colorsGen = 0;
     uint32_t pickingColorsGen = 0;
     uint32_t specularGen = 0;
@@ -239,20 +203,14 @@ private:
     Z3DRendererVulkanBackend::UploadSlice axis2{};
     Z3DRendererVulkanBackend::UploadSlice axis3{};
     Z3DRendererVulkanBackend::UploadSlice center{};
-    Z3DRendererVulkanBackend::UploadSlice flags{};
-    Z3DRendererVulkanBackend::UploadSlice index{};
-    uint32_t vertexCount = 0;
-    uint32_t indexCount = 0;
-    uint32_t centersGen = 0;
-    uint32_t axesGen = 0;
-    uint32_t flagsGen = 0;
-    uint32_t indexGen = 0;
+    uint32_t instanceCount = 0;
+    uint32_t transformGen = 0;
   };
   struct PendingAppearanceUploadBinding
   {
     Z3DRendererVulkanBackend::UploadSlice color{};
     Z3DRendererVulkanBackend::UploadSlice specular{};
-    uint32_t vertexCount = 0;
+    uint32_t instanceCount = 0;
     uint32_t colorsGen = 0;
     uint32_t pickingColorsGen = 0;
     uint32_t specularGen = 0;
@@ -323,15 +281,10 @@ private:
     // recorded against the previous contents must be rebuilt.
     uint64_t oitDescriptorGeneration = 0;
     std::array<uint32_t, 4> dynamicOffsets{};
-    std::array<vk::Buffer, 7> vertexBuffers{};
-    std::array<vk::DeviceSize, 7> vertexOffsets{};
-    std::array<uint64_t, 7> vertexBufferSegmentIds{};
-    vk::Buffer indexBuffer{};
-    vk::DeviceSize indexOffset{0};
-    uint64_t indexBufferSegmentId = 0;
-    vk::IndexType indexType{vk::IndexType::eUint32};
-    uint32_t indexCount = 0;
-    uint32_t vertexCount = 0;
+    std::array<vk::Buffer, kStreamCount> vertexBuffers{};
+    std::array<vk::DeviceSize, kStreamCount> vertexOffsets{};
+    std::array<uint64_t, kStreamCount> vertexBufferSegmentIds{};
+    uint32_t instanceCount = 0;
     vk::Viewport viewport{};
     vk::Rect2D scissor{};
 
@@ -349,9 +302,7 @@ private:
              oitDescriptorSet == rhs.oitDescriptorSet && oitDescriptorGeneration == rhs.oitDescriptorGeneration &&
              dynamicOffsets == rhs.dynamicOffsets && vertexBuffers == rhs.vertexBuffers &&
              vertexOffsets == rhs.vertexOffsets && vertexBufferSegmentIds == rhs.vertexBufferSegmentIds &&
-             indexBuffer == rhs.indexBuffer && indexOffset == rhs.indexOffset && indexType == rhs.indexType &&
-             indexCount == rhs.indexCount && vertexCount == rhs.vertexCount &&
-             indexBufferSegmentId == rhs.indexBufferSegmentId && viewportEq && scissorEq;
+             instanceCount == rhs.instanceCount && viewportEq && scissorEq;
     }
   };
 
@@ -370,9 +321,7 @@ private:
                           const EllipsoidPayload& payload,
                           bool pickingPass);
   PipelineInstance& ensurePipeline(const PipelineKey& key, const vulkan::AttachmentFormats& formats);
-  vk::PipelineVertexInputStateCreateInfo makeVertexInputState() const;
-
-  void uploadGeometry(const EllipsoidPayload& payload);
+  [[nodiscard]] VertexStreams uploadGeometry(const EllipsoidPayload& payload);
 };
 
 } // namespace nim
