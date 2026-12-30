@@ -117,7 +117,7 @@ protected:
 
   void renderPicking(Z3DEye eye) override;
 
-  [[nodiscard]] bool supportsPickingReuse() const override
+  [[nodiscard]] bool supportsGeometryReuse() const override
   {
     return m_renderingPrimitive.isSelected("Normal");
   }

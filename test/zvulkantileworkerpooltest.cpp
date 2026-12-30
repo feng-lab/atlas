@@ -10744,6 +10744,119 @@ TEST(Z3DGeometryTest, VulkanSwcOverMipRespectsStayOnTop)
   runSwcOverMipSmoke(RenderBackend::Vulkan);
 }
 
+void checkSwcColorDuringPagedRefinement(RenderBackend backend)
+{
+  auto app = makeSmokeTestApplicationIfNeeded(backend);
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, backend);
+  ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", "0"));
+  ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "64"));
+  ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
+  QTemporaryDir directory;
+  ASSERT_TRUE(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("stripes.nim"));
+  // Force paging with a long, thin volume. The preview averages the fine stripes.
+  ZImg volume(ZImgInfo(2049, 16, 16));
+  volume.fill(32);
+  for (size_t y = 0; y < volume.height(); ++y) {
+    auto* row = volume.data<uint8_t>(0, y, 8);
+    for (size_t x = 0; x < volume.width(); x += 2) {
+      row[x] = 240;
+    }
+  }
+  volume.save(path, FileFormat::HDF5Img);
+
+  QImage reference;
+  for (bool edit : {false, true}) {
+    SCOPED_TRACE(edit);
+    ZDoc doc;
+    QString error;
+    const auto imageId = doc.imgDoc().loadFile(path, error);
+    ASSERT_NE(imageId, 0u) << error.toStdString();
+    doc.imgDoc().setImgChannelColor(imageId, 0, col4(0, 255, 0));
+    ZSwc swc;
+    swc.appendRoot(SwcNode(1, 3, 30., 8., -5., 2., -1));
+    const auto swcId = doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("foreground.swc"));
+    Z3DRenderingEngine engine(doc);
+    engine.init();
+    ASSERT_EQ(static_cast<RenderBackend>(engine.globalParas().renderBackend.associatedData()), backend);
+    engine.compositor().setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+    engine.setOutputSize(glm::uvec2(64u));
+    engine.globalParas().geometriesAAMode.select(QStringLiteral("None"));
+    engine.globalParas().transparencyMethod.select(backend == RenderBackend::Vulkan
+                                                     ? QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")
+                                                     : QStringLiteral("Dual Depth Peeling"));
+    json::object state;
+    engine.write(imageId, state);
+    state["Full Resolution Rendering Bool"] = true;
+    state["Compositing StringIntOption"] = "Maximum Intensity Projection";
+    state["Channel 1 Display Range DoubleSpan"] = json::array{0., 255.};
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    engine.read(imageId, state);
+    state.clear();
+    engine.write(swcId, state);
+    state["Rendering Mode StringIntOption"] = "Normal";
+    state["Bound Box StringIntOption"] = "No Bound Box";
+    state["Color Mode StringIntOption"] = "Single Color";
+    const json::array blue{0., 0., 1., 1.};
+    state["Color Vec4"] = edit ? json::array{1., 0., 0., 1.} : blue;
+    engine.read(swcId, state);
+    // Complete the initial view before testing reuse at a new camera pose.
+    engine.camera().setCamera({90.f, 8.f, -72.f}, {90.f, 8.f, 8.f}, {0.f, -1.f, 0.f});
+    engine.camera().setFrustum(glm::radians(10.f), 1.f, 1.f, 1000.f);
+
+    QSignalSpy errors(&engine, &Z3DRenderingEngine::renderingError);
+    engine.render();
+    ASSERT_TRUE(errors.isEmpty());
+    engine.camera().setCamera({30.f, 8.f, -72.f}, {30.f, 8.f, 8.f}, {0.f, -1.f, 0.f});
+    QSignalSpy progress(&engine, &Z3DRenderingEngine::progressChanged);
+    engine.renderFast();
+    ASSERT_FALSE(progress.isEmpty());
+    ASSERT_LT(progress.last().at(0).toInt(), 100);
+    QImage preview, finalFrame;
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, preview));
+    if (edit) {
+      ASSERT_GT(qRed(preview.pixel(32, 32)), qBlue(preview.pixel(32, 32)));
+      // Reading the whole view would also invalidate the transform.
+      const auto parameters = engine.parametersOfViewSetting(swcId);
+      const auto color = std::ranges::find(parameters, QStringLiteral("Color Vec4"), &ZParameter::jsonKey);
+      ASSERT_NE(color, parameters.end());
+      state["Color Vec4"] = blue;
+      (*color)->read(state);
+    }
+    progress.clear();
+    engine.render();
+    ASSERT_TRUE(errors.isEmpty());
+    ASSERT_GE(progress.size(), 2);
+    ASSERT_EQ(progress.at(progress.size() - 2).at(0).toInt(), 100);
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, finalFrame));
+    EXPECT_GT(qBlue(finalFrame.pixel(32, 32)), qRed(finalFrame.pixel(32, 32)));
+    if (edit) {
+      EXPECT_EQ(finalFrame, reference);
+    } else {
+      // Require genuine refinement outside the foreground node.
+      EXPECT_NE(finalFrame.copy(0, 0, 16, 64), preview.copy(0, 0, 16, 64));
+      reference = finalFrame;
+    }
+  }
+}
+
+TEST(Z3DGeometryTest, OpenGLSwcColorDuringPagedRefinement)
+{
+  if (qEnvironmentVariable("ATLAS_ENABLE_OPENGL_SMOKE_TEST") != QStringLiteral("1")) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_OPENGL_SMOKE_TEST=1 to test SWC edits during refinement";
+  }
+  checkSwcColorDuringPagedRefinement(RenderBackend::OpenGL);
+}
+
+TEST(Z3DGeometryTest, VulkanSwcColorDuringPagedRefinement)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test SWC edits during refinement";
+  }
+  checkSwcColorDuringPagedRefinement(RenderBackend::Vulkan);
+}
+
 void runPpllTileWorkerSmoke(WorkerExecution execution)
 {
   if (!vulkanSmokeEnabled()) {

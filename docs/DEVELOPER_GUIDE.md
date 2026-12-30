@@ -879,6 +879,8 @@ Compositor and Rendering
 - Picking color and depth can be reused together when every participating geometry filter opts in and the view,
   target and picking IDs are unchanged. An opted-in filter must invalidate picking on every geometry change, even
   when a display-only edit has already scheduled a redraw. Keep picking IDs stable when skipping offscreen draws.
+- During volume refinement, reuse opaque color and depth together only while the same static geometry contributes.
+  An appearance edit must invalidate both attachments even when picking remains valid and a redraw is already pending.
 - For static mesh draws, test the complete local bounds using the vertex shader's transforms and viewport crop.
   Keep geometry that touches an edge or crosses the eye plane. Leave layer routing and streaming LOD selection
   independent of this test.

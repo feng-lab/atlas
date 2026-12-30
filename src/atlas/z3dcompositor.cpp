@@ -849,7 +849,7 @@ Z3DCompositor::~Z3DCompositor()
   advanceVulkanFinalReadbackOwnerRevision();
   releaseVulkanFinalReadbackMappings();
   m_rendererBase.flushVulkanWorkForTeardown("Z3DCompositor::~Z3DCompositor");
-  resetVulkanSceneBatchCaches();
+  m_refinement = {};
 }
 
 void Z3DCompositor::advanceVulkanFinalReadbackOwnerRevision()
@@ -883,14 +883,6 @@ void Z3DCompositor::releaseVulkanFinalReadbackMappingsLocked()
   releaseMapping(m_localColorBuffer2);
   releaseMapping(m_leftLocalColorBuffer1);
   releaseMapping(m_leftLocalColorBuffer2);
-}
-
-void Z3DCompositor::resetVulkanSceneBatchCaches()
-{
-  m_vkSceneBgGeomCacheKey = {};
-  for (auto& cached : m_vkSceneBgGeomCache) {
-    cached.reset();
-  }
 }
 
 void Z3DCompositor::updateBackgroundMode()
@@ -1147,7 +1139,9 @@ void Z3DCompositor::invalidatePendingVulkanFinalReadbacks()
 
 void Z3DCompositor::invalidate(State inv)
 {
-  // VLOG(1) << "1";
+  // Refinement keeps the compositor invalid. A new edit must still retire
+  // the opaque image, even when the redraw notification is coalesced.
+  m_refinement = {};
   CHECK(inv != State::Valid);
   if (isFlagSet(m_state, inv) && !m_notifyAfterCapacityError) {
     return;
@@ -1165,10 +1159,70 @@ void Z3DCompositor::setProgressiveRenderingMode(bool v)
   m_rendererBase.setCurrentRenderPassIsProgressive(v);
 }
 
+void Z3DCompositor::setValid(Z3DEye eye)
+{
+  // The engine validates the compositor only after all inputs have converged.
+  m_refinement = {};
+  Z3DBoundedFilter::setValid(eye);
+}
+
+void Z3DCompositor::prepareOpaqueRefinement(const std::vector<Z3DBoundedFilter*>& filters, Z3DEye eye, bool allowReuse)
+{
+  // Only the normal group can participate. An opaque image slice can
+  // itself be refining, even when the scene has not been edited.
+  const auto stableGeometry = [](const auto* filter) {
+    const auto* geometry = dynamic_cast<const Z3DGeometryFilter*>(filter);
+    return geometry && geometry->supportsGeometryReuse();
+  };
+  if (!m_progressiveRendering || eye != MonoEye || m_globalParameters.renderingTile || !allowReuse || filters.empty() ||
+      !std::ranges::all_of(filters, stableGeometry)) {
+    m_refinement = {};
+    return;
+  }
+  // A new participant may become ready while the compositor is invalid.
+  if (m_refinement.filters != filters) {
+    m_refinement = {};
+    m_refinement.filters = filters;
+  }
+}
+
+Z3DCompositor::OpaquePass Z3DCompositor::prepareOpaquePass(const std::vector<Z3DBoundedFilter*>& filters,
+                                                           glm::uvec2 size)
+{
+  // OpenGL can also call this for a disjoint Stay On Top group.
+  const bool eligible = !filters.empty() && m_refinement.filters == filters;
+  const auto& previous = m_refinement.target;
+  if (eligible && previous && previous->descriptor.size == size) {
+    if (previous->backend == RenderBackend::OpenGL) {
+      return {previous, false};
+    }
+    // Leased Vulkan textures may have lost their backing between frames.
+    const auto* color = previous->colorAttachment(0);
+    const auto* depth = previous->depthAttachmentTexture();
+    if (color->resident() && depth->resident() && color->imageGeneration() == m_refinement.colorGeneration &&
+        depth->imageGeneration() == m_refinement.depthGeneration) {
+      return {previous, false};
+    }
+  }
+  if (eligible) {
+    m_refinement.target.reset();
+  }
+  auto target = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(
+    m_rendererBase.scratchPool().acquireTempRenderTarget2D(size,
+                                                           ScratchFormat::RGBA16,
+                                                           ScratchFormat::Depth32F,
+                                                           m_rendererBase.activeBackend()));
+  if (eligible) {
+    m_refinement.target = target;
+  }
+  return {target, true};
+}
+
 double Z3DCompositor::process(Z3DEye eye)
 {
   SCOPE_FAIL
   {
+    m_refinement = {};
     pickingManager().invalidatePicking();
   };
 
@@ -1197,7 +1251,7 @@ bool Z3DCompositor::supportsPickingReuse(Z3DEye eye, bool haveHandles) const
 {
   return needsPicking(eye) && !haveHandles && !m_globalParameters.renderingTile && !m_geometryFilters.empty() &&
          std::ranges::all_of(m_geometryFilters, [eye](const auto* filter) {
-           return filter && filter->supportsPickingReuse() && filter->isReady(eye);
+           return filter && filter->supportsGeometryReuse() && filter->isReady(eye);
          });
 }
 
@@ -1367,6 +1421,7 @@ double Z3DCompositor::processGL(Z3DEye eye)
   glEnable(GL_DEPTH_TEST);
 
   if (simpleBlend) {
+    m_refinement = {};
     const auto renderBlended = [&](const auto& opaque, const auto& transparent, auto& target) {
       if (transparencyMode == TransparencyMode::BlendNoDepthMask) {
         renderGeomsBlendNoDepthMask(opaque, transparent, target, eye);
@@ -1632,6 +1687,10 @@ double Z3DCompositor::processGL(Z3DEye eye)
     // A volume participates in exactly one OIT pass, alongside its own opaque slices.
     std::vector<Z3DCompositorImageLayer> onTopImageLayers;
     const auto normalImageLayers = collectNonOpaqueImageLayers(eye, &onTopImageLayers);
+    // Let OpenGL finish the first view's geometry setup during loading.
+    // Skipping its second draw can defer that cost to the first camera drag.
+    const bool havePresentedView = !m_monoReadyLocalBuffer->data.empty();
+    prepareOpaqueRefinement(normalOpaqueFilters, eye, havePresentedView && !normalImageLayers.empty());
     numNormalFilters += normalImageLayers.size();
     numOnTopFilters += onTopImageLayers.size();
     if (numNormalFilters == 0 || numOnTopFilters == 0) {
@@ -2046,6 +2105,10 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
                       transparencyMode == TransparencyMode::WeightedBlended;
   std::vector<Z3DCompositorImageLayer> onTopImageLayers;
   const auto nonOpaqueLayers = collectNonOpaqueImageLayers(eye, useOIT ? &onTopImageLayers : nullptr);
+  prepareOpaqueRefinement(opaqueFilters,
+                          eye,
+                          useOIT && !nonOpaqueLayers.empty() &&
+                            !vulkanBackend->device().residencyManager().strictBudgetActive());
   const bool onTopHasTrans = !onTopTransparentFilters.empty() || !onTopImageLayers.empty();
   const bool supersample2x2 = (m_rendererBase.sceneState().geometryAAMode == GeometryAAMode::Supersample2x2);
   const auto geometryExtent = supersample2x2 ? m_outputSize * 2_u32 : m_outputSize;
@@ -2354,20 +2417,17 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
       dispatchOIT(*sceneOutLease, {}, /*clearResolve=*/!backgroundDrawn);
     } else {
       const glm::uvec2 targetSize = sceneOutLease->descriptor.size;
-      auto leaseOpaque = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(
-        pool.acquireTempRenderTarget2D(targetSize,
-                                       ScratchFormat::RGBA16,
-                                       ScratchFormat::Depth32F,
-                                       RenderBackend::Vulkan));
-      // Render opaque geometry into an opaque-only intermediate without drawing background
-      recordSceneSegmentsVulkan(opaqueFilters,
-                                {},
-                                *leaseOpaque,
-                                eye,
-                                /*includeGeometry*/ true,
-                                /*clearAtStart*/ true,
-                                /*drawBackground*/ false,
-                                script);
+      auto [leaseOpaque, drawOpaque] = prepareOpaquePass(opaqueFilters, targetSize);
+      if (drawOpaque) {
+        recordSceneSegmentsVulkan(opaqueFilters,
+                                  {},
+                                  *leaseOpaque,
+                                  eye,
+                                  /*includeGeometry*/ true,
+                                  /*clearAtStart*/ true,
+                                  /*drawBackground*/ false,
+                                  script);
+      }
 
       auto leaseTrans = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(
         pool.acquireTempRenderTarget2D(targetSize,
@@ -3515,6 +3575,12 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
 
   // Explicit flush so cancellation exceptions propagate (do not rely on script destructor).
   script.flush("compositor_done");
+  // Scratch backing is assigned during submission. A synchronous listener
+  // may already have invalidated the result during the flush.
+  if (const auto& target = m_refinement.target) {
+    m_refinement.colorGeneration = target->colorAttachment(0)->imageGeneration();
+    m_refinement.depthGeneration = target->depthAttachmentTexture()->imageGeneration();
+  }
 
   return 1.0;
 }
@@ -3920,6 +3986,7 @@ void Z3DCompositor::switchBackend(RenderBackend backendRequest, const std::uniqu
   VLOG(1) << fmt::format("Compositor switching backend to {}", enumToString(backendRequest));
 
   if (previousBackend != backendRequest) {
+    m_refinement = {};
     // A queued canvas notification must not consume pixels from the old
     // backend after its readback mapping or targets have been retired.
     m_globalParameters.hasNewRendering = false;
@@ -4232,9 +4299,11 @@ void Z3DCompositor::renderGeomsOIT(const std::vector<Z3DBoundedFilter*>& opaqueF
   else if (opaqueFilters.empty()) {
     dispatchTransparent(targetLease, nullptr);
   } else {
-    auto leaseOpaque = m_rendererBase.scratchPool().acquireTempRenderTarget2D(targetSize);
-    // VLOG(1) << "lease acquired";
-    renderOpaqueFilters(opaqueFilters, leaseOpaque, eye);
+    auto [opaque, drawOpaque] = prepareOpaquePass(opaqueFilters, targetSize);
+    auto& leaseOpaque = *opaque;
+    if (drawOpaque) {
+      renderOpaqueFilters(opaqueFilters, leaseOpaque, eye);
+    }
 
     auto leaseTrans = m_rendererBase.scratchPool().acquireTempRenderTarget2D(targetSize);
     // VLOG(1) << "lease acquired";

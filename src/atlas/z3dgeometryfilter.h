@@ -23,8 +23,9 @@ public:
     Z3DBoundedFilter::invalidate(inv);
   }
 
-  // Opt in only when every change to picking geometry invalidates the filter.
-  [[nodiscard]] virtual bool supportsPickingReuse() const
+  // Opt in only for stable geometry. Appearance changes must invalidate the
+  // visible result, and coverage, depth or ID changes must also invalidate picking.
+  [[nodiscard]] virtual bool supportsGeometryReuse() const
   {
     return false;
   }

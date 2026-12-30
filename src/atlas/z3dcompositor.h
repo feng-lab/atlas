@@ -26,7 +26,6 @@
 namespace nim {
 
 class ZVulkanLinearScript;
-struct RendererCPUState;
 
 class Z3DCompositor : public Z3DBoundedFilter
 {
@@ -51,14 +50,14 @@ public:
   {
     m_geometryFilters = filters;
     pickingManager().invalidatePicking();
-    resetVulkanSceneBatchCaches();
+    m_refinement = {};
   }
 
   void setVolumeFilters(const std::vector<Z3DImgFilter*>& filters)
   {
     m_volumeFilters = filters;
     pickingManager().invalidatePicking();
-    resetVulkanSceneBatchCaches();
+    m_refinement = {};
   }
 
   // Debug helpers: save the current output attachments directly to disk.
@@ -134,6 +133,7 @@ Q_SIGNALS:
 
 protected:
   double process(Z3DEye eye) override;
+  void setValid(Z3DEye eye) override;
 
   void updateSize(const glm::uvec2& targetSize) override;
 
@@ -389,17 +389,25 @@ private:
   // monotonic by dropping stale publishes (older render-frame tokens) per eye.
   std::array<uint64_t, 3> m_lastPublishedRenderFrameToken{};
 
-  struct VulkanBatchesCacheKey
+  // Only the opaque inputs to the normal OIT pass can survive between
+  // progressive frames. The lease still belongs to the scratch pool.
+  using OpaqueLease = std::shared_ptr<Z3DScratchResourcePool::RenderTargetLease>;
+  struct OpaqueRefinement
   {
-    glm::uvec2 targetSize{0u, 0u};
-    bool clearAtStart = false;
-    bool drawBackground = false;
+    OpaqueLease target;
+    std::vector<Z3DBoundedFilter*> filters;
+    uint64_t colorGeneration = 0;
+    uint64_t depthGeneration = 0;
+  } m_refinement;
+
+  struct OpaquePass
+  {
+    OpaqueLease target;
+    bool draw;
   };
+  void prepareOpaqueRefinement(const std::vector<Z3DBoundedFilter*>& filters, Z3DEye eye, bool allowReuse);
+  OpaquePass prepareOpaquePass(const std::vector<Z3DBoundedFilter*>& filters, glm::uvec2 size);
 
-  VulkanBatchesCacheKey m_vkSceneBgGeomCacheKey{};
-  std::array<std::shared_ptr<RendererCPUState>, 3> m_vkSceneBgGeomCache{};
-
-  void resetVulkanSceneBatchCaches();
   void advanceVulkanFinalReadbackOwnerRevision();
   void releaseVulkanFinalReadbackMappings();
   void releaseVulkanFinalReadbackMappingsLocked();
