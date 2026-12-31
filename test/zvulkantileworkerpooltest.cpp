@@ -5753,9 +5753,50 @@ void checkCanvasRefinement(Z3DRenderingEngine& engine, Z3DCanvas& canvas, Render
   EXPECT_TRUE(item->sceneTransform().isIdentity());
 #endif
   // Resize has no mouse release. Let the actual event loop resume refinement.
-  EXPECT_TRUE(QTest::qWaitFor(complete, 10000));
+  ASSERT_TRUE(QTest::qWaitFor(complete, 10000));
   if (backend == RenderBackend::Vulkan) {
     auto& compositor = engine.compositor();
+    ASSERT_TRUE(compositor.hasVolumeAndGeometryFilters());
+    compositor.setReadbackCompletionPolicy(ReadbackCompletionPolicy::ReturnAfterSubmit);
+    // Supersede previews without pumping the completion timer between moves.
+    // Release at a different position while the latest update can be deferred.
+    const auto startCamera = engine.camera().get();
+    const auto& renderState = Z3DRenderGlobalState::instance();
+    const auto* renderer = compositor.rendererBase().backend();
+    mouse(QEvent::MouseButtonPress, 120);
+    for (const int x : {128, 136, 144}) {
+      mouse(QEvent::MouseMove, x);
+      // A fast device may have already completed the previous preview.
+      const bool pending = renderer->hasInFlightFrames() && progress.last().at(0).toInt() < 100;
+      const auto token = renderState.currentRenderFrameToken();
+      QCoreApplication::sendPostedEvents(&engine, QEvent::UpdateRequest);
+      if (pending) {
+        EXPECT_EQ(renderState.currentRenderFrameToken(), token);
+      }
+    }
+    const auto lastMove = engine.camera().get().eye();
+    frames.clear();
+    progress.clear();
+    mouse(QEvent::MouseButtonRelease, 152);
+    const auto releasedCamera = engine.camera().get();
+    ASSERT_NE(lastMove, releasedCamera.eye());
+    // Progress can reach 100 before the final readback is ready.
+    const auto published = [&] {
+      return complete() && compositor.lastPublishedRenderFrameToken(MonoEye) == renderState.currentRenderFrameToken();
+    };
+    ASSERT_TRUE(QTest::qWaitFor(published, 10000));
+    QImage released, reference;
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, released));
+
+    compositor.setReadbackCompletionPolicy(ReadbackCompletionPolicy::WaitForCompletion);
+    frames.clear();
+    progress.clear();
+    engine.camera().set(startCamera);
+    engine.camera().set(releasedCamera);
+    ASSERT_TRUE(QTest::qWaitFor(complete, 10000));
+    ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, reference));
+    EXPECT_EQ(released, reference);
+
     compositor.setReadbackCompletionPolicy(ReadbackCompletionPolicy::ReturnAfterSubmit);
     const auto previous = compositor.lastPublishedRenderFrameToken(MonoEye);
     resize({512, 160});
@@ -5810,8 +5851,8 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
   ASSERT_TRUE(setCommandLineOption("atlas_image_block_size", "256"));
   ASSERT_TRUE(setCommandLineOption("atlas_3d_preview_max_dimension", "512"));
   // Strict residency forces synchronous completion even for a submitted preview.
-  const bool asyncResize = backend == RenderBackend::Vulkan && mode == NavigationMode::Smooth;
-  const auto budgetBytes = asyncResize ? 0u : 768u * 1024 * 1024;
+  const bool asyncCanvas = backend == RenderBackend::Vulkan && mode == NavigationMode::Smooth;
+  const auto budgetBytes = asyncCanvas ? 0u : 768u * 1024 * 1024;
   ASSERT_TRUE(setCommandLineOption("atlas_vk_residency_budget_bytes", std::to_string(budgetBytes)));
   QTemporaryDir directory;
   ASSERT_TRUE(directory.isValid());
@@ -5823,6 +5864,12 @@ void runAnalyticInteractiveCameraSmoke(RenderBackend backend,
   const size_t id = doc.imgDoc().loadFile(path, error);
   ASSERT_NE(id, 0u) << error.toStdString();
   doc.imgDoc().setImgChannelColor(id, hiddenFirstChannel ? 1 : 0, col4(255, 255, 255));
+  if (asyncCanvas) {
+    // Exercise moving previews with both volume refinement and geometry.
+    ZSwc swc;
+    swc.addLine({glm::dvec3(1240., 60., -1.), glm::dvec3(1280., 100., -1.)}, 2.);
+    doc.swcDoc().addSwcFromMemory(std::move(swc), QStringLiteral("preview.swc"));
+  }
 
   std::unique_ptr<Z3DCanvas> canvas;
   Z3DRenderingEngine engine(doc);

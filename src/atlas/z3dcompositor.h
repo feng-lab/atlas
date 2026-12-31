@@ -60,6 +60,11 @@ public:
     m_refinement = {};
   }
 
+  [[nodiscard]] bool hasVolumeAndGeometryFilters() const
+  {
+    return !m_volumeFilters.empty() && !m_geometryFilters.empty();
+  }
+
   // Debug helpers: save the current output attachments directly to disk.
   // For Vulkan, downloads from the current ready lease attachments.
   // For OpenGL, uses the GL texture save helpers.

@@ -518,8 +518,8 @@ private:
   void maybeStartVulkanCompletionPolling();
   void stopVulkanCompletionPolling();
   [[nodiscard]] bool shouldDeferVulkanNetworkProcessing() const;
-  void deferRenderUntilVulkanIdle(QEvent::Type deferredType);
-  void maybeKickDeferredRenderAfterVulkanPoll();
+  [[nodiscard]] bool deferVulkanUpdateIfBusy();
+  void postDeferredVulkanUpdateIfReady();
 
   struct FrameProcessResult
   {
@@ -716,12 +716,9 @@ private:
   // Backend switch deferred
   bool m_backendSwitchScheduled = false;
 
-  // When Vulkan readback is non-blocking, we may finish CPU submission while
-  // the GPU is still processing the previous frame. Coalesce additional render
-  // requests by deferring the expensive network processing until the Vulkan
-  // frame executor has capacity (inFlightCount < maxFramesInFlight), then post
-  // a single event to re-run rendering.
-  std::optional<QEvent::Type> m_vkDeferredRenderEventType;
+  // Coalesce preview updates while Vulkan work is in flight. Refinement
+  // requests are tracked separately by m_refinementPending.
+  bool m_vkUpdateDeferred = false;
 
   bool tryApplyView3DForId(size_t id, json::object& settings);
 

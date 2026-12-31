@@ -2860,6 +2860,26 @@ use the list path when opaque depth is present. It matched the previous
 preview and final images exactly. Volume-only draws and the Radeon keep
 the direct resolve. Retest cleared depth before lifting this restriction.
 
+### Camera response during mixed-scene previews
+
+On the M5 Pro, compare with `a02b0015` at 3840 × 2160. Match each
+camera input to its render token and the first Qt paint of that pixmap.
+The table gives medians across eight paired drags per scene in both
+execution orders, with moves at 8 and 16 ms intervals. Display age
+includes the time a view remains on screen between paints. Timing ends
+at Qt paint and excludes monitor presentation.
+
+| 30 GiB volume with geometry | Input to paint (ms) | Mean display age per drag (ms) | Distinct updates/s | Release to final paint (ms) |
+|---|---:|---:|---:|---:|
+| 201 SWCs | 65.0 → 53.1 | 76.9 → 69.1 | 24.0 → 22.1 | 89.1 → 73.0 |
+| Same with 2×2 supersampling | 77.3 → 59.8 | 92.6 → 78.5 | 19.4 → 18.4 | 99.6 → 90.0 |
+| SWCs and translucent meshes | 82.6 → 64.0 | 104.7 → 89.9 | 15.7 → 15.8 | 97.1 → 80.2 |
+
+Coalescing all moving frames reduced opaque geometry throughput from
+59 to 46 updates/s in a separate trial. With the volume alone, waiting
+for the previous preview did little for display age. Restrict the
+policy to progressive views with both volume and geometry filters.
+
 ### Overlap resident DVR texture lookups
 
 On the M5 Pro, nested timestamps inside one Vulkan recording gave

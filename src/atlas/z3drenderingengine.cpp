@@ -2560,7 +2560,7 @@ void Z3DRenderingEngine::init(BackendFallback fallback)
         LOG(ERROR) << "Vulkan completion polling failed (unknown exception)";
         CHECK(false) << "Vulkan completion polling failed (unknown exception).";
       }
-      maybeKickDeferredRenderAfterVulkanPoll();
+      postDeferredVulkanUpdateIfReady();
       if (!backendImpl->hasInFlightFrames()) {
         stopVulkanCompletionPolling();
       }
@@ -2773,6 +2773,9 @@ void Z3DRenderingEngine::onCanvasMotion()
 void Z3DRenderingEngine::resumeCanvasRefinement()
 {
   m_motionTimer->stop();
+  // A pending update can now use the full frame queue. Post it after the
+  // release event so it includes any final camera movement.
+  postDeferredVulkanUpdateIfReady();
   if (m_refinementPending) {
     QCoreApplication::postEvent(this, new QEvent(QEvent::LayoutRequest), Qt::LowEventPriority - 1);
   }
@@ -3749,8 +3752,7 @@ void Z3DRenderingEngine::renderVulkanInteractiveFrame(bool finishProgressiveRend
     QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
     return;
   }
-  if (shouldDeferVulkanNetworkProcessing()) {
-    deferRenderUntilVulkanIdle(QEvent::UpdateRequest);
+  if (deferVulkanUpdateIfBusy()) {
     return;
   }
 
@@ -3872,11 +3874,7 @@ void Z3DRenderingEngine::renderFast(bool stereo)
     QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
     return;
   }
-  if (shouldDeferVulkanNetworkProcessing()) {
-    // Vulkan async readback mode: avoid starting expensive CPU network processing
-    // while the previous presentable frame is still in flight. This coalesces
-    // bursty parameter changes into a single render once the GPU is ready.
-    deferRenderUntilVulkanIdle(QEvent::UpdateRequest);
+  if (deferVulkanUpdateIfBusy()) {
     return;
   }
 
@@ -4500,7 +4498,7 @@ void Z3DRenderingEngine::applyBackendSwitch()
   // Deferred render requests are tied to the previous Vulkan backend state.
   // Drop any queued Vulkan backpressure work before rebuilding backend-owned
   // resources so a stale deferred event cannot fire after the switch.
-  m_vkDeferredRenderEventType.reset();
+  m_vkUpdateDeferred = false;
   VLOG(1) << fmt::format("Switching rendering backend to {}", enumToStringOr(backend, "<unknown>"));
 
   if (backend == RenderBackend::OpenGL) {
@@ -4741,7 +4739,7 @@ void Z3DRenderingEngine::maybeStartVulkanCompletionPolling()
     LOG(ERROR) << "Vulkan completion polling failed (unknown exception)";
     CHECK(false) << "Vulkan completion polling failed (unknown exception).";
   }
-  maybeKickDeferredRenderAfterVulkanPoll();
+  postDeferredVulkanUpdateIfReady();
   if (backendImpl->hasInFlightFrames()) {
     if (!m_vkCompletionPollTimer->isActive()) {
       m_vkCompletionPollTimer->start();
@@ -4798,59 +4796,33 @@ bool Z3DRenderingEngine::shouldDeferVulkanNetworkProcessing() const
     // Backend does not expose an in-flight frame limit; do not apply Vulkan-style backpressure.
     return false;
   }
-  // Defer starting CPU network processing if we'd have to block in beginFrame()
-  // waiting for a frame slot fence. Allow pipelining up to maxFramesInFlight.
-  return inFlight >= maxInFlight;
+  // Avoid queuing a new volume preview behind the previous view's geometry.
+  // Let input accumulate until that work finishes. Single-pass and volume-only
+  // views benefit from keeping the normal pipeline depth.
+  const bool movingPreview = m_motionTimer && m_motionTimer->isActive() && m_progress < 1.0;
+  return inFlight >= maxInFlight || (movingPreview && inFlight != 0u && m_compositor->hasVolumeAndGeometryFilters());
 }
 
-void Z3DRenderingEngine::deferRenderUntilVulkanIdle(QEvent::Type deferredType)
+bool Z3DRenderingEngine::deferVulkanUpdateIfBusy()
 {
-  CHECK(QThread::currentThread() == this->thread()) << "deferRenderUntilVulkanIdle must run on engine thread";
-
-  if (!m_vkDeferredRenderEventType.has_value()) {
-    m_vkDeferredRenderEventType = deferredType;
-  } else if (deferredType == QEvent::UpdateRequest) {
-    // Interactive updates always win over progressive refinement.
-    m_vkDeferredRenderEventType = QEvent::UpdateRequest;
-  } else if (*m_vkDeferredRenderEventType != QEvent::UpdateRequest) {
-    m_vkDeferredRenderEventType = deferredType;
+  // An update that can proceed now also satisfies a previously deferred one.
+  m_vkUpdateDeferred = shouldDeferVulkanNetworkProcessing();
+  if (!m_vkUpdateDeferred) {
+    return false;
   }
-
+  // Polling may immediately post the deferred update. Leave it queued so
+  // higher-priority input can reach the renderer first.
   maybeStartVulkanCompletionPolling();
+  return true;
 }
 
-void Z3DRenderingEngine::maybeKickDeferredRenderAfterVulkanPoll()
+void Z3DRenderingEngine::postDeferredVulkanUpdateIfReady()
 {
-  CHECK(QThread::currentThread() == this->thread())
-    << "maybeKickDeferredRenderAfterVulkanPoll must run on engine thread";
-
-  if (m_shuttingDown.load(std::memory_order_relaxed)) {
+  if (!m_vkUpdateDeferred || m_shuttingDown.load(std::memory_order_relaxed) || shouldDeferVulkanNetworkProcessing()) {
     return;
   }
-  if (!m_vkDeferredRenderEventType.has_value() || !m_vkDevice) {
-    return;
-  }
-  if (!m_globalParas || !m_compositor ||
-      static_cast<RenderBackend>(m_globalParas->renderBackend.associatedData()) != RenderBackend::Vulkan) {
-    return;
-  }
-  auto* backendImpl = m_compositor->rendererBase().backend();
-  if (!backendImpl) {
-    return;
-  }
-
-  const uint32_t inFlight = backendImpl->inFlightCount();
-  const uint32_t maxInFlight = backendImpl->maxFramesInFlight();
-  if (maxInFlight == 0u) {
-    // Backend does not expose an in-flight frame limit; treat as unconstrained.
-    // (This should not happen for Vulkan, but keep the engine backend-agnostic.)
-  } else if (inFlight >= maxInFlight) {
-    return;
-  }
-
-  const QEvent::Type type = *m_vkDeferredRenderEventType;
-  m_vkDeferredRenderEventType.reset();
-  QCoreApplication::postEvent(this, new QEvent(type), Qt::LowEventPriority);
+  m_vkUpdateDeferred = false;
+  QCoreApplication::postEvent(this, new QEvent(QEvent::UpdateRequest), Qt::LowEventPriority);
 }
 
 } // namespace nim

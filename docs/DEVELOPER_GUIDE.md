@@ -608,6 +608,10 @@ Architecture Overview
   or a brief pause. A new move must request a fresh preview even when the compositor is already invalid.
   Keep the idle interval separate from the time allowed for a slow preview. Release can cancel a superseded
   preview immediately. Both that request and any delayed cancellation must target only the original preview.
+  When a moving Vulkan view combines volumes and geometry and still needs refinement, let its GPU work
+  finish before starting another preview. Use the same readiness check for new updates and completion
+  callbacks. Restore normal queue capacity on release or pause. Keep it for single-pass views and for
+  volumes without geometry.
   Publish each resize immediately for input and capture. Display the last completed image at native size
   until the next frame arrives. Finish pending Vulkan previews before replacing their targets and invalidate
   the old picking map until the compositor draws at the new size. Use Qt's nearest-pixel rounding for
