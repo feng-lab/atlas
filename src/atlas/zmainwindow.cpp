@@ -25,6 +25,9 @@
 #include "zsvgview.h"
 #include "zjson.h"
 #include "zscenejsonio.h"
+#include "zvaa3dproject.h"
+#include "zimgdoc.h"
+#include "zswcdoc.h"
 #include "zfileutils.h"
 #include "zmessageboxhelpers.h"
 #include "zmarkdownbrowser.h"
@@ -552,6 +555,49 @@ void ZMainWindow::loadScene()
   }
 }
 
+void ZMainWindow::loadVaa3DProject()
+{
+  const QString path = QFileDialog::getOpenFileName(this,
+                                                    tr("Load Vaa3D Project"),
+                                                    ZDoc::lastOpenedFilePath(),
+                                                    tr("Vaa3D project (*.ano)"));
+  if (path.isEmpty()) {
+    return;
+  }
+  ZDoc::setLastOpenedFilePath(path);
+  auto project = ZVaa3DProject::read(path);
+  const auto load = [&](ZObjDoc& doc, const QString& file) {
+    QString error;
+    if (doc.loadFile(file, error)) {
+      return true;
+    }
+    project.errors << (error.isEmpty() ? tr("Could not load %1.").arg(file) : error.trimmed());
+    return false;
+  };
+
+  bool hasImage = false;
+  for (const auto& image : project.images) {
+    if (load(m_doc->imgDoc(), image)) {
+      hasImage = true;
+    }
+  }
+  // Never leave orphan overlays on an unrelated volume after an image fails.
+  // A bad tracing should not prevent inspection of the other trees.
+  if (hasImage) {
+    for (const auto& swc : project.swcs) {
+      load(m_doc->swcDoc(), swc);
+    }
+  }
+  if (!project.errors.isEmpty()) {
+    showCriticalWithDetails(this,
+                            hasImage ? tr("Only part of the Vaa3D project loaded.")
+                                     : tr("Could not load the Vaa3D project."),
+                            project.errors.join('\n'));
+  } else if (!project.relinked.isEmpty()) {
+    statusBar()->showMessage(tr("Reconnected files beside the Vaa3D project: %1").arg(project.relinked.join(", ")));
+  }
+}
+
 void ZMainWindow::saveScene()
 {
   if (!m_doc->saveAllObjs()) {
@@ -793,6 +839,7 @@ void ZMainWindow::createMenus()
   m_fileMenu->addSeparator();
   m_fileMenu->addAction(m_loadSceneAction);
   m_fileMenu->addAction(m_saveSceneAction);
+  m_fileMenu->addAction(tr("Load Vaa3D Project..."), this, &ZMainWindow::loadVaa3DProject);
   m_fileMenu->addSeparator();
   for (auto act : m_doc->fileActions()) {
     m_fileMenu->addAction(act);

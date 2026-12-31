@@ -4,6 +4,7 @@
 #include "zimgsliceprovider.h"
 #include "zimgblockprovider.h"
 #include "zimgv3draw.h"
+#include "zimgv3dpbd.h"
 #include "zimgometiff.h"
 #include "zimgtiff.h"
 #include "zimgzeisslsm.h"
@@ -43,6 +44,7 @@ ZImgIO& ZImgIO::instance()
 ZImgIO::ZImgIO()
 {
   m_ioFormats[FileFormat::Vaa3DRaw] = std::make_unique<ZImgV3DRaw>();
+  m_ioFormats[FileFormat::Vaa3DPbd] = std::make_unique<ZImgV3DPbd>();
   m_ioFormats[FileFormat::OmeTiff] = std::make_unique<ZImgOmeTiff>();
   m_ioFormats[FileFormat::Tiff] = std::make_unique<ZImgTiff>();
   m_ioFormats[FileFormat::ZeissLsm] = std::make_unique<ZImgZeissLsm>();

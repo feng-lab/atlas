@@ -624,6 +624,7 @@ set(SOURCES
     zgraphicsview.h zgraphicsview.cpp
     zview.h zview.cpp
     zdoc.h zdoc.cpp
+    zvaa3dproject.h zvaa3dproject.cpp
     ztracesettings.h ztracesettings.cpp
     ztracesettingswidget.h ztracesettingswidget.cpp
     zbackgroundtaskmanager.h zbackgroundtaskmanager.cpp

@@ -118,7 +118,9 @@ void ZSwc::load(const QString& filename)
         stringToValue(fieldList[4], node.z);
         stringToValue(fieldList[5], node.radius);
         stringToValue(fieldList[6], node.parentID);
-        nodeMap[node.id] = node;
+        if (!nodeMap.emplace(node.id, node).second) {
+          throw ZException(fmt::format("Duplicate SWC node ID {}", node.id));
+        }
       } else if (!cleanLineView.empty()) {
         throw ZException(fmt::format("Wrong SWC format: {}", line));
       }
@@ -133,6 +135,7 @@ void ZSwc::load(const QString& filename)
 
     std::map<int64_t, Iterator> itMap;
     while (!nodeMap.empty()) {
+      const auto remaining = nodeMap.size();
       auto it = nodeMap.begin();
       while (it != nodeMap.end()) {
         auto parentID = it->second.parentID;
@@ -145,6 +148,10 @@ void ZSwc::load(const QString& filename)
         } else {
           ++it;
         }
+      }
+      if (nodeMap.size() == remaining) {
+        clear();
+        throw ZException(fmt::format("Cycle in SWC parent links, unresolved node {}", nodeMap.begin()->first));
       }
     }
   }

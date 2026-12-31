@@ -211,6 +211,7 @@ enum class FileFormat
   Jpeg = 6,
   JpegXR = 7,
   Png = 8,
+  Vaa3DPbd = 9,
   MetaImage = 10,
   ZeissCZI = 11,
   ITKImage = 12,

@@ -334,7 +334,11 @@ Supported file formats depend on how the wheel/source was built. The
 
 - `Tiff`, `OmeTiff`, `Png`, `Jpeg`, `JpegXR`
 - `ZeissCZI`, `ZeissLsm`, `Leica`, `OpenImageIO`, `BioFormats`
-- `Vaa3DRaw`, `HDF5Img`, `MetaImage`, `ITKImage`
+- `Vaa3DRaw`, `Vaa3DPbd`, `HDF5Img`, `MetaImage`, `ITKImage`
+
+Use `zimg.ZImg("stack.v3dpbd", region=region)` to read a Vaa3D compressed stack.
+The native reader preserves unsigned 8-bit and 16-bit samples. The first read indexes
+the compressed stream. Repeated regions of the same file can then skip unrelated packets.
 
 `BioFormats` requires OME's `bioformats_package.jar`, which is not installed by
 default. Configure an existing jar with

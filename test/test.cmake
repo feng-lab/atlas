@@ -103,6 +103,7 @@ add_gtest_executable(zimgnccpocketffttest)
 add_gtest_executable(zimgncctest)
 add_gtest_executable(zimgometifftest)
 add_gtest_executable(zimgtifftest)
+add_gtest_executable(zimgv3dpbdtest)
 add_gtest_executable(zimgjpegtest)
 add_gtest_executable(zimgopenimageiotest)
 add_gtest_executable(zimgcompressiontest)
@@ -192,6 +193,7 @@ add_atlas_gtest_executable(zvulkanreadbackretirementtest)
 add_atlas_gtest_executable(zvulkandevicesupporttest)
 add_atlas_gtest_executable(zimgometiffpacktest)
 add_atlas_gtest_executable(zimgczioverlaptest)
+add_atlas_gtest_executable(zvaa3dprojecttest)
 
 # Consolidate the heaviest Atlas-linked tests into a single executable to avoid paying
 # the large atlas_lib link cost multiple times. This currently includes:

@@ -160,6 +160,8 @@ private:
 
   void loadScene();
 
+  void loadVaa3DProject();
+
   void saveScene();
 
   static void openNewInstance();

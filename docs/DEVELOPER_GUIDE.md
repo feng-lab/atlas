@@ -293,6 +293,16 @@ Native TIFF And OME-TIFF
 - BigTIFF output is selected automatically for `.ome.tf2/.ome.tf8/.ome.btf` filenames or when the projected full-resolution plus pyramid payload is too large for classic TIFF offsets.
 - Targeted regression coverage lives in `test/zimgtifftest.cpp`, `test/zimgometifftest.cpp`, and `test/zimgometiffpacktest.cpp`; fixtures are generated at runtime for native TIFF tiled/stripped paging, multi-series `TiffData` mapping, multi-file and binary-only metadata resolution, SubIFD pyramid reads, tiled pyramidal writes, and pack overview selection.
 
+### Vaa3D images and projects
+
+[`ZImgV3DPbd`](../src/img/zimgv3dpbd.cpp) serves the viewer, tracing commands and Python.
+Header queries are cheap. The first pixel or tile request validates the complete packet stream
+and builds a sparse index. Each restart needs the preceding value because differences can
+span rows, planes and channels. Workers share checkpoints and keep independent read buffers.
+Keep [Vaa3D project import](USER_GUIDE.md#42-images) explicit because Bio-Formats also uses
+`.ano`. Resolve links relative to the project and preserve SWC coordinates in source voxels.
+See the [tracing roadmap](TRACING_ROADMAP.md) for validation and evaluation.
+
 ### Native CZI mosaics
 
 - At acquisition resolution the highest valid mosaic index (M) wins within each plane and channel.
