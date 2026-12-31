@@ -12,6 +12,8 @@
 #include <set>
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <optional>
 
 namespace nim {
 
@@ -118,6 +120,27 @@ public:
   ZSwc::SwcTreeNode getNodeOfParentRowAndRow(const std::tuple<int, int>& prar) const;
 
   void onTreeNodeSelected(const ZSwc::SwcTreeNode* p, bool append, bool extend);
+
+  enum class ExtensionMethod
+  {
+    Plain,
+    Smart,
+  };
+
+  // On the document thread, snapshot a decomposedNodes() anchor and trace settings. The returned work can
+  // run on a worker without the tree. An unavailable smart source returns no work. No path yields an empty chain.
+  [[nodiscard]] std::function<std::vector<SwcNode>()>
+  prepareExtension(size_t anchorIndex,
+                   const glm::dvec3& center,
+                   double radius,
+                   ExtensionMethod method,
+                   std::optional<size_t> imageId,
+                   size_t channel,
+                   size_t t,
+                   std::optional<double> zRatio = std::nullopt) const;
+
+  // Apply the nonempty preview on the document thread, after verifying the same pack and nodeRevision().
+  void applyExtension(size_t anchorIndex, const std::vector<SwcNode>& chain, ExtensionMethod method);
 
   // neuTube context menu (2D/3D): extend from the single selected node by adding a new child at `center`.
   // Selection behavior matches neuTube: the newly created node becomes the only selected node.
@@ -253,6 +276,8 @@ protected:
 
 private:
   friend class ZSwcEditCommand;
+
+  void extendSelectedNode(const glm::dvec3& center, double radius, ExtensionMethod method, size_t t);
 
   mutable QString m_info;
   QString m_name;

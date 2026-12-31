@@ -15,6 +15,44 @@
 pip install atlas-agent
 ```
 
+## Live tracing from Python
+
+With a local image open in a tracing-enabled Atlas build, use its ID from
+`SceneClient().list_objects().objects`. The Python methods use base-image voxel
+coordinates and zero-based channel, time and node indices. They return protobuf
+messages and propagate gRPC errors. They do not require an LLM key.
+
+```python
+from atlas_agent.scene_rpc import SceneClient, export_trace_swc
+
+client = SceneClient()
+source = {"image_id": image_id, "channel": 0, "time": 0}
+peaks = client.trace_probe(**source, start=start, end=end, threshold=threshold).peaks
+state = client.trace_create(**source, soma=soma_xyz, radius=3.0)
+proposal = client.trace_preview(
+    **source, version=state.version, parent_index=0,
+    target=target_xyz, radius=1.0, method="smart",
+)
+# Inspect proposal.chain before applying this branch.
+state = client.trace_commit(proposal=proposal)
+tree = client.trace_get(
+    tree_id=state.version.tree_id, expected_revision=state.version.revision,
+)
+export_trace_swc(tree, "branch.swc")
+```
+
+Supply `start`, `end`, `soma_xyz` and `target_xyz` as `(x, y, z)` triples.
+Use `method="plain"` for a direct extension. For a smart fit, pass `z_to_xy_ratio`
+only when the Z spacing relative to XY is known and needs an override. This
+affects one proposal and leaves the image metadata and GUI settings unchanged.
+Each new preview replaces the
+previous proposal for that tree. To undo or redo, use
+`state = client.trace_history(version=state.version, action="undo")` or
+`action="redo"`. After an edit, use the returned version and read the tree again
+before reusing node indices. For paged reads, pass `limit` and pin every later
+`offset` to the first page's revision with `expected_revision`. SWC export accepts
+a complete snapshot and creates a new file, leaving existing files untouched.
+
 ## Configuration
 
 The agent requires an OpenAI-compatible API key:

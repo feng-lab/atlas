@@ -14,6 +14,9 @@ namespace nim {
 class ZDoc;
 class ZImgPack;
 class ZSwc;
+class Z3DRenderingEngine;
+
+void initializeTracedSwcView(Z3DRenderingEngine& engine, size_t imageId, size_t treeId, const QString& swcTypeName);
 
 void startSeedTraceInteractive(ZDoc& doc,
                                const QString& actionName,

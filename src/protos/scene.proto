@@ -244,6 +244,14 @@ message KeyInfo {
 message KeysResponse { repeated KeyInfo keys = 1; }
 
 service Scene {
+  // Interactive, target-specific tracing on the live document.
+  rpc TraceProbe(TraceProbeRequest) returns (TracePeaks);
+  rpc TraceCreate(TraceCreateRequest) returns (TraceState);
+  rpc TraceGet(TraceGetRequest) returns (TraceTree);
+  rpc TracePreview(TracePreviewRequest) returns (TraceProposal);
+  rpc TraceCommit(TraceCommitRequest) returns (TraceState);
+  rpc TraceHistory(TraceHistoryRequest) returns (TraceState);
+
   rpc Ping (PingRequest) returns (PingResponse);
   // Return the installation root of the running Atlas instance (for locating
   // bundled schemas/docs/protos). On macOS this is the .app bundle root.
@@ -762,3 +770,125 @@ message GetTimeRequest { uint64 animation_id = 1; }
 
 // Time status
 message TimeStatus { double seconds = 1; double duration = 2; }
+
+// Tracing positions and radii are in the source image's base voxel frame.
+// Indices are only meaningful in the revision that returned them.
+message TraceSource
+{
+  uint64 image_id = 1;
+  uint32 channel = 2;
+  uint32 time = 3;
+}
+
+message TraceProbeRequest
+{
+  TraceSource source = 1;
+  Vec3 start = 2;
+  Vec3 end = 3;
+  double threshold = 4;
+}
+
+message TracePeak
+{
+  Vec3 position = 1;
+  Vec3 voxel = 2;
+  double intensity = 3;
+  double fraction = 4;
+}
+
+message TracePeaks
+{
+  repeated TracePeak peaks = 1;
+}
+
+message TracePoint
+{
+  Vec3 position = 1;
+  double radius = 2;
+  int64 type = 3;
+}
+
+message TraceCreateRequest
+{
+  TraceSource source = 1;
+  Vec3 soma = 2;
+  double radius = 3;
+}
+
+message TraceVersion
+{
+  uint64 tree_id = 1;
+  string revision = 2;
+}
+
+message TraceState
+{
+  TraceVersion version = 1;
+  uint64 node_count = 2;
+  bool can_undo = 3;
+  bool can_redo = 4;
+  optional uint64 selected_index = 5;
+}
+
+message TraceGetRequest
+{
+  uint64 tree_id = 1;
+  string expected_revision = 2;
+  uint64 offset = 3;
+  uint64 limit = 4; // zero means all remaining nodes
+}
+
+message TraceNode
+{
+  uint64 index = 1;
+  optional uint64 parent_index = 2; // absent for roots
+  TracePoint point = 3;
+}
+
+message TraceTree
+{
+  TraceState state = 1;
+  repeated TraceNode nodes = 2;
+}
+
+message TracePreviewRequest
+{
+  TraceVersion version = 1;
+  TraceSource source = 2;
+  optional uint64 parent_index = 3;
+  Vec3 target = 4;
+  double radius = 5;
+  enum Method
+  {
+    UNSPECIFIED = 0;
+    PLAIN = 1;
+    SMART = 2;
+  }
+  Method method = 6;
+  optional double z_to_xy_ratio = 7; // SMART only, overrides spacing for this proposal
+}
+
+message TraceProposal
+{
+  TraceVersion version = 1;
+  string proposal_id = 2;
+  repeated TracePoint chain = 3; // ordered away from parent, excludes parent
+}
+
+message TraceCommitRequest
+{
+  TraceVersion version = 1;
+  string proposal_id = 2;
+}
+
+message TraceHistoryRequest
+{
+  TraceVersion version = 1;
+  enum Action
+  {
+    UNSPECIFIED = 0;
+    UNDO = 1;
+    REDO = 2;
+  }
+  Action action = 2;
+}

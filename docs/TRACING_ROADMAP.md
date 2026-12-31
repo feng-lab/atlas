@@ -2,7 +2,8 @@
 
 **Goal.** Determine whether an agent using Atlas can reconstruct a neuron as accurately as
 an independent human tracer and reduce the time a reviewer spends correcting the result.
-Measure the value of the agent against Atlas Auto Trace on the same images.
+Prioritize interactive reconstruction of a selected neuron in a volume with multiple
+neurons. Use Auto Trace as a separate comparison where its target is well defined.
 
 ## Starting point
 
@@ -63,51 +64,123 @@ as from losslessly converted V3DRAW. Dense tracing yielded 525 and 239 nodes res
 both with five roots. Reseeding an existing branch can change node order without changing
 the graph. No reference tracings were supplied to the tracer.
 
-## 2. Establish a blind baseline next
+## 2. Image-only Auto Trace baseline
 
-Keep a private evaluator manifest with image identity, spacing, target neuron, annotation
-origin and quality flags. Distinguish algorithm output, edits of the same draft and independent
-traces. Lock development and held-out groups before tuning. Group related specimens together
-and reserve entire acquisition sources where practical. Record all exclusions and failures.
+The development pilot covers 12 images from six collections, two per collection.
+Ten are 8-bit and two are 16-bit. The split leaves 48 more images from the same
+sources for development and reserves 102 images (101 unique signals) from other
+acquisition groups. The two short files stay excluded. Keep the split, file hashes,
+target rule, candidate versions and calibration sources in a private evaluator manifest.
 
-Give the agent a separate workspace with anonymized images, approved metadata and its own
-predictions. Withhold ANOs, SWCs, revealing names, reference overlays and per-case scores.
-Freeze each prediction before scoring. Report image-only and human-seeded runs separately.
-For ambiguous multi-neuron images, define a common target selection rule before running.
+Run full-volume Auto Trace at level, channel and time zero, without a seed or reference
+crop. The target is every visible neuron. Use the per-image Z/XY ratio where documented
+(eight stacks), otherwise assume one for tracing. Save the command, configuration,
+wall time and peak resident memory. Freeze the SWC and verify its checksum before scoring.
+Do not give the tracer or agent ANOs, original filenames, reference overlays or scores.
 
-Start with a proposed 12 development stacks spanning bit depths, anisotropy, signal quality,
-crossings, sparse branches and dense arbors. Save the unedited [Auto Trace](USER_GUIDE.md)
-result, parameters, runtime and peak memory. Exercise the [blocked tracer](Atlas_Blocked_Auto_Trace.md)
-on large inputs. Unit-test scoring with identical, resampled, shifted, disconnected and
-wrongly joined trees, including two trees with the same points and different connectivity.
+### Scoring a pair
+
+Run the [offline scorer](../util/benchmark/score_tracing.py) from the repository root.
+NumPy and SciPy are only needed for evaluation.
+
+```sh
+uv run --no-project --with numpy --with scipy python util/benchmark/score_tracing.py reference.swc prediction.swc --tolerance 2
+uv run --no-project --with numpy --with scipy python -m unittest util.benchmark.test_score_tracing
+```
+
+Use seven-column SWCs in the same coordinate frame. By default distances are in voxels.
+For a calibrated pair, pass `--spacing X Y Z` and a tolerance in the same physical units.
+The scorer preserves XYZ and ignores radius. Precision measures the fraction of predicted
+length within tolerance of any reference segment. Recall reverses the comparison. Intersect
+each edge with the neighborhoods of nearby segments and take the union of covered intervals.
+This avoids dependence on node sampling density. A missing denominator gives JSON `null`.
+F1 is zero if only one tree has positive length and undefined if neither does.
+
+Match degree-one tips only if each is the other's unique nearest tip within tolerance.
+Count tip pairs connected in both trees, split in the prediction or joined in the prediction.
+Within shared components with at least four matches, compare how internal edges partition
+the matched tips. This detects wrong turns at a crossing even when all centerlines coincide.
+Always report the number of matched tips and the subset supporting partition comparisons.
+Zero disagreements with no corresponding tips provide no evidence about connectivity.
+
+### Development results
+
+All 12 dense runs produced valid SWCs. Compare each with every eligible distinct version
+(22 total), take the median for each image, then the median across images. Use unshifted
+voxel coordinates. The primary tolerance of two voxels and the sensitivity checks are
+descriptive choices, without an established biological acceptance threshold.
+
+| Tolerance | Precision | Recall | F1 |
+| --- | ---: | ---: | ---: |
+| 1 voxel | 0.279 | 0.392 | 0.274 |
+| 2 voxels | 0.537 | 0.698 | 0.517 |
+| 4 voxels | 0.699 | 0.858 | 0.732 |
+
+At two voxels, only four of 22 comparisons, spanning two images, supported internal
+branch comparisons. Five reference files consist of separate unbranched paths. Treating
+identical positions as connected would turn 1,398 components into nine. Keep the original
+links and flag these files for review. Coincident endpoints can also belong to different
+neurons. Across the collection, 85 of 147 paired targets have a sorting header naming the
+other version as a source. No pair has verified independent human authorship.
+
+The largest pilot stack (2048 × 2048 × 140) took 167 s and 6.2 GiB peak RSS in dense mode.
+The [blocked tracer](Atlas_Blocked_Auto_Trace.md) visited all four blocks, took 181 s and
+peaked at 7.5 GiB. F1 at two voxels was 0.382 dense and 0.359 blocked. This single pair
+does not establish the memory crossover for larger volumes.
 
 ## 3. Measure what the agent adds
 
-For each pilot stack compare Auto Trace alone, Auto Trace with agent correction and a
-seeded agent reconstruction. Give the comparison arms the same target information.
-Use existing CLI tracing, [Python region reads](../python/zimg/README.md) and
-[Atlas views](SCENE_SERVER.md) first. Keep a log of actions, rejected edits and elapsed time.
+Two exploratory runs used the smallest dense tree by node count at each bit depth.
+Separate agents received the anonymized signal, calibration metadata and dense output.
+Each had four minutes to inspect and correct the SWC with Atlas Python image access.
+The 8-bit edit added two arms and raised two-voxel F1 from 0.505 to 0.539. The 16-bit edit
+bridged fragments and restored a branch, raising F1 from 0.816 to 0.844. Both improved
+precision and recall against every available version at all three distances. These are
+selected development examples. The evaluator and agents shared a machine and no human
+reviewer adjudicated the edits.
 
-1. Inspect the whole volume and the provisional tree. Prioritize unexplained signal,
-   abrupt endings, uncertain joins, crossings and detached components.
-2. Request a local image with and without the candidate overlay. Inspect XY, XZ and YZ,
-   adjacent slices and an oblique view as needed. Return the transform to base voxels.
-3. Request a seeded branch or point-to-point path. Let the native tracer fit the centerline
-   and radii. Compare alternatives and check for unsupported links or duplicate branches.
-4. Accept, reject or flag the proposal for review. Preserve undo and the previous revision.
-   Stop at a fixed budget and save an SWC plus the unresolved locations.
+### Live tracing pilot
 
-**Done when** every pilot case has a result or an explicit failure, and a paired report
-shows which corrections helped, which hurt and where time went. Use those failures to
-select the smallest useful additions to [the agent tools](AGENTS_GUIDE.md).
+The [Scene RPC](SCENE_SERVER.md#interactive-neuron-tracing) lets an agent inspect a
+volume and extend one tree without a prior reconstruction. Use a second view or a
+depth slab to test possible connections before attaching a branch. The agent chooses
+the parent, depth and waypoint. It can accept the straight segment, inspect a fitted
+alternative, or leave the location unresolved.
 
-## 4. Improve the tools and test human-level performance
+On a synthetic crossing the dimmer target and brighter distractor peak at Z 40 and 88.
+Replaying the previous image-only waypoints as straight segments reproduced the target
+centerline. Fitted segments gave 0.975 F1 at one voxel and 1.000 at two. All four endpoints
+and the internal split matched. Neither path overlapped the distractor at two voxels.
+This tests execution with known waypoints. It does not measure independent target selection.
 
-Reuse an open image and versioned tree across requests where repeated loading dominates.
-Expose local views, neighborhood queries, seed or extend, reversible connect or detach,
-and edit previews through the same core as interactive tracing. Report changed nodes and
-edges, no-op reasons and stale revisions. Validate edits for cycles and invalid parents.
-Require a measurable improvement on development cases before expanding the interface.
+On a three-channel, 2014 × 4890 × 99 stack, an image-guided pilot followed a soma and
+seven waypoints on one thick trunk in Channel 2. Depth probes and clipped views separated
+the trunk from a near fiber. The reference was available for channel and coordinate
+checks and for evaluation. Waypoints came from the rendered image and probes.
+
+The stack reports unit spacing. The 31 source files suggest a Z/XY ratio of 5.047.
+Weighting Z by that estimate, the share of the proposed length within five XY voxel
+units of the reference was 83.8% for straight segments, 69.4% for default fitting and
+75.1% with the inferred ratio supplied to the fitter. At unit weighting all three
+measured 95.8%. Only about 1% of the reference was covered. The thick trunk and this
+sensitivity to calibration limit what can be inferred about thin branches.
+
+With the same seven fixed parent and target pairs in both orders, median preview times
+were 758 and 760 ms at unit spacing and 105 and 106 ms with the inferred ratio.
+The native fitter restricts the Z search at high anisotropy. Use independently
+supported spacing, since that restriction can also exclude a legitimate path.
+
+### Next evaluation
+
+Start with a fresh, blinded agent on a different branch. Provide a marked target
+and an open image. Keep the reference, earlier captures and scores separate. Record
+time spent choosing views, finding depth, fitting, checking attachments and undoing
+edits. Inspect the path between the matched endpoints for every disputed connection.
+Flag uncertain crossings for review. Compare with the same target and budget on the
+12 development stacks before broadening the editing tools. Keep whole-volume
+reconstruction scores separate from single-target and partial-path evaluations.
+
+## 4. Test human-level performance
 
 Measure length-weighted centerline precision and recall, missed branches, false joins,
 fragmentation and a connectivity score such as [DIADEM](https://diadem.janelia.org/metric.html)

@@ -4,7 +4,7 @@
 #include "zoptionparameter.h"
 #include "zwidgetsgroup.h"
 
-#include <QPointer>
+#include <optional>
 
 namespace nim {
 
@@ -57,6 +57,19 @@ public:
   // Re-evaluate the absolute span using current mode/pins/normalized for new bounds.
   void applyBounds(double min, double max);
 
+  // Explicit world-space edits override the binding on each supplied endpoint.
+  // An omitted endpoint retains its value and any active edge pin.
+  struct WorldSpan
+  {
+    std::optional<double> lower;
+    std::optional<double> upper;
+  };
+  [[nodiscard]] bool canSetWorldSpan(const WorldSpan& span) const;
+  void setWorldSpan(const WorldSpan& span);
+
+  // Restore the full range and follow both edges on future bounds changes.
+  void clearCut();
+
   // ZParameter interface
 
 public:
@@ -87,6 +100,10 @@ public:
     return obj;
   }
 
+Q_SIGNALS:
+  void rangeEditorsEnabled(bool lower, bool upper);
+  void spanChanged(double lower, double upper);
+
 protected:
   void reapplyBinding();
   // Reconcile absolute span on every set based on mode and current bounds.
@@ -105,15 +122,6 @@ private:
   ZBoolParameter m_pinLower; // TrackEdges: pin lower to min
   ZBoolParameter m_pinUpper; // TrackEdges: pin upper to max
   ZDoubleSpanParameter m_normalized; // Normalized fractions [0,1]
-
-  // Range row widget created in actualCreateWidget(). Used to disable the
-  // absolute range editor in modes where it is derived (Normalized) or fully
-  // pinned (Track Edges with both endpoints pinned) to avoid confusing
-  // "no effect" edits.
-  QPointer<QWidget> m_rangeRowWidget;
-  QPointer<QWidget> m_rangeLowerEditorWidget;
-  QPointer<QWidget> m_rangeUpperEditorWidget;
-  QPointer<QWidget> m_rangeSpanSliderWidget;
 };
 
 } // namespace nim

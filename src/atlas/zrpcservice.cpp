@@ -1,6 +1,6 @@
 #include "zrpcservice.h"
 
-#include "scene.grpc.pb.h"
+#include "zrpctraceservice.h"
 #include "zservicemanager.h"
 #include "zlog.h"
 #include "z3dviewsettingparamops.h"
@@ -34,7 +34,6 @@ using grpc::ServerBuilder;
 using grpc::ServerContext;
 using grpc::Status;
 
-using atlas::rpc::Scene;
 using atlas::rpc::PingRequest;
 using atlas::rpc::PingResponse;
 using atlas::rpc::Empty;
@@ -487,12 +486,12 @@ static google::protobuf::Value jsonToPb(const json::value& jv)
 } // namespace
 
 // Scene service bound to app UI context
-class SceneServiceImpl final : public Scene::Service
+class SceneServiceImpl final : public ZRpcTraceService
 {
 public:
   explicit SceneServiceImpl(ZRpcUiDispatcher* uiDispatcher, std::string_view appVersion)
-    : m_appVersion(appVersion)
-    , m_uiDispatcher(uiDispatcher)
+    : ZRpcTraceService(uiDispatcher)
+    , m_appVersion(appVersion)
     , m_taskManager(uiDispatcher)
   {
     CHECK(!m_appVersion.empty());
@@ -3660,11 +3659,6 @@ public:
   }
 
 private:
-  [[nodiscard]] ZRpcUiDispatcher* uiDispatcher() const
-  {
-    return m_uiDispatcher;
-  }
-
   static void fillTaskStatus(const ZRpcTaskSnapshot& snap, TaskStatus* out)
   {
     CHECK(out);
@@ -3720,7 +3714,6 @@ private:
   }
 
   std::string_view m_appVersion;
-  ZRpcUiDispatcher* m_uiDispatcher = nullptr; // non-owning
   ZRpcTaskManager m_taskManager;
 };
 

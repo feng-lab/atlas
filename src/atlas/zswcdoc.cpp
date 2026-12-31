@@ -1,5 +1,7 @@
 #include "zswcdoc.h"
 
+#include <QUuid>
+
 #include "zexception.h"
 #include "zlog.h"
 #include "ztheme.h"
@@ -24,6 +26,15 @@ ZSwcDoc::ZSwcDoc(ZDoc& doc)
 size_t ZSwcDoc::addSwcFromMemory(ZSwc tree, const QString& path)
 {
   return addSwc(std::move(tree), path);
+}
+
+size_t ZSwcDoc::addUnsavedTrace(ZSwc tree)
+{
+  // A writable extension would silently direct the first Save to a temporary file.
+  const QString name = tr("Untitled trace %1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8));
+  const size_t id = addSwc(std::move(tree), name);
+  swcPack(id).undoStack()->resetClean();
+  return id;
 }
 
 bool ZSwcDoc::save(size_t id)

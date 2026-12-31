@@ -233,6 +233,8 @@ set(protobuf_PROTOC_EXE protobuf::protoc) # for protobuf_generate
 protobuf_generate(LANGUAGE cpp APPEND_PATH PROTOC_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR} OUT_VAR PROTO_SRCS PROTOS ${PROTOS})
 grpc_generate_cpp(GRPC_SRCS GRPC_HDRS ${CMAKE_CURRENT_BINARY_DIR} ${PROTOS})
 set_property(SOURCE ${PROTO_SRCS} ${GRPC_SRCS} PROPERTY SKIP_AUTOGEN ON)
+# Generate RPC headers before Qt scans dependent classes, including incremental schema changes.
+add_custom_target(atlas_rpc_protos DEPENDS ${PROTO_SRCS} ${GRPC_SRCS})
 
 #find_package(HDF5 REQUIRED COMPONENTS C CXX static
 #             PATHS ${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/build NO_DEFAULT_PATH)
@@ -868,6 +870,7 @@ set(SOURCES
     zimgprocessdialog.cpp zimgprocessdialog.h
     zservicemanager.cpp zservicemanager.h
     zrpcservice.cpp zrpcservice.h
+    zrpctraceservice.cpp zrpctraceservice.h
     zrpcuidispatcher.cpp zrpcuidispatcher.h
     zrpctaskmanager.cpp zrpctaskmanager.h
     zscenejsonio.cpp zscenejsonio.h
@@ -1101,6 +1104,7 @@ if (ATLAS_USE_MSVC_LIBRARY_SPLIT)
   add_library(atlas_core_support STATIC
               ${CSVPARSER_SOURCES}
               ${PROTO_SRCS} ${GRPC_SRCS})
+  add_dependencies(atlas_core_support atlas_rpc_protos)
   target_link_libraries(atlas_core_support PRIVATE atlas_core_deps atlas_core_private_includes)
 
   # Partition internal core sources by the 2nd character of the basename (`z*`) to keep
@@ -1123,6 +1127,7 @@ if (ATLAS_USE_MSVC_LIBRARY_SPLIT)
   add_library(atlas_core_n_p STATIC ${ATLAS_CORE_SOURCES_N_P})
   target_link_libraries(atlas_core_n_p PRIVATE atlas_core_deps atlas_core_private_includes)
   add_library(atlas_core_q_r STATIC ${ATLAS_CORE_SOURCES_Q_R})
+  add_dependencies(atlas_core_q_r atlas_rpc_protos)
   target_link_libraries(atlas_core_q_r PRIVATE atlas_core_deps atlas_core_private_includes)
   add_library(atlas_core_s_z STATIC ${ATLAS_CORE_SOURCES_S_Z})
   target_link_libraries(atlas_core_s_z PRIVATE atlas_core_deps atlas_core_private_includes)
@@ -1162,6 +1167,7 @@ else ()
               ${ATLAS_SOURCES_NO_MAIN}
               ${PROTO_SRCS} ${GRPC_SRCS})
 
+  add_dependencies(atlas_lib atlas_rpc_protos)
   target_include_directories(atlas_lib
     PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}

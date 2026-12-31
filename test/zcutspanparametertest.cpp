@@ -8,6 +8,97 @@
 
 using namespace nim;
 
+TEST(ZCutSpanParameterTest, WorldSpanReplacesPinnedAndNormalizedCutsInOneUpdate)
+{
+  ZCutSpanParameter cut("Global X Cut");
+  cut.applyBounds(0., 100.);
+  ASSERT_TRUE(cut.pinLower() && cut.pinUpper());
+  std::vector<glm::vec2> edits;
+  QObject::connect(&cut, &ZParameter::valueChanged, [&] {
+    edits.push_back(cut.get());
+  });
+
+  cut.setWorldSpan({10., 20.});
+  EXPECT_EQ(cut.mode(), ZCutSpanParameter::Mode::Absolute);
+  EXPECT_FALSE(cut.pinLower());
+  EXPECT_FALSE(cut.pinUpper());
+  ASSERT_EQ(edits.size(), 1u);
+  EXPECT_EQ(edits.back(), glm::vec2(10.f, 20.f));
+
+  cut.setNormalized({0.25, 0.5});
+  cut.setMode(ZCutSpanParameter::Mode::Normalized);
+  ASSERT_EQ(cut.get(), glm::vec2(25.f, 50.f));
+  edits.clear();
+  cut.setWorldSpan({75., 90.});
+  EXPECT_EQ(cut.mode(), ZCutSpanParameter::Mode::Absolute);
+  ASSERT_EQ(edits.size(), 1u);
+  EXPECT_EQ(edits.back(), glm::vec2(75.f, 90.f));
+  cut.applyBounds(-50., 200.);
+  EXPECT_EQ(cut.get(), glm::vec2(75.f, 90.f));
+}
+
+TEST(ZCutSpanParameterTest, SinglePlanePreservesOppositePinAndOmittedAxisKeepsBinding)
+{
+  ZCutSpanParameter cut("Global Y Cut");
+  cut.applyBounds(0., 100.);
+  cut.setWorldSpan({30., std::nullopt});
+  EXPECT_FALSE(cut.pinLower());
+  EXPECT_TRUE(cut.pinUpper());
+  cut.applyBounds(-10., 110.);
+  EXPECT_EQ(cut.get(), glm::vec2(30.f, 110.f));
+
+  cut.clearCut();
+  cut.setWorldSpan({std::nullopt, 60.});
+  EXPECT_TRUE(cut.pinLower());
+  EXPECT_FALSE(cut.pinUpper());
+  cut.applyBounds(-20., 120.);
+  EXPECT_EQ(cut.get(), glm::vec2(-20.f, 60.f));
+
+  cut.setMode(ZCutSpanParameter::Mode::Normalized);
+  cut.setNormalized({0.25, 0.75});
+  const auto before = cut.jsonValue();
+  cut.setWorldSpan({});
+  EXPECT_EQ(cut.jsonValue(), before);
+  cut.setWorldSpan({50., std::nullopt});
+  EXPECT_EQ(cut.get(), glm::vec2(50.f, 85.f));
+}
+
+TEST(ZCutSpanParameterTest, ClearRestoresDefaultBindingFromNormalizedAndAbsolute)
+{
+  ZCutSpanParameter cut("Global Z Cut");
+  cut.applyBounds(0., 100.);
+  cut.setMode(ZCutSpanParameter::Mode::Normalized);
+  cut.setNormalized({0.25, 0.75});
+  cut.clearCut();
+  EXPECT_EQ(cut.mode(), ZCutSpanParameter::Mode::TrackEdges);
+  EXPECT_TRUE(cut.pinLower() && cut.pinUpper());
+  EXPECT_EQ(cut.normalized(), glm::dvec2(0., 1.));
+  EXPECT_EQ(cut.get(), cut.range());
+
+  cut.setWorldSpan({10., 20.});
+  cut.clearCut();
+  cut.applyBounds(-50., 200.);
+  EXPECT_EQ(cut.get(), glm::vec2(-50.f, 200.f));
+}
+
+TEST(ZCutSpanParameterTest, WorldSpanRejectsCrossedAndDisjointRangesButAllowsMarginsAndSlices)
+{
+  ZCutSpanParameter cut("Global X Cut");
+  cut.applyBounds(0., 100.);
+  cut.setWorldSpan({20., 40.});
+  EXPECT_FALSE(cut.canSetWorldSpan({50., std::nullopt}));
+  EXPECT_FALSE(cut.canSetWorldSpan({std::nullopt, 10.}));
+  EXPECT_FALSE(cut.canSetWorldSpan({110., 120.}));
+  EXPECT_FALSE(cut.canSetWorldSpan({-20., -10.}));
+  EXPECT_EQ(cut.get(), glm::vec2(20.f, 40.f));
+  ASSERT_TRUE(cut.canSetWorldSpan({-20., 70.}));
+  cut.setWorldSpan({-20., 70.});
+  EXPECT_EQ(cut.get(), glm::vec2(0.f, 70.f));
+  ASSERT_TRUE(cut.canSetWorldSpan({50., 50.}));
+  cut.setWorldSpan({50., 50.});
+  EXPECT_EQ(cut.get(), glm::vec2(50.f, 50.f));
+}
+
 TEST(ZCutSpanParameterTest, SetValueSameAsCopiesBindingFields)
 {
   ZCutSpanParameter src("Global X Cut", glm::vec2(0.0f, 0.0f), 0.0f, 0.0f);

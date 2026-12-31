@@ -1,0 +1,319 @@
+"""Compare two SWC forests in a common coordinate frame (NumPy and SciPy).
+
+Measure the fraction of each centerline inside the other one's tolerance
+neighborhood. Report connectivity only where corresponding terminals can
+be identified. See docs/TRACING_ROADMAP.md for interpretation and limits.
+"""
+
+import argparse
+import json
+import math
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from itertools import chain
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+
+@dataclass
+class Forest:
+    xyz: np.ndarray
+    parents: list[int]
+    components: list[int]
+    leaves_first: list[int]
+    tips: list[int]
+
+    @classmethod
+    def read(cls, path, spacing):
+        rows = {}
+        with Path(path).open(encoding="utf-8-sig") as stream:
+            for number, line in enumerate(stream, 1):
+                fields = line.partition("#")[0].split()
+                if not fields:
+                    continue
+                if len(fields) != 7:
+                    raise ValueError(
+                        f"{path}, line {number}: expected seven SWC fields"
+                    )
+                try:
+                    node, _kind = map(int, fields[:2])
+                    x, y, z, radius = map(float, fields[2:6])
+                    parent = int(fields[6])
+                    if node <= 0 or node in rows:
+                        raise ValueError("nonpositive or duplicate node ID")
+                    if radius < 0 or not all(map(math.isfinite, (x, y, z, radius))):
+                        raise ValueError("invalid position or radius")
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{path}, line {number}: invalid SWC ({exc})"
+                    ) from exc
+                rows[node] = ((x, y, z), parent)
+
+        index = {key: i for i, key in enumerate(rows)}
+        xyz = np.array([p for p, _ in rows.values()], dtype=float).reshape(-1, 3)
+        parents = []
+        for node, (_, parent) in rows.items():
+            if parent != -1 and parent not in index:
+                raise ValueError(f"{path}: missing parent {parent} of node {node}")
+            parents.append(index.get(parent, -1))
+
+        # Topological traversal handles out-of-order rows and arbitrarily deep trees.
+        children = Counter(p for p in parents if p != -1)
+        tips = [i for i, p in enumerate(parents) if children[i] + (p != -1) == 1]
+        order = [i for i in range(len(rows)) if not children[i]]
+        for i in order:
+            parent = parents[i]
+            if parent != -1:
+                children[parent] -= 1
+                if not children[parent]:
+                    order.append(parent)
+        if len(order) != len(rows):
+            raise ValueError(f"{path}: cyclic SWC parent links")
+        components = [-1] * len(rows)
+        for i in reversed(order):
+            parent = parents[i]
+            components[i] = i if parent == -1 else components[parent]
+        return cls(xyz * spacing, parents, components, order, tips)
+
+    def segments(self):
+        parent = np.array(self.parents, dtype=int)
+        start = self.xyz[parent != -1]
+        vector = self.xyz[parent[parent != -1]] - start
+        length = np.linalg.norm(vector, axis=1)
+        # Coincident nodes still have distinct identities in the topology.
+        keep = length > 0
+        return start[keep], vector[keep], length[keep]
+
+    def splits(self, labels):
+        """Internal edges of the tree induced by these matched tips, ignoring root and subdivisions."""
+        mask = {node: 1 << i for i, node in enumerate(labels)}
+        all_tips = (1 << len(labels)) - 1
+        result = set()
+        for node in self.leaves_first:
+            if node not in mask:
+                continue
+            side = mask.pop(node)
+            if 2 <= side.bit_count() <= len(labels) - 2:
+                result.add(min(side, all_tips ^ side))
+            parent = self.parents[node]
+            if parent != -1:
+                mask[parent] = mask.get(parent, 0) | side
+        return result
+
+
+def _dot(a, b):
+    return np.einsum("ij,ij->i", a, b)
+
+
+def _roundoff(scale):
+    # Allow one ulp per independently scaled position at inclusive boundaries.
+    return 2 * np.spacing(scale)
+
+
+def _ball(offset, velocity, radius_squared):
+    """Intervals of t with |offset + t velocity|² <= radius_squared."""
+    speed_squared = _dot(velocity, velocity)
+    moving = speed_squared > 0
+    divisor = np.where(moving, speed_squared, 1.0)
+    middle = -_dot(offset, velocity) / divisor
+    closest = offset + middle[:, None] * velocity
+    gap = radius_squared - _dot(closest, closest)
+    width = np.sqrt(np.maximum(gap, 0) / divisor)
+    lo = np.where(moving, middle - width, -np.inf)
+    hi = np.where(moving, middle + width, np.inf)
+    return np.where(gap >= 0, lo, np.inf), np.where(gap >= 0, hi, -np.inf)
+
+
+def _capsule(offset, direction, axis, radius, roundoff=0.0):
+    """Intersect lines with the two end balls and finite cylinder of paired target edges."""
+    left, right = _ball(offset, direction, radius**2)
+    far_left, far_right = _ball(offset - axis, direction, radius**2)
+
+    # For x = offset + t direction the cylinder requires both
+    # |x × axis|² <= r² |axis|² and 0 <= x · axis <= |axis|².
+    # Keep the original vectors. Normalizing oblique parallel segments can
+    # round an entire edge just outside an inclusive tolerance boundary.
+    squared = _dot(axis, axis)
+    radial = np.cross(offset, axis)
+    drift = np.cross(direction, axis)
+    lo, hi = _ball(radial, drift, radius**2 * squared)
+    # Scaling both endpoints by decimal voxel sizes can move an entire
+    # parallel edge outside the cylinder by a few ulps. Accept the full
+    # radial interval if both ends are within rounding error (convexity).
+    # Inflating the radius everywhere would give point tangencies length.
+    limit = (radius + roundoff) ** 2 * squared
+    end = radial + drift
+    inside = (_dot(radial, radial) <= limit) & (_dot(end, end) <= limit)
+    lo, hi = np.where(inside, 0.0, lo), np.where(inside, 1.0, hi)
+    speed = _dot(direction, axis)
+    position = _dot(offset, axis)
+    moving = speed != 0
+    scale = np.where(moving, speed, 1.0)
+    a, b = -position / scale, (squared - position) / scale
+    lo = np.where(moving, np.maximum(lo, np.minimum(a, b)), lo)
+    hi = np.where(moving, np.minimum(hi, np.maximum(a, b)), hi)
+    valid = (lo <= hi) & (moving | ((position >= 0) & (position <= squared)))
+    # A capsule is convex, so all nonempty pieces form one interval.
+    return (
+        np.minimum(np.minimum(left, far_left), np.where(valid, lo, np.inf)),
+        np.maximum(np.maximum(right, far_right), np.where(valid, hi, -np.inf)),
+    )
+
+
+def _coverage(source, target, tolerance):
+    """Sum interval unions on each source edge. Overlapping target edges count once."""
+    start, vector, length = source
+    other, delta, extent = target
+    if not len(length) or not len(extent):
+        return 0.0
+    # If segments approach within r, their midpoints are at most
+    # r + (length1 + length2)/2 apart. Group by scale so one long edge
+    # cannot inflate every query. No candidate count cutoff.
+    centers = other + delta / 2
+    bins = np.frexp(extent)[1]
+    groups = []
+    for scale in np.unique(bins):
+        rows = np.flatnonzero(bins == scale)
+        groups.append((rows, cKDTree(centers[rows]), extent[rows].max() / 2))
+    mid = start + vector / 2
+    matched = 0.0
+    # Batch only temporary candidate arrays. Every source edge is visited.
+    for begin in range(0, len(start), 1024):
+        batch = slice(begin, begin + 1024)
+        intervals = []
+        for rows, tree, half in groups:
+            bound = length[batch] / 2 + half + tolerance
+            margin = _roundoff(abs(mid[batch]).max(axis=1) + bound)
+            candidates = tree.query_ball_point(mid[batch], bound + margin)
+            counts = np.fromiter(map(len, candidates), dtype=int)
+            if not counts.any():
+                continue
+            i = np.repeat(np.arange(begin, begin + len(counts)), counts)
+            j = rows[np.fromiter(chain.from_iterable(candidates), dtype=np.intp)]
+            scale = np.maximum(abs(start[i]), abs(other[j])).max(axis=1)
+            lo, hi = _capsule(
+                start[i] - other[j],
+                vector[i],
+                delta[j],
+                tolerance,
+                _roundoff(scale + length[i] + extent[j] + tolerance),
+            )
+            lo, hi = np.maximum(lo, 0.0), np.minimum(hi, 1.0)
+            keep = lo < hi
+            intervals.extend(
+                zip(i[keep].tolist(), lo[keep].tolist(), hi[keep].tolist())
+            )
+        previous = None
+        end = 0.0
+        for edge, lo, hi in sorted(intervals):
+            if edge != previous:
+                previous, end = edge, 0.0
+            if hi > end:
+                matched += (hi - max(end, lo)) * length[edge]
+                end = hi
+    return float(min(matched, length.sum()))
+
+
+def _nearest(a, b, tolerance):
+    """Only unique nearest neighbors inside the threshold can establish identity."""
+    if not a.tips or not b.tips:
+        return {}
+    points = a.xyz[a.tips]
+    distance, neighbor = cKDTree(b.xyz[b.tips]).query(points, k=2)
+    roundoff = _roundoff(abs(points).max(axis=1) + tolerance)
+    return {
+        a.tips[i]: b.tips[neighbor[i, 0]]
+        for i in np.flatnonzero(
+            (distance[:, 0] <= tolerance + roundoff)
+            & (distance[:, 0] + roundoff < distance[:, 1])
+        )
+    }
+
+
+def _pairs(sizes):
+    return sum(n * (n - 1) // 2 for n in sizes)
+
+
+def _topology(ref, pred, tolerance):
+    nearest = _nearest(ref, pred, tolerance)
+    reverse = _nearest(pred, ref, tolerance)
+    groups = defaultdict(list)
+    for a, b in nearest.items():
+        if reverse.get(b) == a:
+            groups[ref.components[a], pred.components[b]].append((a, b))
+    ref_counts, pred_counts = Counter(), Counter()
+    shared = missing = extra = informative = 0
+    for (r, p), group in groups.items():
+        ref_counts[r] += len(group)
+        pred_counts[p] += len(group)
+        if len(group) >= 4:
+            informative += len(group)
+            a, b = zip(*group)
+            rs, ps = ref.splits(a), pred.splits(b)
+            shared += len(rs & ps)
+            missing += len(rs - ps)
+            extra += len(ps - rs)
+    connected = _pairs(map(len, groups.values()))
+    return {
+        "reference_components": ref.parents.count(-1),
+        "prediction_components": pred.parents.count(-1),
+        "reference_tips": len(ref.tips),
+        "prediction_tips": len(pred.tips),
+        "matched_tips": sum(ref_counts.values()),
+        "connected_pairs": connected,
+        "split_pairs": _pairs(ref_counts.values()) - connected,
+        "joined_pairs": _pairs(pred_counts.values()) - connected,
+        "tips_in_split_comparisons": informative,
+        "shared_splits": shared,
+        "missing_splits": missing,
+        "extra_splits": extra,
+    }
+
+
+def score(reference: Path, prediction: Path, tolerance: float, spacing=(1.0, 1.0, 1.0)):
+    spacing = np.asarray(spacing, dtype=float)
+    if spacing.shape != (3,) or not np.all(np.isfinite(spacing) & (spacing > 0)):
+        raise ValueError("spacing must contain three positive finite values")
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("tolerance must be positive and finite")
+    ref, pred = (Forest.read(path, spacing) for path in (reference, prediction))
+    rs, ps = ref.segments(), pred.segments()
+    rl, pl = float(rs[2].sum()), float(ps[2].sum())
+    precision = _coverage(ps, rs, tolerance) / pl if pl else None
+    recall = _coverage(rs, ps, tolerance) / rl if rl else None
+    f1 = 0.0 if rl or pl else None
+    if precision and recall:
+        f1 = 2 * precision * recall / (precision + recall)
+    return dict(
+        tolerance=tolerance,
+        spacing=spacing.tolist(),
+        reference_length=rl,
+        prediction_length=pl,
+        precision=precision,
+        recall=recall,
+        f1=f1,
+        **_topology(ref, pred, tolerance),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("prediction", type=Path)
+    parser.add_argument(
+        "--tolerance", required=True, type=float, help="Distance in scaled coordinates"
+    )
+    parser.add_argument(
+        "--spacing", type=float, nargs=3, metavar=("X", "Y", "Z"), default=(1, 1, 1)
+    )
+    args = parser.parse_args()
+    try:
+        print(json.dumps(score(**vars(args)), indent=2, allow_nan=False))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

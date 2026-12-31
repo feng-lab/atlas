@@ -6,6 +6,7 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QSignalBlocker>
+#include <cmath>
 
 namespace nim {
 
@@ -54,8 +55,9 @@ ZCutSpanParameter::ZCutSpanParameter(const QString& name, glm::vec2 value, float
   m_normalized.setDescription(QStringLiteral(
     "Fractions f0,f1 in [0,1] used by Normalized mode. 0 = current min; 1 = current max; auto-ordered."));
 
-  // No proxy sync needed
-
+  connect(this, &ZParameter::valueChanged, this, [this] {
+    Q_EMIT spanChanged(lowerValue(), upperValue());
+  });
   connect(&m_mode, &ZStringIntOptionParameter::valueChanged, this, [this]() {
     updateUiEnabling();
     // Range might already be valid; re-apply binding to the current span
@@ -130,6 +132,39 @@ void ZCutSpanParameter::applyBounds(double min, double max)
   // Adjust range, then recompute absolute based on binding
   ZFloatSpanParameter::setRange(static_cast<float>(min), static_cast<float>(max));
   reapplyBinding();
+}
+
+bool ZCutSpanParameter::canSetWorldSpan(const WorldSpan& span) const
+{
+  const double lower = span.lower.value_or(lowerValue());
+  const double upper = span.upper.value_or(upperValue());
+  return std::isfinite(lower) && std::isfinite(upper) && lower <= upper && lower <= maximum() && upper >= minimum();
+}
+
+void ZCutSpanParameter::setWorldSpan(const WorldSpan& span)
+{
+  if (!span.lower && !span.upper) {
+    return; // A plane on another axis leaves this binding untouched.
+  }
+  CHECK(canSetWorldSpan(span));
+  // Clamp before narrowing to floats. A suggested box may extend past the scene.
+  const double lower = std::max<double>(minimum(), span.lower.value_or(lowerValue()));
+  const double upper = std::min<double>(maximum(), span.upper.value_or(upperValue()));
+  const bool keepLower = mode() == Mode::TrackEdges && !span.lower && pinLower();
+  const bool keepUpper = mode() == Mode::TrackEdges && !span.upper && pinUpper();
+  setMode(keepLower || keepUpper ? Mode::TrackEdges : Mode::Absolute);
+  setPins(keepLower, keepUpper);
+  // A single span update also permits jumping entirely past the old interval.
+  set(glm::vec2(lower, upper));
+}
+
+void ZCutSpanParameter::clearCut()
+{
+  // Expand in the current mode first so re-pinning never exposes a partial cut.
+  setNormalized(glm::dvec2(0.0, 1.0));
+  set(range());
+  setPins(true, true);
+  setMode(Mode::TrackEdges);
 }
 
 json::value ZCutSpanParameter::jsonValue() const
@@ -325,9 +360,9 @@ QWidget* ZCutSpanParameter::actualCreateWidget(QWidget* parent)
     lb->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     lb->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     QWidget* spanWidget = nullptr;
-    m_rangeLowerEditorWidget = nullptr;
-    m_rangeUpperEditorWidget = nullptr;
-    m_rangeSpanSliderWidget = nullptr;
+    ZDoubleSpinBox* lowerEditor = nullptr;
+    ZDoubleSpinBox* upperEditor = nullptr;
+    ZDoubleSpanSliderWithSpinBox* spanSlider = nullptr;
 
     if (m_style == "SPINBOX") {
       // Inline the ZFloatSpanParameter SPINBOX widget build so we have stable
@@ -344,7 +379,6 @@ QWidget* ZCutSpanParameter::actualCreateWidget(QWidget* parent)
       sb1->setPrefix(m_prefix);
       sb1->setSuffix(m_suffix);
       connect(sb1, qOverload<double>(&ZDoubleSpinBox::valueChanged), this, &ZFloatSpanParameter::setLowerValue);
-      connect(this, &ZFloatSpanParameter::lowerValueWillChange, sb1, &ZDoubleSpinBox::setValueBlockSignals);
       if (m_nameOfEachValue.at(0).isEmpty()) {
         lo->addWidget(sb1);
       } else {
@@ -363,7 +397,6 @@ QWidget* ZCutSpanParameter::actualCreateWidget(QWidget* parent)
       sb2->setPrefix(m_prefix);
       sb2->setSuffix(m_suffix);
       connect(sb2, qOverload<double>(&ZDoubleSpinBox::valueChanged), this, &ZFloatSpanParameter::setUpperValue);
-      connect(this, &ZFloatSpanParameter::upperValueWillChange, sb2, &ZDoubleSpinBox::setValueBlockSignals);
       if (m_nameOfEachValue.at(1).isEmpty()) {
         lo->addWidget(sb2);
       } else {
@@ -378,36 +411,59 @@ QWidget* ZCutSpanParameter::actualCreateWidget(QWidget* parent)
       connect(sb2, qOverload<double>(&ZDoubleSpinBox::valueChanged), sb1, &ZDoubleSpinBox::setMaximum);
       w->setLayout(lo);
       spanWidget = w;
-      m_rangeLowerEditorWidget = sb1;
-      m_rangeUpperEditorWidget = sb2;
+      lowerEditor = sb1;
+      upperEditor = sb2;
     } else {
       // Default range style: span slider with spin boxes at both ends.
-      auto* spanSlider =
+      spanSlider =
         new ZDoubleSpanSliderWithSpinBox(m_value[0], m_value[1], m_min, m_max, m_step, m_decimal, m_tracking, row);
       connect(spanSlider, &ZDoubleSpanSliderWithSpinBox::lowerValueChanged, this, &ZFloatSpanParameter::setLowerValue);
       connect(spanSlider, &ZDoubleSpanSliderWithSpinBox::upperValueChanged, this, &ZFloatSpanParameter::setUpperValue);
-      connect(this,
-              &ZFloatSpanParameter::lowerValueWillChange,
-              spanSlider,
-              &ZDoubleSpanSliderWithSpinBox::setLowerValueBlockSignals);
-      connect(this,
-              &ZFloatSpanParameter::upperValueWillChange,
-              spanSlider,
-              &ZDoubleSpanSliderWithSpinBox::setUpperValueBlockSignals);
       connect(this,
               &ZFloatSpanParameter::rangeChanged,
               spanSlider,
               &ZDoubleSpanSliderWithSpinBox::setDataRangeBlockSignals);
       spanWidget = spanSlider;
-      m_rangeLowerEditorWidget = spanSlider->lowerSpinBox();
-      m_rangeUpperEditorWidget = spanSlider->upperSpinBox();
-      m_rangeSpanSliderWidget = spanSlider->slider();
+      lowerEditor = spanSlider->lowerSpinBox();
+      upperEditor = spanSlider->upperSpinBox();
     }
     h->addWidget(lb);
     h->addWidget(spanWidget, 1);
     row->setLayout(h);
     cutGroup.addChild(*row, 1);
-    m_rangeRowWidget = row;
+    // Bindings can change on the rendering thread. Let Qt deliver the update
+    // to the row on the UI thread, with the row owning all editor lifetimes.
+    connect(this,
+            &ZCutSpanParameter::rangeEditorsEnabled,
+            row,
+            [row, lowerEditor, upperEditor, spanSlider](bool lower, bool upper) {
+              row->setEnabled(lower || upper);
+              lowerEditor->setEnabled(lower);
+              upperEditor->setEnabled(upper);
+              if (spanSlider) {
+                spanSlider->slider()->setEnabled(lower && upper);
+              }
+            });
+    connect(this,
+            &ZCutSpanParameter::spanChanged,
+            row,
+            [lowerEditor, upperEditor, spanSlider](double lower, double upper) {
+              const bool moveRight = lower >= upperEditor->value();
+              lowerEditor->setRangeBlockSignals(lowerEditor->minimum(), upper);
+              upperEditor->setRangeBlockSignals(lower, upperEditor->maximum());
+              if (!spanSlider) {
+                lowerEditor->setValueBlockSignals(lower);
+                upperEditor->setValueBlockSignals(upper);
+              } else if (moveRight) {
+                // The slider sorts its handles after every edit. Move the far
+                // handle first when a new interval lies beyond the old one.
+                spanSlider->setUpperValueBlockSignals(upper);
+                spanSlider->setLowerValueBlockSignals(lower);
+              } else {
+                spanSlider->setLowerValueBlockSignals(lower);
+                spanSlider->setUpperValueBlockSignals(upper);
+              }
+            });
   }
   cutGroup.addChild(m_mode, 1);
   cutGroup.addChild(m_pinLower, 1);
@@ -426,19 +482,7 @@ void ZCutSpanParameter::updateUiEnabling()
   const bool abs = mode() == Mode::Absolute;
   const bool track = mode() == Mode::TrackEdges;
   const bool norm = mode() == Mode::Normalized;
-  const bool fullyPinned = track && m_pinLower.get() && m_pinUpper.get();
-  if (m_rangeRowWidget) {
-    m_rangeRowWidget->setEnabled(!norm && !fullyPinned);
-  }
-  if (m_rangeLowerEditorWidget) {
-    m_rangeLowerEditorWidget->setEnabled(abs || (track && !m_pinLower.get()));
-  }
-  if (m_rangeUpperEditorWidget) {
-    m_rangeUpperEditorWidget->setEnabled(abs || (track && !m_pinUpper.get()));
-  }
-  if (m_rangeSpanSliderWidget) {
-    m_rangeSpanSliderWidget->setEnabled(abs || (track && !m_pinLower.get() && !m_pinUpper.get()));
-  }
+  Q_EMIT rangeEditorsEnabled(abs || (track && !pinLower()), abs || (track && !pinUpper()));
   m_pinLower.setEnabled(track);
   m_pinUpper.setEnabled(track);
   m_normalized.setEnabled(norm);

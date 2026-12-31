@@ -1334,6 +1334,9 @@ void ZImgPack::setChannelColor(size_t c, col4 col)
 
 void ZImgPack::save(const QString& fileName, FileFormat format, const ZImgWriteParameters& paras)
 {
+  if (m_voxelSource.use_count() != 1) {
+    throw ZException("Image data is being read for tracing. Retry saving after the operation finishes.");
+  }
   if (m_ngVolume) {
     throw ZException("Saving Neuroglancer precomputed volumes is not supported (read-only dataset)");
   }
@@ -1343,6 +1346,7 @@ void ZImgPack::save(const QString& fileName, FileFormat format, const ZImgWriteP
     m_img.save(fileName, format, paras);
     m_diskCached = true;
   }
+  m_voxelSource = std::make_shared<VoxelSource>();
   m_imgSource = ZImgSource(fileName);
   m_hasUnsavedChange = false;
 

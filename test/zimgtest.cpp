@@ -1,5 +1,7 @@
 #include "zimgregioniterator.h"
 #include "ztest.h"
+#include "ztraceprobe.h"
+#include "zvoxelvolumedense.h"
 #include <QTemporaryFile>
 #include <tbb/task_group.h>
 #include <limits>
@@ -17,6 +19,58 @@ inline uint8_t addOther(uint8_t current, uint8_t other)
 }
 
 }  // namespace
+
+TEST(ZTraceProbe, SeparatesCrossingsAndCentersPlateausInAnisotropicVolume)
+{
+  using namespace nim;
+
+  ZImgInfo info(3, 1, 8, 1, 1, 2, VoxelFormat::Unsigned);
+  info.voxelSizeZ = 4;
+  ZImg img(info);
+  img.fill(0);
+  img.setValue(700, 1, 0, 2);
+  img.setValue(700, 1, 0, 3);
+  img.setValue(300, 1, 0, 4); // A valley above threshold still separates the two peaks.
+  img.setValue(900, 1, 0, 5);
+  const ZDenseVoxelVolume volume(img);
+  const glm::dvec3 start(1.25, 0, -1);
+  const glm::dvec3 end(1.25, 0, 9);
+  const auto peaks = traceProbePeaks(volume, start, end, 200);
+  ASSERT_EQ(peaks.size(), 2u);
+  EXPECT_EQ(peaks[0].voxel, glm::ivec3(1, 0, 3));
+  EXPECT_DOUBLE_EQ(peaks[0].position.x, 1.25);
+  EXPECT_DOUBLE_EQ(peaks[0].position.z, 2.5);
+  EXPECT_DOUBLE_EQ(peaks[0].fraction, 0.35);
+  EXPECT_DOUBLE_EQ(peaks[0].distance, 14);
+  EXPECT_EQ(peaks[0].intensity, 700);
+  EXPECT_EQ(peaks[1].voxel, glm::ivec3(1, 0, 5));
+  EXPECT_EQ(peaks[1].intensity, 900);
+
+  const auto reversed = traceProbePeaks(volume, end, start, 200);
+  ASSERT_EQ(reversed.size(), 2u);
+  EXPECT_EQ(reversed[0].voxel, peaks[1].voxel);
+  EXPECT_DOUBLE_EQ(reversed[0].distance, 16);
+  EXPECT_EQ(reversed[1].voxel, peaks[0].voxel);
+  EXPECT_DOUBLE_EQ(reversed[1].position.z, 2.5);
+  EXPECT_TRUE(traceProbePeaks(volume, start, end, 900).empty());
+}
+
+TEST(ZTraceProbe, SamplesThinObliqueCrossingsButSkipsCornerContacts)
+{
+  using namespace nim;
+
+  ZImg img(ZImgInfo(5, 5, 1));
+  img.fill(0);
+  img.setValue(200, 1, 0, 0);
+  const ZDenseVoxelVolume volume(img);
+  const auto peaks = traceProbePeaks(volume, {0, 0, 0}, {4, 3, 0}, 0);
+  ASSERT_EQ(peaks.size(), 1u);
+  EXPECT_EQ(peaks[0].voxel, glm::ivec3(1, 0, 0));
+  EXPECT_GT(peaks[0].position.x, 0.5);
+  EXPECT_LT(peaks[0].position.y, 0.5);
+  EXPECT_TRUE(traceProbePeaks(volume, {0, 0, 0}, {4, 4, 0}, 0).empty());
+  EXPECT_TRUE(traceProbePeaks(volume, {0, 0, 1}, {4, 3, 1}, 0).empty());
+}
 
 TEST(ImgSource, RoundTripsConcatenationDimension)
 {

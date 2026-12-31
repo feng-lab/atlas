@@ -8,6 +8,7 @@
 #include "zimg.h"
 #include "znumericparameter.h"
 #include "zparameteranimation.h"
+#include "zspanslider.h"
 
 #include <gtest/gtest.h>
 #include <QApplication>
@@ -126,6 +127,37 @@ class OffscreenApplication
   char* argv[4] = {name.data(), platform.data(), offscreen.data(), nullptr};
   std::unique_ptr<QApplication> app = QApplication::instance() ? nullptr : std::make_unique<QApplication>(argc, argv);
 };
+
+TEST(ZCutSpanParameterTest, WorldSpanUpdatesTheDisplayedRangeAndEnabledControls)
+{
+  OffscreenApplication app;
+  ZCutSpanParameter cut("Global X Cut");
+  cut.applyBounds(0., 100.);
+  std::unique_ptr<QWidget> widget(cut.createWidget());
+  // The normalized row has a separate slider with an upper limit of 1.
+  ZDoubleSpanSliderWithSpinBox* range = nullptr;
+  for (auto* candidate : widget->findChildren<ZDoubleSpanSliderWithSpinBox*>()) {
+    if (candidate->upperSpinBox()->maximum() == cut.maximum()) {
+      range = candidate;
+    }
+  }
+  ASSERT_NE(range, nullptr);
+  EXPECT_FALSE(range->slider()->isEnabled());
+
+  cut.setWorldSpan({10., 20.});
+  cut.setWorldSpan({75., 90.});
+  EXPECT_TRUE(range->slider()->isEnabled());
+  EXPECT_EQ(range->lowerSpinBox()->value(), 75.);
+  EXPECT_EQ(range->upperSpinBox()->value(), 90.);
+  EXPECT_EQ(range->lowerSpinBox()->maximum(), 90.);
+  EXPECT_EQ(range->upperSpinBox()->minimum(), 75.);
+  EXPECT_EQ(range->slider()->lowerValue(), range->slider()->maximum() * 3 / 4);
+
+  cut.clearCut();
+  EXPECT_FALSE(range->slider()->isEnabled());
+  EXPECT_EQ(range->lowerSpinBox()->value(), 0.);
+  EXPECT_EQ(range->upperSpinBox()->value(), 100.);
+}
 
 TEST(Z3DColorLookupTest, SpanControlsApplyBothLimitsAndPreserveQueuedSteps)
 {

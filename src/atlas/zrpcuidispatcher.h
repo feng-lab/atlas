@@ -669,9 +669,10 @@ public:
 
   [[nodiscard]] CameraSampleResult cameraSample(const CameraSampleRequest& req);
 
-private:
+  // Access only inside a request dispatched to the UI thread.
   [[nodiscard]] ZMainWindow* mainWindowUi() const;
 
+private:
   QPointer<ZMainWindow> m_mainWindow;
 };
 

@@ -213,7 +213,38 @@ Use these to edit base scene state (no time/easing; **does not** write keyframes
   - `ids` omitted/empty means “all visual objects” (excludes `Animation3D`).
   - Returns `INVALID_ARGUMENT` when the resolved target set is empty (no visual objects).
 
-Note: cuts are global view settings (typically `id=3` in the parameter system), not per-object.
+Cuts apply to the whole view in world coordinates. A box sets absolute limits even
+when the controls were tracking the image edges. A single plane retains the opposite
+edge's pin. Disjoint or crossed intervals fail before any axis changes. Clearing cuts
+restores tracking of the full bounds.
+
+## Interactive neuron tracing
+
+[Python example](../python/atlas_agent/README.md#live-tracing-from-python)
+
+Use base-image voxel centers for XYZ and zero-based channel, time and node indices.
+A transformed view may have different world coordinates. Use locally readable unsigned
+8- or 16-bit images. Floating-point images support probes and straight segments.
+
+1. `TraceProbe` returns local maxima strictly above the raw intensity threshold along
+   a segment, in traversal order. Equal consecutive samples give one midpoint.
+   Inspect multiple peaks in another view before choosing a depth at a crossing.
+2. `TraceCreate` starts an unsaved SWC at a chosen soma. Keep its image, channel and
+   time fixed. To extend an existing editable tree, start with `TraceGet` and verify
+   that its coordinates match the source.
+3. `TraceGet` returns the revision, parent links and points. Indices refer to this
+   revision only. Pin subsequent pages using `expected_revision`.
+4. `TracePreview` proposes a chain starting after the specified parent. `PLAIN` adds
+   one point. `SMART` fits the path and radii with the GUI tracer. An optional
+   `z_to_xy_ratio` overrides the spacing for this fit only. Inspect the returned
+   coordinates before accepting. The preview leaves the visible tree unchanged.
+5. `TraceCommit` applies the stored proposal in one undo step. Only the latest
+   completed proposal for each tree can be accepted. `TraceHistory` uses the same
+   undo and redo stack as the GUI, including manual edits.
+
+On `ABORTED`, read the tree again and review the intended attachment. After a timeout,
+check the tree before retrying a mutation. The Python SWC exporter writes a separate
+snapshot. Saving the live tree in Atlas still requires a destination.
 
 ## Timeline (Animation) Operations
 

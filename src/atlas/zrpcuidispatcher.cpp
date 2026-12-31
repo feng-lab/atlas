@@ -398,6 +398,7 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutSet(const CutSetRequest& req)
     return out;
   }
 
+  ZCutSpanParameter::WorldSpan x, y, z;
   if (req.box.has_value()) {
     const auto& b = *req.box;
     if (!std::isfinite(b.minCorner.x) || !std::isfinite(b.minCorner.y) || !std::isfinite(b.minCorner.z) ||
@@ -413,9 +414,10 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutSet(const CutSetRequest& req)
       out.error = "cut_set: box min must be <= box max (component-wise)";
       return out;
     }
-  }
-
-  if (!req.planes.empty()) {
+    x = {b.minCorner.x, b.maxCorner.x};
+    y = {b.minCorner.y, b.maxCorner.y};
+    z = {b.minCorner.z, b.maxCorner.z};
+  } else {
     for (const auto& p : req.planes) {
       if (!std::isfinite(p.a) || !std::isfinite(p.b) || !std::isfinite(p.c) || !std::isfinite(p.d)) {
         out.ok = false;
@@ -424,10 +426,19 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutSet(const CutSetRequest& req)
         return out;
       }
       // Support only axis-aligned planes: (1,0,0,-lower), (-1,0,0,upper), etc.
-      const bool ok = (p.a == 1.0 && p.b == 0.0 && p.c == 0.0) || (p.a == -1.0 && p.b == 0.0 && p.c == 0.0) ||
-                      (p.a == 0.0 && p.b == 1.0 && p.c == 0.0) || (p.a == 0.0 && p.b == -1.0 && p.c == 0.0) ||
-                      (p.a == 0.0 && p.b == 0.0 && p.c == 1.0) || (p.a == 0.0 && p.b == 0.0 && p.c == -1.0);
-      if (!ok) {
+      if (p.a == 1.0 && p.b == 0.0 && p.c == 0.0) {
+        x.lower = -p.d;
+      } else if (p.a == -1.0 && p.b == 0.0 && p.c == 0.0) {
+        x.upper = p.d;
+      } else if (p.a == 0.0 && p.b == 1.0 && p.c == 0.0) {
+        y.lower = -p.d;
+      } else if (p.a == 0.0 && p.b == -1.0 && p.c == 0.0) {
+        y.upper = p.d;
+      } else if (p.a == 0.0 && p.b == 0.0 && p.c == 1.0) {
+        z.lower = -p.d;
+      } else if (p.a == 0.0 && p.b == 0.0 && p.c == -1.0) {
+        z.upper = p.d;
+      } else {
         out.ok = false;
         out.errorKind = ErrorKind::InvalidArgument;
         out.error = "cut_set: unsupported plane orientation (only axis-aligned planes are supported)";
@@ -452,7 +463,7 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutSet(const CutSetRequest& req)
   }
 
   auto* w3d = mainWin->get3DWindow();
-  if (!w3d) {
+  if (!w3d || !w3d->isReady()) {
     out.ok = false;
     out.errorKind = ErrorKind::FailedPrecondition;
     out.error = "cut_set: 3D window not ready";
@@ -473,55 +484,18 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutSet(const CutSetRequest& req)
 
   auto inv = invokeOnObjectThreadWait(
     engine,
-    [engine, req, refitIds = std::move(refitIds)]() -> bool {
+    [engine, x, y, z, refitCamera = req.refitCamera, refitIds = std::move(refitIds)]() -> bool {
       auto& gp = engine->globalParas();
-      bool applied = false;
-      if (req.box.has_value()) {
-        gp.globalXCut.setLowerValue(req.box->minCorner.x);
-        gp.globalXCut.setUpperValue(req.box->maxCorner.x);
-        gp.globalYCut.setLowerValue(req.box->minCorner.y);
-        gp.globalYCut.setUpperValue(req.box->maxCorner.y);
-        gp.globalZCut.setLowerValue(req.box->minCorner.z);
-        gp.globalZCut.setUpperValue(req.box->maxCorner.z);
-        applied = true;
-      } else if (!req.planes.empty()) {
-        double lx = gp.globalXCut.lowerValue(), ux = gp.globalXCut.upperValue();
-        double ly = gp.globalYCut.lowerValue(), uy = gp.globalYCut.upperValue();
-        double lz = gp.globalZCut.lowerValue(), uz = gp.globalZCut.upperValue();
-        for (const auto& p : req.planes) {
-          if (p.a == 1.0 && p.b == 0.0 && p.c == 0.0) {
-            lx = -p.d;
-            applied = true;
-          } else if (p.a == -1.0 && p.b == 0.0 && p.c == 0.0) {
-            ux = p.d;
-            applied = true;
-          } else if (p.a == 0.0 && p.b == 1.0 && p.c == 0.0) {
-            ly = -p.d;
-            applied = true;
-          } else if (p.a == 0.0 && p.b == -1.0 && p.c == 0.0) {
-            uy = p.d;
-            applied = true;
-          } else if (p.a == 0.0 && p.b == 0.0 && p.c == 1.0) {
-            lz = -p.d;
-            applied = true;
-          } else if (p.a == 0.0 && p.b == 0.0 && p.c == -1.0) {
-            uz = p.d;
-            applied = true;
-          }
-        }
-        gp.globalXCut.setLowerValue(lx);
-        gp.globalXCut.setUpperValue(ux);
-        gp.globalYCut.setLowerValue(ly);
-        gp.globalYCut.setUpperValue(uy);
-        gp.globalZCut.setLowerValue(lz);
-        gp.globalZCut.setUpperValue(uz);
-      }
-
-      if (!applied) {
+      // Resolve omitted endpoints against live cuts and validate every axis
+      // before changing any binding or refitting the camera.
+      if (!gp.globalXCut.canSetWorldSpan(x) || !gp.globalYCut.canSetWorldSpan(y) || !gp.globalZCut.canSetWorldSpan(z)) {
         return false;
       }
+      gp.globalXCut.setWorldSpan(x);
+      gp.globalYCut.setWorldSpan(y);
+      gp.globalZCut.setWorldSpan(z);
 
-      if (req.refitCamera && !refitIds.empty()) {
+      if (refitCamera && !refitIds.empty()) {
         const auto bb = engine->boundBoxOfObjsAfterClipping(refitIds);
         if (!bb.empty()) {
           engine->camera().resetCamera(bb, Z3DCamera::ResetOption::PreserveViewVector);
@@ -539,8 +513,8 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutSet(const CutSetRequest& req)
   }
   if (!inv.value) {
     out.ok = false;
-    out.errorKind = ErrorKind::FailedPrecondition;
-    out.error = "cut_set failed";
+    out.errorKind = ErrorKind::InvalidArgument;
+    out.error = "cut_set: each range must be ordered and intersect the scene bounds";
     return out;
   }
 
@@ -560,7 +534,7 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutClear()
     return out;
   }
   auto* w3d = mainWin->get3DWindow();
-  if (!w3d) {
+  if (!w3d || !w3d->isReady()) {
     out.ok = false;
     out.errorKind = ErrorKind::FailedPrecondition;
     out.error = "cut_clear: 3D window not ready";
@@ -576,15 +550,11 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutClear()
 
   auto inv = invokeOnObjectThreadWait(
     engine,
-    [engine]() -> bool {
+    [engine]() {
       auto& gp = engine->globalParas();
-      gp.globalXCut.setLowerValue(gp.globalXCut.minimum());
-      gp.globalXCut.setUpperValue(gp.globalXCut.maximum());
-      gp.globalYCut.setLowerValue(gp.globalYCut.minimum());
-      gp.globalYCut.setUpperValue(gp.globalYCut.maximum());
-      gp.globalZCut.setLowerValue(gp.globalZCut.minimum());
-      gp.globalZCut.setUpperValue(gp.globalZCut.maximum());
-      return true;
+      gp.globalXCut.clearCut();
+      gp.globalYCut.clearCut();
+      gp.globalZCut.clearCut();
     },
     "cut_clear");
 
@@ -594,13 +564,6 @@ ZRpcUiDispatcher::BoolResult ZRpcUiDispatcher::cutClear()
     out.error = inv.error;
     return out;
   }
-  if (!inv.value) {
-    out.ok = false;
-    out.errorKind = ErrorKind::FailedPrecondition;
-    out.error = "cut_clear failed";
-    return out;
-  }
-
   out.ok = true;
   return out;
 }

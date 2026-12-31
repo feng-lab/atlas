@@ -341,6 +341,36 @@ def _launch_atlas(*, atlas_dir: Path) -> None:
     )
 
 
+def _trace_position(xyz: tuple[float, float, float]) -> dict[str, float]:
+    x, y, z = xyz
+    return {"x": float(x), "y": float(y), "z": float(z)}
+
+
+def export_trace_swc(tree: Any, path: Path | str) -> None:
+    """Write a complete TraceGet snapshot to a new file, preserving voxel coordinates."""
+    nodes = tree.nodes
+    if not tree.state.version.revision or len(nodes) != tree.state.node_count:
+        raise ValueError("SWC export requires a complete TraceGet snapshot")
+    # Atlas traverses each root in preorder. Validate the whole page before
+    # creating the file, including links to index zero (distinct from no parent).
+    for index, node in enumerate(nodes):
+        if node.index != index or not node.point.HasField("position"):
+            raise ValueError(f"Missing or out-of-order trace node at index {index}")
+        if node.HasField("parent_index") and node.parent_index >= index:
+            raise ValueError(f"Invalid parent at trace node {index}")
+
+    with Path(path).open("x", encoding="ascii") as out:
+        out.write("#id type x y z radius parentID\n")
+        for node in nodes:
+            parent_id = node.parent_index + 1 if node.HasField("parent_index") else -1
+            point = node.point
+            pos = point.position
+            out.write(
+                f"{node.index + 1} {point.type} {pos.x} {pos.y} {pos.z} "
+                f"{point.radius} {parent_id}\n"
+            )
+
+
 @dataclass
 class SceneClient:
     address: str = "localhost:50051"
@@ -961,7 +991,7 @@ class SceneClient:
         else:
             if name in noisy and self._logger.level > logging.DEBUG:
                 self._logger.debug("%s ok", name)
-            else:
+            elif self._logger.isEnabledFor(logging.INFO):
                 self._logger.info("%s req=%s resp=%s", name, _safe(req), _safe(resp))
 
     # Basic
@@ -1268,6 +1298,140 @@ class SceneClient:
         resp = self._stub.ListObjects(req)
         self._log_rpc("ListObjects", req, resp)
         return resp
+
+    # Live tracing uses raw protos to preserve optional index presence and
+    # opaque revisions. Propagate gRPC errors without retrying edits.
+    def _trace_rpc(self, name: str, timeout_sec: float, **fields: Any) -> Any:
+        rpc = getattr(self._stub, name, None)
+        if rpc is None:
+            raise RuntimeError(f"{name} is not supported by this Atlas version")
+        req = getattr(self._pb2, f"{name}Request")(**fields)
+        if "version" in fields and (
+            not req.version.tree_id or not req.version.revision
+        ):
+            raise ValueError(f"{name} requires a tree ID and revision")
+        resp = rpc(req, timeout=timeout_sec)
+        self._log_rpc(name, req, resp)
+        return resp
+
+    def trace_probe(
+        self,
+        *,
+        image_id: int,
+        start: tuple[float, float, float],
+        end: tuple[float, float, float],
+        threshold: float,
+        channel: int = 0,
+        time: int = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Return TracePeaks along a segment in base voxels."""
+        return self._trace_rpc(
+            "TraceProbe",
+            timeout_sec,
+            source={"image_id": image_id, "channel": channel, "time": time},
+            start=_trace_position(start),
+            end=_trace_position(end),
+            threshold=threshold,
+        )
+
+    def trace_create(
+        self,
+        *,
+        image_id: int,
+        soma: tuple[float, float, float],
+        radius: float,
+        channel: int = 0,
+        time: int = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Create an SWC at the soma in base voxels and return its TraceState."""
+        return self._trace_rpc(
+            "TraceCreate",
+            timeout_sec,
+            source={"image_id": image_id, "channel": channel, "time": time},
+            soma=_trace_position(soma),
+            radius=radius,
+        )
+
+    def trace_get(
+        self,
+        *,
+        tree_id: int,
+        expected_revision: str = "",
+        offset: int = 0,
+        limit: int = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Return a TraceTree. Pin later pages to the first page's state.version.revision."""
+        if offset and not expected_revision:
+            raise ValueError("TraceGet requires expected_revision for a nonzero offset")
+        return self._trace_rpc(
+            "TraceGet",
+            timeout_sec,
+            tree_id=tree_id,
+            expected_revision=expected_revision,
+            offset=offset,
+            limit=limit,
+        )
+
+    def trace_preview(
+        self,
+        *,
+        version: Any,
+        image_id: int,
+        parent_index: int,
+        target: tuple[float, float, float],
+        radius: float,
+        method: str,
+        z_to_xy_ratio: float | None = None,
+        channel: int = 0,
+        time: int = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Preview a plain or smart extension at parent_index in the given TraceVersion."""
+        if parent_index is None:
+            raise ValueError("TracePreview requires a parent_index")
+        if method.upper() not in ("PLAIN", "SMART"):
+            raise ValueError("TracePreview method must be plain or smart")
+        return self._trace_rpc(
+            "TracePreview",
+            timeout_sec,
+            version=version,
+            source={"image_id": image_id, "channel": channel, "time": time},
+            parent_index=parent_index,
+            target=_trace_position(target),
+            radius=radius,
+            method=method.upper(),
+            z_to_xy_ratio=z_to_xy_ratio,
+        )
+
+    def trace_commit(
+        self, *, proposal: Any, timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC
+    ) -> Any:
+        """Commit the returned TraceProposal against its original version and return TraceState."""
+        if not proposal.proposal_id:
+            raise ValueError("TraceCommit requires a proposal ID")
+        return self._trace_rpc(
+            "TraceCommit",
+            timeout_sec,
+            version=proposal.version,
+            proposal_id=proposal.proposal_id,
+        )
+
+    def trace_history(
+        self,
+        *,
+        version: Any,
+        action: str,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Undo or redo one step at the given TraceVersion and return the new TraceState."""
+        if action.upper() not in ("UNDO", "REDO"):
+            raise ValueError("TraceHistory action must be undo or redo")
+        return self._trace_rpc(
+            "TraceHistory", timeout_sec, version=version, action=action.upper()
+        )
 
     def bbox(
         self, *, ids: list[int] | None = None, after_clipping: bool = False

@@ -107,6 +107,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -5082,6 +5083,98 @@ TEST(Z3DGeometryTest, VulkanQueuedSwcScrubAndKeyCapture)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC timeline smoke";
   }
   runQueuedSwcAnimationSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, SwcExtensionPreviewPreservesSelectionAndMatchesGui)
+{
+  auto app = makeSmokeTestApplicationIfNeeded();
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("branch.tif"));
+  ZImg signal(ZImgInfo(40, 16, 5));
+  signal.fill(0);
+  std::fill_n(signal.data<uint8_t>(4, 8, 2), 32, 255);
+  signal.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const ZImgSource source(path, ZImgRegion(), 0, FileFormat::Tiff);
+  const auto imageId = doc.imgDoc().loadFile(json::value_from(source), error);
+  ASSERT_NE(imageId, 0u) << error.toStdString();
+  doc.traceSettings().setZToXYRatioOverrideForSelection(imageId, 0, 1.);
+
+  // Unsaved roots share an ID. Preview from the second root while the first is selected.
+  ZSwc tree;
+  tree.appendRoot(SwcNode(0, 0, 4., 3., 2., 1., -1));
+  tree.appendRoot(SwcNode(0, 0, 4., 8., 2., 1., -1));
+  const auto id = doc.swcDoc().addUnsavedTrace(std::move(tree));
+  auto& pack = doc.swcDoc().swcPack(id);
+  EXPECT_FALSE(pack.undoStack()->isClean());
+  EXPECT_FALSE(ZSwc::canWriteFile(pack.path()));
+  pack.setLocked(false);
+  const auto& nodes = pack.decomposedNodes();
+  const glm::dvec3 target(35., 8., 2.);
+  using Method = ZSwcPack::ExtensionMethod;
+  for (const auto method : {Method::Plain, Method::Smart}) {
+    doc.traceSettings().setSourceSelection(std::nullopt, 0);
+    pack.setSelectedNodes({nodes[0]});
+    const auto revision = pack.nodeRevision();
+    const auto compute = pack.prepareExtension(1, target, 1.5, method, imageId, 0, 0);
+    ASSERT_TRUE(compute);
+    const auto chain = std::async(std::launch::async, compute).get();
+    ASSERT_FALSE(chain.empty());
+    if (method == Method::Plain) {
+      ASSERT_EQ(chain.size(), 1u);
+      EXPECT_EQ(chain.front().radius, 1.5);
+    }
+    EXPECT_FALSE(doc.traceSettings().sourceImageId());
+    EXPECT_EQ(pack.nodeRevision(), revision);
+    ASSERT_EQ(nodes.size(), 2u);
+    ASSERT_EQ(pack.selectedNodes().size(), 1u);
+    EXPECT_TRUE(pack.selectedNodes().contains(nodes[0]));
+    EXPECT_EQ(pack.undoStack()->index(), 0);
+
+    const auto checkAttachment = [&] {
+      ASSERT_EQ(nodes.size(), 2u + chain.size());
+      for (size_t i = 0; i < chain.size(); ++i) {
+        const auto child = nodes[i + 2];
+        EXPECT_TRUE(ZSwc::parent(child) == nodes[i + 1]);
+        EXPECT_DOUBLE_EQ(child->x, chain[i].x);
+        EXPECT_DOUBLE_EQ(child->y, chain[i].y);
+        EXPECT_DOUBLE_EQ(child->z, chain[i].z);
+        EXPECT_DOUBLE_EQ(child->radius, chain[i].radius);
+      }
+      ASSERT_EQ(pack.selectedNodes().size(), 1u);
+      EXPECT_TRUE(pack.selectedNodes().contains(nodes.back()));
+      EXPECT_EQ(pack.undoStack()->count(), 1);
+    };
+    pack.applyExtension(1, chain, method);
+    checkAttachment();
+    const auto appliedRevision = pack.nodeRevision();
+    EXPECT_GT(appliedRevision, revision);
+    pack.undoStack()->undo();
+    EXPECT_GT(pack.nodeRevision(), appliedRevision);
+    ASSERT_EQ(nodes.size(), 2u);
+    ASSERT_EQ(pack.selectedNodes().size(), 1u);
+    EXPECT_TRUE(pack.selectedNodes().contains(nodes[0]));
+
+    pack.setSelectedNodes({nodes[1]});
+    if (method == Method::Plain) {
+      pack.extendSelectedNodePlain(target, 1.5);
+    } else {
+      doc.traceSettings().setSourceSelection(imageId, 0);
+      pack.extendSelectedNodeSmartLegacyLike(target, 1.5, 0);
+    }
+    checkAttachment();
+    pack.undoStack()->undo();
+  }
+
+  const auto work = pack.prepareExtension(1, target, 1.5, Method::Smart, imageId, 0, 0);
+  ASSERT_TRUE(work);
+  const auto copy = dir.filePath(QStringLiteral("copy.tif"));
+  EXPECT_THROW(doc.imgDoc().imgPackShared(imageId)->save(copy, FileFormat::Tiff, ZImgWriteParameters()), ZException);
+  EXPECT_FALSE(QFileInfo::exists(copy));
+  doc.removeObjsNoPrompt({id, imageId});
+  EXPECT_FALSE(work().empty());
 }
 
 TEST(Z3DGeometryTest, SwcCanvasActionsTargetThePickedUnsavedNode)

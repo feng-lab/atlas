@@ -23,6 +23,8 @@ public:
   // Note: `path` is used for display/tooltip and as a default Save-As target; it does not need to exist.
   size_t addSwcFromMemory(ZSwc tree, const QString& path);
 
+  size_t addUnsavedTrace(ZSwc tree);
+
   // ZObjDoc interface
 
 public:

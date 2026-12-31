@@ -109,6 +109,7 @@ set(IMG_SOURCES
         zcompleximg.h zcompleximg.cpp
         zfft.h zfft.cpp
         zvoxelvolume.h
+        ztraceprobe.h
         zvoxelvolumedense.h
         zsparsevoxelmask.h
         zaffine2d.h zaffine2d.cpp

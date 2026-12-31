@@ -524,33 +524,9 @@ void Z3DCanvas::showSeedTraceContextMenu(QPoint globalPos, size_t imgObjId, size
               return;
             }
             std::function<void(size_t)> onNewSwcCreated = [enginePtr, imgObjId, swcDocTypeName](size_t newSwcId) {
-              if (!enginePtr) {
-                return;
+              if (enginePtr) {
+                initializeTracedSwcView(*enginePtr, imgObjId, newSwcId, swcDocTypeName);
               }
-
-              QMetaObject::invokeMethod(
-                enginePtr,
-                [enginePtr, imgObjId, newSwcId, swcDocTypeName]() {
-                  if (!enginePtr) {
-                    return;
-                  }
-
-                  json::object srcViewJson;
-                  enginePtr->write(imgObjId, srcViewJson);
-                  const std::string coordKey = "Coord Transform 3DTransform";
-                  const auto it = srcViewJson.find(coordKey);
-                  if (it == srcViewJson.end()) {
-                    return;
-                  }
-
-                  json::object dstViewJson;
-                  dstViewJson["ViewObjType"] = json::value_from(swcDocTypeName);
-                  dstViewJson["ViewVersion"] = 1.0;
-                  dstViewJson[coordKey] = it->value();
-                  dstViewJson["Rendering Mode StringIntOption"] = "Sphere";
-                  enginePtr->applyView3DForId(newSwcId, dstViewJson);
-                },
-                Qt::QueuedConnection);
             };
             startSeedTraceInteractive(*docPtr,
                                       actionName,

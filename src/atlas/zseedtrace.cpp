@@ -1,5 +1,6 @@
 #include "zseedtrace.h"
 
+#include "z3drenderingengine.h"
 #include "zbackgroundtaskmanager.h"
 #include "zcancellation.h"
 #include "zdoc.h"
@@ -17,11 +18,9 @@
 #include "zneutubetracezscale.h"
 
 #include <QApplication>
-#include <QDir>
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QPointer>
-#include <QUuid>
 
 #include <cmath>
 
@@ -248,6 +247,26 @@ struct SeededTraceAsyncResult
 
 } // namespace
 
+void initializeTracedSwcView(Z3DRenderingEngine& engine, size_t imageId, size_t treeId, const QString& swcTypeName)
+{
+  QMetaObject::invokeMethod(
+    &engine,
+    [&engine, imageId, treeId, swcTypeName] {
+      json::object image;
+      engine.write(imageId, image);
+      const char* key = "Coord Transform 3DTransform";
+      if (const auto* transform = image.if_contains(key)) {
+        json::object tree;
+        tree["ViewObjType"] = json::value_from(swcTypeName);
+        tree["ViewVersion"] = 1.0;
+        tree[key] = *transform;
+        tree["Rendering Mode StringIntOption"] = "Sphere";
+        engine.applyView3DForId(treeId, std::move(tree));
+      }
+    },
+    Qt::QueuedConnection);
+}
+
 void startSeedTraceInteractive(ZDoc& doc,
                                const QString& actionName,
                                size_t sourceImgObjId,
@@ -423,9 +442,7 @@ void startSeedTraceInteractive(ZDoc& doc,
           }
 
           ZSwcDoc& swcDoc = doc.swcDoc();
-          const QString displayPath = QDir::temp().absoluteFilePath(
-            QStringLiteral("AtlasTrace_%1.swc").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-          const size_t newSwcId = swcDoc.addSwcFromMemory(std::move(*res.swc), displayPath);
+          const size_t newSwcId = swcDoc.addUnsavedTrace(std::move(*res.swc));
           if (newSwcId == 0) {
             tm.failTask(taskPtr, QStringLiteral("Failed to create new SWC."));
             return;

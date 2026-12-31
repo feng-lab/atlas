@@ -235,6 +235,16 @@ public:
     return m_hasUnsavedChange;
   }
 
+  // Acquire on the document thread before dispatching a worker. Save replaces
+  // the backing file and tile index. A weak handle can detect that replacement
+  // without blocking Save while the user inspects a completed preview.
+  struct VoxelSource
+  {};
+  [[nodiscard]] std::shared_ptr<const VoxelSource> acquireVoxelRead() const
+  {
+    return m_voxelSource;
+  }
+
   void save(const QString& fileName, FileFormat format, const ZImgWriteParameters& paras);
 
   bool needUpdate(const QRectF& viewport,
@@ -459,6 +469,7 @@ private:
   std::array<size_t, 3> readRatioOf(size_t xRatio, size_t yRatio, size_t zRatio) const;
 
 protected:
+  std::shared_ptr<const VoxelSource> m_voxelSource = std::make_shared<VoxelSource>();
   ZImgInfo m_imgInfo;
   mutable ZImgMetadata m_imgMetaData;
   mutable std::atomic_bool m_imgMetaDataLoaded{false};

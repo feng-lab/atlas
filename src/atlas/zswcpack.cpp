@@ -294,34 +294,6 @@ void ZSwcPack::onTreeNodeSelected(const ZSwc::SwcTreeNode* p, bool append, bool 
   }
 }
 
-void ZSwcPack::extendSelectedNodePlain(const glm::dvec3& center, double radius)
-{
-  if (m_selectedNodes.size() != 1) {
-    return;
-  }
-
-  const ZSwc::SwcTreeNode parentNode = *m_selectedNodes.begin();
-  CHECK(!ZSwc::isNull(parentNode));
-
-  SwcNode child;
-  child.id = 0;
-  child.type = 0;
-  child.x = center.x;
-  child.y = center.y;
-  child.z = center.z;
-  child.radius = radius;
-
-  ZSwc swcBeforeChange = m_swc;
-  const ZSwc::SwcTreeNode newNode = m_swc.appendChild(parentNode, child);
-
-  // neuTube parity: continuous extending selects the newly created node only.
-  for (auto it = m_swc.begin(); it != m_swc.end(); ++it) {
-    it->selected = (it == newNode);
-  }
-
-  m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Extend SWC node"), *this, swcBeforeChange));
-}
-
 namespace {
 
 [[nodiscard]] std::vector<ZSwc::SwcTreeNode> buildFirstChildChain(const ZSwc::SwcTreeNode& root)
@@ -399,86 +371,25 @@ void smoothChainZLegacyLike(const std::vector<ZSwc::SwcTreeNode>& chain)
   return true;
 }
 
-} // namespace
-
-void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, double radius, size_t t)
+[[nodiscard]] std::vector<SwcNode> computeSmartExtension(const ZImgPackVoxelVolume* /*nullable*/ volume,
+                                                         const ZImg* /*nullable*/ denseView,
+                                                         const SwcNode& anchor,
+                                                         const glm::dvec3& center,
+                                                         double radius,
+                                                         double zToXYRatio,
+                                                         const TraceConfig& cfg)
 {
-  if (m_selectedNodes.size() != 1) {
-    return;
-  }
-
-  const ZSwc::SwcTreeNode prevNode = *m_selectedNodes.begin();
-  CHECK(!ZSwc::isNull(prevNode));
-
-  if (!(center.x >= 0.0 && center.y >= 0.0 && center.z >= 0.0)) {
-    return;
-  }
-
-  ZDoc& doc = m_doc.doc();
-  const ZTraceSettings& settings = doc.traceSettings();
-  const std::optional<size_t> imgIdOpt = settings.sourceImageId();
-  if (!imgIdOpt.has_value()) {
-    LOG(WARNING) << "SWC smart-extend: no source image selected in Trace Settings.";
-    return;
-  }
-
-  const size_t sc = settings.sourceChannel();
-
-  ZImgDoc& imgDoc = doc.imgDoc();
-  if (!imgDoc.hasObjWithID(*imgIdOpt)) {
-    LOG(WARNING) << "SWC smart-extend: source image id " << *imgIdOpt << " is not loaded.";
-    return;
-  }
-
-  const std::shared_ptr<ZImgPack> imgPack = imgDoc.imgPackShared(*imgIdOpt);
-  if (!imgPack) {
-    LOG(WARNING) << "SWC smart-extend: source image pack is not available.";
-    return;
-  }
-
-  const ZImgInfo info = imgPack->imgInfo();
-  if (sc >= info.numChannels || t >= info.numTimes) {
-    LOG(WARNING) << "SWC smart-extend: invalid channel/time selection (c=" << sc << ", t=" << t << ") for image <"
-                 << info << ">.";
-    return;
-  }
-
-  TraceConfig cfg;
-  const QString traceCfgPath = QDir(ZSystemInfo::jsonDirPath()).absoluteFilePath(QStringLiteral("trace_config.json"));
-  const bool ok = loadTraceConfigLegacyLike(traceCfgPath, cfg);
-  if (!ok) {
-    cfg = TraceConfig{};
-  }
-
-  if (settings.algoConfigInitialized()) {
-    const ZTraceSettings::AlgoConfig algoCfg = settings.algoConfig();
-    cfg.minAutoScore = algoCfg.minAutoScore;
-    cfg.minManualScore = algoCfg.minManualScore;
-    cfg.minSeedScore = algoCfg.minSeedScore;
-    cfg.min2dScore = algoCfg.min2dScore;
-    cfg.refit = algoCfg.refit;
-    cfg.spTest = algoCfg.spTest;
-    cfg.crossoverTest = algoCfg.crossoverTest;
-    cfg.tuneEnd = algoCfg.tuneEnd;
-    cfg.edgePath = algoCfg.edgePath;
-    cfg.enhanceMask = algoCfg.enhanceMask;
-    cfg.seedMethod = algoCfg.seedMethod;
-    cfg.recover = algoCfg.recover;
-    cfg.chainScreenCount = algoCfg.chainScreenCount;
-    cfg.maxEucDist = algoCfg.maxEucDist;
-  }
-
+  // The overlap test takes tree iterators. Keep its anchor local, independent of subsequent edits or undo.
+  ZSwc anchorTree;
+  const auto prevNode = anchorTree.appendRoot(anchor);
   const std::array<double, 3> start{prevNode->x, prevNode->y, prevNode->z};
   const double startRadius = prevNode->radius;
   const std::array<double, 3> target{center.x, center.y, center.z};
   const double targetRadius = radius;
-  const double derivedZToXYRatio = preferredZToXYRatioFromImgInfoLegacyLike(info);
-  const double zToXYRatio = settings.zToXYRatioOverrideForSelection(*imgIdOpt, sc).value_or(derivedZToXYRatio);
 
   std::unique_ptr<ZSwc> branch;
-  if (imgPack->isDiskCached()) {
-    const ZImgPackVoxelVolume signalVol(imgPack, sc, t);
-    branch = tracePointToPointLegacyLike(signalVol,
+  if (volume) {
+    branch = tracePointToPointLegacyLike(*volume,
                                          start,
                                          startRadius,
                                          target,
@@ -487,14 +398,10 @@ void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, doubl
                                          cfg,
                                          ZNeutubeImageBackgroundLegacyLike::Dark);
   } else {
-    const ZImg& signal = imgPack->img();
-    if (signal.isEmpty()) {
-      LOG(WARNING) << "SWC smart-extend: the source image is empty.";
-      return;
-    }
-    branch = tracePointToPointLegacyLike(signal,
-                                         sc,
-                                         t,
+    CHECK(denseView && !denseView->isEmpty());
+    branch = tracePointToPointLegacyLike(*denseView,
+                                         0,
+                                         0,
                                          start,
                                          startRadius,
                                          target,
@@ -504,23 +411,23 @@ void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, doubl
                                          ZNeutubeImageBackgroundLegacyLike::Dark);
   }
   if (!branch || branch->empty()) {
-    return;
+    return {};
   }
 
   auto rootIt = branch->beginRoot();
   if (rootIt == branch->endRoot()) {
-    return;
+    return {};
   }
   const ZSwc::SwcTreeNode root = rootIt;
 
   const ZSwc::SwcTreeNode branchBegin0 = ZSwc::firstChild(root);
   if (ZSwc::isNull(branchBegin0)) {
-    return;
+    return {};
   }
 
   const std::vector<ZSwc::SwcTreeNode> rootToLeafChain = buildFirstChildChain(root);
   if (rootToLeafChain.size() < 2) {
-    return;
+    return {};
   }
 
   // neuTube: smoothRadius(true) (excluding branch points) then smoothZ().
@@ -535,7 +442,7 @@ void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, doubl
     }
   }
   if (ZSwc::isNull(branchBegin)) {
-    return;
+    return {};
   }
 
   // Copy the computed branch chain into a standalone SWC rooted at `branchBegin`.
@@ -552,7 +459,7 @@ void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, doubl
     }
   }
   if (chainNodes.empty()) {
-    return;
+    return {};
   }
 
   ZSwc newBranchSwc;
@@ -582,7 +489,7 @@ void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, doubl
 
   auto beginRoot2 = newBranchSwc.beginRoot();
   if (beginRoot2 == newBranchSwc.endRoot()) {
-    return;
+    return {};
   }
   ZSwc::SwcTreeNode begin2 = beginRoot2;
   ZSwc::SwcTreeNode leaf2 = begin2;
@@ -601,7 +508,7 @@ void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, doubl
     }
   }
 
-  // Attach the computed chain as a child chain of the selected node and select the final leaf only.
+  // Return only the new nodes, in attachment order, excluding the existing anchor.
   std::vector<SwcNode> finalNodes;
   finalNodes.reserve(newBranchSwc.size());
   {
@@ -614,24 +521,154 @@ void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, doubl
       cur = ZSwc::firstChild(cur);
     }
   }
-  if (finalNodes.empty()) {
+  return finalNodes;
+}
+
+} // namespace
+
+std::function<std::vector<SwcNode>()> ZSwcPack::prepareExtension(size_t anchorIndex,
+                                                                 const glm::dvec3& center,
+                                                                 double radius,
+                                                                 ExtensionMethod method,
+                                                                 std::optional<size_t> imageId,
+                                                                 size_t sc,
+                                                                 size_t t,
+                                                                 std::optional<double> zRatio) const
+{
+  CHECK_LT(anchorIndex, m_decomposedNodes.size());
+  if (method == ExtensionMethod::Plain) {
+    return [center, radius] {
+      return std::vector<SwcNode>{SwcNode(0, 0, center.x, center.y, center.z, radius)};
+    };
+  }
+
+  if (!(center.x >= 0.0 && center.y >= 0.0 && center.z >= 0.0)) {
+    return {};
+  }
+
+  ZDoc& doc = m_doc.doc();
+  const ZTraceSettings& settings = doc.traceSettings();
+  if (!imageId.has_value()) {
+    LOG(WARNING) << "SWC smart-extend: no source image selected in Trace Settings.";
+    return {};
+  }
+
+  ZImgDoc& imgDoc = doc.imgDoc();
+  if (!imgDoc.hasObjWithID(*imageId)) {
+    LOG(WARNING) << "SWC smart-extend: source image id " << *imageId << " is not loaded.";
+    return {};
+  }
+
+  const std::shared_ptr<const ZImgPack> imgPack = imgDoc.imgPackShared(*imageId);
+  if (!imgPack) {
+    LOG(WARNING) << "SWC smart-extend: source image pack is not available.";
+    return {};
+  }
+
+  const ZImgInfo info = imgPack->imgInfo();
+  if (sc >= info.numChannels || t >= info.numTimes) {
+    LOG(WARNING) << "SWC smart-extend: invalid channel/time selection (c=" << sc << ", t=" << t << ") for image <"
+                 << info << ">.";
+    return {};
+  }
+
+  TraceConfig cfg;
+  const QString traceCfgPath = QDir(ZSystemInfo::jsonDirPath()).absoluteFilePath(QStringLiteral("trace_config.json"));
+  const bool ok = loadTraceConfigLegacyLike(traceCfgPath, cfg);
+  if (!ok) {
+    cfg = TraceConfig{};
+  }
+
+  if (settings.algoConfigInitialized()) {
+    const ZTraceSettings::AlgoConfig algoCfg = settings.algoConfig();
+    cfg.minAutoScore = algoCfg.minAutoScore;
+    cfg.minManualScore = algoCfg.minManualScore;
+    cfg.minSeedScore = algoCfg.minSeedScore;
+    cfg.min2dScore = algoCfg.min2dScore;
+    cfg.refit = algoCfg.refit;
+    cfg.spTest = algoCfg.spTest;
+    cfg.crossoverTest = algoCfg.crossoverTest;
+    cfg.tuneEnd = algoCfg.tuneEnd;
+    cfg.edgePath = algoCfg.edgePath;
+    cfg.enhanceMask = algoCfg.enhanceMask;
+    cfg.seedMethod = algoCfg.seedMethod;
+    cfg.recover = algoCfg.recover;
+    cfg.chainScreenCount = algoCfg.chainScreenCount;
+    cfg.maxEucDist = algoCfg.maxEucDist;
+  }
+
+  const double derivedZToXYRatio = preferredZToXYRatioFromImgInfoLegacyLike(info);
+  const double zToXYRatio =
+    zRatio.value_or(settings.zToXYRatioOverrideForSelection(*imageId, sc).value_or(derivedZToXYRatio));
+
+  // Snapshot metadata on the document thread. The dense view shares the
+  // underlying voxels, so retain both the owner and a read handle.
+  auto read = imgPack->acquireVoxelRead();
+  std::shared_ptr<ZImgPackVoxelVolume> volume;
+  std::shared_ptr<const ZImg> denseView;
+  if (imgPack->isDiskCached()) {
+    volume = std::make_shared<ZImgPackVoxelVolume>(imgPack, sc, t);
+  } else {
+    if (imgPack->img().isEmpty()) {
+      LOG(WARNING) << "SWC smart-extend: the source image is empty.";
+      return {};
+    }
+    denseView = std::make_shared<ZImg>(imgPack->img().createView(static_cast<index_t>(sc), static_cast<index_t>(t)));
+  }
+  return [imgPack, read, volume, denseView, anchor = *m_decomposedNodes[anchorIndex], center, radius, zToXYRatio, cfg] {
+    return computeSmartExtension(volume.get(), denseView.get(), anchor, center, radius, zToXYRatio, cfg);
+  };
+}
+
+void ZSwcPack::applyExtension(size_t anchorIndex, const std::vector<SwcNode>& chain, ExtensionMethod method)
+{
+  CHECK_LT(anchorIndex, m_decomposedNodes.size());
+  CHECK(!chain.empty());
+
+  ZSwc swcBeforeChange = m_swc;
+  auto inserted = m_decomposedNodes[anchorIndex];
+  for (const auto& child : chain) {
+    inserted = m_swc.appendChild(inserted, child);
+  }
+
+  // neuTube parity: continuous extending selects the newly created leaf only.
+  for (auto it = m_swc.begin(); it != m_swc.end(); ++it) {
+    it->selected = (it == inserted);
+  }
+
+  const auto undoText = method == ExtensionMethod::Plain ? QStringLiteral("Extend SWC node")
+                                                         : QStringLiteral("Extend SWC node (path computation)");
+  m_undoStack.push(new ZSwcEditCommand(undoText, *this, swcBeforeChange));
+}
+
+void ZSwcPack::extendSelectedNode(const glm::dvec3& center, double radius, ExtensionMethod method, size_t t)
+{
+  if (m_selectedNodes.size() != 1) {
     return;
   }
 
-  ZSwc swcBeforeChange = m_swc;
-
-  ZSwc::SwcTreeNode inserted = m_swc.appendChild(prevNode, finalNodes.front());
-  for (size_t i = 1; i < finalNodes.size(); ++i) {
-    inserted = m_swc.appendChild(inserted, finalNodes[i]);
+  const auto index = indexOf(m_decomposedNodes, *m_selectedNodes.begin());
+  CHECK_GE(index, 0);
+  const auto anchorIndex = static_cast<size_t>(index);
+  const ZTraceSettings& settings = m_doc.doc().traceSettings();
+  const auto compute =
+    prepareExtension(anchorIndex, center, radius, method, settings.sourceImageId(), settings.sourceChannel(), t);
+  if (compute) {
+    const auto chain = compute();
+    if (!chain.empty()) {
+      applyExtension(anchorIndex, chain, method);
+    }
   }
-  const ZSwc::SwcTreeNode insertedLeaf = inserted;
+}
 
-  for (auto it = m_swc.begin(); it != m_swc.end(); ++it) {
-    it->selected = false;
-  }
-  insertedLeaf->selected = true;
+void ZSwcPack::extendSelectedNodePlain(const glm::dvec3& center, double radius)
+{
+  extendSelectedNode(center, radius, ExtensionMethod::Plain, /*t=*/0);
+}
 
-  m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Extend SWC node (path computation)"), *this, swcBeforeChange));
+void ZSwcPack::extendSelectedNodeSmartLegacyLike(const glm::dvec3& center, double radius, size_t t)
+{
+  extendSelectedNode(center, radius, ExtensionMethod::Smart, t);
 }
 
 void ZSwcPack::addIsolatedNodeLegacyLike(const glm::dvec3& center, double radius)
