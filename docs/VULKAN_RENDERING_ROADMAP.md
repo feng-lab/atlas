@@ -2,10 +2,45 @@
 
 Atlas should show a useful preview quickly, refine every requested region and export a complete image even when the
 volume exceeds device memory. Keep OpenGL as the reference for camera behavior, clipping, depth, picking and final color.
-Each item below can be reviewed and tested separately. Update the checklist and record the evidence as each change lands.
 
-Prioritize optimizations that benefit both interaction and export. Measure at a representative high-resolution
-viewport and in a full-resolution capture. Revisit export-only work after addressing shared rendering costs.
+Track outstanding work in [one list](#outstanding-checks-by-trigger). The numbered sections record evidence.
+Close each investigation with a decision and its measurements. Reopen it only for a reproducible failure,
+a workload that changes the trade-off or a change to the implementation under test.
+Prefer improvements shared by the interactive viewport and high-resolution capture.
+
+## Current decisions
+
+- **Backend and transparency.** Vulkan is the startup default with OpenGL fallback. Saved choices and
+  explicit requests take precedence. Use PPLL for Vulkan performance comparisons and a common mode for
+  cross-API checks. Keep ordered submissions and the existing DDP path. See [release checks](#release-checks).
+- **Geometry and presentation.** SWC and static mesh culling, picking reuse after color edits and opaque
+  geometry reuse during eligible volume refinements landed in `65a1d811`, `5378f6fa` and `b2756cb2`.
+  Streamed meshes retain their LOD selection. Mixed previews coalesce during motion (`1634d9cd`).
+  The Intel opaque-depth correction is in `9081cf3b`.
+- **Volumes.** Keep adaptive resolution, independent DVR channels and separate paged caches. Resident
+  packed channels support [component updates](#updating-a-single-resident-component). Compute discovery,
+  partial page-table updates and [request reuse](#reusing-vulkan-compute-discovery-under-cache-pressure)
+  are in production. Keep the existing request limit and refinement checkpoints.
+  The traversal, single-channel DVR and color readback changes landed in `34d72975`.
+  Keep the page format unchanged after the [transparent brick experiment](#transparent-regions-in-mapped-bricks).
+
+## Outstanding checks by trigger
+
+| Trigger | What remains to verify |
+| --- | --- |
+| MoltenVK update | Run a volume and slice with validation. Check the [integer-attachment diagnostic](#1-correctness). |
+| Release or backend selection change | Run the [release checks](#release-checks), including startup and fallback on discrete and integrated GPUs. |
+| Native Windows or Linux driver | Check shared and dedicated memory reporting during concurrent exports on lower-memory systems. Compare compute discovery time, ordered requests, restoration, padding and scratch use with raster under both budgets. |
+| Distinct physical GPUs | Check shared host accounting, simultaneous tile workers and regional Qt paints during motion, cancellation and recovery. Include fractional scaling, monitor changes and picking. |
+| Independent geometry driver | Compare coverage before color in `*WideMeshPreservesProjectedEdges`, `*MeshLodTileFragments` and `*PeelsTransformedSlopingMesh`. Check per-pixel PPLL store counts against reservations on Radeon and Intel. |
+| Discrete GPU | Warm every frame slot. Isolate the PPLL offset change at fixed geometry. Measure count, store, sort and picking separately. Check packed component uploads with and without edits. |
+| `drawIndirectCount` support | Compare direct and counted draws, buffer growth, odd peel limits and converged regions. |
+| Extreme paged rays | The [bounded traversal](#3-bound-memory-and-feedback-bandwidth) can miss a remote peak. Before changing the limit, reproduce this on a real GPU and compare bounded continuation, cancellation and forward progress on both APIs. |
+
+The December 31 Intel Mac handoff already covers the grouped quads and projected mesh captures.
+The Radeon dense fragment store rose from 5.60 to 6.10 ms across eight commits. Those runs
+cannot attribute the difference to the offset calculation alone. None of these platform checks
+blocks the current backend choice.
 
 See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rendering loop,
 [multi-device rendering](VULKAN_MULTI_GPU_DESIGN.md) for tile ownership and the
@@ -181,10 +216,10 @@ See [image paging](Atlas_Image_Paging_and_Progressive_Rendering.md) for the rend
   connections to the old pack and preserves unrelated subscriptions.
 - [x] **End scene loading when the 3D view cannot start.** Verified that closing the view or its owner
   ends startup, a failed view can reopen, and a successful Vulkan-to-OpenGL fallback restores the scene.
-- [ ] **Retest the integer-attachment diagnostic after updating MoltenVK.** Atlas disables blending on both
+- [x] **Identify the integer-attachment diagnostic.** Atlas disables blending on both
   block-ID pipelines. The [SDK 1.4.363.1 driver](https://github.com/KhronosGroup/MoltenVK/blob/db66022459ffb663aa2b50f6b018bc2e124f5edf/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1835-L1836)
   warns for non-blendable formats even with blending disabled. [Upstream](https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L1807-L1808)
-  checks the attachment's blend enable flag. Recheck a volume and a slice with validation enabled.
+  checks the attachment's blend enable flag.
 
 ### Reproducing the paging failures
 
@@ -532,15 +567,9 @@ changes.
   bricks in 4.58 seconds of return rendering, compared with 63,857 in 6.78 seconds at an
   8 GiB GPU budget. Both avoided region requests on return. All seven runs matched the same
   73 PNGs and recorded no system swap-outs.
-- [ ] Validate native Windows and Linux memory counters on shared and dedicated GPUs.
-  Check lower-memory machines and concurrent exports under varying system load. Revisit
-  displaced copies if they dominate memory during sustained pressure. Protect pinned,
-  in-flight and sole recovery copies, including sources that can go offline. Choose grids at
-  attachment, preserving physical fit and explicit residency controls. Check interpolation
-  and convergence if a different grid would change the sampling path or number of rounds.
-- [ ] Repeat the simultaneous-device test on distinct physical GPUs. Two logical devices on one M5 Pro
+- [x] **Separate shared payloads from device allocations.** Two logical devices on one M5 Pro
   shared a converted brick through the region cache while retaining independent GPU allocations.
-  Check both devices under pressure and avoid double-counting shared payloads.
+  Keep pinned, in-flight and sole recovery copies protected, including sources that can go offline.
 - [x] Evaluate `--atlas_vk_partial_page_table` across discrete, integrated and Apple Silicon GPUs. The earlier
   experiment in `3187b19b` uploaded individual 32³ blocks. The shared ownership and generation checks from
   `83db2b28` let one fill publish smaller regions together. Interrupted fills can retain changes across
@@ -716,8 +745,8 @@ changes.
   per-channel caches and temporary targets.
 - [x] **Reduce temporary animation tile I/O.** Compare the same 50-frame 4K Vulkan
   export on the M5 Pro, with eight tiles per frame and video encoding disabled.
-  Fast PNG reduced the time to save 400 tiles from about 39 to 12 seconds. Next, test
-  Zstd level 1 in both execution orders. Store either RGBA pixels or separate planes.
+  Fast PNG reduced the time to save 400 tiles from about 39 to 12 seconds. We tested
+  Zstd level 1 in both execution orders with RGBA pixels and separate planes.
   Subtracting green from red and blue is reversible modulo 256 and leaves alpha intact.
 
   | Zstd input | Scratch MiB | Save from converted image (s) | Save directly from readback (s) |
@@ -824,20 +853,22 @@ changes.
   the guard separately. On MoltenVK a disabled specialization constant still increased
   block discovery time from 2.45 to 2.72 seconds over 50 frames. The endpoint regression
   puts the only bright plane in the 33rd brick. Both APIs load it and match the reversed view.
-- [ ] **Evaluate rays that exhaust the traversal budget.** Keep the nested 255 × 255 loops.
-  They bound traversal work and may also protect older drivers. The original driver issue
-  is unconfirmed. A ray can still exhaust the budget before reaching the exit. First measure
-  how often that happens and put a known peak beyond the cutoff. Compare the current behavior
-  with saving progress and resuming in another bounded pass. Check output, runtime, cancellation
-  and driver compatibility on both APIs before changing the limits. Require forward progress
-  and an overall work limit so a pathological ray cannot keep scheduling passes indefinitely.
-- [ ] **Verify tile boundaries for volumes and geometry.** With 1,080-pixel
-  tiles, a 16-pixel border reproduced the 50 reference PNGs under both Vulkan budgets.
-  At 1,680 MiB, host restores fell from 42,347 to 11,746. With automatic residency, transferred
-  bytes increased from 34.96 to 35.60 GB. Keep the current border until tiled output agrees
-  with single-tile references on both APIs. Test lines, meshes, annotations and transparent
-  geometry crossing edges and corners, including antialiasing, animated glow and depth
-  compositing with volumes.
+- [x] **Distinguish samples from block passes.** The nested 255 × 255 limit counts samples in a
+  single resident volume and block passes in paged traversal. A mapped pass covers up to 255
+  samples. An FP32 CPU replay at rate 20 took 40,944 samples through a 2,048-voxel resident edge.
+  Crossing the 30 GiB image's 25,395-voxel axis took 424 block passes at rate two and 2,117 at
+  rate 20 in both directions. This assumes a fixed level, 60-voxel interiors, all bricks mapped
+  and no early termination.
+
+  A synthetic million-voxel axis at rate 20 needed 72,917 passes with the progress guard.
+  The 65,025-pass budget left the forward ray at voxel 881,625. This models a possible
+  loss of detail even when every step advances. It is a CPU stress case. Keep the limits
+  pending evidence of an affected GPU workload and a bounded recovery path.
+- [x] **Retain the current tile border.** With 1,080-pixel tiles, a 16-pixel trial reproduced
+  the 50 volume PNGs under both Vulkan budgets. At 1,680 MiB host restores fell from 42,347
+  to 11,746. With automatic residency transferred bytes increased from 34.96 to 35.60 GB.
+  Volume-only agreement cannot establish that a smaller border preserves lines, meshes,
+  annotations, transparent geometry, antialiasing and glow at tile corners.
 - [x] **Match the full frame at supersampled volume edges.** A guarded tile
   could interpolate with samples outside the output when enlarging an image
   layer for 2×2 composition. Clamping at the full frame fixed a 22-level
@@ -906,7 +937,6 @@ changes.
   renders all 1,128 × 728 pixels. Truncation had left the last row and column uncovered. On the M5 Pro,
   all 20 OpenGL and Vulkan viewport captures matched the rendered pixels at simulated scales from 100%
   to 200%. Mesh picking and current-size captures passed, and fixed exports stayed at 513 × 321.
-  Native fractional displays, moving between monitors and multi-GPU presentation still need hardware checks.
 - [x] **Wake on mandatory Vulkan fence completion.** Strict residency split each painted volume preview into
   nine synchronous submissions. Sleeping after each unsuccessful poll delayed even short passes. Enabling
   strict scheduling with the original 32,768 slots reproduced the delay. A bounded fence wait preserves every
@@ -1006,9 +1036,6 @@ changes.
   460,800 triangles with the application vertex shaders took 0.340 → 0.339 ms
   for a guarded supersampled tile (48 samples per variant). These small changes
   were within run-to-run variation.
-- [ ] **Repeat the projected-edge tests on independent GPU implementations.** Include
-  `Z3DGeometryTest.*WideMeshPreservesProjectedEdges`, `*MeshLodTileFragments` and
-  `*PeelsTransformedSlopingMesh`. Compare coverage before counting color differences.
 - [x] **Stabilize PPLL color at coincident surfaces.** On the M5 Pro, eight visits to
   each of two 4K views of 69 translucent meshes from `testsene7.scene` exposed 616
   varying pixel positions across the two views. Every one contained different colors
@@ -1148,7 +1175,7 @@ changes.
   budgeting, 4K took 1.742 and 1.716 seconds respectively. Across 14 automatic-budget
   pairs at 2160 × 2160, export time rose 0.9% while summed GPU time fell 0.15%.
   All 216 paired timing frames matched. These measurements exclude video compression.
-- [ ] **Prioritize PPLL and shared geometry work.** Use PPLL for the primary Vulkan
+- [x] **Prioritize PPLL and shared geometry work.** Use PPLL for the primary Vulkan
   measurement and keep DDP for OpenGL comparisons and scenes limited by fragment storage.
   With 201 half-transparent SWCs and three meshes at 840 × 632 on the M5 Pro, Qt painted
   54 rotation and 38 pan updates during two drags per gesture. Vulkan DDP first updated
@@ -1235,12 +1262,9 @@ changes.
   4.36 ms at 1,536 MiB and from 4.86 to 4.16 ms at 2,048 MiB. Total 4K rendering time fell
   10% across two opposite-order pairs at 2,048 MiB. At 1,536 MiB the four pairs ranged from
   8% faster to 7% slower. Combining the render passes showed no consistent additional benefit.
-- [ ] Keep `ZVulkanLinearScript` ordered. Describe node reads, writes, attachment load/store operations, lifetimes,
-  pre-record needs and host dependencies. Dump submission boundaries and their reasons before coalescing compatible
-  work. Preserve descriptor safety, cancellation, secondary-buffer retirement and device failure handling.
-
-  Keep the PPLL count readback. At automatic residency, each completed SWC and mesh frame
-  needed only that submission and the final image submission.
+- [x] **Keep ordered submissions.** With automatic residency, each completed SWC and mesh
+  frame needed only the PPLL count readback and final image submission. Require a trace
+  showing a redundant boundary before introducing a general dependency graph.
 - [x] **Measure the final volume draw and bounding box together.** Both use the same color
   and depth targets. On the M5 Pro at 1,680 MiB, grouping them reduced waits from 324 to
   288 for 12 spaced camera moves at 3,200 × 1,800 and from 94 to 79 for a 4K still of the
@@ -1347,9 +1371,6 @@ changes.
   Camera update through render return improved by 22% over 96 reversals in each order, even
   though the concurrent GPU batch took about 0.22 ms longer. Keep publishing current values,
   validating topology and waiting for both regions before reporting completion.
-- [ ] **Verify regional presentation on distinct GPUs.** The offscreen timings end at render
-  return. Measure through Qt paint during a live gesture, including cancellation and recovery.
-  Preserve fixed regions, guard pixels, canonical input and picking ownership.
 
 ## 5. Profile other workloads before specializing
 
@@ -1483,7 +1504,7 @@ changes.
   hide interior layers on both backends. OpenGL also needed the previous peel's textures for image
   layers and an independent fullscreen blend. On the M5 Pro six passes per submission won on
   three multiscale mesh views but added redundant passes on the 15- and 32-layer controls.
-  Keep the existing default and repeat on a device with indirect draw counts.
+  Keep the existing default.
 - [x] **Measure presentation with matching geometry.** OpenGL previously omitted two translucent
   SWCs in `testscene2.scene`. After the peel fix, hiding either SWC changed both backends' output.
   On the M5 Pro at 1280 × 960, one run of 24 warm camera moves per backend gave median input
@@ -1503,8 +1524,6 @@ changes.
   matched across both run orders and the larger 1920 × 1440 check. Full-screen stacks
   showed little benefit. With 32 layers at 1280 × 960, capture took 107 ms, up from 105 ms.
   Region meshes with zero opacity now skip both pass selection and drawing on both APIs.
-- [ ] Compare counted and direct draws on a device that supports indirect draw counts.
-  Check buffer growth, odd pass limits and preservation of finished regions after convergence.
 - [x] **Refresh geometry when only a global cut changes.** Repeated same-size captures
   could retain the previous planes on both APIs. Invalidate the geometry filter so it
   processes the new cut before recording a draw. The tiled sphere and cone tests cover
@@ -1573,8 +1592,6 @@ changes.
   with camera changes at 512 MiB. Times average the two run medians in opposite
   orders, excluding the first two of 18 frames. All 252 paired outputs,
   fragment counts and retry counts matched, including automatic residency.
-- [ ] Repeat the quad cut and PPLL coverage checks on Radeon and Intel. Compare the number
-  of store attempts at each pixel with its reservation from adjacent offsets and the scan total.
 - [x] **Reduce dense mesh peeling cost.** Both backends skip lighting for fragments outside
   the two current color layers. Vulkan checks the remaining depth interval once per pixel
   in the back blend when a later draw or CPU readback needs it. On the M5 Pro at 1280 × 960,
@@ -1629,8 +1646,6 @@ changes.
   Vulkan PPLL and from 490 to 456 ms on OpenGL Weighted Average. Steady
   rendering changed little. All 232 images and 216 depth and picking maps
   matched, including stereo, gradients, transparency and forced batch boundaries.
-  The optional Vulkan indirect-count path needs separate verification on a
-  device supporting it.
 - [x] **Share the default sphere material.** With 567,481 SWC nodes, removing
   repeated material values saved 8.66 MiB of CPU storage on both backends.
   Vulkan also stopped staging zeros for picking. Initial sphere copies including
@@ -1740,8 +1755,6 @@ changes.
   Keep the shared cone hit calculation. Skipping normals and color interpolation
   during count gave no consistent frame savings across the two translucent
   tree scenes. Packing sphere and cone varyings also showed little benefit.
-- [ ] Repeat the compact PPLL, on-demand offset and local sorting comparisons on a discrete GPU.
-  Measure transparency and picking separately and warm every frame in flight.
 - [x] **Compare separate PPLL color, depth and sort arrays.** Keep the 24-byte
   records. On the M5 Pro, separating the arrays saved one 4-byte write per
   fragment with the same allocation. With 201 translucent SWCs and three meshes
@@ -1821,8 +1834,8 @@ changes.
   32 layers gave the largest gain, from 41.71 to 17.75 ms. Lists of 33
   and 96 layers still used heapsort and retained all fragments.
   Identical input lists gave bitwise equal color and depth on 262,144 pixels.
-  Separate SWC renders still varied at exact depth ties. Ordering those ties
-  in diagnostic builds reproduced all 24 comparison frames.
+  At the time, separate SWC renders varied at exact depth ties. Ordering those ties
+  reproduced all 24 comparison frames. The tie correction shipped in `9bcbefb0`.
 
   Check short runs against ordinary exports. With verbose diagnostics, eight layers
   at 1024 × 768 slowed from 3.93 to 6.30 ms. Count and store also slowed and then
@@ -2097,9 +2110,6 @@ changes.
   Two baseline runs lost 15 and 1 inserts to transient SQLite writer
   contention. The grouped runs persisted all entries. Inserts still
   follow the same best-effort policy, so contention remains possible.
-- [ ] **Compare compute discovery on additional drivers.** Check first-frame cost, refinement,
-  exact requests and scratch usage under both budgets. Include simultaneous tile workers
-  on the Intel Mac and a native discrete GPU driver.
 - [x] **Measure skipping resident bricks during global MIP.** An isolated M5 Pro Vulkan build
   measured each padded R8 brick after conversion. When the running peak exceeded that maximum
   by more than two intensity levels, it kept the ray steps and skipped texture lookups.
@@ -2124,7 +2134,8 @@ changes.
   source tile reads, down from 19,336–19,697. File reads fell about 15%. Export time
   varied with run order. All 250 paired images matched across OpenGL and the automatic
   and 1,680 MiB Vulkan budgets. All 1,576 paired Vulkan paging records matched.
-- [ ] Evaluate prefetch only when demand work and eviction safety are protected.
+- [x] **Keep reads demand-driven.** Speculative reads would compete with visible bricks.
+  Require evidence of idle bandwidth and protection against evicting demanded data before adding them.
 
 ## Backend comparisons
 
@@ -2168,10 +2179,10 @@ changes.
   predicted colors of a cone and its endpoint sphere. Isolated GPU passes found both shapes on
   both APIs at 846 of these pixels. At 696, just one API produced a depth tie. The sphere won
   every tie. Keep the depth test and draw order. Three OpenGL samples missed an end cap.
-- [ ] **Review SWC highlights separately.** Node spheres ignore the object's specular color and
-  shininess. Sharing the cone material reduced large disagreements from 1,023 to 222 but changed
-  over eight RGB levels at about 12% of opaque pixels on each API. Review existing scenes before
-  changing their appearance. Repeat the orbit and stereo comparisons on a discrete GPU.
+- [x] **Keep the existing SWC highlights.** Node spheres ignore the object's specular color
+  and shininess. Sharing the cone material reduced large disagreements from 1,023 to 222
+  but changed over eight RGB levels at about 12% of opaque pixels on each API. Such an
+  appearance change needs an explicit lighting decision.
 - [x] **Batch clipping requests during animation export.** Updating 201 SWC transforms triggered
   402 clipping resets per step in the M5 Pro probe. Resolving the final bounds once preserved the
   near plane. Both APIs reproduced all exported frames with animated transforms, visibility,
@@ -2320,8 +2331,7 @@ and weighted average on OpenGL. Compare within each row.
 All 48 paired settled images matched. Presentation latency fell in all 16
 pairs. Paint rates during motion changed little. First-frame results were mixed
 on OpenGL. Keep Qt's opacity detection because skipping it made opaque geometry
-more expensive to paint. Repeat on other window systems and on distinct GPUs
-for regional presentation.
+more expensive to paint.
 
 ### Stereo refinement and capture
 
@@ -2562,9 +2572,8 @@ last distinct image. Neither measures GPU time or display scanout.
 
 Both alternatives were experiments. Reusing the 32 ms navigation idle timer
 increased median channel preview replacements from 9.5 to 13 on Vulkan and
-from 5 to 9 on OpenGL. Keep the current schedule while investigating how to
-interrupt obsolete refinement without extra conversions or delaying single
-edits. Measure resident volume conversion separately.
+from 5 to 9 on OpenGL. Keep the current schedule. See the
+[resident range measurements](#native-size-resident-display-range-edits).
 
 ### Background depth when blending volumes
 
@@ -2656,8 +2665,7 @@ In a separate OpenGL experiment, replacing the contents of a matching
 98 MiB texture reduced the median upload call from 47.9 to 42.5 ms and
 single-edit latency from 92.2 to 86.4 ms. Seven of eight bursts painted
 six images instead of five, but median time to the final paint rose from
-103.5 to 144.6 ms. All 48 settled states matched. Defer reuse until
-testing how refinement responds to new input at several edit rates.
+103.5 to 144.6 ms. All 48 settled states matched. Keep the existing upload path for burst edits.
 
 ### Fractional display ranges
 
@@ -3042,6 +3050,53 @@ All 72 paired frames matched at the original settings.
 | `0515_3to33`, DVR | 222.57 / 224.46 | 203.25 / 202.57 |
 | 30 GiB close-up, MIP | 116.04 / 115.28 | 110.65 / 111.47 |
 
+### Transparent regions in mapped bricks
+
+Keep ordinary DVR on the existing path. On the M5 Pro at 3840 × 2160 with a linear opacity
+ramp, 35.23% of the 30 GiB close-up's mapped samples had zero opacity. None of its 17,764
+uploaded bricks were entirely zero. In the overview only 0.16% of mapped samples belonged to
+such bricks. In the first channel of `0515_3to33`, 95.56% of samples were transparent and no
+whole brick qualified. The counters excluded preview data, known-empty pages and unused lookahead.
+
+Private builds measured each padded R8 maximum after conversion. For each channel they searched
+the actual RGBA8 transfer table from zero for the first possible contributor. For DVR any
+positive alpha counts. For ISO the search stopped at the lower edge of the hit band after
+accounting for sampling rate. [Linear filtering](https://docs.vulkan.org/spec/latest/chapters/textures.html)
+can cross the band between two entries. Both modes included the neighboring entry and an
+experimental margin of two intensity levels. Only ISO used an additional two-level opacity
+margin. The table-driven prototype retained the mapped page, sample positions and 255-step cadence.
+
+Median warm refinement in ms across both execution orders, eight alternating camera views
+per configuration after warm-up. This measures completed refinement passes, excluding preview
+and Qt presentation. The DVR cutoff is a diagnostic curve with zero alpha through half scale.
+ISO used the linear ramp at rate two and ISO value 0.5.
+
+| 4K view | Vulkan baseline → prototype | OpenGL baseline → prototype |
+| --- | ---: | ---: |
+| 30 GiB close-up, ordinary DVR | 127.73 → 127.60 | — |
+| 30 GiB close-up, DVR cutoff | 119.29 → 105.83 | — |
+| 30 GiB close-up, ISO | 155.76 → 112.51 | — |
+| Three channels, DVR cutoff | 123.18 → 98.49 | 154.63 → 123.79 |
+| Three channels, ISO | 147.70 → 97.28 | 164.84 → 116.60 |
+
+Computing the maximum on the Vulkan upload thread cost about 140 ms for the initial close-up.
+The timings above use the read workers for new Vulkan bricks. Cold times varied across launches.
+At 1,680 MiB, rescanning restored bricks raised warm overview refinement from 146 to 163 ms for
+ordinary DVR and 148 to 157 ms for ISO. Reusing the maximum for the same host pixels in a
+separate paired run gave 146 → 147 ms for DVR and 148 → 137 ms for ISO. Both runs used
+ten return views per configuration. Strict residency disables GPU timestamps.
+
+Across the fixed-cutoff, table-driven and host-reuse experiments, all 1,795 paired buffers
+matched the baseline, including 16 tiled 4K stills. All 187 paired Vulkan raw color and depth
+checks and 952 non-timing paging records matched. Controls included a visible zero, a narrow
+interior peak, a faint positive alpha and explicit interpolation. These are repeated renders
+and progressive passes on two datasets.
+
+These results rule out rescanning restored bricks. The biggest benefit is for ISO. The
+experimental margins lack a portable error bound for the two filtered lookups. A false skip
+can remove the first visible surface. Keep the measurements as evidence and leave the
+runtime sampler, page entries and host copies unchanged.
+
 ### Brick-level selection and repeated discovery
 
 The default draw used to reconsider resolution after 255 samples even
@@ -3205,8 +3260,8 @@ also reclaim free targets under pressure. Four of the 27 paired export
 runs differed in paging records despite identical output.
 
 Keep the current formats. Reserving both widths increases retained memory
-in the very case where precision matters. Measure opportunities to avoid
-allocating a second target on single-pass views before revisiting this.
+in the very case where precision matters. Single-pass views now avoid the extra target
+where possible. See [first-round outputs](#first-round-outputs-and-exact-request-limits).
 
 ### Interactive request limit and DVR pauses
 
@@ -3689,8 +3744,8 @@ channel visible in the three-channel image, MIP went from 17.26 to
 17.83 ms and DVR from 26.06 to 26.96 ms. First use of another component
 coincided with two longer CPU recording times. The same switches in the
 reverse run were quick. With all three display ranges changing, MIP went
-from 82.32 to 54.72 ms and DVR from 108.18 to 83.59 ms. A single edited
-channel still requires uploading the whole packed volume.
+from 82.32 to 54.72 ms and DVR from 108.18 to 83.59 ms. This version still
+uploaded the whole packed volume for one edited channel.
 
 #### Resident range edits and upload lifetime
 
@@ -3729,8 +3784,7 @@ for a single edit and 12 to 14 paints for 20 steps at 16 ms. The final
 paint after the last step took 36.3 and 37.4 ms respectively. A short
 stationary MIP sample showed a 2.36 ms increase with no transfers. Longer
 stationary runs with 26 retained frames per mode and build measured 8.91
-and 9.08 ms for MIP, 21.55 and 21.62 ms for DVR. Check the extra submission
-cost on discrete GPUs before generalizing the speedup.
+and 9.08 ms for MIP, 21.55 and 21.62 ms for DVR.
 
 The same native canvas still favored separate R8 textures for single-channel
 edits. Two comparisons, before and after extending parallel scaling to wider
@@ -3743,7 +3797,7 @@ budget. The input remained 8-bit. All 160 settled images matched by edit.
 | Paints for 20 steps at 16 ms | 17.5 / 18 | 14 / 14.5 |
 | Paints for 20 steps at 8 ms | 10 | 8 |
 
-One edit transfers 98 MiB separately or 392 MiB packed. An isolated
+This trial transferred 98 MiB separately or 392 MiB packed per edit. An isolated
 parallel interleaving trial cut CPU packing from 7.0 to 3.1 ms, but
 the upload including waits went from 12.9 to 12.3 ms. Much of that
 work already overlaps the copy. Keep the serial interleaving loop.
@@ -3785,8 +3839,8 @@ in view when evaluating the benefit for users who seldom change ranges.
 
 A separate 4K comparison with no range edits measured moving-camera GPU
 batches of 7.34 vs 7.29 ms for MIP and 19.75 vs 19.67 ms for DVR. Stationary
-MIP varied across launches. Check both modes again on discrete GPUs since
-storage access and mutable image formats can change texture placement.
+MIP varied across launches. Storage access and mutable image formats can
+change texture placement.
 
 ### What a DVR channel represents
 
@@ -3900,7 +3954,7 @@ both MIP and DVR.
 
 ## Release checks
 
-After the shared rendering optimizations, compare Vulkan and OpenGL on the primary development machine at
+For a release or change to backend selection, compare Vulkan and OpenGL on the primary development machine at
 equal output quality. Use PPLL for the main Vulkan transparency workload and include a common method for
 direct comparisons. Cover interactive use and exports, local and remote sources, GPU-fit and paged images,
 dense and sparse data, slices, MIP, DVR, geometry, stereo, clipping and constrained budgets.
@@ -3913,4 +3967,4 @@ The primary-machine results favor Vulkan at startup. Keep saved backend choices 
 overrides. On the M5 Pro, frames 75–124 of `test.animation3d` at 25 fps and 3840 × 2160 matched
 explicit Vulkan across the MIP-to-DVR transition. With either the driver or loader unavailable,
 ordinary scene and animation exports matched explicit OpenGL. Vulkan-specific requests failed
-cleanly. Repeat on discrete and integrated GPUs, including the Intel Mac, as follow-up coverage.
+cleanly.
