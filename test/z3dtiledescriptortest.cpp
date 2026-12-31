@@ -4,6 +4,7 @@
 #include "z3dinteractionhandler.h"
 #include "z3dperspectivebounds.h"
 #include "z3draysetup.h"
+#include "z3dtraceview.h"
 #include "z3dvolumeprojection.h"
 #include "zmesh.h"
 #include "z3drenderedframe.h"
@@ -712,6 +713,138 @@ TEST(Z3DTileDescriptorTest, AnalyticRayKeepsCameraDepthRangeAndMapsScaledGuarded
   EXPECT_EQ(setup.nearPixelSize, camera.frustumNearPlaneSize() / 1600.f);
   EXPECT_FLOAT_EQ(setup.pixelToNear[3].w, -camera.nearDist());
   EXPECT_FLOAT_EQ(setup.pixelToFar[3].w, -camera.farDist());
+}
+
+TEST(Z3DTraceViewTest, TopLeftScreenshotPixelsMapToBaseVoxelCenters)
+{
+  // The 90-degree orthographic frustum at depth four spans exactly eight rows.
+  // The camera looks along +Z with +Y down. Image boundaries are voxel faces.
+  const glm::uvec2 size(12, 8);
+  const glm::uvec3 dims(12, 8, 6);
+  const auto worldToTex = glm::scale(glm::mat4(1.f), 1.f / glm::vec3(dims));
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    Z3DCamera camera(backend);
+    camera.setCamera({6, 4, -8}, {6, 4, 3}, {0, -1, 0});
+    camera.setProjectionType(Z3DCamera::ProjectionType::Orthographic);
+    camera.setFrustum(glm::radians(90.f), 1.f, 4.f, 24.f);
+    camera.setWindowAspectRatio(1.5f);
+    Z3DTraceView view{{}, size, dims};
+    view.setup.enabled = true;
+    const Z3DTileDescriptor tile(size, glm::uvec2(0u), size, 0u);
+    view.setup.setView(camera, MonoEye, worldToTex, 2u * size, tile);
+    for (const auto pixel : {glm::uvec2(0, 0), glm::uvec2(11, 7), glm::uvec2(7, 1)}) {
+      const auto segment = tracePixelSegment(view, pixel);
+      ASSERT_TRUE(segment);
+      EXPECT_LT(glm::distance(segment->first, glm::dvec3(pixel, -.5)), 1e-5);
+      EXPECT_LT(glm::distance(segment->second, glm::dvec3(pixel, 5.5)), 1e-5);
+    }
+    view.lower.y = 2.f;
+    view.setup.boxMinTex.y = .25f;
+    EXPECT_FALSE(tracePixelSegment(view, {7, 1}));
+    EXPECT_TRUE(tracePixelSegment(view, {7, 2}));
+  }
+}
+
+TEST(Z3DTraceViewTest, ObliqueRayThroughTransformedImageReprojectsToRequestedPixel)
+{
+  const glm::uvec2 size(341, 207);
+  const glm::uvec3 dims(40, 32, 28);
+  const glm::uvec2 pixel(177, 96);
+  const glm::vec3 center(11, -2, 8);
+  const auto localToWorld =
+    glm::translate(glm::mat4(1.f), center) * glm::rotate(glm::mat4(1.f), glm::radians(30.f), glm::vec3(0, 0, 1)) *
+    glm::scale(glm::mat4(1.f), glm::vec3(-1.f, 1.5f, 2.f)) * glm::translate(glm::mat4(1.f), -.5f * glm::vec3(dims));
+  const auto worldToTex = glm::scale(glm::mat4(1.f), 1.f / glm::vec3(dims)) * glm::inverse(localToWorld);
+  const Z3DTileDescriptor tile(size, glm::uvec2(0u), size, 0u);
+  for (const auto backend : {RenderBackend::OpenGL, RenderBackend::Vulkan}) {
+    for (const auto projection : {Z3DCamera::ProjectionType::Perspective, Z3DCamera::ProjectionType::Orthographic}) {
+      Z3DCamera camera(backend);
+      camera.setCamera(center + glm::vec3(60, 80, 100), center, {0, -1, 0});
+      camera.setProjectionType(projection);
+      camera.setFrustum(glm::radians(70.f), 1.f, 80.f, 220.f);
+      camera.setWindowAspectRatio(static_cast<float>(size.x) / size.y);
+      Z3DTraceView view{{}, size, dims};
+      view.setup.enabled = true;
+      view.setup.setView(camera, MonoEye, worldToTex, size, tile);
+      const auto segment = tracePixelSegment(view, pixel);
+      ASSERT_TRUE(segment);
+      EXPECT_GT(segment->first.z, segment->second.z);
+      for (const auto& point : {segment->first, segment->second}) {
+        const auto world = localToWorld * glm::vec4(glm::vec3(point) + .5f, 1.f);
+        const auto projected = camera.worldToScreen(glm::vec3(world), {0, 0, 341, 207});
+        EXPECT_NEAR(projected.x, pixel.x + .5f, .001f);
+        EXPECT_NEAR(projected.y, size.y - pixel.y - .5f, .001f);
+      }
+      EXPECT_FALSE(tracePixelSegment(view, {0, 0}));
+    }
+  }
+}
+
+TEST(Z3DTraceViewTest, NonBinaryCutFractionsEndExactlyOnVoxelFaces)
+{
+  Z3DTraceView view{
+    {},
+    {1, 1},
+    {10, 10, 10}
+  };
+  view.lower.z = 1.f;
+  view.upper.z = 3.f;
+  auto& setup = view.setup;
+  setup.boxMinTex.z = view.lower.z / 10.f;
+  setup.boxMaxTex.z = view.upper.z / 10.f;
+  setup.pixelToNear = setup.pixelToFar = glm::mat4(0.f);
+  setup.pixelToNear[3] = {.5f, .5f, -1.f, -1.f};
+  setup.pixelToFar[3] = {.5f, .5f, 2.f, -10.f};
+  const auto forward = tracePixelSegment(view, {0, 0});
+  ASSERT_TRUE(forward);
+  EXPECT_EQ(forward->first.z, .5);
+  EXPECT_EQ(forward->second.z, 2.5);
+  std::swap(setup.pixelToNear, setup.pixelToFar);
+  const auto backward = tracePixelSegment(view, {0, 0});
+  ASSERT_TRUE(backward);
+  EXPECT_EQ(backward->first, forward->second);
+  EXPECT_EQ(backward->second, forward->first);
+}
+
+TEST(Z3DTraceViewTest, ClipsBackwardsCornerRaysAgainstLocalFacesWorldPlanesAndCamera)
+{
+  Z3DTraceView view{
+    {},
+    {1, 1},
+    {8, 8, 8}
+  };
+  auto& setup = view.setup;
+  setup.enabled = true;
+  setup.pixelToNear = setup.pixelToFar = glm::mat4(0.f);
+  setup.pixelToNear[3] = {1.5f, .5f, 1.5f, -1.f};
+  setup.pixelToFar[3] = {-.5f, .5f, -.5f, -10.f};
+  view.upper = glm::vec3(6.f);
+  setup.boxMaxTex = glm::vec3(.75f);
+  const auto corner = tracePixelSegment(view, {0, 0});
+  ASSERT_TRUE(corner);
+  EXPECT_EQ(corner->first, glm::dvec3(5.5, 3.5, 5.5));
+  EXPECT_EQ(corner->second, glm::dvec3(-.5, 3.5, -.5));
+
+  setup.clipPlanes[0] = {-.5f, 0.f, -.5f, .5f};
+  setup.clipPlanes[1] = {0.f, 0.f, 1.f, -.25f};
+  setup.clipPlaneCount = 2;
+  const auto clipped = tracePixelSegment(view, {0, 0});
+  ASSERT_TRUE(clipped);
+  EXPECT_EQ(clipped->first, glm::dvec3(3.5));
+  EXPECT_EQ(clipped->second, glm::dvec3(1.5, 3.5, 1.5));
+  setup.clipPlanes[1].w = -.5f;
+  EXPECT_FALSE(tracePixelSegment(view, {0, 0})); // Touching at a single point.
+  setup.clipPlanes[0] = {0.f, 1.f, 0.f, -.75f};
+  setup.clipPlaneCount = 1;
+  EXPECT_FALSE(tracePixelSegment(view, {0, 0})); // Parallel outside.
+
+  setup.clipPlaneCount = 0;
+  setup.pixelToNear[3] = {.5f, .5f, .5f, -1.f};
+  setup.pixelToFar[3] = {.25f, .5f, .25f, -2.f};
+  const auto interior = tracePixelSegment(view, {0, 0});
+  ASSERT_TRUE(interior);
+  EXPECT_EQ(interior->first, glm::dvec3(3.5));
+  EXPECT_EQ(interior->second, glm::dvec3(1.5, 3.5, 1.5));
 }
 
 TEST(Z3DTileDescriptorTest, SliceDepthUsesTheSameProjectedPlaneForEveryTile)

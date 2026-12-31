@@ -25,6 +25,7 @@ class QPushButton;
 namespace nim {
 
 class ZImg;
+struct Z3DTraceView;
 
 class Z3DImgFilter : public Z3DBoundedFilter
 {
@@ -84,6 +85,9 @@ public:
   // Sample the most recent Vulkan volume depth using top-left attachment
   // coordinates. An empty result means no rendered Vulkan depth is available.
   [[nodiscard]] std::optional<float> vulkanTransparentDepthAt(glm::uvec2 topLeftAttachmentPixel) const;
+
+  // Render-thread snapshot for source sampling through a fixed-size mono output.
+  [[nodiscard]] bool traceView(glm::uvec2 size, size_t channel, Z3DTraceView& view) const;
 
   // get salient 3d position hit by 2d point
   // check success before using the returned value
@@ -171,6 +175,10 @@ private:
   // These helpers encapsulate the shared GL/Vulkan setup logic so the Vulkan
   // path can express work via ZVulkanLinearScript while keeping geometry
   // generation in one place.
+  [[nodiscard]] bool hasVolumeInterval() const;
+  [[nodiscard]] std::pair<glm::vec3, glm::vec3> volumeCutBounds() const;
+  [[nodiscard]] Z3DAnalyticRaySetup
+  volumeRaySetup(const Z3DCamera& camera, Z3DEye eye, glm::uvec2 outputSize, const Z3DTileDescriptor& tile) const;
   void prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSize);
   void prepareSliceInputs(Z3DEye eye, const glm::uvec2& outputSize);
 

@@ -1,4 +1,5 @@
 #include "z3dimgfilter.h"
+#include "z3dtraceview.h"
 #include "zcommandlineflags.h"
 
 #include "z3dgpuinfo.h"
@@ -1769,11 +1770,115 @@ bool Z3DImgFilter::screenSpaceSufficiencyAudit(ScreenSpaceSufficiencyAudit& audi
   }
 }
 
+bool Z3DImgFilter::hasVolumeInterval() const
+{
+  return m_3dImg->is3DData() && m_xCut.lowerValue() != m_xCut.upperValue() &&
+         m_yCut.lowerValue() != m_yCut.upperValue() && m_zCut.lowerValue() != m_zCut.upperValue();
+}
+
+std::pair<glm::vec3, glm::vec3> Z3DImgFilter::volumeCutBounds() const
+{
+  const glm::vec3 start(m_xCut.lowerValue(), m_yCut.lowerValue(), m_zCut.lowerValue());
+  const glm::vec3 end(m_xCut.upperValue(), m_yCut.upperValue(), m_zCut.upperValue());
+  return {glm::min(start, end), glm::max(start, end)};
+}
+
+bool Z3DImgFilter::traceView(glm::uvec2 size, size_t channel, Z3DTraceView& view) const
+{
+  if (!isReady(MonoEye) || !hasVolumeInterval() || channel >= m_channelVisibleParas.size() ||
+      !m_channelVisibleParas[channel]->get()) {
+    return false;
+  }
+  auto camera = m_globalParameters.camera.get();
+  camera.setWindowAspectRatio(static_cast<float>(size.x) / size.y);
+  const Z3DTileDescriptor tile(size, glm::uvec2(0u), size, 0u);
+  const auto [lower, upper] = volumeCutBounds();
+  view = {volumeRaySetup(camera, MonoEye, size, tile), size, m_3dImg->dimensions(), lower, upper};
+  return true;
+}
+
+Z3DAnalyticRaySetup Z3DImgFilter::volumeRaySetup(const Z3DCamera& camera,
+                                                 Z3DEye eye,
+                                                 glm::uvec2 outputSize,
+                                                 const Z3DTileDescriptor& tile) const
+{
+  const auto coordTransform = m_rendererParameters.coordTransform.get();
+  const auto coordLuf = m_3dImg->physicalLUF();
+  const auto coordRdb = m_3dImg->physicalRDB();
+  const glm::vec3 dims(glm::max(glm::uvec3(2), m_3dImg->dimensions()));
+  const auto [lower, upper] = volumeCutBounds();
+  Z3DAnalyticRaySetup setup;
+  setup.enabled = true;
+  setup.boxMinTex = lower / dims;
+  setup.boxMaxTex = upper / dims;
+  // Invert in double precision. The determinant of a valid transform can be
+  // tiny when all three axes are expressed in small world units.
+  const auto worldToLocal = glm::inverse(glm::dmat4(coordTransform));
+  const auto worldToTex = localToTexMatrix(coordLuf, coordRdb) * glm::mat4(worldToLocal);
+  setup.setView(camera, eye, worldToTex, outputSize, tile);
+  std::array<glm::vec4, kZ3DAnalyticRaySetupMaxClipPlanes> worldPlanes{};
+  uint32_t worldPlaneCount = 0u;
+  auto appendWorldPlane = [&](const glm::vec4& plane) {
+    CHECK_LT(worldPlaneCount, static_cast<uint32_t>(worldPlanes.size()))
+      << "Analytic ray setup exceeded the supported global cut plane budget";
+    worldPlanes[worldPlaneCount++] = plane;
+  };
+
+  if (m_globalParameters.globalXCut.lowerValue() != m_globalParameters.globalXCut.minimum()) {
+    appendWorldPlane(glm::vec4(1.0f, 0.0f, 0.0f, -m_globalParameters.globalXCut.lowerValue()));
+  }
+  if (m_globalParameters.globalXCut.upperValue() != m_globalParameters.globalXCut.maximum()) {
+    appendWorldPlane(glm::vec4(-1.0f, 0.0f, 0.0f, m_globalParameters.globalXCut.upperValue()));
+  }
+  if (m_globalParameters.globalYCut.lowerValue() != m_globalParameters.globalYCut.minimum()) {
+    appendWorldPlane(glm::vec4(0.0f, 1.0f, 0.0f, -m_globalParameters.globalYCut.lowerValue()));
+  }
+  if (m_globalParameters.globalYCut.upperValue() != m_globalParameters.globalYCut.maximum()) {
+    appendWorldPlane(glm::vec4(0.0f, -1.0f, 0.0f, m_globalParameters.globalYCut.upperValue()));
+  }
+  if (m_globalParameters.globalZCut.lowerValue() != m_globalParameters.globalZCut.minimum()) {
+    appendWorldPlane(glm::vec4(0.0f, 0.0f, 1.0f, -m_globalParameters.globalZCut.lowerValue()));
+  }
+  if (m_globalParameters.globalZCut.upperValue() != m_globalParameters.globalZCut.maximum()) {
+    appendWorldPlane(glm::vec4(0.0f, 0.0f, -1.0f, m_globalParameters.globalZCut.upperValue()));
+  }
+
+  // Map the plane directly with the forward transform and normalize before narrowing to float.
+  const auto texToWorld = glm::scale(glm::translate(glm::dmat4(coordTransform), glm::dvec3(coordLuf)),
+                                     glm::dvec3(coordRdb) - glm::dvec3(coordLuf));
+  const auto planeTransform = glm::transpose(texToWorld);
+  for (uint32_t i = 0; i < worldPlaneCount; ++i) {
+    const auto texPlane = planeTransform * glm::dvec4(worldPlanes[i]);
+    const double normalLength = glm::length(glm::dvec3(texPlane));
+    CHECK_GT(normalLength, 0.) << "Analytic ray setup produced a degenerate texture-space clip plane";
+    setup.clipPlanes[setup.clipPlaneCount++] = glm::vec4(texPlane / normalLength);
+  }
+
+  return setup;
+}
+
 void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSize)
 {
   CHECK(m_3dImg) << "prepareRaycasterInputs requires a valid image";
 
   m_imgRaycasterRenderer.setOutputSize(outputSize);
+
+  if (hasVolumeInterval()) {
+    // Keep viewport state consistent for subsequent batch capture.
+    setViewport(outputSize);
+    if (m_rendererBase.activeBackend() != RenderBackend::Vulkan) {
+      CHECK_GL_ERROR
+    }
+    m_imgRaycasterRenderer.clearQuads();
+    if (absl::GetFlag(FLAGS_atlas_volume_rendering_analytic_ray_setup)) {
+      const auto tile =
+        m_globalParameters.renderingTile.value_or(Z3DTileDescriptor(outputSize, glm::uvec2(0u), outputSize, 0u));
+      const auto setup = volumeRaySetup(m_globalParameters.camera.get(), eye, outputSize, tile);
+      m_imgRaycasterRenderer.releaseEntryExit(eye);
+      m_imgRaycasterRenderer.setAnalyticRaySetup(eye, setup);
+      return;
+    }
+  }
 
   glm::uvec3 volDim = glm::max(glm::uvec3(2, 2, 2), m_3dImg->dimensions());
   glm::vec3 coordLuf = m_3dImg->physicalLUF();
@@ -1854,74 +1959,7 @@ void Z3DImgFilter::prepareRaycasterInputs(Z3DEye eye, const glm::uvec2& outputSi
     return;
   }
 
-  // Keep viewport state consistent for subsequent batch capture.
-  setViewport(outputSize);
-  if (m_rendererBase.activeBackend() != RenderBackend::Vulkan) {
-    CHECK_GL_ERROR
-  }
-
   const glm::mat4 coordTransform = m_rendererParameters.coordTransform.get();
-
-  m_imgRaycasterRenderer.clearQuads();
-
-  if (absl::GetFlag(FLAGS_atlas_volume_rendering_analytic_ray_setup)) {
-    Z3DAnalyticRaySetup setup;
-    setup.enabled = true;
-    setup.boxMinTex = glm::min(glm::vec3(xTexCoordStart, yTexCoordStart, zTexCoordStart),
-                               glm::vec3(xTexCoordEnd, yTexCoordEnd, zTexCoordEnd));
-    setup.boxMaxTex = glm::max(glm::vec3(xTexCoordStart, yTexCoordStart, zTexCoordStart),
-                               glm::vec3(xTexCoordEnd, yTexCoordEnd, zTexCoordEnd));
-    // Invert in double precision. The determinant of a valid transform can be
-    // tiny when all three axes are expressed in small world units.
-    const auto worldToLocal = glm::inverse(glm::dmat4(coordTransform));
-    const auto worldToTex = localToTexMatrix(coordLuf, coordRdb) * glm::mat4(worldToLocal);
-    const auto tile =
-      m_globalParameters.renderingTile.value_or(Z3DTileDescriptor(outputSize, glm::uvec2(0u), outputSize, 0u));
-    setup.setView(m_globalParameters.camera.get(), eye, worldToTex, outputSize, tile);
-
-    std::array<glm::vec4, kZ3DAnalyticRaySetupMaxClipPlanes> worldPlanes{};
-    uint32_t worldPlaneCount = 0u;
-    auto appendWorldPlane = [&](const glm::vec4& plane) {
-      CHECK_LT(worldPlaneCount, static_cast<uint32_t>(worldPlanes.size()))
-        << "Analytic ray setup exceeded the supported global cut plane budget";
-      worldPlanes[worldPlaneCount++] = plane;
-    };
-
-    if (m_globalParameters.globalXCut.lowerValue() != m_globalParameters.globalXCut.minimum()) {
-      appendWorldPlane(glm::vec4(1.0f, 0.0f, 0.0f, -m_globalParameters.globalXCut.lowerValue()));
-    }
-    if (m_globalParameters.globalXCut.upperValue() != m_globalParameters.globalXCut.maximum()) {
-      appendWorldPlane(glm::vec4(-1.0f, 0.0f, 0.0f, m_globalParameters.globalXCut.upperValue()));
-    }
-    if (m_globalParameters.globalYCut.lowerValue() != m_globalParameters.globalYCut.minimum()) {
-      appendWorldPlane(glm::vec4(0.0f, 1.0f, 0.0f, -m_globalParameters.globalYCut.lowerValue()));
-    }
-    if (m_globalParameters.globalYCut.upperValue() != m_globalParameters.globalYCut.maximum()) {
-      appendWorldPlane(glm::vec4(0.0f, -1.0f, 0.0f, m_globalParameters.globalYCut.upperValue()));
-    }
-    if (m_globalParameters.globalZCut.lowerValue() != m_globalParameters.globalZCut.minimum()) {
-      appendWorldPlane(glm::vec4(0.0f, 0.0f, 1.0f, -m_globalParameters.globalZCut.lowerValue()));
-    }
-    if (m_globalParameters.globalZCut.upperValue() != m_globalParameters.globalZCut.maximum()) {
-      appendWorldPlane(glm::vec4(0.0f, 0.0f, -1.0f, m_globalParameters.globalZCut.upperValue()));
-    }
-
-    // Map the plane directly with the forward transform and normalize before narrowing to float.
-    const auto texToWorld = glm::scale(glm::translate(glm::dmat4(coordTransform), glm::dvec3(coordLuf)),
-                                       glm::dvec3(coordRdb) - glm::dvec3(coordLuf));
-    const auto planeTransform = glm::transpose(texToWorld);
-    for (uint32_t i = 0; i < worldPlaneCount; ++i) {
-      const auto texPlane = planeTransform * glm::dvec4(worldPlanes[i]);
-      const double normalLength = glm::length(glm::dvec3(texPlane));
-      CHECK_GT(normalLength, 0.) << "Analytic ray setup produced a degenerate texture-space clip plane";
-      setup.clipPlanes[setup.clipPlaneCount++] = glm::vec4(texPlane / normalLength);
-    }
-
-    m_imgRaycasterRenderer.releaseEntryExit(eye);
-    m_imgRaycasterRenderer.setAnalyticRaySetup(eye, setup);
-    return;
-  }
-
   m_imgRaycasterRenderer.clearAnalyticRaySetup(eye);
 
   // 3d volume raycasting: prepare clipped cube entry geometry (Vulkan uses

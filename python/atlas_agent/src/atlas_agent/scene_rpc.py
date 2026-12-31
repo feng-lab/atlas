@@ -1311,8 +1311,103 @@ class SceneClient:
         ):
             raise ValueError(f"{name} requires a tree ID and revision")
         resp = rpc(req, timeout=timeout_sec)
-        self._log_rpc(name, req, resp)
+        # Do not serialize microscopy images into the log, even at DEBUG.
+        self._log_rpc(
+            name, req, {"size": resp.size} if name == "TraceInspect" else resp
+        )
         return resp
+
+    def trace_capture(
+        self,
+        *,
+        image_id: int,
+        width: int,
+        height: int,
+        channel: int = 0,
+        time: int = 0,
+        path: Path | str | None = None,
+        overwrite: bool = False,
+        timeout_sec: float = DEFAULT_SCREENSHOT_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Capture the 3D view and return a TraceFrame for picking on the saved image."""
+        self.ensure_view()
+        return self._trace_rpc(
+            "TraceCapture",
+            timeout_sec,
+            source={"image_id": image_id, "channel": channel, "time": time},
+            width=width,
+            height=height,
+            path=str(path) if path is not None else "",
+            overwrite=overwrite,
+        )
+
+    def trace_pick(
+        self,
+        *,
+        frame: Any,
+        x: int,
+        y: int,
+        threshold: float = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Probe a zero-based pixel from the top left of a TraceFrame.
+
+        A ray missing the volume has neither start nor end in the returned TracePeaks.
+        """
+        if not frame.frame_id:
+            raise ValueError("TracePick requires a captured frame ID")
+        return self._trace_rpc(
+            "TracePick",
+            timeout_sec,
+            source=frame.source,
+            frame_id=frame.frame_id,
+            x=x,
+            y=y,
+            threshold=threshold,
+        )
+
+    def trace_inspect(
+        self,
+        *,
+        image_id: int,
+        center: tuple[int, int, int],
+        radius: tuple[int, int, int],
+        slab_radius: tuple[int, int, int] = (0, 0, 0),
+        window: tuple[float, float] | None = None,
+        proposal: Any | None = None,
+        channel: int = 0,
+        time: int = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Return aligned XY, XZ and YZ PNGs around one source voxel.
+
+        Radii are in whole voxels along X, Y and Z. The default shows three
+        single slices. A nonzero slab radius projects along the omitted axis.
+        Supply (low, high) to fix the intensity range across inspections.
+        Pass a pending proposal to draw its centerline within each slab.
+        """
+        overlay = {}
+        if proposal is not None:
+            if not proposal.proposal_id:
+                raise ValueError("A tracing overlay requires a proposal ID")
+            overlay = {
+                "preview_version": proposal.version,
+                "proposal_id": proposal.proposal_id,
+            }
+        intensity_window = None
+        if window is not None:
+            low, high = window
+            intensity_window = {"low": low, "high": high}
+        return self._trace_rpc(
+            "TraceInspect",
+            timeout_sec,
+            source={"image_id": image_id, "channel": channel, "time": time},
+            center=_trace_position(center),
+            radius=_trace_position(radius),
+            slab_radius=_trace_position(slab_radius),
+            window=intensity_window,
+            **overlay,
+        )
 
     def trace_probe(
         self,

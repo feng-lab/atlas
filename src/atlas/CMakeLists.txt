@@ -844,7 +844,7 @@ set(SOURCES
     z3dcameracontrolwidget.h z3dcameracontrolwidget.cpp
     z3dtextureandeyecoordinaterenderer.h z3dtextureandeyecoordinaterenderer.cpp
     z3dblockidcollector.h z3dblockidcollector.cpp
-    z3draysetup.h z3draysetup.cpp z3dvolumeprojection.h
+    z3draysetup.h z3draysetup.cpp z3dvolumeprojection.h z3dtraceview.h
     z3dimgraycasterrenderer.h z3dimgraycasterrenderer.cpp
     z3dvolumerefinement.h
     z3dimg.h z3dimg.cpp z3dpagedinterpolation.h z3dpagedshader.h z3dexportcapacityerror.h

@@ -23,17 +23,36 @@ coordinates and zero-based channel, time and node indices. They return protobuf
 messages and propagate gRPC errors. They do not require an LLM key.
 
 ```python
+from pathlib import Path
 from atlas_agent.scene_rpc import SceneClient, export_trace_swc
 
 client = SceneClient()
 source = {"image_id": image_id, "channel": 0, "time": 0}
-peaks = client.trace_probe(**source, start=start, end=end, threshold=threshold).peaks
+frame = client.trace_capture(**source, width=1200, height=900)
+# Choose a pixel in frame.path. Use its coordinates at the saved resolution.
+ray = client.trace_pick(frame=frame, x=pixel_x, y=pixel_y, threshold=threshold)
+for peak in ray.peaks:
+    print(peak.voxel, peak.intensity)
+
+# After inspecting the peaks and neighboring signal, choose the attachment.
+
 state = client.trace_create(**source, soma=soma_xyz, radius=3.0)
 proposal = client.trace_preview(
     **source, version=state.version, parent_index=0,
     target=target_xyz, radius=1.0, method="smart",
 )
-# Inspect proposal.chain before applying this branch.
+views = client.trace_inspect(
+    **source, center=review_xyz, radius=(64, 64, 20),
+    slab_radius=(3, 3, 2), proposal=proposal,
+)
+for plane in ("xy", "xz", "yz"):
+    Path(f"review-{plane}.png").write_bytes(getattr(views, f"{plane}_png"))
+```
+
+Review the three views and `proposal.chain`. If the branch follows the intended
+fiber, apply the edit and export a snapshot.
+
+```python
 state = client.trace_commit(proposal=proposal)
 tree = client.trace_get(
     tree_id=state.version.tree_id, expected_revision=state.version.revision,
@@ -41,7 +60,12 @@ tree = client.trace_get(
 export_trace_swc(tree, "branch.swc")
 ```
 
-Supply `start`, `end`, `soma_xyz` and `target_xyz` as `(x, y, z)` triples.
+Supply `soma_xyz`, `target_xyz` and the integer inspection center `review_xyz` in
+source voxels. Omit `proposal` to inspect the original signal before choosing a
+target. Only the part of the proposed line inside each slab appears in orange.
+For a known 3D segment, use `client.trace_probe(**source, start=start, end=end,
+threshold=threshold)`. See [picking and slab coordinates](../../docs/SCENE_SERVER.md#interactive-neuron-tracing).
+
 Use `method="plain"` for a direct extension. For a smart fit, pass `z_to_xy_ratio`
 only when the Z spacing relative to XY is known and needs an override. This
 affects one proposal and leaves the image metadata and GUI settings unchanged.

@@ -226,6 +226,25 @@ Use base-image voxel centers for XYZ and zero-based channel, time and node indic
 A transformed view may have different world coordinates. Use locally readable unsigned
 8- or 16-bit images. Floating-point images support probes and straight segments.
 
+For a target spotted in the 3D view, use `TraceCapture` to save the screenshot and
+its camera, transforms and cuts together. Choose a visible volume channel at time zero.
+`TracePick` takes zero-based pixel coordinates from the top left of the saved image.
+It probes the original channel along the pixel center, independent of overlays, other
+channels, supersampling and display contrast. A miss has no `start` or `end`. A ray can
+intersect the volume and still have no peaks above threshold. Moving the camera and
+taking ordinary screenshots preserve the frame. A new tracing capture of the same
+image replaces it. On a stale frame, capture again and choose the pixel again.
+
+`TraceInspect` returns aligned XY, XZ and YZ PNGs from the source without changing
+the camera. The first axis runs right and the second runs down. Each voxel occupies
+one pixel. Use the returned spacing to interpret distances. Supply integer XYZ radii
+for the region and optional slab radii for maximum projection along each omitted
+axis. For example, a Z slab radius of two combines up to five slices in XY. At image
+edges the region is clipped, so the local center is `center - origin`. All planes
+share an intensity window. Set it explicitly to compare different regions. Request
+smaller regions if the three planes exceed 4,194,304 pixels combined or the encoded
+reply exceeds the gRPC receive limit.
+
 1. `TraceProbe` returns local maxima strictly above the raw intensity threshold along
    a segment, in traversal order. Equal consecutive samples give one midpoint.
    Inspect multiple peaks in another view before choosing a depth at a crossing.
@@ -237,7 +256,9 @@ A transformed view may have different world coordinates. Use locally readable un
 4. `TracePreview` proposes a chain starting after the specified parent. `PLAIN` adds
    one point. `SMART` fits the path and radii with the GUI tracer. An optional
    `z_to_xy_ratio` overrides the spacing for this fit only. Inspect the returned
-   coordinates before accepting. The preview leaves the visible tree unchanged.
+   coordinates before accepting. To see the proposed centerline in each slab, send
+   its version and ID to `TraceInspect` with the same source. Neither operation edits
+   the tree.
 5. `TraceCommit` applies the stored proposal in one undo step. Only the latest
    completed proposal for each tree can be accepted. `TraceHistory` uses the same
    undo and redo stack as the GUI, including manual edits.

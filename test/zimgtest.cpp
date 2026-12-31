@@ -1,5 +1,6 @@
 #include "zimgregioniterator.h"
 #include "ztest.h"
+#include "ztraceinspection.h"
 #include "ztraceprobe.h"
 #include "zvoxelvolumedense.h"
 #include <QTemporaryFile>
@@ -773,3 +774,82 @@ TEST(Img, OperatorDiv)
   ASSERT_TRUE(img1 == img);
 }
 
+TEST(ZTraceInspection, ProjectsEachSlabOnItsOwnAxisInBaseVoxelOrder)
+{
+  using namespace nim;
+  ZImg img(ZImgInfo(4, 3, 3));
+  for (int z = 0; z < 3; ++z) {
+    for (int y = 0; y < 3; ++y) {
+      for (int x = 0; x < 4; ++x) {
+        img.setValue(x + 10 * y + 100 * z, x, y, z);
+      }
+    }
+  }
+  const ZDenseVoxelVolume volume(img);
+  const auto views = traceInspection(volume, {1, 1, 1}, {2, 1, 1}, {0, 1, 0}, glm::dvec2(0, 255));
+  EXPECT_EQ(views.origin, glm::ivec3(0));
+  EXPECT_EQ(views.size, glm::ivec3(4, 3, 3));
+  EXPECT_EQ(views.xy, (std::vector<uint8_t>{100, 101, 102, 103, 110, 111, 112, 113, 120, 121, 122, 123}));
+  EXPECT_EQ(views.xz, (std::vector<uint8_t>{20, 21, 22, 23, 120, 121, 122, 123, 220, 221, 222, 223}));
+  EXPECT_EQ(views.yz, (std::vector<uint8_t>{1, 11, 21, 101, 111, 121, 201, 211, 221}));
+
+  // Clip independently on all axes without overflowing center + radius.
+  const int large = std::numeric_limits<int>::max();
+  const auto edge = traceInspection(volume, {3, 0, 1}, {1, large, large}, {1, 0, large}, glm::dvec2(0, 255));
+  EXPECT_EQ(edge.origin, glm::ivec3(2, 0, 0));
+  EXPECT_EQ(edge.size, glm::ivec3(2, 3, 3));
+  EXPECT_EQ(edge.xy, (std::vector<uint8_t>{202, 203, 212, 213, 222, 223}));
+  EXPECT_EQ(edge.xz, (std::vector<uint8_t>{2, 3, 102, 103, 202, 203}));
+  EXPECT_EQ(edge.yz, (std::vector<uint8_t>{3, 13, 23, 103, 113, 123, 203, 213, 223}));
+}
+
+TEST(ZTraceInspection, UsesOneWindowOverProjectedFiniteValues)
+{
+  using namespace nim;
+  ZImg img(ZImgInfo(2, 2, 2, 1, 1, 4, VoxelFormat::Float));
+  const ZDenseVoxelVolume volume(img);
+  const auto inspect = [&] {
+    return traceInspection(volume, {0, 0, 0}, {1, 1, 1}, {0, 0, 0}, std::nullopt);
+  };
+  std::fill_n(img.data<float>(0), 8, std::numeric_limits<float>::quiet_NaN());
+  const auto missing = inspect();
+  EXPECT_EQ(missing.window, glm::dvec2(0, 1));
+  EXPECT_EQ(missing.xy, std::vector<uint8_t>(4, 0));
+  img.setValue(20.f, 0, 0, 0);
+  EXPECT_EQ(inspect().xy, (std::vector<uint8_t>{255, 0, 0, 0}));
+  img.setValue(-10.f, 1, 1, 0);
+  img.setValue(50.f, 0, 1, 1);
+  img.setValue(500.f, 1, 1, 1); // Excluded from all three slabs.
+  const auto views = inspect();
+  EXPECT_EQ(views.window, glm::dvec2(-10, 50));
+  EXPECT_EQ(views.xy, (std::vector<uint8_t>{128, 0, 0, 0}));
+  EXPECT_EQ(views.xz, (std::vector<uint8_t>{128, 0, 0, 0}));
+  EXPECT_EQ(views.yz, (std::vector<uint8_t>{128, 0, 0, 255}));
+  img.setValue(20.f, 1, 0, 0);
+  img.setValue(20.f, 0, 1, 0);
+  const auto thick = traceInspection(volume, {0, 0, 0}, {1, 1, 1}, {1, 1, 1}, std::nullopt);
+  EXPECT_EQ(thick.window, glm::dvec2(20, 500)); // Hidden minima do not set the window.
+}
+
+TEST(ZTraceInspection, RejectsInvalidRequestsBeforeProjection)
+{
+  using namespace nim;
+  ZImg img(ZImgInfo(2048, 2048, 1));
+  const ZDenseVoxelVolume volume(img);
+  const glm::ivec3 zero(0), one(1);
+  EXPECT_THROW((void)traceInspection(volume, one, one, zero, std::nullopt), ZException);
+  EXPECT_THROW((void)traceInspection(volume,
+                                     zero,
+                                     zero,
+                                     zero,
+                                     std::nullopt,
+                                     [] {
+                                       return true;
+                                     }),
+               ZException);
+  EXPECT_THROW((void)traceInspection(volume, zero, -one, zero, std::nullopt), ZException);
+  EXPECT_THROW((void)traceInspection(volume, zero, one, -one, std::nullopt), ZException);
+  EXPECT_THROW((void)traceInspection(volume, zero, zero, one, std::nullopt), ZException);
+  EXPECT_THROW((void)traceInspection(volume, zero, one, zero, glm::dvec2(2, 2)), ZException);
+  EXPECT_THROW((void)traceInspection(volume, zero, glm::ivec3(2048), zero, std::nullopt), ZException);
+}

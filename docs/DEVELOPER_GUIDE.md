@@ -224,6 +224,10 @@ GUI Integration
 - 3D trace click workflow:
   - Left-click trace is handled in the 3D canvas/view layer and uses image-volume picking to determine the seed location
     (`src/atlas/z3dcanvas.*`, `src/atlas/z3dimgfilter.*`).
+  - For [tracing over RPC](SCENE_SERVER.md#interactive-neuron-tracing), capture the ray setup on
+    the render thread with the screenshot. Picks use that snapshot even after a view change.
+    Validate the source and proposal on the document thread, then read voxels and draw slab
+    overlays on the RPC worker. Keep a proposed branch separate from the live SWC until commit.
 - SWC editing:
   - Keep node selection and deletion ordered on the document thread. A pick refers to one entry
     in the rendered tree revision. Discard stale picks after edits or undo. Unsaved nodes can share

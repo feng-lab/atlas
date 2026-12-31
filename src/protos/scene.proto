@@ -245,6 +245,9 @@ message KeysResponse { repeated KeyInfo keys = 1; }
 
 service Scene {
   // Interactive, target-specific tracing on the live document.
+  rpc TraceCapture(TraceCaptureRequest) returns (TraceFrame);
+  rpc TracePick(TracePickRequest) returns (TracePeaks);
+  rpc TraceInspect(TraceInspectRequest) returns (TraceInspection);
   rpc TraceProbe(TraceProbeRequest) returns (TracePeaks);
   rpc TraceCreate(TraceCreateRequest) returns (TraceState);
   rpc TraceGet(TraceGetRequest) returns (TraceTree);
@@ -780,6 +783,67 @@ message TraceSource
   uint32 time = 3;
 }
 
+// A mono capture keeps the image's rendering geometry for subsequent picks.
+// Only a newer tracing capture for that image supersedes the frame.
+message TraceCaptureRequest
+{
+  TraceSource source = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  string path = 4;
+  bool overwrite = 5;
+}
+
+message TraceFrame
+{
+  TraceSource source = 1;
+  string frame_id = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  string path = 5;
+}
+
+message TracePickRequest
+{
+  TraceSource source = 1;
+  string frame_id = 2;
+  uint32 x = 3; // Zero-based column from the left of the saved image.
+  uint32 y = 4; // Zero-based row from the top.
+  double threshold = 5;
+}
+
+message TraceWindow
+{
+  double low = 1;
+  double high = 2;
+}
+
+message TraceInspectRequest
+{
+  TraceSource source = 1;
+  Vec3 center = 2; // Integer voxel indices, independent of the 3D view.
+  Vec3 radius = 3;
+  Vec3 slab_radius = 4; // Half thickness along each projection's omitted axis.
+  TraceWindow window = 5; // Omit for a common window across all three planes.
+  // Together, draw the uncommitted branch only where it intersects each slab.
+  TraceVersion preview_version = 6;
+  string proposal_id = 7;
+}
+
+message TraceInspection
+{
+  TraceSource source = 1;
+  Vec3 center = 2;
+  Vec3 origin = 3;
+  Vec3 size = 4;
+  Vec3 spacing = 5;
+  TraceWindow window = 6;
+  Vec3 slab_radius = 7;
+  bytes xy_png = 8;
+  bytes xz_png = 9;
+  bytes yz_png = 10;
+}
+
 message TraceProbeRequest
 {
   TraceSource source = 1;
@@ -799,6 +863,9 @@ message TracePeak
 message TracePeaks
 {
   repeated TracePeak peaks = 1;
+  // Source segment in base voxels. Absent if the picked ray misses the clipped volume.
+  Vec3 start = 2;
+  Vec3 end = 3;
 }
 
 message TracePoint

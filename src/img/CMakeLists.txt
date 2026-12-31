@@ -110,6 +110,7 @@ set(IMG_SOURCES
         zfft.h zfft.cpp
         zvoxelvolume.h
         ztraceprobe.h
+        ztraceinspection.h
         zvoxelvolumedense.h
         zsparsevoxelmask.h
         zaffine2d.h zaffine2d.cpp

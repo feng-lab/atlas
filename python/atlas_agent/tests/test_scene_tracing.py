@@ -25,6 +25,78 @@ class SceneTracingTest(unittest.TestCase):
         self.client._log_rpc = Mock()
         self.version = self.pb.TraceVersion(tree_id=2**63 + 1, revision="r1")
 
+    def test_pick_uses_the_saved_frame_and_its_source(self):
+        source = self.pb.TraceSource(image_id=2**63 + 7, channel=2, time=1)
+        self.rpc.TraceCapture.return_value = self.pb.TraceFrame(
+            source=source, frame_id="view", width=801, height=599, path="field.png"
+        )
+        with patch.object(self.client, "ensure_view") as ensure:
+            frame = self.client.trace_capture(
+                image_id=source.image_id,
+                channel=2,
+                time=1,
+                width=801,
+                height=599,
+                path=Path("field.png"),
+                timeout_sec=90,
+            )
+        ensure.assert_called_once()
+        self.rpc.TraceCapture.assert_called_once_with(
+            self.pb.TraceCaptureRequest(
+                source=source, width=801, height=599, path="field.png", overwrite=False
+            ),
+            timeout=90,
+        )
+        self.rpc.TracePick.return_value = self.pb.TracePeaks()
+        miss = self.client.trace_pick(
+            frame=frame, x=0, y=598, threshold=2.5, timeout_sec=7
+        )
+        self.rpc.TracePick.assert_called_once_with(
+            self.pb.TracePickRequest(
+                source=source, frame_id="view", x=0, y=598, threshold=2.5
+            ),
+            timeout=7,
+        )
+        self.assertFalse(miss.HasField("start"))
+        self.assertFalse(miss.HasField("end"))
+        with self.assertRaisesRegex(ValueError, "frame ID"):
+            self.client.trace_pick(frame=self.pb.TraceFrame(), x=0, y=0)
+        self.rpc.TracePick.assert_called_once()
+
+    def test_inspect_zero_center_window_and_png_privacy(self):
+        source = self.pb.TraceSource(image_id=42, channel=1)
+        size = self.pb.Vec3(x=3, y=4, z=5)
+        self.rpc.TraceInspect.return_value = self.pb.TraceInspection(
+            source=source, size=size, xy_png=b"xy", xz_png=b"xz", yz_png=b"yz"
+        )
+        args = {"image_id": 42, "channel": 1, "center": (0, 0, 0), "radius": (2, 3, 4)}
+        planes = self.client.trace_inspect(**args)
+        request = self.rpc.TraceInspect.call_args.args[0]
+        self.assertEqual(request.source, source)
+        self.assertTrue(request.HasField("center"))
+        self.assertEqual(request.center, self.pb.Vec3())
+        self.assertEqual(request.radius, self.pb.Vec3(x=2, y=3, z=4))
+        self.assertEqual(request.slab_radius, self.pb.Vec3())
+        self.assertFalse(request.HasField("window"))
+        self.assertEqual(
+            (planes.xy_png, planes.xz_png, planes.yz_png), (b"xy", b"xz", b"yz")
+        )
+        self.client._log_rpc.assert_called_once_with(
+            "TraceInspect", request, {"size": size}
+        )
+        self.client.trace_inspect(**args, slab_radius=(0, 1, 3), window=(0, 4095))
+        request = self.rpc.TraceInspect.call_args.args[0]
+        self.assertEqual(request.slab_radius, self.pb.Vec3(y=1, z=3))
+        self.assertEqual(request.window, self.pb.TraceWindow(low=0, high=4095))
+        self.assertFalse(request.HasField("preview_version"))
+        proposal = self.pb.TraceProposal(version=self.version, proposal_id="pending")
+        self.client.trace_inspect(**args, proposal=proposal)
+        request = self.rpc.TraceInspect.call_args.args[0]
+        self.assertEqual(request.preview_version, self.version)
+        self.assertEqual(request.proposal_id, "pending")
+        with self.assertRaisesRegex(ValueError, "proposal ID"):
+            self.client.trace_inspect(**args, proposal=self.pb.TraceProposal())
+
     def test_probe_and_create(self):
         source = {"image_id": 42, "channel": 1, "time": 2}
         start, end = (0, 0, 0), (2.5, 3, 4)

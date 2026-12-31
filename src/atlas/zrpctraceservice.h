@@ -21,6 +21,11 @@ protected:
   }
 
 private:
+  grpc::Status
+  TraceCapture(grpc::ServerContext*, const atlas::rpc::TraceCaptureRequest*, atlas::rpc::TraceFrame*) override;
+  grpc::Status TracePick(grpc::ServerContext*, const atlas::rpc::TracePickRequest*, atlas::rpc::TracePeaks*) override;
+  grpc::Status
+  TraceInspect(grpc::ServerContext*, const atlas::rpc::TraceInspectRequest*, atlas::rpc::TraceInspection*) override;
   grpc::Status TraceProbe(grpc::ServerContext*, const atlas::rpc::TraceProbeRequest*, atlas::rpc::TracePeaks*) override;
   grpc::Status
   TraceCreate(grpc::ServerContext*, const atlas::rpc::TraceCreateRequest*, atlas::rpc::TraceState*) override;

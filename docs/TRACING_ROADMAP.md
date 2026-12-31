@@ -170,15 +170,38 @@ were 758 and 760 ms at unit spacing and 105 and 106 ms with the inferred ratio.
 The native fitter restricts the Z search at high anisotropy. Use independently
 supported spacing, since that restriction can also exclude a legitimate path.
 
+### Independent branch trial
+
+A fresh agent received the same open channel and a screenshot centered on another
+part of the cell. The task identified the soma and the upper-left branch by appearance.
+The agent used saved-view pixel probes and local XY, XZ and YZ slabs to place 25 nodes
+with straight extensions in about 103 seconds. It had no reference coordinates, SWC or
+earlier trace. The two tips mark the edge of the view. The trace was frozen before scoring.
+
+For evaluation, project the soma and two tips to the closest reference edges. Follow
+both reference paths from the projected start to the projected tips. Their last common
+node gives an independent check on the proposed split. Both spacing choices found the
+same reference fork, within two XY voxel units of the proposed one.
+
+| Five-unit tolerance | Agent length near matched paths | Matched path length near agent |
+| --- | ---: | ---: |
+| Unit spacing | 96.6% | 94.6% |
+| Estimated Z/XY of 5.047 | 91.9% | 89.1% |
+
+At the estimated spacing, proximity to each corresponding path was 84.6% on the stem,
+98.4% on the left arm and 95.1% on the upper arm. At two units, only 51.4% of the total
+proposed length matched. The stem includes saturated signal and the spacing remains
+uncertain. Endpoint matching selects a local comparison after the trial. The trace
+covered only 2.1% of the full reference at five units. The result tests a particular
+branch choice, with no score for missing side branches, radii or human performance.
+
 ### Next evaluation
 
-Start with a fresh, blinded agent on a different branch. Provide a marked target
-and an open image. Keep the reference, earlier captures and scores separate. Record
-time spent choosing views, finding depth, fitting, checking attachments and undoing
-edits. Inspect the path between the matched endpoints for every disputed connection.
-Flag uncertain crossings for review. Compare with the same target and budget on the
-12 development stacks before broadening the editing tools. Keep whole-volume
-reconstruction scores separate from single-target and partial-path evaluations.
+Use the same target and time budget on the 12 development stacks. Specify the start
+and target **before** each run. Record uncertain joins, missed branches, time spent
+choosing views and correcting edits, and whether inspecting a fitted proposal changes
+the decision. Keep the references separate until the traces are frozen. Report local
+geometry, connectivity and whole-volume coverage separately.
 
 ## 4. Test human-level performance
 

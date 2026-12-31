@@ -19,6 +19,7 @@
 namespace nim {
 
 class ZMainWindow;
+struct Z3DTraceView;
 class ZNeuroglancerPrecomputedVolume;
 
 class ZRpcUiDispatcher : public QObject
@@ -131,10 +132,13 @@ public:
     int height = 0;
     QString path; // may be empty => auto-generated temp path
     bool overwrite = false;
+    std::optional<size_t> traceImageId;
+    size_t traceChannel = 0;
   };
 
   struct Screenshot3DResult
   {
+    std::shared_ptr<const Z3DTraceView> traceView;
     bool ok = false;
     QString path;
     std::string error;

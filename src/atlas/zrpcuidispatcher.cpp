@@ -6,6 +6,8 @@
 #include "z3dcameraparameter.h"
 #include "z3dmainwindow.h"
 #include "z3dobjview.h"
+#include "z3dimgfilter.h"
+#include "z3dtraceview.h"
 #include "z3dimgraycasterrenderer.h"
 #include "z3drenderingengine.h"
 #include "zcameraparameteranimation.h"
@@ -747,9 +749,29 @@ ZRpcUiDispatcher::Screenshot3DResult ZRpcUiDispatcher::takeScreenshot3D(const Sc
   engine->cancelLongRendering();
   auto inv = invokeOnObjectThreadWait(
     engine,
-    [engine, outPath, width = req.width, height = req.height]() -> Screenshot3DResult {
+    [engine, outPath, width = req.width, height = req.height, image = req.traceImageId, channel = req.traceChannel]()
+      -> Screenshot3DResult {
       Screenshot3DResult r;
       r.path = outPath;
+      // Freeze the full-frame camera, object transform and cuts in the same
+      // render-thread invocation that writes the screenshot.
+      if (image) {
+        auto snapshot = std::make_shared<Z3DTraceView>();
+        for (const auto& view : engine->objViews()) {
+          if (view->hasObj(*image)) {
+            const auto* filter = dynamic_cast<const Z3DImgFilter*>(&view->filterForObject(*image));
+            if (filter &&
+                filter->traceView({static_cast<unsigned>(width), static_cast<unsigned>(height)}, channel, *snapshot)) {
+              r.traceView = std::move(snapshot);
+            }
+            break;
+          }
+        }
+        if (!r.traceView) {
+          r.error = "Tracing requires a visible channel in a 3D volume with nonempty cuts";
+          return r;
+        }
+      }
 
       QString err;
       auto conn = QObject::connect(
