@@ -5550,10 +5550,14 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   CHECK_GT(targetSize.x, 0u);
   CHECK_GT(targetSize.y, 0u);
   const glm::uvec4 ppllViewport(0u, 0u, targetSize.x, targetSize.y);
+  const auto& limits = vulkanBackend->device().context().selectedDeviceSupport();
+  // On Intel macOS the direct shader can read cleared opaque depth as zero
+  // outside rasterized tiles. Use the list path when that depth is needed.
+  const bool needsListDepth = depthAttachmentHandle.valid() && limits.intelGpuOnMacOS;
   // A single image with no transparent geometry contributes at most one
   // record per pixel. Test it against opaque depth and pass its premultiplied
   // color and depth through unchanged. Keep the opaque target read-only.
-  if (filters.empty() && imageLayers.size() == 1) {
+  if (filters.empty() && imageLayers.size() == 1 && !needsListDepth) {
     if (depthAttachmentHandle.valid()) {
       CHECK(clearResolveTarget);
       checkTransparencyBudget(*vulkanBackend,
@@ -5584,7 +5588,6 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   const bool strict = vulkanBackend->device().residencyManager().strictBudgetActive();
   const bool reuseFragments = strict && !m_progressiveRendering && isDedicatedExport() &&
                               readbackCompletionRequiresWait(readbackCompletionPolicy(), m_progressiveRendering);
-  const auto& limits = vulkanBackend->device().context().selectedDeviceSupport();
   const auto maxBuffer =
     std::min<uint64_t>({limits.maxStorageBufferRange, limits.maxBufferSize, limits.maxMemoryAllocationSize});
   // The descriptor covers the whole buffer, even when the device has more free memory.

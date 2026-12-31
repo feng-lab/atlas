@@ -1327,9 +1327,10 @@ ZVulkanMeshPipelineContext::ensurePipeline(const PipelineKey& key, const vulkan:
     }
   };
 
+  // Omitting clip outputs can lose opaque mesh depth on Intel GPUs on macOS.
   const bool omitClipDistances =
     key.omitClipDistances && (key.shaderHookType != Z3DRendererBase::ShaderHookType::Normal ||
-                              !vulkan::requiresMeshClipDistances(device.context()));
+                              !device.context().selectedDeviceSupport().intelGpuOnMacOS);
   const auto prefix = omitClipDistances ? QStringLiteral("unclipped_") : QString{};
   const auto fragmentShader = prefix + selectFragmentShader(key.shaderHookType);
 

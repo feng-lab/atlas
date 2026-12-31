@@ -1,24 +1,11 @@
 #pragma once
 
 #include "z3drendercommands.h"
-#include "zvulkancontext.h"
 #include "zvulkanuniforms.h"
 #include "zlog.h"
 
 namespace nim {
 namespace vulkan {
-
-// Omitting the clip outputs can lose opaque mesh depth on Intel macOS.
-// Query the device only on a pipeline cache miss.
-inline bool requiresMeshClipDistances([[maybe_unused]] ZVulkanContext& context)
-{
-#if defined(__APPLE__)
-  constexpr uint32_t intelVendorId = 0x8086;
-  return context.physicalDevice().getProperties().vendorID == intelVendorId;
-#else
-  return false;
-#endif
-}
 
 inline void applyBatchClipPlanesToTransforms(const RenderBatch& batch, ObjectTransformsUBOStd140& transforms)
 {

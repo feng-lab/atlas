@@ -2852,6 +2852,14 @@ Across 12 drags of 26–37 moves at 8 ms intervals without supersampling,
 the median number of distinct paints during motion increased from five
 to six, but median release to final Qt paint increased from 79 to 90 ms.
 
+On the UHD 630 under macOS, the direct resolve sampled zero instead of
+the clear depth of one at 3,520 pixels in the 64 × 64 test. All were
+outside the foreground node. Changing samplers or splitting submissions
+did not restore the volume. Intel GPUs on macOS
+use the list path when opaque depth is present. It matched the previous
+preview and final images exactly. Volume-only draws and the Radeon keep
+the direct resolve. Retest cleared depth before lifting this restriction.
+
 ### Overlap resident DVR texture lookups
 
 On the M5 Pro, nested timestamps inside one Vulkan recording gave

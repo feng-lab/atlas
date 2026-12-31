@@ -986,6 +986,10 @@ ZVulkanDeviceSupport ZVulkanContext::evaluateDeviceSupport(vk::raii::PhysicalDev
                                                          vk::PhysicalDeviceMaintenance3Properties,
                                                          vk::PhysicalDeviceMaintenance4Properties>();
   const auto& properties = properties2.get<vk::PhysicalDeviceProperties2>().properties;
+#if defined(__APPLE__)
+  constexpr uint32_t intelVendorId = 0x8086;
+  result.intelGpuOnMacOS = properties.vendorID == intelVendorId;
+#endif
   const auto& maintenance3 = properties2.get<vk::PhysicalDeviceMaintenance3Properties>();
   result.maxPerSetDescriptors = maintenance3.maxPerSetDescriptors;
   result.maxMemoryAllocationSize = maintenance3.maxMemoryAllocationSize;

@@ -10896,6 +10896,8 @@ void checkSwcColorDuringPagedRefinement(RenderBackend backend)
     ASSERT_LT(progress.last().at(0).toInt(), 100);
     QImage preview, finalFrame;
     ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, preview));
+    // Outside the foreground node, cleared opaque depth must let the green volume through.
+    EXPECT_GT(qGreen(preview.pixel(8, 32)), qRed(preview.pixel(8, 32)));
     if (edit) {
       ASSERT_GT(qRed(preview.pixel(32, 32)), qBlue(preview.pixel(32, 32)));
       // Reading the whole view would also invalidate the transform.
@@ -10912,6 +10914,7 @@ void checkSwcColorDuringPagedRefinement(RenderBackend backend)
     ASSERT_EQ(progress.at(progress.size() - 2).at(0).toInt(), 100);
     ASSERT_NO_FATAL_FAILURE(copyReadyFrame(engine, backend, finalFrame));
     EXPECT_GT(qBlue(finalFrame.pixel(32, 32)), qRed(finalFrame.pixel(32, 32)));
+    EXPECT_GT(qGreen(finalFrame.pixel(8, 32)), qRed(finalFrame.pixel(8, 32)));
     if (edit) {
       EXPECT_EQ(finalFrame, reference);
     } else {
