@@ -86,7 +86,10 @@ void main()
   float rayDepth = -1.0;
   bool finished = false;
   float pendingVoxel = 0.0;
+  vec4 zeroColor = vec4(0.0);
   if (RAY_MODE == 0) {
+    // Zero can be visible. Reuse its transfer color, but composite every sample.
+    zeroColor = channelColor(rp.transfer_functions.x, 0.0);
     pendingVoxel = sampleDVRVoxel(startRayPosition, exitRayPosition, currentRayLength);
   }
   for (int loop0=0; !finished && loop0<255; ++loop0) {
@@ -114,7 +117,7 @@ void main()
           finished = ch1V >= 1.0;
         }
       } else {
-        vec4 color = texture(atlas_bindlessSampler2DLinear(rp.transfer_functions.x), vec2(voxel, 0.5));
+        vec4 color = RAY_MODE == 0 && voxel == 0.0 ? zeroColor : channelColor(rp.transfer_functions.x, voxel);
         if (color.a > 0.0) {
           color.a = atlasRaySampleOpacity(color.a, rp.sampling_rate);
           if (RAY_MODE == 2) result = compositeISO(result, color, currentRayLength, rayDepth);

@@ -123,12 +123,12 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
 
 #ifdef MIP
 bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
-  in vec3 samplePos, in uvec3 voxelCoord,
+  in vec3 voxelPosition, in uvec3 voxelCoord,
   in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
   inout float currentRayLength, inout bool finished, inout float ch1V, inout float rayDepth)
 #else
 bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
-  in vec3 samplePos, in uvec3 voxelCoord,
+  in vec3 voxelPosition, in uvec3 voxelCoord,
   in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
   inout float currentRayLength, inout bool finished, inout vec4 result, inout float rayDepth)
 #endif
@@ -146,8 +146,7 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
         atlasOutsideBlock(voxelCoord, blockOrigin, localVoxel, image_block_size)) {
       break;
     }
-    float voxel = atlasSamplePagedVoxel(pageTableEntry.xyz, voxelCoord, localVoxel,
-                                        samplePos * image_dimensions[curLevel]);
+    float voxel = atlasSamplePagedVoxel(pageTableEntry.xyz, voxelCoord, localVoxel, voxelPosition);
 
 #ifdef MIP
 #ifdef LOCAL_MIP
@@ -182,8 +181,9 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     }
 #endif
 
-    samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-    voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
+    voxelPosition = atlasResidentVoxelPosition(
+      startRayPosition, exitRayPosition, currentRayLength, image_dimensions[curLevel]);
+    voxelCoord = min(uvec3(voxelPosition), image_dimensions[curLevel] - 1u);
   }
 
 #if defined(DVR) && defined(ATLAS_PAGED_HARDWARE)
@@ -229,12 +229,11 @@ bool sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
 #endif
 #ifndef MIP
   if (textureLod(transfer_function, 0.0, 0.0).a > 0.0) {
-    uvec3 origin = coord * blockSize;
-    uvec3 extent = min(blockSize, dimensions - origin);
+    AtlasBlockBounds bounds = atlasBlockBounds(coord, blockSize, dimensions, nextLevelT);
     for (int i = 0; i < atlasSamplesPerBlockPass; ++i) {
       compositeSample(0.0, t, result, rayDepth, finished);
       t = atlasNextRaySample(t, stepSize);
-      if (finished || !atlasSampleInBlock(origin, extent, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
+      if (finished || !atlasSampleInBlock(bounds, dimensions, startRayPosition, exitRayPosition, t)) {
         return false;
       }
     }
@@ -334,8 +333,9 @@ void main()
           break;
         }
 
-        vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-        uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
+        vec3 voxelPosition = atlasResidentVoxelPosition(
+          startRayPosition, exitRayPosition, currentRayLength, image_dimensions[curLevel]);
+        uvec3 voxelCoord = min(uvec3(voxelPosition), image_dimensions[curLevel] - 1u);
 
         uvec3 pageTableCoord = voxelCoord / image_block_size;
         uvec3 directoryCoord = pageTableCoord / page_table_block_size;
@@ -350,11 +350,11 @@ void main()
           pagingFlag = pageTableEntry.w;
           if (pagingFlag != UNMAPPED && pagingFlag != EMPTY) {
 #ifdef MIP
-            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, voxelPosition, voxelCoord,
               startRayPosition, exitRayPosition, stepSize,
               currentRayLength, finished, ch1V, rayDepth);
 #else
-            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, voxelPosition, voxelCoord,
               startRayPosition, exitRayPosition, stepSize,
               currentRayLength, finished, result, rayDepth);
 #endif

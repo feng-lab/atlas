@@ -338,6 +338,9 @@ public:
                                               ScratchFormat depthFormat = ScratchFormat::Depth32F,
                                               std::optional<RenderBackend> backend = std::nullopt);
 
+  // The final Vulkan color conversion needs only an RGBA8 attachment.
+  RenderTargetLease acquireVulkanColorReadbackTarget(const glm::uvec2& size);
+
   // Acquire compositor-specific RenderTargets.
   RenderTargetLease acquireDualDepthPeelRenderTarget(const glm::uvec2& size,
                                                      std::optional<RenderBackend> backend = std::nullopt);

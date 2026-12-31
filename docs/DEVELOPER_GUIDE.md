@@ -951,6 +951,8 @@ Vulkan Notes
 - A non-empty scratch lease records its creating pool. Converting a lease to a Vulkan surface checks pool ownership, and
   native texture/buffer realization checks the creating device. Keep these checks at acquisition/realization or cache-change
   boundaries. Per-draw hot paths contain no device routing or ownership lookup.
+- Vulkan converts the final image to a color-only RGBA8 target for readback. Scene depth and picking remain on
+  their own targets.
 - `ReadbackCompletionPolicy` is independent of progressive/final render quality. The direct path uses
   `FollowRenderQuality`, which preserves asynchronous progressive readback and completion-waiting final readback. A worker
   tile uses `ReturnAfterSubmit`. Between completion polls, a worker can wait on any submitted fence
@@ -2036,8 +2038,10 @@ Notes
     the new generations. Paged images retain separate caches.
   - In a shared ray traversal, track each visible channel's peak or DVR opacity and depth independently.
     Preserve the separate draws' layer precision, depth ordering and tie rules.
-  - DVR may fetch one voxel ahead. Keep the original step sequence, transfer lookup order and first-hit
-    depth. For resident volumes, carry the next voxel across inner loops and include the exit face.
+  - DVR may fetch one voxel ahead. Keep the original step sequence, compositing order and first-hit
+    depth. Single-channel resident and preview draws can reuse the transfer color at exactly zero
+    within a ray. Zero can have opacity, so each occurrence still contributes independently.
+    For resident volumes, carry the next voxel across inner loops and include the exit face.
     For paged volumes, finish the pending sample before leaving the brick or pass unless the ray has
     already reached full opacity.
   - DVR treats transfer opacity as the opacity at sampling rate one. Scale transmittance with the

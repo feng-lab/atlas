@@ -180,7 +180,7 @@ void sampleVolume(in vec3 startRayPosition, in vec3 exitRayPosition, in float st
 
 #ifdef MIP
 bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
-                 in vec3 samplePos, in uvec3 voxelCoord,
+                 in vec3 voxelPosition, in uvec3 voxelCoord,
                  in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
                  in float zeFront, in float zeBack,
                  inout float contributingSampleCount, inout float insufficientSampleCount,
@@ -188,7 +188,7 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
                  inout float currentRayLength, inout bool finished, inout float ch1V, inout float rayDepth)
 #else
 bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
-                 in vec3 samplePos, in uvec3 voxelCoord,
+                 in vec3 voxelPosition, in uvec3 voxelCoord,
                  in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize,
                  in float zeFront, in float zeBack,
                  inout float contributingSampleCount, inout float insufficientSampleCount,
@@ -208,7 +208,7 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     }
     // Include visible zeros in the same per-sample audit as mapped voxels.
     float voxel = pageTableEntry.w == EMPTY ? 0.0 :
-      atlasSamplePagedVoxel(pageTableEntry.xyz, voxelCoord, localVoxel, samplePos * image_dimensions[curLevel]);
+      atlasSamplePagedVoxel(pageTableEntry.xyz, voxelCoord, localVoxel, voxelPosition);
 
 #ifdef MIP
 #ifdef LOCAL_MIP
@@ -273,8 +273,9 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     }
 #endif
 
-    samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-    voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
+    voxelPosition = atlasResidentVoxelPosition(
+      startRayPosition, exitRayPosition, currentRayLength, image_dimensions[curLevel]);
+    voxelCoord = min(uvec3(voxelPosition), image_dimensions[curLevel] - 1u);
   }
   return currentRayLength < atlasNextLevelT &&
          !atlasOutsideBlock(voxelCoord, blockOrigin, voxelCoord - blockOrigin, image_block_size);
@@ -408,8 +409,9 @@ void main()
           break;
         }
 
-        vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-        uvec3 voxelCoord = clamp(uvec3(samplePos * image_dimensions[curLevel]), uvec3(0, 0, 0), image_dimensions[curLevel] - 1u);
+        vec3 voxelPosition = atlasResidentVoxelPosition(
+          startRayPosition, exitRayPosition, currentRayLength, image_dimensions[curLevel]);
+        uvec3 voxelCoord = min(uvec3(voxelPosition), image_dimensions[curLevel] - 1u);
 
         uvec3 pageTableCoord = voxelCoord / image_block_size;
         uvec3 directoryCoord = pageTableCoord / page_table_block_size;
@@ -428,14 +430,14 @@ void main()
           pagingFlag = pageTableEntry.w;
           if (pagingFlag != UNMAPPED && (pagingFlag != EMPTY || sampleZeros)) {
 #ifdef MIP
-            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, voxelPosition, voxelCoord,
                                         startRayPosition, exitRayPosition, stepSize,
                                         zeFront, zeBack,
                                         contributingSampleCount, insufficientSampleCount,
                                         level0SampleCount, level0LimitedSampleCount,
                                         currentRayLength, finished, ch1V, rayDepth);
 #else
-            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+            continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, voxelPosition, voxelCoord,
                                         startRayPosition, exitRayPosition, stepSize,
                                         zeFront, zeBack,
                                         contributingSampleCount, insufficientSampleCount,

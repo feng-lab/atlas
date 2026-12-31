@@ -20,12 +20,11 @@ bool sampleEmptyBlock(uvec3 coord, uvec3 blockSize, uvec3 dimensions,
     return false;
   }
   if (RAY_MODE != 1 && textureLod(atlas_bindlessSampler2DLinear(rp.transfer_function), vec2(0.0, 0.5), 0.0).a > 0.0) {
-    uvec3 origin = coord * blockSize;
-    uvec3 extent = min(blockSize, dimensions - origin);
+    AtlasBlockBounds bounds = atlasBlockBounds(coord, blockSize, dimensions, nextLevelT);
     for (int i = 0; i < atlasSamplesPerBlockPass; ++i) {
       compositeSample(0.0, t, result, rayDepth, finished);
       t = atlasNextRaySample(t, stepSize);
-      if (finished || !atlasSampleInBlock(origin, extent, dimensions, startRayPosition, exitRayPosition, nextLevelT, t)) {
+      if (finished || !atlasSampleInBlock(bounds, dimensions, startRayPosition, exitRayPosition, t)) {
         return false;
       }
     }
@@ -106,8 +105,9 @@ void main()
         break;
       }
 
-      vec3 samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-      uvec3 voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
+      vec3 voxelPosition = atlasResidentVoxelPosition(
+        startRayPosition, exitRayPosition, currentRayLength, pg.levels[curLevel].image_dimensions.xyz);
+      uvec3 voxelCoord = min(uvec3(voxelPosition), pg.levels[curLevel].image_dimensions.xyz - 1u);
 
       uvec3 pageTableCoord = voxelCoord / pg.image_block_size.xyz;
       uvec3 directoryCoord = pageTableCoord / pg.page_table_block_size.xyz;
@@ -124,7 +124,7 @@ void main()
                      0);
         pagingFlag = pageTableEntry.w;
         if (pagingFlag != 0u && pagingFlag != 40000u) {
-          continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, samplePos, voxelCoord,
+          continueBrick = sampleBlock(pageTableEntry, curLevel, pageTableCoord, voxelPosition, voxelCoord,
                                       startRayPosition, exitRayPosition, stepSize, nextLevelT,
                                       currentRayLength, finished, result, rayDepth, mipValue);
         } else if (pagingFlag == 0u) {

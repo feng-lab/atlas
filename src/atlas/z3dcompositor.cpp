@@ -3504,10 +3504,7 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
     // the same frame.
     if (finalColor && finalColor->format() != vk::Format::eR8G8B8A8Unorm) {
       auto rgba8Lease = std::make_shared<Z3DScratchResourcePool::RenderTargetLease>(
-        pool.acquireTempRenderTarget2D(m_outputSize,
-                                       ScratchFormat::RGBA8,
-                                       ScratchFormat::Depth32F,
-                                       RenderBackend::Vulkan));
+        pool.acquireVulkanColorReadbackTarget(m_outputSize));
       script.keepAlive(rgba8Lease);
       if (*rgba8Lease && rgba8Lease->backend == RenderBackend::Vulkan) {
         ZVulkanLinearScript::SegmentHandle segCopy;
@@ -3520,8 +3517,8 @@ double Z3DCompositor::processVulkan(Z3DEye eye)
             m_rendererBase.setActiveSurfaceWithLoadStore(*rgba8Lease,
                                                          LoadOp::Clear,
                                                          StoreOp::Store,
-                                                         LoadOp::Clear,
-                                                         StoreOp::Store);
+                                                         LoadOp::DontCare,
+                                                         StoreOp::DontCare);
             const auto [srcColor, srcDepth] = handlesFromLease(*outLease);
             VLOG(1) << fmt::format("VK final_rgba8_copy srcColor=0x{:x} srcDepth=0x{:x}",
                                    static_cast<uint64_t>(srcColor.id),

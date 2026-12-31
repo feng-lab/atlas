@@ -176,6 +176,13 @@ makeTemp2DDescriptor(const glm::uvec2& size, ScratchFormat colorFormat, ScratchF
   return descriptor;
 }
 
+ScratchImageDescriptor makeVulkanColorReadbackDescriptor(const glm::uvec2& size)
+{
+  return {.usage = ScratchImageUsage::Temp2D,
+          .size = size,
+          .attachments = {{ScratchAttachmentKind::Color, 0u, ScratchFormat::RGBA8}}};
+}
+
 ScratchImageDescriptor makeDualDepthPeelDescriptor(const glm::uvec2& size)
 {
   ScratchImageDescriptor descriptor;
@@ -488,8 +495,7 @@ uint64_t Z3DScratchResourcePool::vulkanDualDepthPeelExportBytes(const glm::uvec2
     estimatedScratchBytes(scene) + estimatedScratchBytes(makeDualDepthPeelDescriptor(geometrySize));
   // Allow the scene and peeling targets to stay resident through readback.
   // The resolve and final copy can reclaim geometry after the opaque draw.
-  auto finishBytes =
-    estimatedScratchBytes(makeTemp2DDescriptor(outputSize, ScratchFormat::RGBA8, ScratchFormat::Depth32F));
+  auto finishBytes = estimatedScratchBytes(makeVulkanColorReadbackDescriptor(outputSize));
   if (geometrySize != outputSize) {
     finishBytes +=
       estimatedScratchBytes(makeTemp2DDescriptor(outputSize, ScratchFormat::RGBA16, ScratchFormat::Depth32F));
@@ -2685,6 +2691,12 @@ Z3DScratchResourcePool::acquireRaycastAccumulatorRenderTarget(const glm::uvec2& 
   recordScratchAcquire(RenderBackend::OpenGL, lease.descriptor, acquireKind, false);
   maybeTrimAfterAcquire();
   return lease;
+}
+
+Z3DScratchResourcePool::RenderTargetLease
+Z3DScratchResourcePool::acquireVulkanColorReadbackTarget(const glm::uvec2& size)
+{
+  return acquireVulkanScratchImage(makeVulkanColorReadbackDescriptor(size));
 }
 
 Z3DScratchResourcePool::RenderTargetLease

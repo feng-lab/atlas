@@ -2921,6 +2921,48 @@ went from 284 to 302 and 262 to 263 respectively. Final images matched.
 These timings end at the canvas paint event. Treat the OpenGL
 interaction difference as inconclusive.
 
+### Reusing the transfer color at zero intensity
+
+On the M5 Pro at 3840 × 2160, the wide 30 GiB view used a 512 × 512 × 169
+preview. The final adaptive draw selected level 2 with 6,349 × 4,865 × 43
+voxels. The preview retains all Z slices even though it reduces X and Y.
+At rate two, shader counters recorded 2.46 billion DVR samples in the
+preview and 503 million in refinement at the first pose. About 46% of
+the preview samples were exactly zero. MIP sampled 2.48 billion and
+506 million respectively, but already transfers only the winning peak.
+
+Single-channel DVR draws now look up the actual transfer color at zero
+once per ray. Keep ordinary reads for packed Vulkan channels and mapped
+bricks. Reusing zero there raised the three-channel front-view draw from
+19.2 to 21.8 ms and the wide-view refinement draw from 21.6 to 23.2 ms.
+Both regressions repeated in reverse order.
+
+Median 4K render time in ms with synchronous readback, before and after
+reuse, across both orders. The resident comparisons used 16 warm returns to
+the same pose. The preview used 24 warm frames alternating between two poses.
+
+| DVR view | Vulkan | OpenGL |
+| --- | ---: | ---: |
+| 30 GiB preview | 40.03 → 34.96 | 45.19 → 40.06 |
+| LSM, first channel | 11.58 → 9.66 | 14.91 → 12.58 |
+| LSM, first channel oblique | 13.76 → 13.18 | 14.85 → 13.06 |
+| LSM, three channels | 20.93 → 21.06 | 36.28 → 32.25 |
+| Dense synthetic control | 9.91 → 9.95 | 13.39 → 13.52 |
+
+With almost no zeros to reuse, four more dense runs per build gave
+9.96 → 9.99 ms on Vulkan and 13.37 → 13.76 ms on OpenGL.
+All 520 initial timed buffer pairs matched. Separate checks included changing
+the transfer function to make zero visible, both opacity corrections,
+raw Vulkan scene color and depth, and tiled 4K captures.
+
+On the same 4K volume, 40 paired Vulkan camera drags at 8 and 16 ms
+input intervals increased median distinct updates/s from 21.4 to 24.7.
+Mean display age per drag fell in 39 pairs, with medians of 65.7 and
+59.4 ms. Release to final Qt paint varied with drag length. At 32 moves
+it rose from 59.3 to 64.2 ms. Across all lengths it fell from 68.0 to
+66.2 ms, improving in 23 pairs. Eight paired OpenGL drags at 32 moves
+increased median changed pixmap paints/s from 18.7 to 22.5.
+
 ### DVR opacity across sampling rates
 
 At rate 0.5, dividing an opaque blue sample's alpha by the rate gave
@@ -2961,6 +3003,12 @@ copy and merge batch took 97.35 ms, block discovery 26.75 ms and preview
 and preserved the paused-ray format. It saved 1–2% on the resident
 views but took 3.7% longer on the 30 GiB view and changed some pixels
 by one level. Keep the existing accumulator.
+
+At rate two, isolated Vulkan trials of `1 - sqrt(1 - alpha)` and
+`alpha / (1 + sqrt(1 - alpha))` showed no consistent speedup over
+the power function. Both changed all 32 final frames per variant.
+In two tiled 4K captures, 254–431 pixels changed by one level per
+comparison. Keep the general exponential calculation.
 
 ### Paged transfer lookups and empty bricks
 
@@ -3307,6 +3355,62 @@ Discovery medians fell in all six cases. Total times varied by run order,
 especially on OpenGL. All 96 paired frames and paging counts matched,
 as did 24 more checks with reverse traversal, MIP and explicit interpolation.
 The additional Vulkan checks used a 1,680 MiB budget.
+
+### Image edges during block discovery
+
+Discovery and empty-space traversal now handle the upper image edge once
+per block. Keep one rounded addition and one membership test per sample.
+A two-step trial saved another 1.7 ms of Vulkan discovery in the close-up,
+but exposes adjacent additions to reassociation. A ray grazing a face can
+cross it for just one sample.
+
+M5 Pro medians in ms over 16 warm refinements at 3840 × 2160, alternating
+two poses in both build orders. Refinement excludes the moving preview.
+OpenGL discovery includes collection and readback. Vulkan discovery uses
+GPU timestamps from a separate run with profiling enabled.
+
+| View | OpenGL discovery | OpenGL refinement | Vulkan discovery | Vulkan refinement |
+| --- | ---: | ---: | ---: | ---: |
+| 30 GiB, close DVR | 51.58 → 47.52 | 164.12 → 159.38 | 25.58 → 22.31 | 133.05 → 131.47 |
+| 30 GiB, wide MIP | 14.57 → 14.09 | 38.03 → 37.35 | 8.16 → 7.22 | 29.27 → 28.02 |
+| Three channels, oblique DVR | 28.09 → 27.08 | 174.38 → 174.46 | 13.27 → 11.91 | 145.89 → 143.78 |
+| Three channels, steep DVR | 25.13 → 23.96 | 147.18 → 146.20 | 9.73 → 8.55 | 113.79 → 111.33 |
+
+All 780 timed buffer pairs matched. Separate checks matched 122 ordered
+request lists, 157 output images and 99 Vulkan color and depth pairs,
+including stereo, 1,680 MiB pressure, raster discovery and tiled exports.
+The three-channel OpenGL refinements showed no consistent speedup.
+
+### Voxel coordinates inside a resident brick
+
+The resident loop prepares the next voxel before it tests for completion.
+After a reverse ray passes its exit, extrapolation can produce a negative
+coordinate before conversion to unsigned. Bound the lookup to the exit
+and retain the actual ray distance for the completion test. Reuse the scaled
+position for voxel selection and interpolation. Only the integer voxel is
+clamped to the last index, preserving phase one at the upper face.
+
+In a 960 × 540 reverse MIP diagnostic at sampling rate 0.217, OpenGL and
+Vulkan each marked 134,725 pixels with a coordinate at or below −1 after
+the last sample. Bounding the lookup eliminated those cases. No visible
+error was observed. An extra early exit in the Vulkan loop increased the
+4K close-up DVR draw from 98 to 158 ms in an isolated M5 Pro trial.
+
+Both APIs matched 199 output images and 140 ordered request lists.
+Vulkan also matched 120 raw color and depth pairs. Across both execution
+orders, 560 timed 4K buffers matched. Median refinement times changed by
+less than 2% in either direction across the four views per API. The
+OpenGL MIP close-up slowed in all four runs, from 128.97 to 130.89 ms
+over 48 warm refinements per build. The steep three-channel Vulkan
+view went from 114.60 to 114.29 ms with repeats. Keep the change for
+the bounded coordinate conversion.
+
+Keep the clamped voxel in the phase calculation. Snapping the absolute
+position and adding a signed cache offset can change a whole texel. For
+an axis of 16,777,220 voxels with 508-voxel bricks and slot zero, the
+last voxel index rounds up when converted to binary32. The existing
+calculation gives cache coordinate 13 at the exit. Direct translation
+gives 14 on both hardware grids.
 
 ### Resolution selection and narrow MIP peaks
 

@@ -118,6 +118,9 @@ void main()
     float zeFront = entryTexCoordAndZ.w;
     float zeBack = exitTexCoordAndZ.w;
     bool finished = false;
+#if defined(DVR) && GLSL_VERSION >= 130
+    vec4 zeroColor = textureLod(transfer_function_1, 0.0, 0.0);
+#endif
     for (int loop0=0; !finished && loop0<255; loop0++) {
       for (int loop1=0; !finished && loop1<255; loop1++) {
         float voxel;
@@ -161,7 +164,9 @@ void main()
         finished = ch1V >= 1.0;
 #endif
 #else
-#if GLSL_VERSION >= 130
+#if defined(DVR) && GLSL_VERSION >= 130
+        vec4 color = voxel == 0.0 ? zeroColor : textureLod(transfer_function_1, voxel, 0.0);
+#elif GLSL_VERSION >= 130
         vec4 color = texture(transfer_function_1, voxel);
 #else
         vec4 color = texture1D(transfer_function_1, voxel);

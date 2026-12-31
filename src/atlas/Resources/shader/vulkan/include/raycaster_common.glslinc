@@ -105,7 +105,7 @@ void sampleVolumeNoPaging(in vec3 startRayPosition, in vec3 exitRayPosition, in 
 
 // True means the pass exhausted its sample budget inside this brick.
 bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoord,
-                 in vec3 samplePos, in uvec3 voxelCoord,
+                 in vec3 voxelPosition, in uvec3 voxelCoord,
                  in vec3 startRayPosition, in vec3 exitRayPosition, in float stepSize, in float nextLevelT,
                  inout float currentRayLength, inout bool finished,
                  inout vec4 result, inout float rayDepth,
@@ -116,18 +116,14 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
   uvec3 blockSize = pg.image_block_size.xyz;
   uvec3 blockOrigin = pageTableCoord * blockSize;
   uvec3 local = voxelCoord - blockOrigin;
-  // Stop before the next level's first sample, with a single loop-exit test.
-  // The ray includes t = 1, so its exclusive bound is the following float.
-  float afterExit = uintBitsToFloat(floatBitsToUint(1.0) + 1u);
-  float endT = min(nextLevelT, afterExit);
+  float endT = atlasBlockEndT(nextLevelT);
   bool blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength >= endT;
 
   const bool pipelineDVR = RAY_MODE == 0 && PAGED_HARDWARE_INTERPOLATION;
   float pendingT = -1.0;
   float pendingVoxel = 0.0;
   for (int sampleIndex = 0; !blockFinished && sampleIndex < atlasSamplesPerBlockPass; ++sampleIndex) {
-    float voxel = atlasSamplePagedVoxel(rp.image_cache, pageTableEntry.xyz, voxelCoord, local,
-                                         samplePos * pg.levels[curLevel].image_dimensions.xyz);
+    float voxel = atlasSamplePagedVoxel(rp.image_cache, pageTableEntry.xyz, voxelCoord, local, voxelPosition);
 
     if (RAY_MODE == 1) {
       if (LOCAL_MIP) {
@@ -150,8 +146,9 @@ bool sampleBlock(in uvec4 pageTableEntry, in int curLevel, in uvec3 pageTableCoo
     }
 
     currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
-    samplePos = mix(startRayPosition, exitRayPosition, currentRayLength);
-    voxelCoord = clamp(uvec3(samplePos * pg.levels[curLevel].image_dimensions.xyz), uvec3(0u), pg.levels[curLevel].image_dimensions.xyz - 1u);
+    voxelPosition = atlasResidentVoxelPosition(
+      startRayPosition, exitRayPosition, currentRayLength, pg.levels[curLevel].image_dimensions.xyz);
+    voxelCoord = min(uvec3(voxelPosition), pg.levels[curLevel].image_dimensions.xyz - 1u);
     local = voxelCoord - blockOrigin;
     blockFinished = finished || atlasOutsideBlock(voxelCoord, blockOrigin, local, blockSize) || currentRayLength >= endT;
   }

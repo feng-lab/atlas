@@ -317,6 +317,26 @@ TEST(Z3DVolumeRefinementTest, ResumedLongRayStopsAtLevelAndBrickBoundaries)
   EXPECT_EQ(advance(1.f, 2.f), std::nextafter(1.f, 2.f));
 }
 
+TEST(Z3DVolumeRefinementTest, ResidentVoxelPositionStopsAtTheExitWithoutChangingSamplePhase)
+{
+  const uvec3 dimensions(3913, 2365, 117);
+  const vec3 start(0.125f, 0.375f, 1.f);
+  const vec3 exit(1.f, 0.25f, 0.f);
+  for (const auto t : {0.f, 0.15f, 0.5f, std::nextafter(1.f, 0.f), 1.f}) {
+    EXPECT_EQ(atlasResidentVoxelPosition(start, exit, t, dimensions), glm::mix(start, exit, t) * vec3(dimensions));
+  }
+
+  // A reverse step past the last sample would extrapolate Z below -1.
+  const auto next = atlasNextRaySample(1.f, 1.f / 32.f);
+  ASSERT_GT(next, 1.f);
+  ASSERT_LT(glm::mix(start, exit, next).z * static_cast<float>(dimensions.z), -1.f);
+  const auto position = atlasResidentVoxelPosition(start, exit, next, dimensions);
+  EXPECT_EQ(position, exit * vec3(dimensions));
+  // Only the integer voxel is clamped. The upper X face keeps its phase of one.
+  const auto voxel = glm::min(uvec3(position), dimensions - 1u);
+  EXPECT_EQ(position.x - static_cast<float>(voxel.x), 1.f);
+}
+
 TEST(Z3DVolumeRefinementTest, GuardedOffsetsMatchDivisionAtBrickAndDirectoryFaces)
 {
   // A ray skips one brick or a whole empty directory (32 bricks per axis).
@@ -333,17 +353,36 @@ TEST(Z3DVolumeRefinementTest, GuardedOffsetsMatchDivisionAtBrickAndDirectoryFace
       for (const uint32_t start : voxels) {
         const uint32_t region = start / width / bricksPerRegion;
         const uint32_t origin = region * span;
+        const auto bounds = atlasBlockBounds(uvec3(region), uvec3(span), uvec3(lastVoxel + 1u), 2.f);
         for (const uint32_t voxel : voxels) {
           SCOPED_TRACE(::testing::Message()
                        << "width " << width << ", span " << span << ", start " << start << ", voxel " << voxel);
           const uint32_t local = voxel - origin;
           const bool inside = !atlasOutsideBlock(uvec3(voxel), uvec3(origin), uvec3(local), uvec3(span));
-          const uint32_t extent = std::min(span, (lastVoxel + 1u) - origin);
           EXPECT_EQ(inside, voxel / width / bricksPerRegion == region);
-          EXPECT_EQ(atlasInClippedBlock(uvec3(voxel), uvec3(origin), uvec3(extent)), inside);
+          EXPECT_EQ(atlasInClippedBlock(uvec3(voxel), bounds), inside);
           if (inside) {
             EXPECT_EQ(local, voxel % span);
           }
+        }
+      }
+    }
+  }
+}
+
+TEST(Z3DVolumeRefinementTest, BlockBoundsIncludeTheClampedExitFaceOnEachAxis)
+{
+  // X ends on a brick boundary, Y has a partial brick and Z fits in one brick.
+  const uvec3 dimensions(120, 61, 7);
+  const uvec3 span(60);
+  const auto edge = std::numeric_limits<uint32_t>::max();
+  for (const auto block : {uvec3(0, 0, 0), uvec3(1, 0, 0), uvec3(0, 1, 0), uvec3(1, 1, 0)}) {
+    const auto bounds = atlasBlockBounds(block, span, dimensions, 2.f);
+    for (const auto x : {0u, 59u, 60u, 119u, 120u, edge}) {
+      for (const auto y : {0u, 59u, 60u, 61u, edge}) {
+        for (const auto z : {0u, 6u, 7u, edge}) {
+          const uvec3 raw(x, y, z);
+          EXPECT_EQ(atlasInClippedBlock(raw, bounds), glm::min(raw, dimensions - 1u) / span == block);
         }
       }
     }
@@ -355,8 +394,11 @@ TEST(Z3DVolumeRefinementTest, BlockTraversalPreservesSamplePhaseAndLevelCrossing
   const uvec3 dimensions(3913, 2365, 117);
   const uvec3 brick(60);
   for (const auto span : {brick, brick * 32u}) {
-    for (const auto start : {vec3(0.f), vec3(1.f, 0.f, 1.f), vec3(1.f)}) {
-      const vec3 end = vec3(1.f) - start;
+    // Include a ray along a face. A rounded mix can briefly move to the
+    // other side, so testing only every second sample would miss a crossing.
+    const vec3 grazing(60.f / 3913.f, 0.f, 0.f);
+    for (const auto start : {vec3(0.f), vec3(1.f, 0.f, 1.f), vec3(1.f), grazing}) {
+      const vec3 end = start == grazing ? vec3(grazing.x, 1.f, 1.f) : vec3(1.f) - start;
       const auto region = [&](float t) {
         const auto voxel = glm::min(uvec3(glm::mix(start, end, t) * vec3(dimensions)), dimensions - 1u);
         return voxel / span;

@@ -658,6 +658,37 @@ TEST(ZVulkanScratchTest, DeferredTargetChecksBudgetOnlyWhenBackingIsNeeded)
   EXPECT_EQ(residency.allocationPressureFor(0).usageBytes, initial);
 }
 
+TEST(ZVulkanScratchTest, FinalColorReadbackDoesNotAllocateDepth)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test final readback scratch storage";
+  }
+  auto ownedApplication = makeSmokeTestApplicationIfNeeded();
+  ZVulkanContext context;
+  auto device = context.createDevice();
+  ASSERT_NE(device, nullptr);
+  Z3DScratchResourcePool pool(RenderBackend::Vulkan);
+  pool.setVulkanDevice(device.get());
+  const glm::uvec2 size{53u, 37u};
+  const uint64_t colorBytes = size.x * size.y * 4u;
+  {
+    auto target = pool.acquireVulkanColorReadbackTarget(size);
+    ASSERT_NE(target.colorAttachment(0), nullptr);
+    EXPECT_EQ(target.colorAttachment(0)->format(), vk::Format::eR8G8B8A8Unorm);
+    EXPECT_EQ(target.depthAttachmentTexture(), nullptr);
+    EXPECT_EQ(target.estimatedBytes(), colorBytes);
+    const std::array writes{
+      Z3DScratchResourcePool::VulkanScratchTextureUse{target.colorAttachment(0), false}
+    };
+    auto guard = pool.prepareVulkanScratchTexturesForPass(writes, "final color readback");
+    EXPECT_EQ(pool.vulkanScratchBackingReport().residentBytes, colorBytes);
+  }
+  // An ordinary RGBA8 target of the same size still needs depth for picking.
+  auto picking = pool.acquireTempRenderTarget2D(size, ScratchFormat::RGBA8, ScratchFormat::Depth32F);
+  EXPECT_NE(picking.depthAttachmentTexture(), nullptr);
+  EXPECT_EQ(picking.estimatedBytes(), 2u * colorBytes);
+}
+
 TEST(ZVulkanScratchTest, PeelingRetainsFinalInputsUntilTheNextInitialization)
 {
   if (!vulkanSmokeEnabled()) {
@@ -3042,6 +3073,21 @@ void runResidentDvrEndpointSmoke(RenderBackend backend)
         EXPECT_NEAR(pixel.alpha(), 255. * expectedDvrOpacity(192. / 255., rate), 2);
       }
 
+      // The first 254 faces sample zero. A new transfer function makes each
+      // one faintly visible, while all three nonzero samples are transparent.
+      const glm::col4 faintBlue(0, 0, 255, 1);
+      transfer.get().setKeys({ZColorMapKey(0., faintBlue),
+                              ZColorMapKey(0.05, faintBlue),
+                              ZColorMapKey(0.1, clear),
+                              ZColorMapKey(1., clear)});
+      auto visibleZero = state;
+      visibleZero["Transfer Function 1 3DTransferFunction"] = transfer.jsonValue();
+      engine.read(id, visibleZero);
+      ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 65, 65));
+      const auto zeroPixel = QImage(output).pixelColor(32, 32);
+      EXPECT_NEAR(zeroPixel.alpha(), 255. * (1. - std::pow(254. / 255., 254)), 2);
+      EXPECT_NEAR(zeroPixel.blue(), 255, 2);
+
       // Bracket the first contribution at z = 254. Using the prefetched
       // position for depth would put the volume behind both slices.
       const ZColorMapParameter slice(QStringLiteral("Slice Channel 1 Colormap"),
@@ -3448,6 +3494,10 @@ void runZeroIntensitySmoke(RenderBackend backend)
   checkPeak("MIP Opaque", 0.5, 255);
   checkPeak("Local MIP Opaque", 0.5, 160);
   checkPeak("Local MIP Opaque", 0.75, 255);
+  // A single sample at 170 2/3 lies in the empty brick. The very next
+  // sample at 256 must still discover and render the brighter slab.
+  state["Sampling Rate Float"] = 3. / 256.;
+  checkPeak("MIP Opaque", 0.5, 255);
 }
 
 TEST(Z3DImagePagingTest, OpenGLZeroIntensityInEmptyBricks)

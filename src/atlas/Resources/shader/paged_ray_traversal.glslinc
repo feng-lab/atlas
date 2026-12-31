@@ -18,6 +18,14 @@ float atlasNextRaySample(float t, float stepSize)
 #endif
 }
 
+// A resident loop prepares the next voxel before checking for completion.
+// Bound that lookup to the exit face so a reverse ray cannot extrapolate
+// below zero before conversion to unsigned. Leave t unchanged for resumption.
+vec3 atlasResidentVoxelPosition(vec3 startRayPosition, vec3 exitRayPosition, float t, uvec3 dimensions)
+{
+  return mix(startRayPosition, exitRayPosition, min(t, 1.0f)) * vec3(dimensions);
+}
+
 bool atlasOutsideBlock(uvec3 voxel, uvec3 origin, uvec3 local, uvec3 blockSize)
 {
   // The final partial block can extend past UINT_MAX. Test the lower bound
@@ -25,35 +33,57 @@ bool atlasOutsideBlock(uvec3 voxel, uvec3 origin, uvec3 local, uvec3 blockSize)
   return any(lessThan(voxel, origin)) || any(greaterThanEqual(local, blockSize));
 }
 
-bool atlasInClippedBlock(uvec3 voxel, uvec3 origin, uvec3 extent)
+// The ray includes t = 1. Leave the first sample at a level crossing for
+// the next level, even when the crossing is exactly on the exit face.
+float atlasBlockEndT(float nextLevelT)
 {
-  // Clipping the final block to the image excludes wrapped differences:
-  // below the origin, voxel - origin is at least 2^32 - origin.
-  return all(lessThan(voxel - origin, extent));
+  return min(nextLevelT, uintBitsToFloat(floatBitsToUint(1.0) + 1u));
 }
 
-// Discovery and rendering must stop at the same sample. Include the exit
-// face and leave the first sample at a level crossing for the next level.
-bool atlasSampleInBlock(uvec3 origin, uvec3 extent, uvec3 dimensions,
-                        vec3 startRayPosition, vec3 exitRayPosition, float nextLevelT, float t)
+struct AtlasBlockBounds {
+  uvec3 origin;
+  uvec3 lastOffset;
+  float endT;
+};
+
+AtlasBlockBounds atlasBlockBounds(uvec3 blockCoord, uvec3 blockSize, uvec3 dimensions, float nextLevelT)
 {
-  if (t > 1.0 || t >= nextLevelT) {
+  AtlasBlockBounds bounds;
+  bounds.origin = blockCoord * blockSize;
+  bounds.endT = atlasBlockEndT(nextLevelT);
+  // Fold the upper image clamp into the last block on each axis. A raw
+  // index at or beyond the image edge belongs to that block. Below the
+  // origin the unsigned offset wraps to at least 2^32 - origin, still
+  // greater than the largest accepted offset (UINT_MAX - origin).
+  uvec3 remaining = dimensions - bounds.origin;
+  bounds.lastOffset = blockSize - 1u;
+  if (blockSize.x >= remaining.x) bounds.lastOffset.x = 0xffffffffu - bounds.origin.x;
+  if (blockSize.y >= remaining.y) bounds.lastOffset.y = 0xffffffffu - bounds.origin.y;
+  if (blockSize.z >= remaining.z) bounds.lastOffset.z = 0xffffffffu - bounds.origin.z;
+  return bounds;
+}
+
+bool atlasInClippedBlock(uvec3 voxel, AtlasBlockBounds bounds)
+{
+  return all(lessThanEqual(voxel - bounds.origin, bounds.lastOffset));
+}
+
+bool atlasSampleInBlock(AtlasBlockBounds bounds, uvec3 dimensions, vec3 startRayPosition, vec3 exitRayPosition, float t)
+{
+  if (t >= bounds.endT) {
     return false;
   }
   vec3 pos = mix(startRayPosition, exitRayPosition, t);
-  uvec3 voxel = clamp(uvec3(pos * vec3(dimensions)), uvec3(0u), dimensions - 1u);
-  return atlasInClippedBlock(voxel, origin, extent);
+  return atlasInClippedBlock(uvec3(pos * vec3(dimensions)), bounds);
 }
 
 float atlasAdvancePastBlock(uvec3 blockCoord, uvec3 blockSize, uvec3 dimensions,
                             vec3 startRayPosition, vec3 exitRayPosition,
                             float stepSize, float nextLevelT, float currentRayLength)
 {
-  uvec3 origin = blockCoord * blockSize;
-  uvec3 extent = min(blockSize, dimensions - origin);
+  AtlasBlockBounds bounds = atlasBlockBounds(blockCoord, blockSize, dimensions, nextLevelT);
   do {
     currentRayLength = atlasNextRaySample(currentRayLength, stepSize);
-  } while (atlasSampleInBlock(origin, extent, dimensions, startRayPosition, exitRayPosition,
-                              nextLevelT, currentRayLength));
+  } while (atlasSampleInBlock(bounds, dimensions, startRayPosition, exitRayPosition, currentRayLength));
   return currentRayLength;
 }
