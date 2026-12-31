@@ -62,7 +62,8 @@ public:
     m_copyDepth = v;
   }
 
-  void enqueueSingleLayerResolve(Z3DEye eye, AttachmentHandle color, AttachmentHandle depth);
+  void
+  enqueueSingleLayerResolve(Z3DEye eye, AttachmentHandle color, AttachmentHandle depth, AttachmentHandle opaqueDepth);
 
 protected:
   void compile() override;

@@ -1,0 +1,20 @@
+#ifndef ATLAS_PPLL_DEPTH_GLSLINC
+#define ATLAS_PPLL_DEPTH_GLSLINC
+
+bool ppllDepthIsValid(float depth)
+{
+  return !isnan(depth) && !isinf(depth) && depth >= 0.0 && depth <= 1.0;
+}
+
+float ppllOpaqueLimit(float depth)
+{
+  return ppllDepthIsValid(depth) ? depth : 1.0;
+}
+
+// Both single-image and list resolves give the opaque surface exact ties.
+bool ppllVisible(float depth, float opaqueLimit)
+{
+  return ppllDepthIsValid(depth) && depth < opaqueLimit;
+}
+
+#endif

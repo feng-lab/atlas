@@ -76,7 +76,8 @@ struct CopyImagePushConstants
 {
   uint32_t colorTex = 0;
   uint32_t depthTex = 0;
-  uint32_t ddpDepthBlender = 0;
+  // Opaque depth for single-layer resolve or the depth interval for peeling.
+  uint32_t depthBoundsTex = 0;
   uint32_t ddpFrontBlender = 0;
   glm::vec4 sourceUvBounds;
 };

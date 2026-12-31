@@ -1451,7 +1451,7 @@ primaryRecorder.endRenderingSegment(backgroundSegment);
   - For a tracked attachment, the opening transition uses the texture's current layout as `oldLayout` for every load operation, including `Clear`; an untracked attachment uses its explicit `initialLayout`. The barrier covers the texture's full subresource range, while a dynamic-rendering clear affects only the bound view and render area. A newly created tracked texture uses `eUndefined` until its first transition.
   - External resource dependencies are explicit: passes must declare external image/buffer uses in `BackendPassDesc` so Vulkan can insert layout transitions and buffer memory barriers without label/payload heuristics.
 - Frame-completion safe point: after the submission fence signals, the backend reaches `applyPendingArenaReset` and runs after-completion hooks. Anything that depends on “GPU really finished” (scratch reuse, descriptor arena reset, block-ID compaction parsing) must be attached to this safe point.
-- Exact PPLL uses two submissions. Count and scan finish before the CPU reads the block sums.
+- When exact PPLL builds fragment lists, it uses two submissions. Count and scan finish before the CPU reads the block sums.
   Store and resolve run together. Keep frame-local reset, scan and barrier nodes with adjacent raster work
   via `commandsInSubmission`. The readback covers only block sums. Keep the compute-to-fragment barrier for
   local offsets and cleared counters, then the fragment-to-fragment barrier for stored records and counts.
@@ -1558,7 +1558,7 @@ Vulkan Descriptor Set/Binding Map
 
 - Passing sampled inputs:
   - Shaders normally receive bindless indices via push constants or small UBOs; sampling uses `nonuniformEXT(index)`.
-    PPLL resolve instead uses its documented direct opaque-depth push binding when the logical device supports it.
+    The PPLL list resolve uses its direct opaque-depth push binding when the logical device supports it.
   - Registration and index assignment happens in the beginRender pre-record phase (typically via `ZVulkanLinearScript`).
   - `ZVulkanDevice` owns one bindless descriptor set per frame-executor slot (keyed by `activeFrameKey()`) and allocates all
     of them from its dedicated bindless pool. All renderer backends on the device share the current slot's set. The set
@@ -2201,11 +2201,11 @@ Transparency Methods
       of their transmissions. Use a fixed summation order for repeatable rounding. Color must
       never decide which surface is in front. The opaque surface still wins at equal depth.
       Keep the compiled fragment array stride in sync with `ZVulkanPPLLStorage` for allocation and export budgeting.
-    - PPLL resolve selects its opaque-depth binding from logical-device capabilities. When `VK_KHR_push_descriptor` is
+    - The list resolve selects its opaque-depth binding from logical-device capabilities. When `VK_KHR_push_descriptor` is
       enabled and `maxPushDescriptors >= 1`, resolve pushes one samplerless sampled-image descriptor at set 1, binding 0;
       otherwise it uses the set-0 bindless sampled-image index and push constant. Both variants keep the PPLL buffers at
       set 3 and bind either the opaque-depth image or the existing white placeholder when no opaque depth is present.
-    - PPLL fullscreen resolve enables `LessOrEqual` depth testing and depth writes. When compositing into an initialized
+    - The PPLL list resolve enables `LessOrEqual` depth testing and depth writes. When compositing into an initialized
       target, resolve must load that target's depth attachment; when starting a new target, it clears depth to `1.0`.
       Count/store share the output depth only when no separate opaque-depth attachment is supplied. Weighted Blended has
       the same conditional load/clear requirement; Weighted Average and DDP use an `Always` depth comparison for resolve.
@@ -2231,9 +2231,11 @@ Transparency Methods
   (scene or Stay On Top), including when that group contains no transparent geometry. When both groups use PPLL,
   finish the scene submission before reusing the fragment buffers for Stay On Top. Retain each pair of merge inputs
   through the submission that samples them, including after intermediate readbacks.
-- With one merged image, no transparent geometry and no opaque depth input in the group, each pixel has at most
-  one fragment. OpenGL dual depth peeling (when a peel is allowed) and Vulkan PPLL can resolve the image directly.
-  Preserve the premultiplied color, transparent background and representative depth used by later overlays.
+- With one merged image and no transparent geometry in a group, each pixel has at most one transparent fragment.
+  Vulkan PPLL can resolve it directly. Read opaque depth at the exact output texel, even when upsampling the image.
+  Keep only fragments strictly in front of the opaque surface or far plane. Leave opaque color and depth intact
+  for the final blend and any subsequent volume refinement. OpenGL dual depth peeling can resolve directly when
+  a peel is allowed and the group has no opaque depth input. Preserve premultiplied color and representative depth.
 - Under a strict Vulkan export budget, the opaque depth source and peeling attachments must fit
   together. Use their minimum combined size to skip impossible opaque draws. Check actual residency
   again at peeling time because other resources can become reclaimable between passes.

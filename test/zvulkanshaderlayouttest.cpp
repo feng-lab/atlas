@@ -342,7 +342,7 @@ Block pushBlock(std::string_view block, std::string_view file)
       .bytes = sizeof(Host),
       .fields = {ALIAS(colorTex, color_tex),
                  ALIAS(depthTex, depth_tex),
-                 FIELD(ddpDepthBlender),
+                 FIELD(depthBoundsTex),
                  FIELD(ddpFrontBlender),
                  ALIAS(sourceUvBounds, source_uv_bounds)}
     };

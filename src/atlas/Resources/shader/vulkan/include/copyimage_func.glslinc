@@ -9,8 +9,8 @@ layout(constant_id = 63) const bool YFLIP               = false;
 layout(push_constant) uniform CopyImagePC {
   uint color_tex;
   uint depth_tex;
-  // Optional indices used by dual-peeling image peel shader.
-  uint ddpDepthBlender;
+  // Opaque depth for single-layer resolve or the depth interval for peeling.
+  uint depthBoundsTex;
   uint ddpFrontBlender;
   vec4 source_uv_bounds;
 } copy_pc;

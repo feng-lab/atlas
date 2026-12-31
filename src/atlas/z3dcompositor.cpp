@@ -5550,10 +5550,21 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
   CHECK_GT(targetSize.x, 0u);
   CHECK_GT(targetSize.y, 0u);
   const glm::uvec4 ppllViewport(0u, 0u, targetSize.x, targetSize.y);
-  // Without geometry or an opaque depth input the list contains zero or
-  // one fragment. PPLL passes its premultiplied color and depth through
-  // unchanged, so no count, CPU readback, fragment storage or sort is needed.
-  if (!depthAttachmentHandle.valid() && filters.empty() && imageLayers.size() == 1) {
+  // A single image with no transparent geometry contributes at most one
+  // record per pixel. Test it against opaque depth and pass its premultiplied
+  // color and depth through unchanged. Keep the opaque target read-only.
+  if (filters.empty() && imageLayers.size() == 1) {
+    if (depthAttachmentHandle.valid()) {
+      CHECK(clearResolveTarget);
+      checkTransparencyBudget(*vulkanBackend,
+                              "PPLL single image",
+                              targetLease,
+                              depthAttachmentHandle,
+                              imageLayers,
+                              /*additionalBytes=*/0,
+                              !m_globalParameters.renderingTile,
+                              pendingOutput);
+    }
     const auto& layer = imageLayers.front();
     script.raster("transparency_single_image", {}, [&]() {
       m_rendererBase.setActiveSurfaceWithLoadStore(targetLease,
@@ -5561,7 +5572,10 @@ void Z3DCompositor::renderTransparentPPLLVulkan(const std::vector<Z3DBoundedFilt
                                                    StoreOp::Store,
                                                    LoadOp::Clear,
                                                    StoreOp::Store);
-      m_textureCopyRenderer.enqueueSingleLayerResolve(eye, layer.colorAttachment.handle, layer.depthAttachment.handle);
+      m_textureCopyRenderer.enqueueSingleLayerResolve(eye,
+                                                      layer.colorAttachment.handle,
+                                                      layer.depthAttachment.handle,
+                                                      depthAttachmentHandle);
     });
     return;
   }

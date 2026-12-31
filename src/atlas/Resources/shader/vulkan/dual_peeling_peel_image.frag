@@ -18,5 +18,5 @@ void main()
   }
   gl_FragDepth = fragDepth;
 
-  atlasPeelFragment(color, fragDepth, copy_pc.ddpDepthBlender, copy_pc.ddpFrontBlender);
+  atlasPeelFragment(color, fragDepth, copy_pc.depthBoundsTex, copy_pc.ddpFrontBlender);
 }

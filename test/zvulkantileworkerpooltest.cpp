@@ -19,6 +19,7 @@
 #include "z3dscratchresourcepool.h"
 #include "z3dswcview.h"
 #include "z3dtexture.h"
+#include "z3dtexturecopyrenderer.h"
 #include "z3dvertexbufferobject.h"
 #include "z3dtiledescriptor.h"
 #include "z3dtransferfunction.h"
@@ -8027,15 +8028,19 @@ void runTwoVolumeTransparencySmoke(RenderBackend backend)
   engine.write(ids[0], red);
   engine.write(ids[1], blue);
   engine.write(ids[2], green);
-  red["Show Z Slice Bool"] = false;
   green["Visible Bool"] = false;
-  engine.read(ids[0], red);
   engine.read(ids[2], green);
   const glm::col4 clear(0, 0, 0, 0);
   const Z3DTransferFunctionParameter empty(QStringLiteral("Transfer Function 1"), 0., 1., clear, clear, 256);
   blue["Transfer Function 1 3DTransferFunction"] = empty.jsonValue();
-  for (const bool background : {false, true}) {
+  const auto checkSingleLayer = [&](bool background, std::optional<int> slice, QColor expected) {
     SCOPED_TRACE(background);
+    SCOPED_TRACE(testing::PrintToString(slice));
+    red["Show Z Slice Bool"] = slice.has_value();
+    if (slice) {
+      red["Z Slice Position Int"] = *slice;
+    }
+    engine.read(ids[0], red);
     engine.read(json::object{
       {"Compositor",
        json::object{{"Show Axis Bool", false},
@@ -8052,18 +8057,20 @@ void runTwoVolumeTransparencySmoke(RenderBackend backend)
       ASSERT_TRUE(engine.takeFixedSizeScreenShot(output, 320, 240));
       const QImage frame(output);
       ASSERT_EQ(frame.size(), QSize(320, 240));
-      const auto color = frame.pixelColor(160, 120);
-      EXPECT_NEAR(color.alpha(), background ? 255 : 128, 2);
-      EXPECT_NEAR(color.red(), background ? 128 : 255, 2);
-      EXPECT_NEAR(color.blue(), background ? 127 : 0, 2);
+      // Sample inside both layers, away from the selection handles.
+      const auto color = frame.pixelColor(120, 90);
+      EXPECT_NEAR(color.alpha(), expected.alpha(), 2);
+      EXPECT_NEAR(color.red(), expected.red(), 2);
+      EXPECT_NEAR(color.green(), expected.green(), 2);
+      EXPECT_NEAR(color.blue(), expected.blue(), 2);
       const auto depthPath = directory.filePath(QStringLiteral("depth-%1-%2.tif").arg(background).arg(twoLayers));
       engine.saveCurrentFrameDepth(depthPath);
       ZImg depth(depthPath);
       ASSERT_EQ(depth.width(), 320u);
       ASSERT_EQ(depth.height(), 240u);
-      const auto center = *depth.data<uint32_t>(160, 120);
-      EXPECT_GT(center, 0u);
-      EXPECT_LT(center, *depth.data<uint32_t>(0, 0));
+      const auto inside = *depth.data<uint32_t>(120, 90);
+      EXPECT_GT(inside, 0u);
+      EXPECT_LT(inside, *depth.data<uint32_t>(0, 0));
       if (twoLayers) {
         reference = frame;
         referenceDepth = std::move(depth);
@@ -8071,6 +8078,20 @@ void runTwoVolumeTransparencySmoke(RenderBackend backend)
         EXPECT_EQ(frame, reference);
         EXPECT_EQ(depth, referenceDepth);
       }
+    }
+  };
+  checkSingleLayer(false, std::nullopt, QColor(255, 0, 0, 128));
+  checkSingleLayer(true, std::nullopt, QColor(128, 0, 127));
+  if (backend == RenderBackend::Vulkan) {
+    for (const auto& aa : {QStringLiteral("None"), QStringLiteral("2x2")}) {
+      SCOPED_TRACE(aa.toStdString());
+      parameters.geometriesAAMode.select(aa);
+      // Supersampling only resolves output depth when an overlay needs it.
+      doc.setObjSelected(ids[0], aa == QStringLiteral("2x2"));
+      // Looking down -Z, the half-transparent red peak at 16 covers
+      // half the green slice at 10 and is hidden by the slice at 85.
+      checkSingleLayer(false, 10, QColor(128, 24, 0));
+      checkSingleLayer(true, 85, QColor(0, 48, 0));
     }
   }
 }
@@ -8089,6 +8110,64 @@ TEST(ZVulkanImageDepthTest, TwoVolumesRespectDepthAndBlendScale)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the two-volume smoke";
   }
   runTwoVolumeTransparencySmoke(RenderBackend::Vulkan);
+}
+
+TEST(ZVulkanImageDepthTest, SingleLayerRequiresStrictlyNearerDepth)
+{
+  if (!vulkanSmokeEnabled()) {
+    GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to test single-layer depth ties";
+  }
+  auto app = makeSmokeTestApplicationIfNeeded();
+  absl::FlagSaver flags;
+  absl::SetFlag(&FLAGS_atlas_default_render_backend, RenderBackend::Vulkan);
+  ZDoc doc;
+  Z3DRenderingEngine engine(doc);
+  engine.init();
+  auto& renderer = engine.compositor().rendererBase();
+  auto* backend = dynamic_cast<Z3DRendererVulkanBackend*>(renderer.backend());
+  ASSERT_NE(backend, nullptr);
+  Z3DRenderGlobalState::instance().beginNewRenderFrameToken(/*collectPerf=*/false);
+  const glm::uvec2 size(4, 1);
+  renderer.frameState().updateViewportData(size);
+  auto& pool = renderer.scratchPool();
+  const auto acquire = [&] {
+    return pool.acquireTempRenderTarget2D(size, ScratchFormat::RGBA8, ScratchFormat::Depth32F, RenderBackend::Vulkan);
+  };
+  auto image = acquire();
+  auto opaque = acquire();
+  auto target = acquire();
+
+  // Upload exact depths to avoid projection rounding. Only the third pixel
+  // is both visible and strictly in front, by one step in float precision.
+  const glm::col4 red(128, 0, 0, 128), clear(0);
+  const std::array colors{red, red, red, clear};
+  const std::array depths{0.5f, 0.5f, 0.5f, 0.5f};
+  const std::array occluders{std::nextafter(0.5f, 0.f), 0.5f, std::nextafter(0.5f, 1.f), 1.f};
+  const auto upload = [&](ZVulkanTexture* texture, const auto& values) {
+    const std::array writes{
+      Z3DScratchResourcePool::VulkanScratchTextureUse{texture, false}
+    };
+    auto guard = pool.prepareVulkanScratchTexturesForPass(writes, "single_layer_input");
+    texture->uploadData(values.data(), sizeof(values), vk::ImageLayout::eShaderReadOnlyOptimal);
+    return AttachmentHandle{reinterpret_cast<uint64_t>(texture), 0, RenderBackend::Vulkan};
+  };
+  const auto color = upload(image.colorAttachment(0), colors);
+  const auto depth = upload(image.depthAttachmentTexture(), depths);
+  const auto opaqueDepth = upload(opaque.depthAttachmentTexture(), occluders);
+  Z3DTextureCopyRenderer copy(renderer);
+  ZVulkanLinearScript script(renderer, *backend, "single_layer_test");
+  script.raster("single_layer", {}, [&] {
+    renderer.setActiveSurfaceWithLoadStore(target, LoadOp::Clear, StoreOp::Store, LoadOp::Clear, StoreOp::Store);
+    copy.enqueueSingleLayerResolve(MonoEye, color, depth, opaqueDepth);
+  });
+  script.flushAndWaitForCompletion("single_layer_readback");
+
+  std::array<glm::col4, 4> result;
+  std::array<float, 4> resultDepth;
+  target.colorAttachment(0)->downloadData(result.data(), sizeof(result));
+  target.depthAttachmentTexture()->downloadData(resultDepth.data(), sizeof(resultDepth));
+  EXPECT_EQ(result, (std::array{clear, clear, red, clear}));
+  EXPECT_EQ(resultDepth, (std::array{1.f, 1.f, 0.5f, 1.f}));
 }
 
 class MeshLodTestStore final : public ZRemoteObjectStore
@@ -10633,7 +10712,9 @@ TEST(ZVulkanImageDepthTest, OpaqueSliceOccludesOnlyTheVolumeBehindIt)
     SCOPED_TRACE(stayOnTop);
     state["Stay On Top Bool"] = stayOnTop;
     engine.read(id, state);
-    for (const auto& mode : {QStringLiteral("Weighted Average"), QStringLiteral("Weighted Blended")}) {
+    for (const auto& mode : {QStringLiteral("Weighted Average"),
+                             QStringLiteral("Weighted Blended"),
+                             QStringLiteral("Per-Pixel Fragment List (PPLL Exact)")}) {
       SCOPED_TRACE(mode.toStdString());
       engine.globalParas().transparencyMethod.select(mode);
       const QString output =

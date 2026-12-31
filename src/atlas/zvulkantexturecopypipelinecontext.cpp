@@ -82,13 +82,20 @@ void ZVulkanTextureCopyPipelineContext::record(Z3DRendererBase& renderer,
   if (payload.copyDepth) {
     copyPC.depthTex = m_backend.bindlessLookupSampledImageAutoOrCrash(*depthTexture, "texture_copy depth");
   }
-  if (ddpPeel) {
+  if (payload.opaqueDepthAttachment.valid()) {
+    CHECK(payload.mode == TextureCopyPayload::OutputMode::ResolveSingleLayer &&
+          batch.shaderHook.type == Z3DRendererBase::ShaderHookType::Normal);
+    auto& opaque =
+      vulkan::textureFromHandle(payload.opaqueDepthAttachment, m_backend.device(), "single-layer opaque depth");
+    CHECK(opaque.width() == viewport.width && opaque.height() == viewport.height);
+    copyPC.depthBoundsTex = m_backend.bindlessLookupSampledImageAutoOrCrash(opaque, "single-layer opaque depth");
+  } else if (ddpPeel) {
     const auto& hookPara = batch.shaderHook.para;
     if (hookPara.dualDepthPeelingDepthBlenderHandle.valid()) {
       auto& tex = vulkan::textureFromHandle(hookPara.dualDepthPeelingDepthBlenderHandle,
                                             m_backend.device(),
                                             "DDP depth blender for image peel");
-      copyPC.ddpDepthBlender = m_backend.bindlessLookupSampledImageAutoOrCrash(tex, "ddp_depth_blender");
+      copyPC.depthBoundsTex = m_backend.bindlessLookupSampledImageAutoOrCrash(tex, "ddp_depth_blender");
     }
     if (hookPara.dualDepthPeelingFrontBlenderHandle.valid()) {
       auto& tex = vulkan::textureFromHandle(hookPara.dualDepthPeelingFrontBlenderHandle,

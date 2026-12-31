@@ -114,6 +114,10 @@ RenderBatch Z3DTextureCopyRenderer::buildRenderBatch(Z3DEye eye, const TextureCo
   } else {
     batch.pass.depthAttachment.reset();
   }
+  if (payload.opaqueDepthAttachment.valid()) {
+    batch.pass.externalImageUses.push_back(
+      {payload.opaqueDepthAttachment, ExternalImageUseKind::SampledRead, ExternalImageAspectHint::Depth});
+  }
 
   batch.draw.topology = PrimitiveTopology::TriangleStrip;
   batch.draw.vertexCount = 4;
@@ -133,13 +137,17 @@ void Z3DTextureCopyRenderer::enqueueRenderBatches(Z3DEye eye, RenderBackend back
   m_rendererBase.appendBatch(buildRenderBatch(eye, buildTextureCopyPayload()));
 }
 
-void Z3DTextureCopyRenderer::enqueueSingleLayerResolve(Z3DEye eye, AttachmentHandle color, AttachmentHandle depth)
+void Z3DTextureCopyRenderer::enqueueSingleLayerResolve(Z3DEye eye,
+                                                       AttachmentHandle color,
+                                                       AttachmentHandle depth,
+                                                       AttachmentHandle opaqueDepth)
 {
   // Use fresh copy settings, independent of the previous eye's final color-only flip.
   TextureCopyPayload payload;
   payload.mode = TextureCopyPayload::OutputMode::ResolveSingleLayer;
   payload.colorAttachmentHandle = color;
   payload.depthAttachmentHandle = depth;
+  payload.opaqueDepthAttachment = opaqueDepth;
   m_rendererBase.appendBatch(buildRenderBatch(eye, payload));
 }
 

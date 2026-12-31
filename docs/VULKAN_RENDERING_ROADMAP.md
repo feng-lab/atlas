@@ -2834,6 +2834,24 @@ default tiled Vulkan export also matched under a 1,680 MiB budget.
 Vulkan GPU time at native resolution fell from 19.0 to 17.0 ms.
 Raycasting and merging still took about 16.4 ms.
 
+### One volume with opaque geometry
+
+On the M5 Pro, a 4K Vulkan PPLL scene combined the 30 GiB volume with
+201 SWCs. Compared with `b2756cb2`, resolving the image against opaque
+depth directly reduced median preview plus refinement time from 77.9
+to 69.8 ms, or from 104.6 to 80.7 ms with 2×2 supersampling. Each
+comparison used 32 warm camera updates across both execution orders.
+The passes avoided 232 and 928 MiB of list storage respectively. Pure
+volume and mixed translucent geometry controls changed by less than 1%.
+Tiled 4K PNG export also changed by less than 1%.
+
+All 198 preview and refinement comparisons matched in displayed color,
+raw color and depth. Eight tiled exports matched, including 8K and
+constrained 4K. Check camera release latency separately from throughput.
+Across 12 drags of 26–37 moves at 8 ms intervals without supersampling,
+the median number of distinct paints during motion increased from five
+to six, but median release to final Qt paint increased from 79 to 90 ms.
+
 ### Overlap resident DVR texture lookups
 
 On the M5 Pro, nested timestamps inside one Vulkan recording gave

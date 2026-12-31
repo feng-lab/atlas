@@ -688,7 +688,7 @@ struct TextureCopyPayload
     NoChange,
     DivideByAlpha,
     MultiplyAlpha,
-    // Composite one premultiplied layer over the background at depths strictly below the far plane.
+    // Resolve a premultiplied layer strictly in front of opaque depth or the far plane.
     ResolveSingleLayer
   };
 
@@ -698,6 +698,7 @@ struct TextureCopyPayload
   bool copyDepth = true;
   AttachmentHandle colorAttachmentHandle;
   AttachmentHandle depthAttachmentHandle;
+  AttachmentHandle opaqueDepthAttachment;
 };
 
 struct TextureBlendPayload
