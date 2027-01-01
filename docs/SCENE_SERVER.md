@@ -263,9 +263,11 @@ error. Reading a region leaves the camera and pending proposals intact.
 3. `TraceGet` returns the revision, parent links and points. Indices refer to this
    revision only. Pin subsequent pages using `expected_revision`.
 4. `TracePreview` proposes a chain starting after the specified parent. `PLAIN` adds
-   one point. `SMART` fits the path and radii with the GUI tracer. An optional
-   `z_to_xy_ratio` overrides the spacing for this fit only. Inspect the returned
-   coordinates before accepting.
+   one point at the requested position and radius. `SMART` fits the path and
+   radii with the GUI tracer. Depth smoothing, resampling and merging overlapping
+   nodes can move the final point away from the target. Inspect the returned
+   endpoint and intermediate segments before accepting. An optional
+   `z_to_xy_ratio` overrides the spacing for this fit only.
 5. `TraceSeedPreview` fits a local tube at each seed in input order. Set `fit_only`
    to compare centers, axes, contrast and correlation before tracing. Local fits
    take neither a tree version nor `dense_output` and preserve pending proposals.

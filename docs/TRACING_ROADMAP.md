@@ -467,6 +467,15 @@ two competing attachments reached equal scores by sharing the same final
 voxels. Review the route and the branch-specific intermediate points.
 Keep ambiguous joins separate from the accepted tree.
 
+[Compare the paths](../python/atlas_agent/README.md#compare-independent-paths)
+between the landmarks as well as the endpoints. In a follow-up on the real
+volume, 36 seed locations produced 576 trials at each of three Z spacings.
+At the estimated spacing, 24 paths approached both ends of a short bend and
+all followed its landmarks in order within three XY units. Of 28 paths near
+both ends of an earlier fork, ten followed its landmarks. Each group of
+landmark matches came from only five seed locations. Changing the depth
+weighting reversed the ranking by count. Keep both alternatives for review.
+
 ### Next evaluation
 
 On the 12 development stacks, specify the start and target before each run.

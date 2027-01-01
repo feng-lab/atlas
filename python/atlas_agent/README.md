@@ -208,6 +208,40 @@ in the crop for the entire fit and trace. The default uses image coordinates
 throughout. When the paths diverge, check both against the voxels before
 accepting a join. A reproducible path can still cross a gap.
 
+#### Compare independent paths
+
+Compare traces from different seed locations, including a path that arrives
+from the opposite direction. Use the same image coordinates, spacing and
+radius units. Follow a single path through the tree for each input. Include
+the parent point when comparing extensions from `trace_preview`. A smart
+extension can end short of the requested target.
+
+```python
+from atlas_agent.trace_spans import match_trace_spans
+
+def xyzr(preview):
+    return [(p.position.x, p.position.y, p.position.z, p.radius)
+            for p in preview.chain]
+
+for span in match_trace_spans(
+    xyzr(first), xyzr(second), spacing_xyz=(1, 1, ratio),
+    tolerance=distance_limit, step=sample_spacing, max_angle_degrees=angle_limit,
+):
+    print(span.arcs[[0, -1]], span.max_distance, span.max_radius_ratio)
+```
+
+Each row pairs distances along the two paths from their respective starts.
+With the spacing above, distances use XY voxel units. A decreasing second
+column means the paths run in opposite directions. The largest radius ratio
+is one for equal radii. It measures disagreement independently of position.
+
+Use at least two points and omit repeated consecutive positions. The helper
+pairs mutually nearest samples and skips ambiguous visits to a folded
+path. It checks separation and direction between samples too. Try finer
+spacing to check a short match. Shallow crossings and closely parallel
+fibers can agree for a stretch. Inspect the unmatched ends, nearby branches
+and raw signal before treating a shared stretch as the same fiber.
+
 #### Check whether a weak join follows a bend
 
 Keep tracing on the original image. For a numerical check, choose one point

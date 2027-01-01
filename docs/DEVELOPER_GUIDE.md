@@ -191,6 +191,9 @@ Entry Points
     uses fixed endpoints and raw intensities. Keep numerical searches read-only
     and independent of the fitter's access to the full image. A continuous voxel
     path can pass through another fiber, so preserve competing attachments.
+    [Path comparisons](../python/atlas_agent/README.md#compare-independent-paths)
+    use sampling to propose ordered matches. Check both paths at every original
+    bend and radius change inside each match before reporting its bounds.
     For reviewed additions, resolve existing parents against the pinned revision and new parents
     against earlier entries in the same batch. Validate all links before creating an undo step.
     [Offline reviews](../python/atlas_agent/README.md#review-alternative-connections) compare each
