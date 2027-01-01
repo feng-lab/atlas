@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <numbers>
+
 #include "zneutubelocsegchaincircle.h"
 
 namespace {
@@ -19,6 +22,40 @@ nim::LocsegChain makeSingleNodeChain()
 
   (void)chain.addNode(std::move(node), nim::LocsegChainEndLegacyLike::Tail);
   return chain;
+}
+
+TEST(ZneutubeLocsegChainCircle, ImageCoordinatesPreserveBothDirectionsAndTaper)
+{
+  // The fitted segment runs from its bottom to its top, including for a descending shaft.
+  constexpr double pi = std::numbers::pi;
+  for (double theta : {0.0, 0.6, -0.6, pi / 2, -pi / 2, 2.4, -2.4, pi}) {
+    for (double ratio : {0.5, 1.0, 2.5, 5.0}) {
+      SCOPED_TRACE(::testing::Message() << "theta=" << theta << ", ratio=" << ratio);
+      auto chain = makeSingleNodeChain();
+      auto& seg = chain.headSeg()->seg;
+      seg.theta = theta;
+      seg.psi = 0.7;
+      seg.scale = 1.25;
+      const auto circles = nim::locsegChainToGeo3dCircleArrayZLegacyLike(chain, ratio);
+      ASSERT_EQ(circles.size(), 2u);
+      const double dx = std::sin(theta) * std::sin(seg.psi);
+      const double dy = -std::sin(theta) * std::cos(seg.psi);
+      const double dz = std::cos(theta) / ratio;
+      const double norm = std::hypot(dx, dy, dz);
+      for (size_t i = 0; i < circles.size(); ++i) {
+        const auto& c = circles[i];
+        const double t = static_cast<double>(i);
+        EXPECT_NEAR(c.center[0], 10.0 + 10.0 * t * dx, 1e-12);
+        EXPECT_NEAR(c.center[1], 20.0 + 10.0 * t * dy, 1e-12);
+        EXPECT_NEAR(c.center[2], 30.0 / ratio + 10.0 * t * dz, 1e-12);
+        EXPECT_NEAR(c.radius, (2.0 + t) * seg.scale, 1e-12);
+        const auto [tilt, azimuth] = c.orientation;
+        EXPECT_NEAR(std::sin(tilt) * std::sin(azimuth), dx / norm, 1e-12);
+        EXPECT_NEAR(-std::sin(tilt) * std::cos(azimuth), dy / norm, 1e-12);
+        EXPECT_NEAR(std::cos(tilt), dz / norm, 1e-12);
+      }
+    }
+  }
 }
 
 TEST(ZneutubeLocsegChainCircle, SwelledConversionExpandsCircleRadii)

@@ -6,6 +6,7 @@
 
 #include "zlog.h"
 
+#include <cmath>
 #include <optional>
 
 namespace nim {
@@ -22,6 +23,7 @@ constexpr int NeurosegCircleRxLegacyLike = 0;
                                                                                double swellLimit)
 {
   CHECK(ka.chain != nullptr);
+  CHECK(std::isfinite(zToXYRatio) && zToXYRatio > 0.0);
 
   const int n = static_cast<int>(ka.knots.size());
   std::vector<Geo3dCircle> circles;
@@ -35,14 +37,20 @@ constexpr int NeurosegCircleRxLegacyLike = 0;
     if (swellRatio != 1.0 || swellDiff != 0.0 || swellLimit > 0.0) {
       neurosegSwellLegacyLike(locseg2.seg, swellRatio, swellDiff, swellLimit);
     }
-    if (zToXYRatio != 1.0) {
-      localNeurosegScaleZLegacyLike(locseg2, zToXYRatio);
-    }
 
     const LocsegChainKnotLegacyLike* knot = locsegChainKnotArrayAtLegacyLike(ka, knotIndex);
     while (knot != nullptr) {
       if (knot->id == index) {
-        circles.push_back(localNeurosegToCircleTLegacyLike(locseg2, knot->offset, NeurosegCircleRxLegacyLike));
+        // Evaluate each knot on the fitted shaft before mapping to image voxels. Rx is already in XY
+        // units. Scaling the segment first can change the taper and lose the sign of its Z direction.
+        auto circle = localNeurosegToCircleTLegacyLike(locseg2, knot->offset, NeurosegCircleRxLegacyLike);
+        if (zToXYRatio != 1.0) {
+          circle.center[2] /= zToXYRatio;
+          // Map the directed shaft tangent with the same Z scaling as the center.
+          const double theta = circle.orientation[0];
+          circle.orientation[0] = std::atan2(std::sin(theta), std::cos(theta) / zToXYRatio);
+        }
+        circles.push_back(circle);
         ++knotIndex;
         knot = locsegChainKnotArrayAtLegacyLike(ka, knotIndex);
       } else {

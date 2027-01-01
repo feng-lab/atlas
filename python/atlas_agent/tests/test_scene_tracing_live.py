@@ -212,6 +212,41 @@ class LiveTracingTest(unittest.TestCase):
                     client.trace_voxels(**(end | override))
                 self.assertEqual(failure.exception.code(), status)
 
+    def test_oblique_seed_preserves_depth_on_both_sides(self):
+        def write_oblique(path):
+            # A straight bright shaft at z = 24 + (y - 80) / 10, with Z spacing 5.
+            width, height, depth = 80, 160, 48
+            voxels = bytearray(width * height * depth)
+            for z in range(depth):
+                for y in range(16, 144):
+                    dz = 5 * (z - 24) - (y - 80) / 2
+                    start = (z * height + y) * width
+                    voxels[start : start + width] = bytes(
+                        round(225 * 2 ** (-((x - 40) ** 2 + dz**2 / 1.25) / 16))
+                        for x in range(width)
+                    )
+            header = b"raw_image_stack_by_hpengL" + struct.pack(
+                "<H4I", 1, width, height, depth, 1
+            )
+            path.write_bytes(header + voxels)
+
+        client, image, _, _ = self.load_fixture(write_oblique)
+        trial = client.trace_seed_preview(
+            image_id=image,
+            seed=(40, 80, 24),
+            seed_radius=4,
+            z_to_xy_ratio=5,
+            evaluate_only=True,
+            dense_output=True,
+        )
+        # Ignore the abrupt end caps. The centerline must follow the shaft
+        # in both growth directions, including the one with decreasing Z.
+        shaft = [n.position for n in trial.chain if 35 <= n.position.y <= 125]
+        self.assertTrue(any(p.y <= 45 for p in shaft))
+        self.assertTrue(any(p.y >= 115 for p in shaft))
+        for p in shaft:
+            self.assertAlmostEqual(p.z, 24 + (p.y - 80) / 10, delta=0.3)
+
     def test_seed_candidates(self):
         client, image, owned, _ = self.load_fixture(write_tubes)
         source = {"image_id": image}
