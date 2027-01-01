@@ -194,6 +194,9 @@ Entry Points
     uses fixed endpoints and raw intensities. Keep numerical searches read-only
     and independent of the fitter's access to the full image. A continuous voxel
     path can pass through another fiber, so preserve competing attachments.
+    [Section peaks](../python/atlas_agent/README.md#find-competing-peaks-in-a-section)
+    are measurements on the sampled plane. Keep their indices paired with
+    the section's XYZ grid. A strong peak alone cannot assign a branch.
     [Path comparisons](../python/atlas_agent/README.md#compare-independent-paths)
     use sampling to propose ordered matches. Check both paths at every original
     bend and radius change inside each match before reporting its bounds.

@@ -122,6 +122,28 @@ return NaN outside the block. Keep the matching XYZ grid to locate
 competing peaks. The step and voxel spacing must use the same units.
 Check calibration before drawing conclusions about widths or angles.
 
+#### Find competing peaks in a section
+
+Inspect a section through the shaft where two branches may overlap in the
+projection. Keep each candidate's XYZ so that you can fit the branches
+independently and inspect them from another direction.
+
+```python
+from atlas_agent.trace_peaks import find_section_peaks
+
+for peak in find_section_peaks(values[0]):
+    seed = xyz[0, peak.row, peak.column]
+    print(seed, peak.intensity, peak.prominence, peak.plateau_size)
+```
+
+Prominence measures how far the signal drops before a peak connects to an
+equally bright or brighter peak in the sampled plane. A route to the edge
+or missing data can reduce this value. Peaks touching either are omitted.
+The function lists the most prominent peaks first and includes every peak
+with positive prominence, including noise. Inspect a flat top before using
+its first pixel as a seed. Check adjacent sections too. A single peak can hide two
+fibers when the depth sampling is coarse.
+
 ### Trace from a seed
 
 Use `client.trace_seed_preview(**source, seed=seed_xyz)` to preview a branch

@@ -492,12 +492,44 @@ they increased from 21 to 30 in 48 trials. Both comparisons used the same
 reviewed junction and endpoints. Keep competing routes when
 branch identity is unclear.
 
+### Comparing independent seed traces
+
+On 36 synthetic forks with daughters overlapping in XY, seeds from
+[transverse peaks](../python/atlas_agent/README.md#find-competing-peaks-in-a-section)
+gave both branches a separate trial. Restrict candidates to those passing
+the trunk, fork and intended tip in order within three XY units. Choosing
+the highest initial fit correlation entered the neighboring arm on 21 images.
+Choosing the least overlap with an independent fit of the neighbor beyond the
+fork reduced that to nine. On 36 more images with crossings, closer branches
+or a third fiber, three lacked an eligible target path. The counts on the
+remaining 33 were 16 and three. These exploratory comparisons assume a known
+fork and two separate daughters. Keep the shared trunk and review possible
+detours before using separation to choose a path.
+
+### Gold166 local tracing pilot
+
+Select one visible process per development image from the signal alone.
+The first pilot used the two ends, an estimated radius and transverse
+sections along a pinned fit to place independent seeds. Among candidates
+reaching both ends, choose the one closest to the median path at equal
+fractions of arclength. Freeze all choices before looking at the separately
+recorded interior landmarks or reference SWCs.
+
+On the 12 images, all 59 interior landmarks projected in order within three
+XY units of the selected paths. Direct pinned fits reached 55 in the forward
+direction and 56 in reverse. Against 22 eligible reference versions in the
+original voxel coordinates, seven comparisons admitted an ordered match
+over the entire local path within two voxels and 18 within four. In two
+cases, every point of the prediction was near a reference edge within two
+voxels but the nearest endpoint projections were in different components.
+Reference provenance and registration remain uncertain.
+
 ### Next evaluation
 
-On the 12 development stacks, specify the start and target before each run.
-Allow additional seed trials and review where candidates disagree. Freeze the
-traces before opening references. Report uncertain joins, missing branches,
-local geometry, connectivity and whole-neuron coverage, including failed runs.
+Extend from local segments to a fork and its neighboring branches on the
+development stacks. Freeze the reconstructed trees and unresolved alternatives
+before opening references. Report uncertain joins, missing branches, local
+geometry, connectivity and whole-neuron coverage, including failed runs.
 
 ## 4. Test human-level performance
 
