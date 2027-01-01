@@ -1,8 +1,11 @@
 #include "zneutubetraceinteractive.h"
 
+#include "zneutube3dgeom.h"
+#include "zneutubelocalneuroseg.h"
 #include "zneutubelocsegchain.h"
 #include "zneutubelocsegchaincircle.h"
 #include "zneutubelocsegchaintrace.h"
+#include "zneutubestackfitoptions.h"
 #include "zneutubetraceconnect.h"
 #include "zneutubetraceworkspace.h"
 #include "zneutubetraceswclabelstack.h"
@@ -35,10 +38,39 @@ namespace {
 
 constexpr double TzPiOver4LegacyLike = 0.78539816339744830961566084582;
 
+template<typename TSignal>
+[[nodiscard]] SeedTraceDiagnostics
+measureSeedFit(const LocalNeuroseg& seed, const TSignal& signal, double zToXYRatio, const TraceWorkspace& tw)
+{
+  // The optimizer returns a dot product. Score its final geometry once, without changing the fit workspace.
+  StackFitScore fit;
+  fit.n = 4;
+  fit.options = {static_cast<int>(StackFitOption::Corrcoef),
+                 static_cast<int>(StackFitOption::MeanSignal),
+                 static_cast<int>(StackFitOption::OuterSignal),
+                 static_cast<int>(StackFitOption::ValidSignalRatio)};
+  (void)localNeurosegScorePLegacyLike(seed, signal, zToXYRatio, &fit);
+
+  auto center = localNeurosegCenterLegacyLike(seed);
+  center[2] /= zToXYRatio;
+  std::array<double, 3> axis{0.0, 0.0, 1.0};
+  rotateXZLegacyLike(axis, seed.seg.theta, seed.seg.psi, /*inverse*/ 0);
+  return {.center = center,
+          .axis = axis,
+          .radius = neurosegRxLegacyLike(seed.seg, NeuroposReferenceLegacyLike::Center),
+          .correlation = fit.scores[0],
+          .innerSignal = fit.scores[1],
+          .outerSignal = fit.scores[2],
+          .validFraction = fit.scores[3],
+          .backwardStatus = tw.traceStatus[0],
+          .forwardStatus = tw.traceStatus[1]};
+}
+
 struct TraceCirclesResult
 {
   std::vector<Geo3dCircle> circles;
   TraceWorkspace tw;
+  std::optional<SeedTraceDiagnostics> diagnostics;
 };
 
 template<typename TSignal>
@@ -46,11 +78,15 @@ template<typename TSignal>
                                                                   const std::array<double, 3>& position,
                                                                   const TraceConfig& cfg,
                                                                   double zToXYRatio,
-                                                                  const folly::CancellationToken& cancellationToken)
+                                                                  const folly::CancellationToken& cancellationToken,
+                                                                  SeedTraceMode mode,
+                                                                  std::optional<double> seedRadius,
+                                                                  /*nullable*/ const ZSwc* hostSwc)
 {
   TraceCirclesResult res;
   CHECK(std::isfinite(zToXYRatio));
   CHECK(zToXYRatio > 0.0);
+  CHECK(!seedRadius || isValidSeedRadius(*seedRadius));
 
   locsegChainDefaultTraceWorkspaceLegacyLike(res.tw, signal);
   res.tw.cancellationToken = cancellationToken;
@@ -64,8 +100,24 @@ template<typename TSignal>
     res.tw.minScore = cfg.minManualScore;
   }
 
+  if (hostSwc) {
+    // Only attachment uses a traced-region mask to stop and trim the new branch.
+    if (absl::GetFlag(FLAGS_atlas_trace_use_swc_geometry_mask)) {
+      auto idx = std::make_shared<ZSwcSpatialIndex>();
+      idx->setZToXYRatio(zToXYRatio);
+      idx->rebuild(*hostSwc);
+      res.tw.traceMaskVolume =
+        std::make_unique<ZSwcGeometryMaskVolume>(std::move(idx), signal.width(), signal.height(), signal.depth());
+    } else {
+      auto swcMask = std::make_unique<ZSparseVoxelMask>(signal.width(), signal.height(), signal.depth());
+      swcMask->clearU8(0);
+      labelSwcIntoMaskLegacyLike(*hostSwc, *swcMask, zToXYRatio, /*value*/ 255);
+      res.tw.traceMaskVolume = std::move(swcMask);
+    }
+  }
+
   LocalNeuroseg seedLocseg;
-  seedLocseg.seg.r1 = 3.0;
+  seedLocseg.seg.r1 = seedRadius.value_or(3.0);
   seedLocseg.seg.c = 0.0;
   seedLocseg.seg.h = 11.0;
   seedLocseg.seg.theta = TzPiOver4LegacyLike;
@@ -83,11 +135,19 @@ template<typename TSignal>
                          position[2]);
 
   maybeCancel(res.tw.cancellationToken);
+  // As in auto tracing with a known width, option 0 preserves the supplied radius through position
+  // and orientation search, then refines radius and scale continuously without the coarse 1–10 grid.
+  const int fitOption = seedRadius ? 0 : 1;
   const double seedScore =
-    localNeurosegOptimizeWLegacyLike(seedLocseg, signal, zToXYRatio, /*option*/ 1, res.tw.fitWorkspace);
+    localNeurosegOptimizeWLegacyLike(seedLocseg, signal, zToXYRatio, fitOption, res.tw.fitWorkspace);
   maybeCancel(res.tw.cancellationToken);
 
   VLOG(1) << fmt::format("Seed trace: seed optimize score={:.6f} (minScore={:.6f})", seedScore, res.tw.minScore);
+
+  if (mode == SeedTraceMode::FitOnly) {
+    res.diagnostics = measureSeedFit(seedLocseg, signal, zToXYRatio, res.tw);
+    return res;
+  }
 
   TraceRecord seedTr;
   traceRecordReset(seedTr);
@@ -109,6 +169,11 @@ template<typename TSignal>
                          chain.length(),
                          static_cast<int>(res.tw.traceStatus[0]),
                          static_cast<int>(res.tw.traceStatus[1]));
+
+  if (mode == SeedTraceMode::TraceWithDiagnostics) {
+    // The chain owns a copy, so seedLocseg still describes the initial fit even after refitting the ends.
+    res.diagnostics = measureSeedFit(seedLocseg, signal, zToXYRatio, res.tw);
+  }
 
   (void)locsegChainRemoveOverlapEndsLegacyLike(chain);
   locsegChainRemoveTurnEndsLegacyLike(chain, 1.0);
@@ -172,28 +237,35 @@ template<typename TSignal>
                                                                       const std::array<double, 3>& position,
                                                                       const TraceConfig& cfg,
                                                                       double zToXYRatio,
-                                                                      folly::CancellationToken cancellationToken)
+                                                                      folly::CancellationToken cancellationToken,
+                                                                      SeedTraceMode mode,
+                                                                      std::optional<double> seedRadius)
 {
   if (signal.isEmpty()) {
     return {};
   }
 
-  LOG(INFO) << fmt::format("Seed trace (new SWC): seed=({:.3f}, {:.3f}, {:.3f})",
-                           position[0],
-                           position[1],
-                           position[2]);
+  if (mode != SeedTraceMode::FitOnly) {
+    LOG(INFO) << fmt::format("Seed trace (new SWC): seed=({:.3f}, {:.3f}, {:.3f})",
+                             position[0],
+                             position[1],
+                             position[2]);
+  }
 
-  TraceCirclesResult tr = traceSeedToCirclesLegacyLikeImpl(signal, position, cfg, zToXYRatio, cancellationToken);
+  const TraceCirclesResult tr =
+    traceSeedToCirclesLegacyLikeImpl(signal, position, cfg, zToXYRatio, cancellationToken, mode, seedRadius, nullptr);
+  SeedTraceResult res;
+  res.diagnostics = tr.diagnostics;
   if (tr.circles.empty()) {
     VLOG(1) << "Seed trace: no circles produced.";
-    return {};
+    return res;
   }
 
   maybeCancel(cancellationToken);
   const auto [start, end] = trimmedCircleIndexRangeLegacyLike(tr.tw, tr.circles);
   if (start >= end) {
     VLOG(1) << "Seed trace: circle range empty after trimming.";
-    return {};
+    return res;
   }
 
   auto swc = std::make_unique<ZSwc>();
@@ -220,7 +292,6 @@ template<typename TSignal>
   // `ZNeuronConstructor::reconstruct` resorts IDs before returning its ZSwcTree.
   resortId(*swc);
 
-  SeedTraceResult res;
   res.newNodes = static_cast<size_t>(end - start);
   res.swc = std::move(swc);
   LOG(INFO) << fmt::format("Seed trace (new SWC): done (newNodes={})", res.newNodes);
@@ -233,109 +304,52 @@ template<typename TSignal>
                                                                            const std::array<double, 3>& position,
                                                                            const TraceConfig& cfg,
                                                                            double zToXYRatio,
-                                                                           folly::CancellationToken cancellationToken)
+                                                                           folly::CancellationToken cancellationToken,
+                                                                           SeedTraceMode mode,
+                                                                           std::optional<double> seedRadius)
 {
-  CHECK(std::isfinite(zToXYRatio));
-  CHECK(zToXYRatio > 0.0);
-
-  auto outSwc = std::make_unique<ZSwc>(hostSwc);
-  for (auto& tn : *outSwc) {
+  SeedTraceResult res;
+  res.swc = std::make_unique<ZSwc>(hostSwc);
+  for (auto& tn : *res.swc) {
     tn.selected = false;
+  }
+
+  if (signal.isEmpty()) {
+    return res;
   }
 
   LOG(INFO) << fmt::format("Seed trace (attach): seed=({:.3f}, {:.3f}, {:.3f})", position[0], position[1], position[2]);
 
   std::vector<ZSwc::SwcTreeNode> hostRoots;
-  hostRoots.reserve(outSwc->numRoots());
-  for (auto it = outSwc->beginRoot(); it != outSwc->endRoot(); ++it) {
+  hostRoots.reserve(res.swc->numRoots());
+  for (auto it = res.swc->beginRoot(); it != res.swc->endRoot(); ++it) {
     hostRoots.emplace_back(ZSwc::SwcTreeNode(it));
   }
 
-  if (signal.isEmpty()) {
-    return {.swc = std::move(outSwc), .newNodes = 0};
-  }
-
-  // This variant follows the CLI "host SWC provided" behavior: the host is labeled into a mask so that the traced
-  // branch can be trimmed and then connected to the host structure.
-  TraceCirclesResult tr;
-  locsegChainDefaultTraceWorkspaceLegacyLike(tr.tw, signal);
-  tr.tw.cancellationToken = cancellationToken;
-  tr.tw.refit = cfg.refit;
-  tr.tw.tuneEnd = cfg.tuneEnd;
-  tr.tw.resolution = traceResolutionFromZToXYRatioLegacyLike(zToXYRatio);
-
-  if (signal.depth() == 1) {
-    tr.tw.minScore = cfg.min2dScore;
-  } else {
-    tr.tw.minScore = cfg.minManualScore;
-  }
-
-  if (absl::GetFlag(FLAGS_atlas_trace_use_swc_geometry_mask)) {
-    auto idx = std::make_shared<ZSwcSpatialIndex>();
-    idx->setZToXYRatio(zToXYRatio);
-    idx->rebuild(*outSwc);
-    tr.tw.traceMaskVolume =
-      std::make_unique<ZSwcGeometryMaskVolume>(std::move(idx), signal.width(), signal.height(), signal.depth());
-  } else {
-    auto swcMask = std::make_unique<ZSparseVoxelMask>(signal.width(), signal.height(), signal.depth());
-    swcMask->clearU8(0);
-    labelSwcIntoMaskLegacyLike(*outSwc, *swcMask, zToXYRatio, /*value*/ 255);
-    tr.tw.traceMaskVolume = std::move(swcMask);
-  }
-
-  maybeCancel(tr.tw.cancellationToken);
-  LocalNeuroseg seedLocseg;
-  seedLocseg.seg.r1 = 3.0;
-  seedLocseg.seg.c = 0.0;
-  seedLocseg.seg.h = 11.0;
-  seedLocseg.seg.theta = TzPiOver4LegacyLike;
-  seedLocseg.seg.psi = 0.0;
-  seedLocseg.seg.curvature = 0.0;
-  seedLocseg.seg.alpha = 0.0;
-  seedLocseg.seg.scale = 1.0;
-  setNeurosegPositionLegacyLike(seedLocseg,
-                                {position[0], position[1], position[2] * zToXYRatio},
-                                NeuroposReferenceLegacyLike::Center);
-
-  VLOG(1) << "Seed trace: optimize seed (attach) ...";
-  (void)localNeurosegOptimizeWLegacyLike(seedLocseg, signal, zToXYRatio, /*option*/ 1, tr.tw.fitWorkspace);
-  maybeCancel(tr.tw.cancellationToken);
-
-  TraceRecord seedTr;
-  traceRecordReset(seedTr);
-  traceRecordSetFixPoint(seedTr, 0.0);
-  traceRecordSetDirection(seedTr, TraceDirection::BothDir);
-
-  LocsegChain chain;
-  LocsegNode node;
-  node.locseg = seedLocseg;
-  node.tr = seedTr;
-  (void)chain.addNode(std::move(node), LocsegChainEndLegacyLike::Tail);
-
-  traceWorkspaceSetTraceStatusLegacyLike(tr.tw, TraceStatus::Normal, TraceStatus::Normal);
-  VLOG(1) << "Seed trace: tracing chain (attach) ...";
-  traceLocsegLegacyLike(signal, zToXYRatio, chain, tr.tw);
-  maybeCancel(tr.tw.cancellationToken);
-  (void)locsegChainRemoveOverlapEndsLegacyLike(chain);
-  locsegChainRemoveTurnEndsLegacyLike(chain, 1.0);
-
-  tr.circles = locsegChainToGeo3dCircleArrayZLegacyLike(chain, zToXYRatio);
+  const TraceCirclesResult tr = traceSeedToCirclesLegacyLikeImpl(signal,
+                                                                 position,
+                                                                 cfg,
+                                                                 zToXYRatio,
+                                                                 cancellationToken,
+                                                                 mode,
+                                                                 seedRadius,
+                                                                 res.swc.get());
+  res.diagnostics = tr.diagnostics;
   if (tr.circles.empty()) {
     LOG(INFO) << "Seed trace (attach): no circles produced.";
-    return {.swc = std::move(outSwc), .newNodes = 0};
+    return res;
   }
 
   const auto [start, end] = trimmedCircleIndexRangeLegacyLike(tr.tw, tr.circles);
   const int trimmedCount = end - start;
   if (start >= end || trimmedCount <= 1) {
     LOG(INFO) << "Seed trace (attach): circle range empty after trimming.";
-    return {.swc = std::move(outSwc), .newNodes = 0};
+    return res;
   }
 
-  ZSwc::SwcTreeNode parent = outSwc->end();
-  ZSwc::SwcTreeNode branchRoot = outSwc->end();
+  ZSwc::SwcTreeNode parent = res.swc->end();
+  ZSwc::SwcTreeNode branchRoot = res.swc->end();
 
-  size_t added = 0;
   for (int i = start; i < end; ++i) {
     const Geo3dCircle& circle = tr.circles[static_cast<size_t>(i)];
     SwcNode swcNode(/*id*/ 1,
@@ -348,28 +362,36 @@ template<typename TSignal>
     swcNode.selected = true;
 
     if (i == start) {
-      parent = outSwc->appendRoot(swcNode);
+      parent = res.swc->appendRoot(swcNode);
       branchRoot = parent;
     } else {
-      parent = outSwc->appendChild(parent, swcNode);
+      parent = res.swc->appendChild(parent, swcNode);
     }
-    ++added;
+    ++res.newNodes;
   }
 
   if (!ZSwc::isNull(branchRoot)) {
-    connectBranchToHostLegacyLike(*outSwc, hostRoots, branchRoot, signal);
+    connectBranchToHostLegacyLike(*res.swc, hostRoots, branchRoot, signal);
   } else {
     LOG(ERROR) << "traceSeedIntoHostSwcLegacyLike: internal error (null branch root after append).";
   }
 
   // `ZNeuronConstructor::reconstruct` resorts IDs before returning its ZSwcTree.
-  resortId(*outSwc);
+  resortId(*res.swc);
 
-  LOG(INFO) << fmt::format("Seed trace (attach): done (newNodes={})", added);
-  return {.swc = std::move(outSwc), .newNodes = added};
+  LOG(INFO) << fmt::format("Seed trace (attach): done (newNodes={})", res.newNodes);
+  return res;
 }
 
 } // namespace
+
+bool isValidSeedRadius(double radius)
+{
+  // r1 is the first variable of the fitter. Use its actual bounds to avoid silently clipping a supplied start.
+  LocsegFitWorkspace fit;
+  defaultLocsegFitWorkspaceLegacyLike(fit);
+  return std::isfinite(radius) && radius >= fit.varMin[0] && radius <= fit.varMax[0];
+}
 
 SeedTraceResult traceSeedNewSwcLegacyLike(const ZImg& signal,
                                           const std::array<double, 3>& position,
@@ -377,23 +399,39 @@ SeedTraceResult traceSeedNewSwcLegacyLike(const ZImg& signal,
                                           double zToXYRatio,
                                           size_t c,
                                           size_t t,
-                                          folly::CancellationToken cancellationToken)
+                                          folly::CancellationToken cancellationToken,
+                                          SeedTraceMode mode,
+                                          std::optional<double> seedRadius)
 {
   if (signal.isEmpty()) {
     return {};
   }
 
   const ZImg signalView = traceSignalViewLegacyLike(signal, c, t);
-  return traceSeedNewSwcFromSignalViewLegacyLike(signalView, position, cfg, zToXYRatio, cancellationToken);
+  return traceSeedNewSwcFromSignalViewLegacyLike(signalView,
+                                                 position,
+                                                 cfg,
+                                                 zToXYRatio,
+                                                 cancellationToken,
+                                                 mode,
+                                                 seedRadius);
 }
 
 SeedTraceResult traceSeedNewSwcLegacyLike(const ZVoxelVolume& signal,
                                           const std::array<double, 3>& position,
                                           const TraceConfig& cfg,
                                           double zToXYRatio,
-                                          folly::CancellationToken cancellationToken)
+                                          folly::CancellationToken cancellationToken,
+                                          SeedTraceMode mode,
+                                          std::optional<double> seedRadius)
 {
-  return traceSeedNewSwcFromSignalViewLegacyLike(signal, position, cfg, zToXYRatio, cancellationToken);
+  return traceSeedNewSwcFromSignalViewLegacyLike(signal,
+                                                 position,
+                                                 cfg,
+                                                 zToXYRatio,
+                                                 cancellationToken,
+                                                 mode,
+                                                 seedRadius);
 }
 
 SeedTraceResult traceSeedIntoHostSwcLegacyLike(const ZImg& signal,
@@ -403,23 +441,19 @@ SeedTraceResult traceSeedIntoHostSwcLegacyLike(const ZImg& signal,
                                                double zToXYRatio,
                                                size_t c,
                                                size_t t,
-                                               folly::CancellationToken cancellationToken)
+                                               folly::CancellationToken cancellationToken,
+                                               SeedTraceMode mode,
+                                               std::optional<double> seedRadius)
 {
-  if (signal.isEmpty()) {
-    auto outSwc = std::make_unique<ZSwc>(hostSwc);
-    for (auto& tn : *outSwc) {
-      tn.selected = false;
-    }
-    return {.swc = std::move(outSwc), .newNodes = 0};
-  }
-
   const ZImg signalView = traceSignalViewLegacyLike(signal, c, t);
   return traceSeedIntoHostSwcFromSignalViewLegacyLike(signalView,
                                                       hostSwc,
                                                       position,
                                                       cfg,
                                                       zToXYRatio,
-                                                      cancellationToken);
+                                                      cancellationToken,
+                                                      mode,
+                                                      seedRadius);
 }
 
 SeedTraceResult traceSeedIntoHostSwcLegacyLike(const ZVoxelVolume& signal,
@@ -427,9 +461,18 @@ SeedTraceResult traceSeedIntoHostSwcLegacyLike(const ZVoxelVolume& signal,
                                                const std::array<double, 3>& position,
                                                const TraceConfig& cfg,
                                                double zToXYRatio,
-                                               folly::CancellationToken cancellationToken)
+                                               folly::CancellationToken cancellationToken,
+                                               SeedTraceMode mode,
+                                               std::optional<double> seedRadius)
 {
-  return traceSeedIntoHostSwcFromSignalViewLegacyLike(signal, hostSwc, position, cfg, zToXYRatio, cancellationToken);
+  return traceSeedIntoHostSwcFromSignalViewLegacyLike(signal,
+                                                      hostSwc,
+                                                      position,
+                                                      cfg,
+                                                      zToXYRatio,
+                                                      cancellationToken,
+                                                      mode,
+                                                      seedRadius);
 }
 
 } // namespace nim

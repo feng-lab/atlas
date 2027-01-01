@@ -141,6 +141,7 @@ public:
 
   // Apply the nonempty preview on the document thread, after verifying the same pack and nodeRevision().
   void applyExtension(size_t anchorIndex, const std::vector<SwcNode>& chain, ExtensionMethod method);
+  void applySeedBranch(std::optional<size_t> anchorIndex, const std::vector<SwcNode>& chain);
 
   // neuTube context menu (2D/3D): extend from the single selected node by adding a new child at `center`.
   // Selection behavior matches neuTube: the newly created node becomes the only selected node.
@@ -165,6 +166,16 @@ public:
   // - Does nothing when the nodes are already connected (same tree).
   // - Does not change the current selection.
   [[nodiscard]] bool connectSelectedNodeToLegacyLike(const ZSwc::SwcTreeNode& target);
+
+  // Both nodes must belong to this pack. These edits preserve GUI selection.
+  [[nodiscard]] bool connectComponents(ZSwc::SwcTreeNode parent, ZSwc::SwcTreeNode child);
+  void rerootComponent(ZSwc::SwcTreeNode node);
+  void copyBranch(ZSwc::SwcTreeNode parent, const ZSwc& donor, ZSwc::SwcTreeNode root);
+
+  // Each batch is one undo step. Inputs refer to the current tree before the edit.
+  void updateNodes(const std::vector<std::pair<ZSwc::SwcTreeNode, SwcNode>>& updates, const QString& description);
+  void detachNodes(const std::vector<ZSwc::SwcTreeNode>& children);
+  void deleteNodes(const std::set<ZSwc::SwcTreeNode>& nodes);
 
   void deleteSelectedNodes();
 

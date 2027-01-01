@@ -3495,6 +3495,174 @@ TEST(NeutubeLegacyLocalNeuroseg, LabelWAnisotropicMatchesLegacy)
   Kill_Stack(legacyMask);
 }
 
+namespace {
+
+// A vertical tube in just one channel and time point, well clear of the XY boundaries.
+nim::ZImg seedTraceTube(int radius = 2)
+{
+  nim::ZImg image(nim::ZImgInfo(48, 48, 48, 2, 2));
+  image.fill(0);
+  for (size_t z = 0; z < image.depth(); ++z) {
+    for (int dy = -radius; dy <= radius; ++dy) {
+      for (int dx = -radius; dx <= radius; ++dx) {
+        if (dx * dx + dy * dy <= radius * radius) {
+          *image.data<uint8_t>(static_cast<size_t>(24 + dx), static_cast<size_t>(24 + dy), z, 1, 1) = 200;
+        }
+      }
+    }
+  }
+  return image;
+}
+
+} // namespace
+
+TEST(NeutubeSeedDiagnostics, ReportsOptimizedFitInImageVoxelsWithoutChangingGeometry)
+{
+  const auto image = seedTraceTube();
+  const std::array<double, 3> seed{25.0, 24.0, 24.0};
+  constexpr double zToXYRatio = 2.0;
+  nim::TraceConfig cfg;
+  cfg.minManualScore = 1.0; // Keep only the fitted seed so the emitted circles describe that fit.
+  const auto plain = nim::traceSeedNewSwcLegacyLike(image, seed, cfg, zToXYRatio, 1, 1);
+  const auto measured =
+    nim::traceSeedNewSwcLegacyLike(image, seed, cfg, zToXYRatio, 1, 1, {}, nim::SeedTraceMode::TraceWithDiagnostics);
+  ASSERT_TRUE(plain.swc);
+  ASSERT_TRUE(measured.swc);
+  EXPECT_FALSE(plain.diagnostics);
+  EXPECT_EQ(measured.newNodes, 2u);
+  EXPECT_EQ(digestSwc(*plain.swc).hash, digestSwc(*measured.swc).hash);
+
+  ASSERT_TRUE(measured.diagnostics);
+  const auto& fit = *measured.diagnostics;
+  EXPECT_NEAR(fit.center[0], 24.0, 0.5);
+  EXPECT_NEAR(fit.center[1], 24.0, 0.5);
+  EXPECT_NEAR(fit.center[2], 24.0, 0.5);
+  EXPECT_NEAR(std::hypot(fit.axis[0], fit.axis[1], fit.axis[2]), 1.0, 1e-12);
+  EXPECT_GT(std::abs(fit.axis[2]), 0.9);
+  EXPECT_GT(fit.radius, 0.0);
+  EXPECT_NEAR(fit.radius, measured.swc->begin()->radius, 1e-12);
+  EXPECT_GT(fit.correlation, 0.0);
+  EXPECT_LE(fit.correlation, 1.0);
+  EXPECT_GT(fit.innerSignal, fit.outerSignal);
+  EXPECT_DOUBLE_EQ(fit.validFraction, 1.0);
+  EXPECT_EQ(fit.backwardStatus, nim::TraceStatus::LowScore);
+  EXPECT_EQ(fit.forwardStatus, nim::TraceStatus::LowScore);
+
+  const auto view = image.createView(1, 1);
+  const auto volumeResult = nim::traceSeedNewSwcLegacyLike(nim::ZDenseVoxelVolume(view),
+                                                           seed,
+                                                           cfg,
+                                                           zToXYRatio,
+                                                           {},
+                                                           nim::SeedTraceMode::TraceWithDiagnostics);
+  ASSERT_TRUE(volumeResult.diagnostics);
+  EXPECT_EQ(volumeResult.diagnostics->center, fit.center);
+  EXPECT_DOUBLE_EQ(volumeResult.diagnostics->correlation, fit.correlation);
+  EXPECT_DOUBLE_EQ(volumeResult.diagnostics->innerSignal, fit.innerSignal);
+  EXPECT_DOUBLE_EQ(volumeResult.diagnostics->outerSignal, fit.outerSignal);
+
+  const auto local =
+    nim::traceSeedNewSwcLegacyLike(image, seed, cfg, zToXYRatio, 1, 1, {}, nim::SeedTraceMode::FitOnly);
+  EXPECT_FALSE(local.swc);
+  EXPECT_EQ(local.newNodes, 0u);
+  ASSERT_TRUE(local.diagnostics);
+  EXPECT_EQ(local.diagnostics->center, fit.center);
+  EXPECT_EQ(local.diagnostics->axis, fit.axis);
+  EXPECT_DOUBLE_EQ(local.diagnostics->radius, fit.radius);
+  EXPECT_DOUBLE_EQ(local.diagnostics->correlation, fit.correlation);
+}
+
+TEST(NeutubeSeedDiagnostics, RefinesThickSeedBeyondTheCoarseRadiusGrid)
+{
+  const auto image = seedTraceTube(12);
+  const std::array<double, 3> seed{24.0, 24.0, 24.0};
+  constexpr double startRadius = 14.0;
+  nim::TraceConfig cfg;
+  cfg.minManualScore = 1.0;
+  const auto result = nim::traceSeedNewSwcLegacyLike(image,
+                                                     seed,
+                                                     cfg,
+                                                     1.0,
+                                                     1,
+                                                     1,
+                                                     {},
+                                                     nim::SeedTraceMode::TraceWithDiagnostics,
+                                                     startRadius);
+  ASSERT_TRUE(result.diagnostics);
+  const auto& fit = *result.diagnostics;
+  EXPECT_GT(fit.radius, 10.0);
+  EXPECT_GT(fit.innerSignal, fit.outerSignal);
+  EXPECT_GT(fit.correlation, 0.0);
+
+  // An empty host has no mask hits. Its volume path should fit the same seed.
+  const auto view = image.createView(1, 1);
+  const auto attached = nim::traceSeedIntoHostSwcLegacyLike(nim::ZDenseVoxelVolume(view),
+                                                            nim::ZSwc{},
+                                                            seed,
+                                                            cfg,
+                                                            1.0,
+                                                            {},
+                                                            nim::SeedTraceMode::TraceWithDiagnostics,
+                                                            startRadius);
+  ASSERT_TRUE(attached.diagnostics);
+  EXPECT_DOUBLE_EQ(attached.diagnostics->radius, fit.radius);
+  EXPECT_DOUBLE_EQ(attached.diagnostics->correlation, fit.correlation);
+
+  // In the blank channel the fit is flat, so the initial radius survives and can be checked directly.
+  const auto blank = nim::traceSeedNewSwcLegacyLike(image,
+                                                    seed,
+                                                    cfg,
+                                                    1.0,
+                                                    0,
+                                                    1,
+                                                    {},
+                                                    nim::SeedTraceMode::TraceWithDiagnostics,
+                                                    startRadius);
+  ASSERT_TRUE(blank.diagnostics);
+  EXPECT_DOUBLE_EQ(blank.diagnostics->radius, startRadius);
+  EXPECT_DOUBLE_EQ(blank.diagnostics->correlation, 0.0);
+}
+
+TEST(NeutubeSeedDiagnostics, AcceptsOnlyInitialRadiiInsideFitterBounds)
+{
+  EXPECT_TRUE(nim::isValidSeedRadius(0.5));
+  EXPECT_TRUE(nim::isValidSeedRadius(50.0));
+  EXPECT_FALSE(nim::isValidSeedRadius(0.49));
+  EXPECT_FALSE(nim::isValidSeedRadius(50.01));
+  EXPECT_FALSE(nim::isValidSeedRadius(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(nim::isValidSeedRadius(std::numeric_limits<double>::infinity()));
+}
+
+TEST(NeutubeSeedDiagnostics, KeepsBothStopReasonsWhenHostMaskTrimsEntireBranch)
+{
+  const auto image = seedTraceTube();
+  const std::array<double, 3> seed{24.0, 24.0, 24.0};
+  nim::ZSwc host;
+  (void)host.appendRoot(nim::SwcNode(1, 0, 24, 24, 24, 16, -1));
+  const auto result =
+    nim::traceSeedIntoHostSwcLegacyLike(image, host, seed, {}, 1.0, 1, 1, {}, nim::SeedTraceMode::TraceWithDiagnostics);
+  ASSERT_TRUE(result.swc);
+  EXPECT_EQ(result.newNodes, 0u);
+  EXPECT_EQ(digestSwc(*result.swc).hash, digestSwc(host).hash);
+  ASSERT_TRUE(result.diagnostics);
+  EXPECT_EQ(result.diagnostics->backwardStatus, nim::TraceStatus::HitMark);
+  EXPECT_EQ(result.diagnostics->forwardStatus, nim::TraceStatus::HitMark);
+  EXPECT_GT(result.diagnostics->innerSignal, result.diagnostics->outerSignal);
+
+  const auto empty = nim::traceSeedIntoHostSwcLegacyLike(nim::ZImg{},
+                                                         host,
+                                                         seed,
+                                                         {},
+                                                         1.0,
+                                                         0,
+                                                         0,
+                                                         {},
+                                                         nim::SeedTraceMode::TraceWithDiagnostics);
+  ASSERT_TRUE(empty.swc);
+  EXPECT_EQ(digestSwc(*empty.swc).hash, digestSwc(host).hash);
+  EXPECT_FALSE(empty.diagnostics);
+}
+
 TEST(NeutubeCommand2Parity, SkeletonizeAndTrace_TiffMatchesLegacy)
 {
   const fs::path dir = makeUniqueTempDir();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "zneutubetraceconfig.h"
+#include "zneutubetracedefs.h"
 
 #include "zimg.h"
 #include "zswc.h"
@@ -9,10 +10,37 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 namespace nim {
 
 class ZVoxelVolume;
+
+enum class SeedTraceMode
+{
+  Trace,
+  TraceWithDiagnostics,
+  FitOnly
+};
+
+struct SeedTraceDiagnostics
+{
+  // The optimized seed before extension or end trimming.
+  std::array<double, 3> center; // Image voxel coordinates.
+  std::array<double, 3> axis; // Forward unit vector in isotropized trace space.
+  double radius; // Center Rx in XY voxels, as used for the SWC circles.
+
+  // The native correlation and raw means on the nonnegative and negative parts of the seed field.
+  // A mean is NaN when none of its samples are valid.
+  double correlation;
+  double innerSignal;
+  double outerSignal;
+  double validFraction; // Fraction of non-NaN samples across the entire field.
+
+  // Only meaningful after growth.
+  TraceStatus backwardStatus;
+  TraceStatus forwardStatus;
+};
 
 struct SeedTraceResult
 {
@@ -22,7 +50,13 @@ struct SeedTraceResult
 
   // Number of newly created SWC nodes along the traced branch (0 when no trace result was produced).
   size_t newNodes = 0;
+
+  // Present when requested and a seed was fit, even if no branch survives trimming.
+  std::optional<SeedTraceDiagnostics> diagnostics;
 };
+
+// Initial radii use the bounds of the native seed fitter, in XY voxels.
+[[nodiscard]] bool isValidSeedRadius(double radius);
 
 // In-memory seeded tracing (GUI-facing).
 //
@@ -35,6 +69,9 @@ struct SeedTraceResult
 // - `position`: seed in image voxel coordinates (x,y,z). Fractional x/y are allowed; z is typically an integer slice.
 // - `cfg`: already-resolved trace configuration (including any level overrides)
 // - `zToXYRatio`: tracing anisotropy in voxel coordinates (`voxelSizeZ / voxelSizeXY`).
+// - `mode`: trace normally, also measure the initial fit, or stop at that fit before growing either end.
+// - `seedRadius`: optional starting radius in XY voxels. The fitter refines this radius directly, skipping
+//   the coarse radius/scale grid. Omitting the hint preserves the full legacy search.
 //
 // Output:
 // - `SeedTraceResult::swc` is null when no branch was produced.
@@ -46,7 +83,9 @@ traceSeedNewSwcLegacyLike(const ZImg& signal,
                           double zToXYRatio,
                           size_t c = 0,
                           size_t t = 0,
-                          folly::CancellationToken cancellationToken = folly::CancellationToken());
+                          folly::CancellationToken cancellationToken = folly::CancellationToken(),
+                          SeedTraceMode mode = SeedTraceMode::Trace,
+                          std::optional<double> seedRadius = std::nullopt);
 
 // Overload for read-only voxel volumes (single-channel/time view).
 [[nodiscard]] SeedTraceResult
@@ -54,7 +93,9 @@ traceSeedNewSwcLegacyLike(const ZVoxelVolume& signal,
                           const std::array<double, 3>& position,
                           const TraceConfig& cfg,
                           double zToXYRatio,
-                          folly::CancellationToken cancellationToken = folly::CancellationToken());
+                          folly::CancellationToken cancellationToken = folly::CancellationToken(),
+                          SeedTraceMode mode = SeedTraceMode::Trace,
+                          std::optional<double> seedRadius = std::nullopt);
 
 [[nodiscard]] SeedTraceResult
 traceSeedIntoHostSwcLegacyLike(const ZImg& signal,
@@ -64,7 +105,9 @@ traceSeedIntoHostSwcLegacyLike(const ZImg& signal,
                                double zToXYRatio,
                                size_t c = 0,
                                size_t t = 0,
-                               folly::CancellationToken cancellationToken = folly::CancellationToken());
+                               folly::CancellationToken cancellationToken = folly::CancellationToken(),
+                               SeedTraceMode mode = SeedTraceMode::Trace,
+                               std::optional<double> seedRadius = std::nullopt);
 
 // Overload for read-only voxel volumes (single-channel/time view).
 [[nodiscard]] SeedTraceResult
@@ -73,6 +116,8 @@ traceSeedIntoHostSwcLegacyLike(const ZVoxelVolume& signal,
                                const std::array<double, 3>& position,
                                const TraceConfig& cfg,
                                double zToXYRatio,
-                               folly::CancellationToken cancellationToken = folly::CancellationToken());
+                               folly::CancellationToken cancellationToken = folly::CancellationToken(),
+                               SeedTraceMode mode = SeedTraceMode::Trace,
+                               std::optional<double> seedRadius = std::nullopt);
 
 } // namespace nim

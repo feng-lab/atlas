@@ -1,9 +1,16 @@
 # Neuron tracing in Atlas
 
-**Goal.** Determine whether an agent using Atlas can reconstruct a neuron as accurately as
-an independent human tracer and reduce the time a reviewer spends correcting the result.
-Prioritize interactive reconstruction of a selected neuron in a volume with multiple
-neurons. Use Auto Trace as a separate comparison where its target is well defined.
+**Goal.** Match or exceed independent human tracers on a selected neuron,
+including in volumes with multiple neurons. First establish which branches
+belong to the target and how they connect. Check branch point locations,
+centerlines and approximate radii separately. Use a known soma location as
+a landmark. Its SWC outline and internal links may be schematic.
+
+Treat every reconstruction, including a Gold166 annotation, as a hypothesis.
+When two disagree, inspect the raw image, depth, geometry and continuity of
+both alternatives. Record unresolved choices. Give agents room to test many
+seeds and edits. Measure computation and reviewer effort separately and
+prioritize reconstruction quality.
 
 ## Starting point
 
@@ -90,7 +97,7 @@ uv run --no-project --with numpy --with scipy python -m unittest util.benchmark.
 
 Use seven-column SWCs in the same coordinate frame. By default distances are in voxels.
 For a calibrated pair, pass `--spacing X Y Z` and a tolerance in the same physical units.
-The scorer preserves XYZ and ignores radius. Precision measures the fraction of predicted
+The original distance score preserves XYZ and ignores radius. Precision measures the fraction of predicted
 length within tolerance of any reference segment. Recall reverses the comparison. Intersect
 each edge with the neighborhoods of nearby segments and take the union of covered intervals.
 This avoids dependence on node sampling density. A missing denominator gives JSON `null`.
@@ -102,6 +109,52 @@ Within shared components with at least four matches, compare how internal edges 
 the matched tips. This detects wrong turns at a crossing even when all centerlines coincide.
 Always report the number of matched tips and the subset supporting partition comparisons.
 Zero disagreements with no corresponding tips provide no evidence about connectivity.
+
+For an isolated fork, add `--fork`. The scorer tries all six assignments of the
+three paths between the junction and the tips, maximizing mean path F1. Report
+the junction distance, weakest path and any assignment ambiguity. A missing arm
+or disconnected tree must remain visible in the results even when there is no
+three-way assignment. Check soma orientation separately because the metric ignores
+root direction.
+
+### Branches with different terminal extents
+
+Run the [branch comparison](../util/benchmark/score_arbor.py) on the same pair.
+Use the reported SWC node IDs in the report to locate disagreements in each input.
+
+```sh
+uv run --no-project --with numpy --with scipy python -m util.benchmark.score_arbor reference.swc prediction.swc --tolerance 2
+uv run --no-project --with numpy --with scipy python -m unittest util.benchmark.test_score_arbor
+```
+
+1. Follow each unbranched path between tips and junctions. Sample its
+   centerline at equal intervals of at most half the tolerance, in scaled
+   XYZ units. A point can match only one nearby branch, with the nearest
+   sample mapping back to the original branch. Require a continuous run
+   spanning twice the tolerance on both paths in each direction. Repeat at
+   several distances. Short or crowded paths may lack usable evidence.
+2. Use one landmark per supported branch pair. A long path can match
+   multiple fragments. Check the endpoint IDs of unsupported branches,
+   then count landmark pairs connected in both trees, split or joined.
+3. Within each pair of connected components, compare how each junction
+   divides the landmarks among its incident directions. Require at least
+   three represented directions. Report matching partitions and their
+   junction distances separately. One junction can participate in several
+   groups if the other tree is fragmented. Three landmarks alone can locate
+   a fork but cannot distinguish alternative internal splits.
+
+This is a sampled diagnostic. Spatial agreement can link unrelated fibers.
+A change to one route can alter the partition at several junctions. Counts
+are conditional on matched stretches and do not measure whole-neuron accuracy.
+
+Pass `--soma-type 1` only when both files have reviewed type-1 soma labels.
+Omit soma junctions and edges touching a soma from spatial matching while
+retaining the original connectivity. A direct soma-to-tip edge then has
+no samples. Never join separate components based on labels or proximity.
+Use `--radii` when both SWCs give meaningful radii in the same units.
+Compare positive, interpolated radii along supported runs in each direction.
+`--spacing` scales coordinates only. Check transverse image profiles before
+interpreting a radius difference.
 
 ### Development results
 
@@ -117,11 +170,22 @@ descriptive choices, without an established biological acceptance threshold.
 | 4 voxels | 0.699 | 0.858 | 0.732 |
 
 At two voxels, only four of 22 comparisons, spanning two images, supported internal
-branch comparisons. Five reference files consist of separate unbranched paths. Treating
+splits using matched tips. Five reference files consist of separate unbranched paths. Treating
 identical positions as connected would turn 1,398 components into nine. Keep the original
 links and flag these files for review. Coincident endpoints can also belong to different
 neurons. Across the collection, 85 of 147 paired targets have a sorting header naming the
 other version as a source. No pair has verified independent human authorship.
+
+At the same distance, 17 of 22 pairs across 11 images had enough shared
+branch stretches to form a junction partition on both sides. Fourteen pairs
+had at least one identical partition. The two checks ask different questions.
+A comparable junction needs three directions, while a tip split needs four tips.
+
+Among the ten pilot images with two annotation versions, eight pairs differed
+in junction count and four in component count despite a median centerline F1
+of 0.979. None of the 49,591 nodes in the 22 versions was labeled type 1.
+Of these nodes 38,281 had radius exactly one. Keep soma and width validation
+separate from this comparison.
 
 The largest pilot stack (2048 × 2048 × 140) took 167 s and 6.2 GiB peak RSS in dense mode.
 The [blocked tracer](Atlas_Blocked_Auto_Trace.md) visited all four blocks, took 181 s and
@@ -195,13 +259,112 @@ uncertain. Endpoint matching selects a local comparison after the trial. The tra
 covered only 2.1% of the full reference at five units. The result tests a particular
 branch choice, with no score for missing side branches, radii or human performance.
 
+### Seeded branches on the real trunk
+
+A local fit can screen several positions before growing a branch. On the same
+stack, 15 neighbors with identical raw intensity produced substantially different
+traces. An optional initial radius guided the fit on the thick trunk. We kept the
+usual growth and radius refinement. The comparison used the previously selected
+route, dense samples and a five-unit tolerance, weighting Z by 5.047 for scoring.
+We counted reproductions of that particular route at 90% length precision and
+coverage. A path down another arm may still contribute to the correct tree.
+
+| Z/XY used by the fitter | Usual initialization | Radius hint of 12 XY voxels |
+| --- | ---: | ---: |
+| 1 from the file | 6/15 | 15/15 |
+| 5.047 inferred from source images | 0/15 | 0/15 |
+
+### Evaluate the assembled tree
+
+A seed trace can run from one arm of a fork into another. The trunk can join
+the interior of this path later. Verify the final components, soma root, junction
+location and coverage of each arm independently of the order of the edits.
+The native tracer can attach one end and leave another component separate.
+Inspect the gap in depth before connecting components.
+
+In a synthetic fork with an unrelated fiber crossing in projection, all eight
+trials finished with a single fork and three tips. Some needed an explicit join
+to the soma or a change of root. No sample reached the unrelated fiber.
+
+On the real stack, transverse signal measurements led to a seed on the thinner
+arm. We compared three orders with both native and resampled points against the
+same two local paths extracted from the known reference. With the original trunk
+seed first and resampled output, the junction offset was 9.80 XY voxel units.
+With the thinner arm first and native samples it was 1.36. Whole-fork F1 at five
+units was 0.986 and 0.988 respectively. These results use estimated Z weighting
+and cover only a small part of one neuron.
+
+Moving the seeds by one voxel in opposite directions gave 18 more trials.
+Two first traces did not attach to the soma. Two attached second traces stopped
+early. We recovered these four cases by retaining the useful paths, adding the
+trunk where needed and extending incomplete tips. On three short paths the
+affected arm's F1 rose from about 0.57 to above 0.99. All three stopped at the
+same location, so they represent one recurring failure.
+
+Use `compare_paths` in `util/benchmark/score_tracing.py` to compare XYZ chains
+from multiple full seed previews with the same intended target. Its directional
+coverage shows when one proposal follows only part of another. Check paths
+against the image even when they agree. Nearby seeds can repeat the same wrong
+turn. Retain divergent proposals for review when they may follow different
+arms of the target neuron.
+
+### Independent reconstructions and soma exits
+
+Give each worker a full, editable SWC copy for multi-step trials. Let it choose
+seeds, tracing order and edits independently. Keep a separate accepted tree.
+Review the geometry, parent and descendants before copying a proposed subtree.
+Shared agreement is one source of evidence. Check rare alternatives against
+the image before resolving disagreements. Do not rank alternatives by elapsed
+time, resource use or seed count.
+
+An explicit soma is optional. Trace inward from thin processes, retain the
+large fitted nodes, and review how the pieces meet. Inspect the connected
+high-radius region of the chosen component and each edge leaving it.
+Keep the multi-node soma and its distinct exits. Set types only where reviewed.
+The existing radius rule reproduced the 20 labeled soma nodes and five exits
+in the supplied reference. On a synthetic fork it included the entire tree.
+Neither result establishes a universal radius threshold.
+
+On the same real stack, six orders of three additional seeds gave two to four
+connected soma exits. A fifth exit exposed a difference between growing against
+an existing trunk and transferring an independently traced subtree. The offset
+of its first outside node fell from 76.2 to 6.1–6.9 XY voxel units. The next
+split was still 44.5–55.5 units from the reference. The experiment used known
+branch locations, the estimated depth weighting and partial trees. Review soma
+boundaries and nearby splits separately, even with the expected exit count.
+
+### Review disputed branches
+
+In the real partial reconstruction, one path crossed from one daughter
+to the other and omitted the second route. An image-only worker followed
+both daughters through the overlap. At Y 1684 their centers were only 1.4
+pixels apart in X but 4.6 planes apart in Z. A separate SWC copy recovered
+the fork. It agreed with the reference grouping at seven tolerances from two
+to ten XY voxel units. The junction positions differed by ten units. Near
+the soma, saturation prevented a reliable choice among split locations.
+Keep the plausible alternatives and the original image evidence.
+
+In the 16-bit Gold166 edit, the added curved shaft had a local intensity
+peak above the flanking comparison level in 28 of 28 sections. The proposed
+attachment passed through weaker signal. A separate post-review copy
+connected the other end instead. It kept all 258 nodes and changed one
+undirected edge. The new connection had stronger signal under both face and
+diagonal connectivity across five search radii. Both annotation versions
+take this route and have identical local coordinates. Centerline F1 moved
+by less than 0.0005 at two voxels despite the change in attachment. Keep
+the frozen agent output separate from this reference-informed trial.
+
 ### Next evaluation
 
-Use the same target and time budget on the 12 development stacks. Specify the start
-and target **before** each run. Record uncertain joins, missed branches, time spent
-choosing views and correcting edits, and whether inspecting a fitted proposal changes
-the decision. Keep the references separate until the traces are frozen. Report local
-geometry, connectivity and whole-volume coverage separately.
+Test whether an image-only worker can detect a missing daughter and recover
+the fork without being given the disputed region. Include nearby unrelated
+fibers and review the full path between checkpoints. A candidate can hit
+both checkpoints while switching tracks in between.
+
+On the 12 development stacks, specify the start and target before each run.
+Allow additional seed trials and review where candidates disagree. Freeze the
+traces before opening references. Report uncertain joins, missing branches,
+local geometry, connectivity and whole-neuron coverage, including failed runs.
 
 ## 4. Test human-level performance
 

@@ -251,8 +251,19 @@ service Scene {
   rpc TraceProbe(TraceProbeRequest) returns (TracePeaks);
   rpc TraceCreate(TraceCreateRequest) returns (TraceState);
   rpc TraceGet(TraceGetRequest) returns (TraceTree);
+  rpc TraceSeedPreview(TraceSeedPreviewRequest) returns (TraceSeedBatch);
   rpc TracePreview(TracePreviewRequest) returns (TraceProposal);
+  // Read-only alternatives. No proposal ID is allocated or replaced.
+  rpc TraceEvaluateSeeds(TraceSeedPreviewRequest) returns (TraceSeedBatch);
+  rpc TraceEvaluate(TracePreviewRequest) returns (TraceProposal);
   rpc TraceCommit(TraceCommitRequest) returns (TraceState);
+  rpc TraceReroot(TraceRerootRequest) returns (TraceState);
+  rpc TraceConnect(TraceConnectRequest) returns (TraceState);
+  rpc TraceDuplicate(TraceDuplicateRequest) returns (TraceState);
+  rpc TraceCopyBranch(TraceCopyBranchRequest) returns (TraceState);
+  rpc TraceUpdateNodes(TraceUpdateNodesRequest) returns (TraceState);
+  rpc TraceDetach(TraceNodeIndicesRequest) returns (TraceState);
+  rpc TraceDelete(TraceNodeIndicesRequest) returns (TraceState);
   rpc TraceHistory(TraceHistoryRequest) returns (TraceState);
 
   rpc Ping (PingRequest) returns (PingResponse);
@@ -825,7 +836,7 @@ message TraceInspectRequest
   Vec3 radius = 3;
   Vec3 slab_radius = 4; // Half thickness along each projection's omitted axis.
   TraceWindow window = 5; // Omit for a common window across all three planes.
-  // Together, draw the uncommitted branch only where it intersects each slab.
+  // Supply proposal_id alone for a new tree. Existing trees require their version.
   TraceVersion preview_version = 6;
   string proposal_id = 7;
 }
@@ -935,17 +946,110 @@ message TracePreviewRequest
   optional double z_to_xy_ratio = 7; // SMART only, overrides spacing for this proposal
 }
 
+// All seeds are independent trials against one immutable source and optional host.
+message TraceSeedPreviewRequest
+{
+  TraceSource source = 1;
+  TraceVersion version = 2; // omit for a new tree
+  repeated Vec3 seeds = 3;
+  optional double z_to_xy_ratio = 4;
+  bool dense_output = 5; // keep the original samples instead of GUI resampling
+  optional double seed_radius = 6; // initial fit hint in XY voxels
+  bool fit_only = 7; // score the local fits without growing branches or replacing pending proposals
+}
+
+message TraceSeedFit
+{
+  Vec3 seed = 1;
+  Vec3 center = 2; // optimized position in base voxels
+  Vec3 axis = 3; // unit tangent in trace space with Z scaled by z_to_xy_ratio
+  double radius = 4;
+  optional double correlation = 5;
+  optional double inner_signal = 6;
+  optional double outer_signal = 7;
+  optional double valid_fraction = 8;
+  string backward_status = 9;
+  string forward_status = 10;
+  double z_to_xy_ratio = 11;
+  uint64 native_nodes = 12; // branch nodes before GUI resampling
+}
+
+message TraceSeedBatch
+{
+  // Input order. A candidate without a committable branch has no proposal_id.
+  repeated TraceProposal candidates = 1;
+}
+
 message TraceProposal
 {
   TraceVersion version = 1;
   string proposal_id = 2;
   repeated TracePoint chain = 3; // ordered away from parent, excludes parent
+  optional uint64 parent_index = 4; // absent for new trees and disconnected branches
+  TraceSource seed_source = 5;
+  TraceSeedFit seed_fit = 6;
+  string rejection = 7; // diagnostic for candidates that cannot be committed
 }
 
 message TraceCommitRequest
 {
   TraceVersion version = 1;
   string proposal_id = 2;
+  TraceSource new_tree_source = 3; // instead of version when creating a new tree
+  bool allow_disconnected = 4; // explicitly accept a separate root on an existing host
+}
+
+// Change the root of one connected component, keeping all undirected edges.
+message TraceRerootRequest
+{
+  TraceVersion version = 1;
+  optional uint64 node_index = 2;
+}
+
+// Join two separate components in the same SWC. Keep the parent component's root.
+message TraceConnectRequest
+{
+  TraceVersion version = 1;
+  optional uint64 parent_index = 2;
+  optional uint64 child_index = 3; // reroot its component here before attaching
+}
+
+// An independent hidden, unsaved SWC. The source tree is not edited.
+message TraceDuplicateRequest
+{
+  TraceVersion version = 1;
+}
+
+// Copy a directed subtree from another SWC. Only the recipient changes.
+message TraceCopyBranchRequest
+{
+  TraceVersion version = 1;
+  optional uint64 parent_index = 2;
+  TraceVersion donor_version = 3;
+  optional uint64 root_index = 4; // includes this node and all descendants
+}
+
+// Absolute node values. Omitted fields retain their previous values.
+message TraceNodeUpdate
+{
+  optional uint64 index = 1;
+  Vec3 position = 2;
+  optional double radius = 3;
+  optional int64 type = 4;
+}
+
+message TraceUpdateNodesRequest
+{
+  TraceVersion version = 1;
+  repeated TraceNodeUpdate updates = 2;
+}
+
+// TraceDetach cuts the incoming edges. TraceDelete removes only these nodes.
+// Both retain descendants and make orphaned children roots.
+message TraceNodeIndicesRequest
+{
+  TraceVersion version = 1;
+  repeated uint64 indices = 2;
 }
 
 message TraceHistoryRequest

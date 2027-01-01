@@ -5,13 +5,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 try:
-    from util.benchmark.score_tracing import score
+    from util.benchmark.score_tracing import compare_paths, score, score_fork
 except ModuleNotFoundError as exc:
     if exc.name not in ("numpy", "scipy"):
         raise
     raise unittest.SkipTest("SWC benchmark needs NumPy and SciPy") from exc
 
 LINE = "1 3 0 0 0 1 -1\n2 3 10 0 0 1 1\n"
+FORK = """1 3 -5 0 0 1 -1
+2 3  0 0 0 1 1
+3 3  5 0 0 1 2
+4 3  0 5 0 1 2
+"""
 
 
 def crossing(*, joined=True, swapped=False):
@@ -26,6 +31,93 @@ def crossing(*, joined=True, swapped=False):
 7 3 -2 4 0 1 {6 if swapped else 5}
 8 3  2 4 0 1 {5 if swapped else 6}
 """
+
+
+class CandidatePathTest(unittest.TestCase):
+    def test_partial_path_and_subdivided_reversed_path(self):
+        paths = [
+            [(0, 0, 0), (10, 0, 0)],
+            [(0, 0, 0), (3, 0, 0)],
+            [(10, 0, 0), (2, 0, 0), (0, 0, 0)],
+        ]
+        result = compare_paths(paths, 1)
+        self.assertEqual(result["lengths"], [10, 3, 10])
+        self.assertEqual(result["coverage"][0], [None, 0.4, 1])
+        self.assertEqual(result["coverage"][1], [1, None, 1])
+        self.assertAlmostEqual(result["mean_f1"][1], 4 / 7)
+        self.assertAlmostEqual(result["mean_f1"][0], (1 + 4 / 7) / 2)
+
+    def test_distinct_depth_and_missing_proposals(self):
+        path = [(0, 0, 0), (1, 0, 0)]
+        paths = [path, [], [(0, 0, 1), (1, 0, 1)], path[:1], [path[0]] * 2]
+        result = compare_paths(paths, 1, (1, 1, 3))
+        self.assertEqual(result["mean_f1"], [0, None, 0, None, None])
+        self.assertEqual(result["coverage"][0], [None, None, 0, None, None])
+        self.assertEqual(compare_paths([path], 1)["mean_f1"], [None])
+        self.assertEqual(compare_paths(paths, 1)["mean_f1"][0], 1)
+
+    def test_invalid_points(self):
+        for path in [[(1, 2)], [(0, 0, float("nan"))]]:
+            with self.assertRaises(ValueError):
+                compare_paths([path], 1)
+
+
+class ForkTest(unittest.TestCase):
+    def compare(self, candidate, spacing=(1, 1, 1)):
+        with TemporaryDirectory() as directory:
+            ref = Path(directory) / "reference.swc"
+            pred = Path(directory) / "prediction.swc"
+            ref.write_text(FORK, encoding="utf-8")
+            pred.write_text(candidate, encoding="utf-8")
+            return score_fork(ref, pred, 1, spacing)
+
+    def test_rerooted_at_junction_with_reordered_subdivided_legs(self):
+        result = self.compare("""41 3  0 5 0 1 20
+31 3  5 0 0 1 20
+11 3 -5 0 0 1 12
+12 3 -3 0 0 1 20
+20 3  0 0 0 1 -1
+""")
+        self.assertTrue(result["prediction_is_fork"])
+        self.assertEqual(result["junction_distance"], 0)
+        self.assertEqual(result["weakest_f1"], 1)
+        self.assertEqual(result["mean_f1"], 1)
+        self.assertFalse(result["ambiguous"])
+        self.assertEqual([leg["tip_distance"] for leg in result["legs"]], [0] * 3)
+
+    def test_short_and_long_legs_preserve_correspondence(self):
+        result = self.compare(FORK.replace("-5", "-2").replace(" 5 0 0", " 8 0 0"))
+        short, long, exact = result["legs"]
+        self.assertEqual(short["tip_distance"], 3)
+        self.assertAlmostEqual(short["recall"], 3 / 5)
+        self.assertEqual(long["tip_distance"], 3)
+        self.assertAlmostEqual(long["precision"], 6 / 8)
+        self.assertEqual(exact["f1"], 1)
+        self.assertAlmostEqual(result["weakest_f1"], 0.75)
+        self.assertGreater(result["assignment_margin"], 0)
+
+    def test_displaced_junction_and_coincident_arms(self):
+        shifted = FORK.replace("2 3  0 0 0", "2 3  0 0 1")
+        result = self.compare(shifted, spacing=(1, 1, 3))
+        self.assertEqual(result["prediction_junction"], [0, 0, 3])
+        self.assertEqual(result["junction_distance"], 3)
+        self.assertLess(result["weakest_f1"], 1)
+        tied = self.compare(FORK.replace("0 5 0", "5 0 0"))
+        self.assertTrue(tied["ambiguous"])
+        self.assertEqual(tied["assignment_margin"], 0)
+
+    def test_incomplete_extra_disconnected_or_collapsed_legs(self):
+        for candidate in ("", LINE, crossing(), FORK + "5 3 0 0 0 1 -1\n"):
+            with self.subTest(candidate=candidate):
+                result = self.compare(candidate)
+                self.assertFalse(result["prediction_is_fork"])
+                self.assertIsNone(result["junction_distance"])
+                self.assertIsNone(result["weakest_f1"])
+                self.assertEqual(result["legs"], [])
+        collapsed = self.compare(FORK.replace("0 5 0", "0 0 0"))
+        self.assertTrue(collapsed["prediction_is_fork"])
+        self.assertIsNone(collapsed["ambiguous"])
+        self.assertEqual(collapsed["legs"], [])
 
 
 class ScoreTracingTest(unittest.TestCase):

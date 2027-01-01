@@ -385,6 +385,16 @@ ZSwcFilter::ZSwcFilter(ZView& view)
   connect(&view.scene(), &ZGraphicsScene::selectionChanged, this, &ZSwcFilter::onSceneItemSelectionChanged);
 }
 
+ZSwcFilter::~ZSwcFilter()
+{
+  // Deleting selected items can synchronously change selection in the scene and, through
+  // another alias, the pack. Both lookup maps die before the items and QObject's disconnect.
+  disconnect(&m_view.scene(), &ZGraphicsScene::selectionChanged, this, &ZSwcFilter::onSceneItemSelectionChanged);
+  if (m_item) { // The view releases all items to the scene on shutdown.
+    disconnect(m_swcPack, &ZSwcPack::selectionChanged, this, &ZSwcFilter::updateItemSelectedState);
+  }
+}
+
 void ZSwcFilter::setData(ZSwcPack& swcPack)
 {
   m_swcPack = &swcPack;
@@ -802,6 +812,7 @@ void ZSwcFilter::offsetChanged()
 void ZSwcFilter::createSwcSkeletonItem()
 {
   m_item = std::make_unique<ZSwcSkeletonGraphicsItem>(*m_swcPack);
+  m_item->setVisible(m_visible.get());
   m_item->setZValue(m_viewPrecedencePara.get());
   m_item->setShowSkeleton(m_showSkeleton.get());
   m_item->setSkeletonColor(
@@ -867,10 +878,8 @@ void ZSwcFilter::updateItemSelectedState()
 
 void ZSwcFilter::onSwcChanged()
 {
-  if (!m_visible.get()) {
-    return;
-  }
-
+  // Hidden copies can be edited too. Refresh the cached projection and
+  // discard items holding old node iterators. Only visible views add nodes.
   m_skipSelectionChangedProcessing = true;
   createSwcSkeletonItem();
   createSwcNodeItems();

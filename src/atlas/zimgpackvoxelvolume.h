@@ -6,10 +6,11 @@
 
 #include "zlog.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <vector>
 
 namespace nim {
@@ -17,8 +18,7 @@ namespace nim {
 // Read-only voxel-volume adapter over ZImgPack, intended for tracing code paths that must operate
 // on disk-cached datasets without materializing `wholeImg()`.
 //
-// This adapter provides random-access reads on a single channel/time (c,t). For disk-cached images,
-// it caches the last accessed base tile to keep hot-loop sampling fast.
+// This adapter provides random-access reads on a single channel/time (c,t). Each worker uses its own adapter.
 class ZImgPackVoxelVolume final : public ZVoxelVolume
 {
 public:
@@ -125,75 +125,47 @@ public:
       return m_imgPack->value(ux, uy, uz, m_c, m_t, /*mip=*/false);
     }
 
-    if (m_cachedTileImg && cachedTileContains(ux, uy, uz)) {
-      return m_cachedTileImg->value<double>(ux - static_cast<size_t>(m_cachedTileX),
-                                            uy - static_cast<size_t>(m_cachedTileY),
-                                            uz - static_cast<size_t>(m_cachedTileZ),
-                                            m_c,
-                                            0);
-    }
-
-    // Refresh coverage on a tile change. Ordinary non-overlapping images
-    // keep the one-tile fast path without a spatial query on each sample.
-    m_cachedTileImg.reset();
-    const auto tileIndexOpt = m_imgPack->tryFindBaseTileIndexForVoxel(ux, uy, uz, m_t, &m_occlusions);
-    if (!tileIndexOpt.has_value()) {
-      return 0.0;
-    }
-
-    const size_t tileIndex = *tileIndexOpt;
-    const ZImgSubBlock& tile = m_imgPack->tileByIndex(tileIndex);
-    std::shared_ptr<ZImg> tileImg = m_imgPack->readTileBlocking(tileIndex);
-
-    m_cachedTileImg = std::move(tileImg);
-    m_cachedTileX = tile.x;
-    m_cachedTileY = tile.y;
-    m_cachedTileZ = tile.z;
-    m_cachedTileWidth = tile.width;
-    m_cachedTileHeight = tile.height;
-    m_cachedTileDepth = tile.depth;
-
-    CHECK(m_cachedTileImg != nullptr);
-
-    if (!cachedTileContains(ux, uy, uz)) {
-      return 0.0;
-    }
-
-    return m_cachedTileImg->value<double>(ux - static_cast<size_t>(m_cachedTileX),
-                                          uy - static_cast<size_t>(m_cachedTileY),
-                                          uz - static_cast<size_t>(m_cachedTileZ),
-                                          m_c,
-                                          0);
-  }
-
-private:
-  [[nodiscard]] bool cachedTileContains(size_t x, size_t y, size_t z) const
-  {
-    if (!m_cachedTileImg) {
-      return false;
-    }
-    CHECK(m_cachedTileX >= 0 && m_cachedTileY >= 0 && m_cachedTileZ >= 0);
-
-    const size_t x0 = static_cast<size_t>(m_cachedTileX);
-    const size_t y0 = static_cast<size_t>(m_cachedTileY);
-    const size_t z0 = static_cast<size_t>(m_cachedTileZ);
-
-    if (x < x0 || x >= x0 + static_cast<size_t>(m_cachedTileWidth) || y < y0 ||
-        y >= y0 + static_cast<size_t>(m_cachedTileHeight) || z < z0 ||
-        z >= z0 + static_cast<size_t>(m_cachedTileDepth)) {
-      return false;
-    }
-    for (const auto& region : m_occlusions) {
-      if (static_cast<index_t>(x) >= region.start.x && static_cast<index_t>(x) < region.end.x &&
-          static_cast<index_t>(y) >= region.start.y && static_cast<index_t>(y) < region.end.y &&
-          static_cast<index_t>(z) >= region.start.z && static_cast<index_t>(z) < region.end.z) {
-        return false;
+    if (!m_active || !m_tiles[m_last].contains(x, y, z)) {
+      // Trilinear samples repeatedly alternate between adjacent source planes.
+      // Keep only the active tile alive. Revisiting a cached plane can skip both
+      // spatial lookups while its image is still resident in the shared cache.
+      m_last = uz % m_tiles.size();
+      auto& entry = m_tiles[m_last];
+      m_active = entry.contains(x, y, z) ? entry.image.lock() : nullptr;
+      if (!m_active) {
+        const auto index = m_imgPack->tryFindBaseTileIndexForVoxel(ux, uy, uz, m_t, &entry.occlusions);
+        if (!index) {
+          return 0.0;
+        }
+        const auto& tile = m_imgPack->tileByIndex(*index);
+        entry.bounds =
+          ZImgRegion(tile.x, tile.x + tile.width, tile.y, tile.y + tile.height, tile.z, tile.z + tile.depth);
+        entry.image.reset();
+        m_active = m_imgPack->readTileBlocking(*index);
+        entry.image = m_active;
       }
     }
-    return true;
+    const auto& start = m_tiles[m_last].bounds.start;
+    return m_active->value<double>(x - start.x, y - start.y, z - start.z, m_c, 0);
   }
 
 private:
+  struct CachedTile
+  {
+    ZImgRegion bounds;
+    std::vector<ZImgRegion> occlusions;
+    std::weak_ptr<ZImg> image;
+
+    [[nodiscard]] bool contains(int x, int y, int z) const
+    {
+      const auto inside = [&](const ZImgRegion& region) {
+        return x >= region.start.x && x < region.end.x && y >= region.start.y && y < region.end.y &&
+               z >= region.start.z && z < region.end.z;
+      };
+      return inside(bounds) && std::none_of(occlusions.begin(), occlusions.end(), inside);
+    }
+  };
+
   std::shared_ptr<const ZImgPack> m_imgPack;
   size_t m_c = 0;
   size_t m_t = 0;
@@ -208,15 +180,9 @@ private:
 
   ZVoxelValueType m_valueType = ZVoxelValueType::Uint8;
 
-  // One-tile cache for disk-cached datasets.
-  mutable std::vector<ZImgRegion> m_occlusions;
-  mutable std::shared_ptr<ZImg> m_cachedTileImg;
-  mutable index_t m_cachedTileX = 0;
-  mutable index_t m_cachedTileY = 0;
-  mutable index_t m_cachedTileZ = 0;
-  mutable index_t m_cachedTileWidth = 0;
-  mutable index_t m_cachedTileHeight = 0;
-  mutable index_t m_cachedTileDepth = 0;
+  mutable std::array<CachedTile, 64> m_tiles;
+  mutable size_t m_last = 0;
+  mutable std::shared_ptr<ZImg> m_active;
 };
 
 } // namespace nim

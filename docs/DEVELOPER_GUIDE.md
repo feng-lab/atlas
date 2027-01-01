@@ -111,6 +111,8 @@ Tracing (Seeded + Auto)
 - User-facing workflow documentation lives in `docs/USER_GUIDE.md`:
   - “Interactive Tracing” (2D + 3D): section 5.7
   - “Automatic Tracing and Background Tasks”: section 5.8
+- Keep references out of candidate generation during tracing benchmarks. Review connectivity,
+  branch placement and widths separately using the [tracing evaluation protocol](TRACING_ROADMAP.md#branches-with-different-terminal-extents).
 - Core tracing algorithms are implemented in `src/img/` and integrated into the app UI in `src/atlas/`.
 
 Linear Assignment Solver
@@ -178,6 +180,11 @@ Entry Points
 - Seeded trace (interactive-like, single seed):
   - Core API (in-memory, file-free): `nim::traceSeedNewSwcLegacyLike(...)` and `nim::traceSeedIntoHostSwcLegacyLike(...)`
     (`src/img/zneutubetraceinteractive.*`).
+  - [Scene RPC](SCENE_SERVER.md#interactive-neuron-tracing) shares the GUI seed fitter and branch resampler.
+    A fit-only request stops before growth. Full previews run against a snapshot and store the resulting
+    branch with its source and host revision so acceptance can apply the reviewed geometry without refitting.
+    Read-only evaluations leave proposal batches alone. Duplicate SWCs share the image and have distinct
+    packs and undo histories. Keep edits on the UI thread and validate both revisions for branch copies.
   - `zToXYRatio = voxelSizeZ / voxelSizeXY` is explicit at the tracing API boundary. Entry points decide it once; the
     tracing stack then passes that value through consistently instead of recomputing anisotropy from signal metadata in
     inner loops.

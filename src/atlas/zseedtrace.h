@@ -15,6 +15,12 @@ class ZDoc;
 class ZImgPack;
 class ZSwc;
 class Z3DRenderingEngine;
+class ZTraceSettings;
+struct TraceConfig;
+struct SeedTraceResult;
+
+[[nodiscard]] TraceConfig interactiveTraceConfig(const ZTraceSettings& settings);
+void resampleSeedTrace(SeedTraceResult& trace, bool attaching);
 
 void initializeTracedSwcView(Z3DRenderingEngine& engine, size_t imageId, size_t treeId, const QString& swcTypeName);
 

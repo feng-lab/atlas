@@ -244,6 +244,7 @@ class ZSwcFilter : public ZObjFilter
 
 public:
   explicit ZSwcFilter(ZView& view);
+  ~ZSwcFilter() override;
 
   static int getViewPrecedence()
   {

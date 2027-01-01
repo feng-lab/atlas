@@ -8,11 +8,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from importlib.resources import as_file, files
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
 import grpc  # type: ignore[import-untyped]
 
@@ -344,6 +345,15 @@ def _launch_atlas(*, atlas_dir: Path) -> None:
 def _trace_position(xyz: tuple[float, float, float]) -> dict[str, float]:
     x, y, z = xyz
     return {"x": float(x), "y": float(y), "z": float(z)}
+
+
+def _trace_indices(indices: Iterable[int]) -> list[int]:
+    values = list(indices)
+    if not values or any(i is None or i < 0 for i in values):
+        raise ValueError("Expected at least one nonnegative node index")
+    if len(set(values)) != len(values):
+        raise ValueError("Duplicate node index")
+    return values
 
 
 def export_trace_swc(tree: Any, path: Path | str) -> None:
@@ -1305,16 +1315,29 @@ class SceneClient:
         rpc = getattr(self._stub, name, None)
         if rpc is None:
             raise RuntimeError(f"{name} is not supported by this Atlas version")
-        req = getattr(self._pb2, f"{name}Request")(**fields)
-        if "version" in fields and (
-            not req.version.tree_id or not req.version.revision
-        ):
-            raise ValueError(f"{name} requires a tree ID and revision")
+        # Read-only evaluation and preview share a wire request, as do
+        # detach and delete. Resolve the request from the running service.
+        scene = self._pb2.DESCRIPTOR.services_by_name["Scene"]
+        req = getattr(self._pb2, scene.methods_by_name[name].input_type.name)(**fields)
+        for key in ("version", "donor_version"):
+            if key in fields:
+                version = getattr(req, key)
+                if not version.tree_id or not version.revision:
+                    raise ValueError(f"{name} requires a tree ID and revision")
         resp = rpc(req, timeout=timeout_sec)
-        # Do not serialize microscopy images into the log, even at DEBUG.
-        self._log_rpc(
-            name, req, {"size": resp.size} if name == "TraceInspect" else resp
-        )
+        # Keep microscopy images and branch geometry out of logs, even at DEBUG.
+        summary = resp
+        if name == "TraceInspect":
+            summary = {"size": resp.size}
+        elif name in ("TraceSeedPreview", "TraceEvaluateSeeds"):
+            summary = {"candidates": len(resp.candidates)}
+        elif name in ("TracePreview", "TraceEvaluate"):
+            summary = {"points": len(resp.chain)}
+        elif name == "TraceGet":
+            summary = {"node_count": resp.state.node_count}
+        if name == "TraceUpdateNodes":
+            req = {"updates": len(req.updates)}
+        self._log_rpc(name, req, summary)
         return resp
 
     def trace_capture(
@@ -1390,10 +1413,9 @@ class SceneClient:
         if proposal is not None:
             if not proposal.proposal_id:
                 raise ValueError("A tracing overlay requires a proposal ID")
-            overlay = {
-                "preview_version": proposal.version,
-                "proposal_id": proposal.proposal_id,
-            }
+            overlay["proposal_id"] = proposal.proposal_id
+            if proposal.HasField("version"):
+                overlay["preview_version"] = proposal.version
         intensity_window = None
         if window is not None:
             low, high = window
@@ -1449,6 +1471,15 @@ class SceneClient:
             radius=radius,
         )
 
+    def trace_duplicate(
+        self,
+        *,
+        version: Any,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Copy this tree revision to an independent unsaved SWC and return its state."""
+        return self._trace_rpc("TraceDuplicate", timeout_sec, version=version)
+
     def trace_get(
         self,
         *,
@@ -1470,6 +1501,87 @@ class SceneClient:
             limit=limit,
         )
 
+    def trace_seed_preview(
+        self,
+        *,
+        image_id: int,
+        seed: tuple[float, float, float],
+        version: Any | None = None,
+        seed_radius: float | None = None,
+        z_to_xy_ratio: float | None = None,
+        dense_output: bool = False,
+        fit_only: bool = False,
+        evaluate_only: bool = False,
+        channel: int = 0,
+        time: int = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Preview one seed. See trace_seed_previews for both read-only modes."""
+        return self.trace_seed_previews(
+            image_id=image_id,
+            seeds=[seed],
+            version=version,
+            seed_radius=seed_radius,
+            z_to_xy_ratio=z_to_xy_ratio,
+            dense_output=dense_output,
+            fit_only=fit_only,
+            evaluate_only=evaluate_only,
+            channel=channel,
+            time=time,
+            timeout_sec=timeout_sec,
+        )[0]
+
+    def trace_seed_previews(
+        self,
+        *,
+        image_id: int,
+        seeds: Iterable[tuple[float, float, float]],
+        version: Any | None = None,
+        seed_radius: float | None = None,
+        z_to_xy_ratio: float | None = None,
+        dense_output: bool = False,
+        fit_only: bool = False,
+        evaluate_only: bool = False,
+        channel: int = 0,
+        time: int = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Sequence[Any]:
+        """Return one independent TraceProposal per seed, in input order.
+
+        Omit version for a new tree or supply the host's TraceVersion. The
+        optional seed_radius is a shared starting radius in XY voxels. Use
+        dense_output to keep native samples. Rejected candidates retain their
+        diagnostics and have no proposal ID.
+
+        Use fit_only to compare seed fits without growing branches or replacing
+        pending proposals. Use evaluate_only to grow full paths without
+        replacing pending proposals. Neither mode issues a proposal ID.
+        """
+        if fit_only and (version is not None or dense_output or evaluate_only):
+            raise ValueError(
+                "fit_only cannot be combined with version, dense_output or evaluate_only"
+            )
+        positions = [_trace_position(seed) for seed in seeds]
+        if not positions:
+            raise ValueError("TraceSeedPreview requires at least one seed")
+        options = {"version": version} if version is not None else {}
+        if fit_only:
+            options["fit_only"] = True
+        method = "TraceEvaluateSeeds" if evaluate_only else "TraceSeedPreview"
+        batch = self._trace_rpc(
+            method,
+            timeout_sec,
+            source={"image_id": image_id, "channel": channel, "time": time},
+            seeds=positions,
+            seed_radius=seed_radius,
+            z_to_xy_ratio=z_to_xy_ratio,
+            dense_output=dense_output,
+            **options,
+        )
+        if len(batch.candidates) != len(positions):
+            raise RuntimeError(f"{method} expected one candidate per seed")
+        return batch.candidates
+
     def trace_preview(
         self,
         *,
@@ -1480,17 +1592,22 @@ class SceneClient:
         radius: float,
         method: str,
         z_to_xy_ratio: float | None = None,
+        evaluate_only: bool = False,
         channel: int = 0,
         time: int = 0,
         timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
     ) -> Any:
-        """Preview a plain or smart extension at parent_index in the given TraceVersion."""
+        """Preview a plain or smart extension at parent_index.
+
+        With evaluate_only, return the path without a proposal ID and leave
+        pending proposals untouched.
+        """
         if parent_index is None:
             raise ValueError("TracePreview requires a parent_index")
         if method.upper() not in ("PLAIN", "SMART"):
             raise ValueError("TracePreview method must be plain or smart")
         return self._trace_rpc(
-            "TracePreview",
+            "TraceEvaluate" if evaluate_only else "TracePreview",
             timeout_sec,
             version=version,
             source={"image_id": image_id, "channel": channel, "time": time},
@@ -1502,16 +1619,147 @@ class SceneClient:
         )
 
     def trace_commit(
-        self, *, proposal: Any, timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC
+        self,
+        *,
+        proposal: Any,
+        allow_disconnected: bool = False,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
     ) -> Any:
-        """Commit the returned TraceProposal against its original version and return TraceState."""
+        """Commit a TraceProposal and return the resulting TraceState.
+
+        Set allow_disconnected to accept a separate root on an existing host.
+        """
         if not proposal.proposal_id:
             raise ValueError("TraceCommit requires a proposal ID")
+        has_host = proposal.HasField("version")
+        # Older Atlas builds expose only versioned extensions.
+        is_seed = hasattr(proposal, "seed_source") and proposal.HasField("seed_source")
+        if allow_disconnected and not (has_host and is_seed):
+            raise ValueError("allow_disconnected requires a host seed proposal")
+        if has_host:
+            target = {"version": proposal.version}
+            if allow_disconnected:
+                target["allow_disconnected"] = True
+        elif is_seed:
+            target = {"new_tree_source": proposal.seed_source}
+        else:
+            raise ValueError("TraceCommit requires a version or seed source")
         return self._trace_rpc(
             "TraceCommit",
             timeout_sec,
-            version=proposal.version,
             proposal_id=proposal.proposal_id,
+            **target,
+        )
+
+    def trace_reroot(
+        self,
+        *,
+        version: Any,
+        node_index: int,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Make node_index the root of its component without moving any nodes."""
+        if node_index is None:
+            raise ValueError("TraceReroot requires a node_index")
+        return self._trace_rpc(
+            "TraceReroot", timeout_sec, version=version, node_index=node_index
+        )
+
+    def trace_connect(
+        self,
+        *,
+        version: Any,
+        parent_index: int,
+        child_index: int,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Join two components of one SWC with a single edge.
+
+        Reroot the child component at child_index and attach it to parent_index,
+        preserving the parent component's root.
+        """
+        if parent_index is None or child_index is None:
+            raise ValueError("TraceConnect requires parent_index and child_index")
+        return self._trace_rpc(
+            "TraceConnect",
+            timeout_sec,
+            version=version,
+            parent_index=parent_index,
+            child_index=child_index,
+        )
+
+    def trace_copy_branch(
+        self,
+        *,
+        version: Any,
+        parent_index: int,
+        donor_version: Any,
+        root_index: int,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Append the donor node and all its descendants to the destination parent.
+
+        Confirm the coordinate frame and the direction of the donor branch first.
+        The donor SWC is unchanged. The new revision belongs to the destination.
+        """
+        if root_index is None or parent_index is None or donor_version is None:
+            raise ValueError("Specify donor_version, root_index and parent_index")
+        return self._trace_rpc(
+            "TraceCopyBranch",
+            timeout_sec,
+            version=version,
+            parent_index=parent_index,
+            donor_version=donor_version,
+            root_index=root_index,
+        )
+
+    def trace_update_nodes(
+        self,
+        *,
+        version: Any,
+        updates: Iterable[dict[str, Any]],
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Edit nodes together. Each update needs index and one or more of
+        position (an XYZ triple), radius and type. Omitted fields stay unchanged.
+        """
+        batch = []
+        for update in updates:
+            fields = dict(update)
+            if fields.get("index") is None:
+                raise ValueError("Each node update requires an index")
+            if len(fields) == 1 or any(value is None for value in fields.values()):
+                raise ValueError("Specify position, radius or type for each node")
+            if "position" in fields:
+                fields["position"] = _trace_position(fields["position"])
+            batch.append(fields)
+        _trace_indices(item["index"] for item in batch)
+        return self._trace_rpc(
+            "TraceUpdateNodes", timeout_sec, version=version, updates=batch
+        )
+
+    def trace_detach(
+        self,
+        *,
+        version: Any,
+        indices: Iterable[int],
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Cut the parent edge of each listed node, keeping its subtree intact."""
+        return self._trace_rpc(
+            "TraceDetach", timeout_sec, version=version, indices=_trace_indices(indices)
+        )
+
+    def trace_delete(
+        self,
+        *,
+        version: Any,
+        indices: Iterable[int],
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Delete only the listed nodes in one undoable edit."""
+        return self._trace_rpc(
+            "TraceDelete", timeout_sec, version=version, indices=_trace_indices(indices)
         )
 
     def trace_history(

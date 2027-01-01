@@ -22,6 +22,8 @@ protected:
 
 private:
   grpc::Status
+  TraceCopyBranch(grpc::ServerContext*, const atlas::rpc::TraceCopyBranchRequest*, atlas::rpc::TraceState*) override;
+  grpc::Status
   TraceCapture(grpc::ServerContext*, const atlas::rpc::TraceCaptureRequest*, atlas::rpc::TraceFrame*) override;
   grpc::Status TracePick(grpc::ServerContext*, const atlas::rpc::TracePickRequest*, atlas::rpc::TracePeaks*) override;
   grpc::Status
@@ -30,10 +32,30 @@ private:
   grpc::Status
   TraceCreate(grpc::ServerContext*, const atlas::rpc::TraceCreateRequest*, atlas::rpc::TraceState*) override;
   grpc::Status TraceGet(grpc::ServerContext*, const atlas::rpc::TraceGetRequest*, atlas::rpc::TraceTree*) override;
+  grpc::Status TraceSeedPreview(grpc::ServerContext*,
+                                const atlas::rpc::TraceSeedPreviewRequest*,
+                                atlas::rpc::TraceSeedBatch*) override;
   grpc::Status
   TracePreview(grpc::ServerContext*, const atlas::rpc::TracePreviewRequest*, atlas::rpc::TraceProposal*) override;
   grpc::Status
   TraceCommit(grpc::ServerContext*, const atlas::rpc::TraceCommitRequest*, atlas::rpc::TraceState*) override;
+  grpc::Status
+  TraceReroot(grpc::ServerContext*, const atlas::rpc::TraceRerootRequest*, atlas::rpc::TraceState*) override;
+  grpc::Status
+  TraceConnect(grpc::ServerContext*, const atlas::rpc::TraceConnectRequest*, atlas::rpc::TraceState*) override;
+  grpc::Status TraceEvaluateSeeds(grpc::ServerContext*,
+                                  const atlas::rpc::TraceSeedPreviewRequest*,
+                                  atlas::rpc::TraceSeedBatch*) override;
+  grpc::Status
+  TraceEvaluate(grpc::ServerContext*, const atlas::rpc::TracePreviewRequest*, atlas::rpc::TraceProposal*) override;
+  grpc::Status
+  TraceDuplicate(grpc::ServerContext*, const atlas::rpc::TraceDuplicateRequest*, atlas::rpc::TraceState*) override;
+  grpc::Status
+  TraceUpdateNodes(grpc::ServerContext*, const atlas::rpc::TraceUpdateNodesRequest*, atlas::rpc::TraceState*) override;
+  grpc::Status
+  TraceDetach(grpc::ServerContext*, const atlas::rpc::TraceNodeIndicesRequest*, atlas::rpc::TraceState*) override;
+  grpc::Status
+  TraceDelete(grpc::ServerContext*, const atlas::rpc::TraceNodeIndicesRequest*, atlas::rpc::TraceState*) override;
   grpc::Status
   TraceHistory(grpc::ServerContext*, const atlas::rpc::TraceHistoryRequest*, atlas::rpc::TraceState*) override;
 

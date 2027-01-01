@@ -69,13 +69,114 @@ threshold=threshold)`. See [picking and slab coordinates](../../docs/SCENE_SERVE
 Use `method="plain"` for a direct extension. For a smart fit, pass `z_to_xy_ratio`
 only when the Z spacing relative to XY is known and needs an override. This
 affects one proposal and leaves the image metadata and GUI settings unchanged.
-Each new preview replaces the
-previous proposal for that tree. To undo or redo, use
+Each full preview request replaces the previous proposals for that tree.
+To undo or redo, use
 `state = client.trace_history(version=state.version, action="undo")` or
 `action="redo"`. After an edit, use the returned version and read the tree again
 before reusing node indices. For paged reads, pass `limit` and pin every later
 `offset` to the first page's revision with `expected_revision`. SWC export accepts
 a complete snapshot and creates a new file, leaving existing files untouched.
+
+### Trace from a seed
+
+Use `client.trace_seed_preview(**source, seed=seed_xyz)` to preview a branch
+in both directions from a single voxel position. Omit `version` to preview a
+new tree without creating a soma. To shortlist seeds quickly, compare their
+initial fits before growing a branch.
+
+```python
+seeds = [seed_xyz, nearby_xyz]
+fits = client.trace_seed_previews(**source, seeds=seeds, fit_only=True)
+for index, fit in enumerate(fits):
+    print(index, fit.seed_fit)
+
+# After reviewing the fits, preview one seed against the current tree.
+candidate = client.trace_seed_preview(
+    **source, seed=seeds[chosen_index], version=state.version,
+)
+```
+
+Both methods accept `fit_only=True` without a host version or dense output.
+This leaves pending proposals intact and returns only the initial diagnostics,
+with no branch, proposal ID, rejection or growth statuses. For independent
+full previews in one request, omit `fit_only` and optionally pass the host
+`version`. Results follow input order.
+
+A candidate without a `proposal_id` cannot be
+inspected as an overlay or committed. Review the chosen candidate with
+`trace_inspect` as above, then apply it with `client.trace_commit(proposal=candidate)`.
+On an existing tree, if `candidate.HasField("parent_index")` is false, the
+branch would form a separate root. Pass
+`allow_disconnected=True` to commit only if that is intentional.
+
+Both methods accept `seed_radius` as a starting radius in XY voxels for all
+seeds in the request. Use `z_to_xy_ratio` to override the spacing ratio and
+`dense_output=True` to keep the native trace samples. The fitted center is in
+base voxels. The unit axis uses coordinates with Z multiplied by the ratio.
+
+### Join branches traced in any order
+
+Use `client.trace_reroot(version=state.version, node_index=i)` to make node
+`i` the root of its component without changing geometry. Choosing the current
+root leaves the revision unchanged. To join two separate components of the
+same SWC, call
+`client.trace_connect(version=state.version, parent_index=p, child_index=c)`.
+Atlas reroots the child component at `c`, adds one edge from `p` to `c`, and
+keeps the parent component's root. Both calls use explicit indices and return
+the resulting `TraceState`. Read the tree at that revision before choosing
+more indices.
+
+### Explore alternatives in parallel
+
+For one-step trials, pass `evaluate_only=True` to `trace_seed_previews`,
+`trace_seed_preview` or `trace_preview`. These calls return full paths without
+replacing any pending proposals. Preview the chosen path again and check the
+geometry and attachment before committing. The image view and camera remain shared.
+
+Give each writer its own SWC for longer experiments. Read each returned version
+before choosing indices. Copies start hidden and unsaved. Keep their IDs for
+review and explicitly remove only the working copies you no longer need.
+
+```python
+worker = client.trace_duplicate(version=tree.state.version)
+trial = client.trace_get(
+    tree_id=worker.version.tree_id, expected_revision=worker.version.revision
+)
+```
+
+To review a possible multi-node soma, inspect the component containing a known
+node. The helper follows connected radii from its largest node. Check the
+reported ties and exits against the image. If all nodes qualify, the radius
+rule provides no boundary.
+
+```python
+from atlas_agent.trace_soma import soma_candidates
+
+region = soma_candidates(trial, anchor_index=known_index)
+print(region.peak_indices, region.candidate_indices, region.exit_edges)
+# Set only those types confirmed after review.
+worker = client.trace_update_nodes(
+    version=trial.state.version,
+    updates=[{"index": i, "type": 1} for i in confirmed_indices],
+)
+```
+
+A batch can also set `position=(x, y, z)` and `radius` per node. Use
+`trace_detach(version=..., indices=...)` to cut incoming edges, and
+`trace_delete(version=..., indices=...)` to remove precisely those nodes.
+Both operations retain surviving children as roots when their parent link is cut.
+
+After reviewing the donor's direction and the destination's attachment site,
+copy just the approved subtree. Both trees must use the same voxel coordinates.
+The donor root and every descendant are copied. Avoid including a shared
+trunk twice. The destination gets a single undo step.
+
+```python
+updated = client.trace_copy_branch(
+    version=tree.state.version, parent_index=attachment,
+    donor_version=worker.version, root_index=reviewed_branch_root,
+)
+```
 
 ## Configuration
 

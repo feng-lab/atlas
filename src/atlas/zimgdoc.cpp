@@ -28,6 +28,7 @@
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QSettings>
+#include <QThread>
 #include <boost/json.hpp>
 #include <algorithm>
 #include <chrono>
@@ -925,7 +926,15 @@ size_t ZImgDoc::addImgPack(ZImgPack* imgPack)
   CHECK(imgPack);
 
   size_t id = m_doc.getNewObjId();
-  m_idToImgPacks[id] = std::shared_ptr<ZImgPack>(imgPack);
+  // A worker reading voxels can outlive the document's reference.
+  // Destroy the pack and its QObject children on their owning thread.
+  m_idToImgPacks[id] = std::shared_ptr<ZImgPack>(imgPack, [](ZImgPack* pack) {
+    if (QThread::currentThread() == pack->thread()) {
+      delete pack;
+    } else {
+      pack->deleteLater();
+    }
+  });
   m_doc.registerNewObj(id, *this);
 
   Q_EMIT objAdded(id, this);

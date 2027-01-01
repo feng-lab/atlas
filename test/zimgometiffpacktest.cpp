@@ -5,6 +5,7 @@
 #include "zimg.h"
 #include "zimgcache.h"
 #include "zimgpack.h"
+#include "zimgpackvoxelvolume.h"
 #include "zimgregioncache.h"
 #include "ztiff.h"
 
@@ -52,6 +53,43 @@ void writeTiffWithImageDescription(const QString& filename, const QString& image
   ZTiffWriter writer;
   writer.startWriting(filename, Compression::NONE, -1, false);
   writer.writeIFD(img, 0, 0, 0, false, tags);
+}
+
+TEST(ZImgOmeTiffPack, TracingRevisitsPlanesWithoutPinningTheirPixels)
+{
+  struct Plane : ZImgPackSubBlock
+  {
+    using ZImgPackSubBlock::ZImgPackSubBlock;
+    std::shared_ptr<ZImg> read() const override
+    {
+      auto pixels = std::make_shared<ZImg>(readInfo());
+      pixels->fill(z + 1);
+      return pixels;
+    }
+  };
+
+  ZImgSource source;
+  source.filenames = {QStringLiteral("planes.nim")};
+  source.totalFileSize = 2ULL * 1024 * 1024 * 1024;
+  ZImgInfo info(8, 8, 67);
+  auto plane = std::make_shared<ZImg>(ZImgInfo(8, 8));
+  std::vector<std::shared_ptr<ZImgSubBlock>> tiles;
+  for (int z = 0; z < 67; ++z) {
+    tiles.push_back(std::make_shared<Plane>(plane, 1, 0, z, 0, 0, 8, 8));
+  }
+  const auto descriptors = tiles;
+  auto pack = std::make_shared<ZImgPack>(source, &info, &tiles);
+  ASSERT_TRUE(pack->isDiskCached());
+  ZImgPackVoxelVolume reader(pack, 0, 0);
+  for (int z : {0, 1, 0, 64, 0, 1, 66, 2, 1}) {
+    EXPECT_EQ(reader.valueAsDouble(3, 2, z), z + 1);
+  }
+  std::weak_ptr<ZImg> old = ZImgCache::instance().get(descriptors[0]);
+  ASSERT_FALSE(old.expired());
+  ZImgCache::removeTiles(descriptors);
+  EXPECT_TRUE(old.expired());
+  EXPECT_EQ(reader.valueAsDouble(4, 2, 0), 1);
+  EXPECT_EQ(reader.valueAsDouble(4, 2, 1), 2);
 }
 
 TEST(ZImgOmeTiffPack, ReusingPackStorageDoesNotReuseDecodedTiles)

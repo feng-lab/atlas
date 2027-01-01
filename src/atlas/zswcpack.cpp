@@ -4,7 +4,7 @@
 #include "zimgdoc.h"
 #include "zimgpack.h"
 #include "zimgpackvoxelvolume.h"
-#include "zsysteminfo.h"
+#include "zseedtrace.h"
 #include "ztracesettings.h"
 #include "zinformationdialog.h"
 #include "zresolutiondialog.h"
@@ -23,7 +23,6 @@
 #include <QApplication>
 #include <QKeySequence>
 #include <QMessageBox>
-#include <QDir>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -572,30 +571,7 @@ std::function<std::vector<SwcNode>()> ZSwcPack::prepareExtension(size_t anchorIn
     return {};
   }
 
-  TraceConfig cfg;
-  const QString traceCfgPath = QDir(ZSystemInfo::jsonDirPath()).absoluteFilePath(QStringLiteral("trace_config.json"));
-  const bool ok = loadTraceConfigLegacyLike(traceCfgPath, cfg);
-  if (!ok) {
-    cfg = TraceConfig{};
-  }
-
-  if (settings.algoConfigInitialized()) {
-    const ZTraceSettings::AlgoConfig algoCfg = settings.algoConfig();
-    cfg.minAutoScore = algoCfg.minAutoScore;
-    cfg.minManualScore = algoCfg.minManualScore;
-    cfg.minSeedScore = algoCfg.minSeedScore;
-    cfg.min2dScore = algoCfg.min2dScore;
-    cfg.refit = algoCfg.refit;
-    cfg.spTest = algoCfg.spTest;
-    cfg.crossoverTest = algoCfg.crossoverTest;
-    cfg.tuneEnd = algoCfg.tuneEnd;
-    cfg.edgePath = algoCfg.edgePath;
-    cfg.enhanceMask = algoCfg.enhanceMask;
-    cfg.seedMethod = algoCfg.seedMethod;
-    cfg.recover = algoCfg.recover;
-    cfg.chainScreenCount = algoCfg.chainScreenCount;
-    cfg.maxEucDist = algoCfg.maxEucDist;
-  }
+  const auto cfg = interactiveTraceConfig(settings);
 
   const double derivedZToXYRatio = preferredZToXYRatioFromImgInfoLegacyLike(info);
   const double zToXYRatio =
@@ -639,6 +615,22 @@ void ZSwcPack::applyExtension(size_t anchorIndex, const std::vector<SwcNode>& ch
   const auto undoText = method == ExtensionMethod::Plain ? QStringLiteral("Extend SWC node")
                                                          : QStringLiteral("Extend SWC node (path computation)");
   m_undoStack.push(new ZSwcEditCommand(undoText, *this, swcBeforeChange));
+}
+
+void ZSwcPack::applySeedBranch(std::optional<size_t> anchorIndex, const std::vector<SwcNode>& chain)
+{
+  CHECK(!chain.empty());
+  CHECK(!anchorIndex || *anchorIndex < m_decomposedNodes.size());
+  ZSwc before = m_swc;
+  for (auto& node : m_swc) {
+    node.selected = false;
+  }
+  auto parent = anchorIndex ? m_decomposedNodes[*anchorIndex] : m_swc.end();
+  for (const auto& node : chain) {
+    parent = parent == m_swc.end() ? m_swc.appendRoot(node) : m_swc.appendChild(parent, node);
+    parent->selected = true;
+  }
+  m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Trace (attach)"), *this, before));
 }
 
 void ZSwcPack::extendSelectedNode(const glm::dvec3& center, double radius, ExtensionMethod method, size_t t)
@@ -757,24 +749,34 @@ bool ZSwcPack::connectSelectedNodeToLegacyLike(const ZSwc::SwcTreeNode& target)
     return false;
   }
 
-  const ZSwc::SwcTreeNode anchor = *m_selectedNodes.begin();
-  CHECK(!ZSwc::isNull(anchor));
-  if (anchor == target) {
-    return false;
-  }
+  return connectComponents(*m_selectedNodes.begin(), target);
+}
 
-  // Legacy guard: do nothing when already connected.
-  if (!ZSwc::isNull(m_swc.lowestCommonAncestor(anchor, target))) {
+bool ZSwcPack::connectComponents(ZSwc::SwcTreeNode parent, ZSwc::SwcTreeNode child)
+{
+  // Connecting nodes of the same component would create a cycle.
+  if (!ZSwc::isNull(m_swc.lowestCommonAncestor(parent, child))) {
     return false;
   }
 
   ZSwc swcBeforeChange = m_swc;
-
-  m_swc.setAsRoot(target);
-  m_swc.appendChild(anchor, target);
+  m_swc.setAsRoot(child);
+  m_swc.appendChild(parent, child);
 
   m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Connect SWC node"), *this, swcBeforeChange));
   return true;
+}
+
+void ZSwcPack::copyBranch(ZSwc::SwcTreeNode parent, const ZSwc& donor, ZSwc::SwcTreeNode root)
+{
+  CHECK_NE(&donor, &m_swc);
+  ZSwc before = m_swc;
+  const auto child = m_swc.appendChild(parent, *root);
+  m_swc.copy(child, donor, root);
+  for (auto it = m_swc.begin(child); it != m_swc.end(child); ++it) {
+    it->selected = false;
+  }
+  m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Copy SWC branch"), *this, before));
 }
 
 void ZSwcPack::updateDerivedData()
@@ -1106,20 +1108,23 @@ void ZSwcPack::selectAllNodes()
 
 void ZSwcPack::deleteSelectedNodes()
 {
-  if (m_selectedNodes.empty()) {
+  deleteNodes(m_selectedNodes);
+}
+
+void ZSwcPack::deleteNodes(const std::set<ZSwc::SwcTreeNode>& nodes)
+{
+  if (nodes.empty()) {
     return;
   }
 
   std::vector<ZSwc::SwcTreeNode> toDelete;
-  toDelete.reserve(m_selectedNodes.size());
+  toDelete.reserve(nodes.size());
   for (auto it = m_swc.beginPostOrder(); it != m_swc.endPostOrder(); ++it) {
-    if (it->selected) {
+    if (nodes.contains(it)) {
       toDelete.push_back(it);
     }
   }
-  if (toDelete.empty()) {
-    return;
-  }
+  CHECK_EQ(toDelete.size(), nodes.size());
 
   ZSwc swcBeforeChange = m_swc;
   deleteNodesLegacyLike(m_swc, toDelete);
@@ -1159,8 +1164,16 @@ void ZSwcPack::setSelectedNodeAsRoot()
   if (m_selectedNodes.size() != 1) {
     return;
   }
+  rerootComponent(*m_selectedNodes.begin());
+}
+
+void ZSwcPack::rerootComponent(ZSwc::SwcTreeNode node)
+{
+  if (ZSwc::isRoot(node)) {
+    return;
+  }
   ZSwc swcBeforeChange = m_swc;
-  m_swc.setAsRoot(*m_selectedNodes.begin());
+  m_swc.setAsRoot(node);
   m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Set as a root"), *this, swcBeforeChange));
 }
 
@@ -1189,22 +1202,33 @@ void ZSwcPack::changeSelectedNodeType()
     return;
   }
 
-  bool anyChange = false;
+  std::vector<std::pair<ZSwc::SwcTreeNode, SwcNode>> updates;
   for (const auto& n : m_selectedNodes) {
-    if (n->type != newType) {
-      anyChange = true;
-      break;
-    }
+    updates.emplace_back(n, *n).second.type = newType;
   }
-  if (!anyChange) {
+  updateNodes(updates, QStringLiteral("Change SWC Node Type"));
+}
+
+void ZSwcPack::updateNodes(const std::vector<std::pair<ZSwc::SwcTreeNode, SwcNode>>& updates,
+                           const QString& description)
+{
+  const auto changed = [](const auto& edit) {
+    const auto& [node, value] = edit;
+    return node->type != value.type || node->radius != value.radius || node->x != value.x || node->y != value.y ||
+           node->z != value.z;
+  };
+  if (std::none_of(updates.begin(), updates.end(), changed)) {
     return;
   }
-
   ZSwc swcBeforeChange = m_swc;
-  for (const auto& n : m_selectedNodes) {
-    n->type = newType;
+  for (const auto& [node, value] : updates) {
+    node->type = value.type;
+    node->radius = value.radius;
+    node->x = value.x;
+    node->y = value.y;
+    node->z = value.z;
   }
-  m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Change SWC Node Type"), *this, swcBeforeChange));
+  m_undoStack.push(new ZSwcEditCommand(description, *this, swcBeforeChange));
 }
 
 void ZSwcPack::translateSelectedNodes()
@@ -1268,21 +1292,11 @@ void ZSwcPack::changeSelectedNodeSize()
     return;
   }
 
-  ZSwc swcBeforeChange = m_swc;
-  bool anyChange = false;
+  std::vector<std::pair<ZSwc::SwcTreeNode, SwcNode>> updates;
   for (const auto& n : m_selectedNodes) {
-    const double oldR = n->radius;
-    const double newR = std::max(0.0, oldR * scale + add);
-    if (newR != oldR) {
-      anyChange = true;
-      n->radius = newR;
-    }
+    updates.emplace_back(n, *n).second.radius = std::max(0.0, n->radius * scale + add);
   }
-
-  if (!anyChange) {
-    return;
-  }
-  m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Node - Change Size"), *this, swcBeforeChange));
+  updateNodes(updates, QStringLiteral("Node - Change Size"));
 }
 
 void ZSwcPack::breakSelectedNodes()
@@ -1300,12 +1314,17 @@ void ZSwcPack::breakSelectedNodes()
     }
     toReparent.push_back(n);
   }
-  if (toReparent.empty()) {
+  detachNodes(toReparent);
+}
+
+void ZSwcPack::detachNodes(const std::vector<ZSwc::SwcTreeNode>& children)
+{
+  if (children.empty()) {
     return;
   }
 
   ZSwc swcBeforeChange = m_swc;
-  for (auto& n : toReparent) {
+  for (auto n : children) {
     // neuTube breaks connections by re-parenting to the virtual master root, which makes
     // the node a new regular root. Atlas does not model that master root, so detach the
     // node to become a forest root.

@@ -5,6 +5,13 @@
 #include "zdoc.h"
 #include "zimgdoc.h"
 #include "zseedtrace.h"
+#include "ztracesettings.h"
+#include "zneutubetraceinteractive.h"
+#include "zneutubetracezscale.h"
+#include "zcancellation.h"
+#include <folly/CancellationToken.h>
+#include <algorithm>
+#include <future>
 #include "zimgpackvoxelvolume.h"
 #include "zmainwindow.h"
 #include "zqobjectthreadinvoker.h"
@@ -19,6 +26,7 @@
 #include <QUuid>
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace nim {
 
@@ -39,13 +47,13 @@ struct Proposal
   std::string id;
   rpc::TraceSource source;
   std::weak_ptr<const ZImgPack::VoxelSource> image;
-  size_t anchor;
-  Method method;
+  std::optional<size_t> anchor; // absent for a root
+  std::optional<Method> method; // present for a point-to-point extension
   std::vector<SwcNode> chain;
 };
 
-// A document can reuse object IDs. Scope revision tokens and the single
-// outstanding proposal to the actual tree, including edits made by the GUI.
+// A document can reuse object IDs. Scope revision tokens and the pending
+// alternatives to the actual tree, including edits made by the GUI.
 class TraceSession final : public QObject
 {
   Q_OBJECT
@@ -55,7 +63,7 @@ public:
     : QObject(&pack)
   {
     connect(&pack, &ZSwcPack::swcChanged, this, [this] {
-      pending.reset();
+      pending.clear();
     });
   }
 
@@ -73,7 +81,7 @@ public:
   const std::string id = uniqueId();
   std::optional<rpc::TraceSource> source;
   std::weak_ptr<const ZImgPack> image;
-  std::optional<Proposal> pending;
+  std::vector<Proposal> pending;
 };
 
 // All queued callbacks own their inputs and result, even if the caller
@@ -145,13 +153,13 @@ void writeXYZ(rpc::Vec3& dest, const glm::dvec3& point)
   dest.set_z(point.z);
 }
 
-bool validPoint(const ZImgInfo& info, const glm::dvec3& p, double radius)
+bool validPoint(const ZImgInfo& info, const glm::dvec3& p, double radius, bool allowZeroRadius = false)
 {
   // Base-image coordinates refer to voxel centers. Keep subvoxel points
   // within the outer faces and ensure rounding always yields a valid voxel.
   const glm::dvec3 dims(info.width, info.height, info.depth);
   return glm::all(glm::greaterThan(p, glm::dvec3(-0.5))) && glm::all(glm::lessThan(p, dims - 0.5)) &&
-         std::isfinite(radius) && radius > 0 &&
+         std::isfinite(radius) && (radius > 0 || (allowZeroRadius && radius == 0)) &&
          std::max(dims.x, dims.y) + 2 * radius + 3 <= std::numeric_limits<int>::max();
 }
 
@@ -178,7 +186,7 @@ void writeState(rpc::TraceState& state, ZSwcPack& tree, uint64_t id)
 }
 
 template<typename F>
-Status editTree(ZDoc& doc, const rpc::TraceVersion& version, F edit)
+Status withTree(ZDoc& doc, const rpc::TraceVersion& version, F use)
 {
   auto& trees = doc.swcDoc();
   if (!trees.hasObjWithID(version.tree_id())) {
@@ -189,52 +197,90 @@ Status editTree(ZDoc& doc, const rpc::TraceVersion& version, F edit)
   if (version.revision() != session.revision(tree)) {
     return {StatusCode::ABORTED, "Stale SWC revision. Read the tree again"};
   }
-  if (tree.isLocked()) {
-    return {StatusCode::FAILED_PRECONDITION, "SWC is locked"};
-  }
-  return edit(tree, session);
+  return use(tree, session);
 }
 
 template<typename F>
-Status useProposal(ZDoc& doc, const rpc::TraceVersion& version, const std::string& id, F action)
+Status editTree(ZDoc& doc, const rpc::TraceVersion& version, F edit)
 {
-  return editTree(doc, version, [&](ZSwcPack& tree, TraceSession& session) -> Status {
-    if (!session.pending || session.pending->id != id) {
-      return {StatusCode::ABORTED, "Unknown or superseded branch proposal"};
+  return withTree(doc, version, [&](ZSwcPack& tree, TraceSession& session) -> Status {
+    if (tree.isLocked()) {
+      return {StatusCode::FAILED_PRECONDITION, "SWC is locked"};
     }
-    auto& images = doc.imgDoc();
-    const auto imageId = session.pending->source.image_id();
-    if (!images.hasObjWithID(imageId) ||
-        images.imgPackShared(imageId)->acquireVoxelRead() != session.pending->image.lock()) {
-      return {StatusCode::ABORTED, "Source image changed"};
-    }
-    return action(tree, *session.pending);
+    return edit(tree, session);
   });
 }
 
 // Keep one projection per image view. Aliases can share the pack but have
 // different transforms. A normal screenshot or camera edit leaves this intact.
-class TraceCaptureState final : public QObject
+class TraceImageSession final : public QObject
 {
   Q_OBJECT
 
 public:
-  explicit TraceCaptureState(ZImgPack& pack, size_t id)
+  explicit TraceImageSession(ZImgPack& pack, size_t id)
     : QObject(&pack)
   {
     setObjectName(QString::number(id));
   }
 
-  static TraceCaptureState* find(const ZImgPack& image, size_t id)
+  static TraceImageSession* find(const ZImgPack& image, size_t id)
   {
-    return image.findChild<TraceCaptureState*>(QString::number(id), Qt::FindDirectChildrenOnly);
+    return image.findChild<TraceImageSession*>(QString::number(id), Qt::FindDirectChildrenOnly);
   }
 
+  static TraceImageSession& get(ZImgPack& image, size_t id)
+  {
+    auto* saved = find(image, id);
+    return saved ? *saved : *new TraceImageSession(image, id);
+  }
+
+  std::vector<Proposal> pending; // proposals for a new tree
   std::string frameId;
   size_t channel = 0;
   std::weak_ptr<const ZImgPack::VoxelSource> source;
   std::shared_ptr<const Z3DTraceView> view;
 };
+
+bool sameSource(const rpc::TraceSource& a, const rpc::TraceSource& b)
+{
+  return a.image_id() == b.image_id() && a.channel() == b.channel() && a.time() == b.time();
+}
+
+template<typename F>
+Status useProposal(ZDoc& doc,
+                   /*nullable*/ const rpc::TraceVersion* version,
+                   const rpc::TraceSource& newSource,
+                   const std::string& id,
+                   F action)
+{
+  auto& images = doc.imgDoc();
+  const auto use = [&](/*nullable*/ ZSwcPack* tree, std::vector<Proposal>& batch) -> Status {
+    auto it = std::find_if(batch.begin(), batch.end(), [&](const auto& p) {
+      return p.id == id;
+    });
+    if (it == batch.end() || (!tree && !sameSource(it->source, newSource))) {
+      return {StatusCode::ABORTED, "Unknown or superseded branch proposal"};
+    }
+    const auto imageId = it->source.image_id();
+    if (!images.hasObjWithID(imageId) || images.imgPackShared(imageId)->acquireVoxelRead() != it->image.lock()) {
+      return {StatusCode::ABORTED, "Source image changed"};
+    }
+    return action(tree, *it);
+  };
+  if (version) {
+    return editTree(doc, *version, [&](ZSwcPack& tree, TraceSession& session) {
+      return use(&tree, session.pending);
+    });
+  }
+  const auto idImage = newSource.image_id();
+  auto* state =
+    images.hasObjWithID(idImage) ? TraceImageSession::find(*images.imgPackShared(idImage), idImage) : nullptr;
+  if (!state) {
+    return {StatusCode::ABORTED, "No new-tree proposal on this image"};
+  }
+  return use(nullptr, state->pending);
+}
 
 struct VoxelRead
 {
@@ -275,6 +321,20 @@ Status probe(const VoxelRead& job, double threshold, rpc::TracePeaks& reply)
     return {StatusCode::INVALID_ARGUMENT, e.what()};
   }
   return Status::OK;
+}
+
+void addTrace(ZMainWindow& w, const rpc::TraceSource& source, ZSwc swc, rpc::TraceState& out)
+{
+  auto& trees = w.doc()->swcDoc();
+  const auto id = trees.addUnsavedTrace(std::move(swc));
+  auto& tree = trees.swcPack(id);
+  auto& session = TraceSession::get(tree);
+  session.source = source;
+  session.image = w.doc()->imgDoc().imgPackShared(source.image_id());
+  if (auto* view = w.get3DWindow(); view && view->engine()) {
+    initializeTracedSwcView(*view->engine(), source.image_id(), id, trees.typeName());
+  }
+  writeState(out, tree, id);
 }
 
 bool indexTriple(const rpc::Vec3& v)
@@ -392,10 +452,7 @@ Status ZRpcTraceService::TraceCapture(grpc::ServerContext* context,
       return {StatusCode::FAILED_PRECONDITION, result.error};
     }
     CHECK(result.traceView);
-    auto* saved = TraceCaptureState::find(*image, id);
-    if (!saved) {
-      saved = new TraceCaptureState(*w.doc()->imgDoc().imgPackShared(id), id);
-    }
+    auto* saved = &TraceImageSession::get(*w.doc()->imgDoc().imgPackShared(id), id);
     saved->frameId = uniqueId();
     saved->channel = shot.traceChannel;
     saved->view = std::move(result.traceView);
@@ -424,7 +481,7 @@ ZRpcTraceService::TracePick(grpc::ServerContext* context, const rpc::TracePickRe
       return valid;
     }
     const size_t id = r.source().image_id();
-    const auto* saved = TraceCaptureState::find(*w.doc()->imgDoc().imgPackShared(id), id);
+    const auto* saved = TraceImageSession::find(*w.doc()->imgDoc().imgPackShared(id), id);
     if (!saved || saved->frameId != r.frame_id() || saved->source.lock() != out.read ||
         saved->channel != r.source().channel() || r.source().time() != 0) {
       return {StatusCode::ABORTED, "Tracing frame was superseded or belongs to another source"};
@@ -450,8 +507,8 @@ Status ZRpcTraceService::TraceInspect(grpc::ServerContext* context,
     return {StatusCode::INVALID_ARGUMENT, "Expected nonnegative integer voxel indices and radii"};
   }
   const bool hasProposal = !req->proposal_id().empty();
-  if (req->has_preview_version() != hasProposal) {
-    return {StatusCode::INVALID_ARGUMENT, "A branch overlay requires both a tree revision and a proposal ID"};
+  if (req->has_preview_version() && !hasProposal) {
+    return {StatusCode::INVALID_ARGUMENT, "A branch overlay requires a proposal ID"};
   }
   struct Inspection : VoxelRead
   {
@@ -460,20 +517,22 @@ Status ZRpcTraceService::TraceInspect(grpc::ServerContext* context,
   Inspection job;
   auto status = onUi(uiDispatcher(), context, &job, [r = *req](ZMainWindow& w, Inspection& out) {
     auto valid = prepareRead(*w.doc(), r.source(), out);
-    if (!valid.ok() || !r.has_preview_version()) {
+    if (!valid.ok() || r.proposal_id().empty()) {
       return valid;
     }
     return useProposal(*w.doc(),
-                       r.preview_version(),
+                       r.has_preview_version() ? &r.preview_version() : nullptr,
+                       r.source(),
                        r.proposal_id(),
-                       [&](ZSwcPack& tree, const Proposal& proposal) -> Status {
-                         if (r.source().image_id() != proposal.source.image_id() ||
-                             r.source().channel() != proposal.source.channel() ||
-                             r.source().time() != proposal.source.time()) {
+                       [&](/*nullable*/ ZSwcPack* tree, const Proposal& proposal) -> Status {
+                         if (!sameSource(r.source(), proposal.source)) {
                            return {StatusCode::FAILED_PRECONDITION, "Overlay and inspection sources differ"};
                          }
-                         const auto& parent = *tree.decomposedNodes()[proposal.anchor];
-                         out.path.emplace_back(parent.x, parent.y, parent.z);
+                         if (proposal.anchor) {
+                           CHECK(tree);
+                           const auto& parent = *tree->decomposedNodes()[*proposal.anchor];
+                           out.path.emplace_back(parent.x, parent.y, parent.z);
+                         }
                          for (const auto& point : proposal.chain) {
                            out.path.emplace_back(point.x, point.y, point.z);
                          }
@@ -557,16 +616,7 @@ ZRpcTraceService::TraceCreate(grpc::ServerContext* context, const rpc::TraceCrea
     }
     ZSwc swc;
     swc.appendRoot(SwcNode(1, ZSwc::SomaType, r.soma().x(), r.soma().y(), r.soma().z(), r.radius(), -1));
-    auto& trees = w.doc()->swcDoc();
-    const auto id = trees.addUnsavedTrace(std::move(swc));
-    auto& tree = trees.swcPack(id);
-    auto& session = TraceSession::get(tree);
-    session.source = r.source();
-    session.image = image;
-    if (auto* view = w.get3DWindow(); view && view->engine()) {
-      initializeTracedSwcView(*view->engine(), r.source().image_id(), id, trees.typeName());
-    }
-    writeState(out, tree, id);
+    addTrace(w, r.source(), std::move(swc), out);
     return Status::OK;
   });
 }
@@ -609,9 +659,299 @@ Status ZRpcTraceService::TraceGet(grpc::ServerContext* context, const rpc::Trace
   });
 }
 
-Status ZRpcTraceService::TracePreview(grpc::ServerContext* context,
-                                      const rpc::TracePreviewRequest* req,
-                                      rpc::TraceProposal* reply)
+namespace {
+
+// Snapshot one source and host for the entire batch. Only a compact chain
+// survives review. Each native trial works on a private copy of the host.
+struct SeedJob
+{
+  std::shared_ptr<const ZImgPack> image;
+  std::shared_ptr<const ZImgPack::VoxelSource> read;
+  ZImgInfo info;
+  std::optional<ZImg> dense;
+  std::unique_ptr<ZImgPackVoxelVolume> tiled;
+  std::optional<ZSwc> host;
+  TraceConfig config;
+  double ratio = 1.;
+};
+
+Status prepareSeeds(ZDoc& doc, const rpc::TraceSeedPreviewRequest& req, SeedJob& job)
+{
+  const auto& src = req.source();
+  auto status = sourceImage(doc, src, job.image);
+  if (!status.ok()) {
+    return status;
+  }
+  job.info = job.image->imgInfo();
+  for (const auto& seed : req.seeds()) {
+    if (!validPoint(job.info, xyz(seed), 1.)) {
+      return {StatusCode::INVALID_ARGUMENT, "Seed outside source image"};
+    }
+  }
+  const auto& settings = doc.traceSettings();
+  job.config = interactiveTraceConfig(settings);
+  job.ratio = req.has_z_to_xy_ratio() ? req.z_to_xy_ratio()
+                                      : settings.zToXYRatioOverrideForSelection(src.image_id(), src.channel())
+                                          .value_or(preferredZToXYRatioFromImgInfoLegacyLike(job.info));
+  if (!(job.ratio >= 1e-6 && job.ratio <= 1e6)) {
+    return {StatusCode::INVALID_ARGUMENT, "Invalid Z to XY spacing ratio"};
+  }
+  job.read = job.image->acquireVoxelRead();
+  if (job.image->isDiskCached()) {
+    job.tiled = std::make_unique<ZImgPackVoxelVolume>(job.image, src.channel(), src.time());
+  } else {
+    job.dense.emplace(
+      job.image->img().createView(static_cast<index_t>(src.channel()), static_cast<index_t>(src.time())));
+  }
+  if (req.has_version()) {
+    return editTree(doc, req.version(), [&](ZSwcPack& tree, TraceSession& session) -> Status {
+      if (session.source && (!sameSource(*session.source, src) || session.image.lock() != job.image)) {
+        return {StatusCode::FAILED_PRECONDITION, "Wrong tracing source for this tree"};
+      }
+      job.host.emplace(tree.swc());
+      return Status::OK;
+    });
+  }
+  return Status::OK;
+}
+
+void writeSeedFit(rpc::TraceSeedFit& out, const SeedTraceDiagnostics& fit, bool fitOnly)
+{
+  writeXYZ(*out.mutable_center(), {fit.center[0], fit.center[1], fit.center[2]});
+  writeXYZ(*out.mutable_axis(), {fit.axis[0], fit.axis[1], fit.axis[2]});
+  out.set_radius(fit.radius);
+  if (std::isfinite(fit.correlation)) {
+    out.set_correlation(fit.correlation);
+  }
+  if (std::isfinite(fit.innerSignal)) {
+    out.set_inner_signal(fit.innerSignal);
+  }
+  if (std::isfinite(fit.outerSignal)) {
+    out.set_outer_signal(fit.outerSignal);
+  }
+  if (std::isfinite(fit.validFraction)) {
+    out.set_valid_fraction(fit.validFraction);
+  }
+  if (fitOnly) {
+    return;
+  }
+  out.set_backward_status(std::string(enumToString(fit.backwardStatus)));
+  out.set_forward_status(std::string(enumToString(fit.forwardStatus)));
+}
+
+// The native connector may reverse or trim a chain. Read its final parent
+// after these changes. Ignoring the selected additions preserves the host's
+// traversal order, even for unsaved trees with repeated SWC node IDs.
+void extractSeedBranch(ZSwc& result, bool attaching, Proposal& proposal)
+{
+  ZSwc::SwcTreeNode parent, previous;
+  for (auto it = result.begin(); it != result.end(); ++it) {
+    if (attaching && !it->selected) {
+      continue;
+    }
+    if (proposal.chain.empty()) {
+      parent = ZSwc::parent(it);
+    } else {
+      CHECK(ZSwc::parent(it) == previous);
+    }
+    proposal.chain.push_back(*it);
+    previous = it;
+  }
+  if (!proposal.chain.empty() && !ZSwc::isNull(parent)) {
+    CHECK(attaching);
+    size_t index = 0;
+    for (auto it = result.begin(); it != parent; ++it) {
+      CHECK(it != result.end());
+      if (!it->selected) {
+        ++index;
+      }
+    }
+    proposal.anchor = index;
+  }
+}
+
+void seedCandidate(const SeedJob& job,
+                   const rpc::TraceSeedPreviewRequest& req,
+                   const rpc::Vec3& position,
+                   const folly::CancellationToken& token,
+                   rpc::TraceProposal& out,
+                   /*nullable*/ std::vector<Proposal>* pending)
+{
+  *out.mutable_seed_source() = req.source();
+  if (job.host) {
+    *out.mutable_version() = req.version();
+  }
+  const std::array<double, 3> seed{position.x(), position.y(), position.z()};
+  std::optional<double> radius;
+  if (req.has_seed_radius()) {
+    radius = req.seed_radius();
+  }
+  const auto mode = req.fit_only() ? SeedTraceMode::FitOnly : SeedTraceMode::TraceWithDiagnostics;
+  const auto run = [&](const auto& signal, auto... channelTime) {
+    if (job.host) {
+      return traceSeedIntoHostSwcLegacyLike(signal,
+                                            *job.host,
+                                            seed,
+                                            job.config,
+                                            job.ratio,
+                                            channelTime...,
+                                            token,
+                                            mode,
+                                            radius);
+    }
+    return traceSeedNewSwcLegacyLike(signal, seed, job.config, job.ratio, channelTime..., token, mode, radius);
+  };
+  auto trace = job.tiled ? run(*job.tiled) : run(*job.dense, 0u, 0u);
+  auto& fit = *out.mutable_seed_fit();
+  *fit.mutable_seed() = position;
+  fit.set_z_to_xy_ratio(job.ratio);
+  if (trace.diagnostics) {
+    writeSeedFit(fit, *trace.diagnostics, req.fit_only());
+    if (req.fit_only()) {
+      return;
+    }
+  }
+  if (!trace.swc || !trace.newNodes) {
+    out.set_rejection("No branch survived tracing and trimming");
+    return;
+  }
+  // Attaching may remove overlapping endpoint nodes after the native count.
+  CHECK_GE(trace.swc->size(), job.host ? job.host->size() : 0u);
+  fit.set_native_nodes(trace.swc->size() - (job.host ? job.host->size() : 0u));
+  if (!req.dense_output()) {
+    resampleSeedTrace(trace, job.host.has_value());
+  }
+  Proposal proposal{{}, req.source(), job.read, std::nullopt, std::nullopt, {}};
+  extractSeedBranch(*trace.swc, job.host.has_value(), proposal);
+  if (proposal.chain.empty()) {
+    out.set_rejection("No new seed points");
+    return;
+  }
+  if (proposal.anchor) {
+    CHECK_LT(*proposal.anchor, job.host->size());
+    out.set_parent_index(*proposal.anchor);
+  }
+  for (const auto& node : proposal.chain) {
+    if (!validPoint(job.info, {node.x, node.y, node.z}, node.radius)) {
+      out.set_rejection("Branch outside the source volume or invalid radius");
+      return;
+    }
+  }
+  for (const auto& node : proposal.chain) {
+    writePoint(*out.add_chain(), node);
+  }
+  if (pending) {
+    proposal.id = uniqueId();
+    out.set_proposal_id(proposal.id);
+    pending->push_back(std::move(proposal));
+  }
+}
+
+// Separate RPCs ensure that even clients talking to older servers cannot
+// accidentally replace another worker's pending proposals.
+enum class PreviewMode
+{
+  Evaluate,
+  Store
+};
+
+Status previewSeeds(ZRpcUiDispatcher* dispatcher,
+                    PreviewMode mode,
+                    grpc::ServerContext* context,
+                    const rpc::TraceSeedPreviewRequest* req,
+                    rpc::TraceSeedBatch* reply)
+{
+  CHECK(req);
+  CHECK(reply);
+  if (req->seeds().empty() || (req->has_seed_radius() && !isValidSeedRadius(req->seed_radius()))) {
+    return {StatusCode::INVALID_ARGUMENT, "Expected at least one seed and a valid initial radius"};
+  }
+  if (req->fit_only() && (req->has_version() || req->dense_output() || mode == PreviewMode::Evaluate)) {
+    return {StatusCode::INVALID_ARGUMENT, "A local fit has no host tree or output branch"};
+  }
+  SeedJob job;
+  auto status = onUi(dispatcher, context, &job, [r = *req](ZMainWindow& w, SeedJob& out) {
+    return prepareSeeds(*w.doc(), r, out);
+  });
+  if (!status.ok()) {
+    return status;
+  }
+  std::vector<Proposal> pending;
+  rpc::TraceSeedBatch results;
+  try {
+    // The synchronous gRPC service owns context until return. Bridge its
+    // deadline to the existing native cancellation checks, including mid-chain.
+    folly::CancellationSource cancellation;
+    auto task = std::async(std::launch::async, [&] {
+      auto token = cancellation.getToken();
+      size_t bytes = 0;
+      for (const auto& seed : req->seeds()) {
+        maybeCancel(token);
+        auto& candidate = *results.add_candidates();
+        seedCandidate(job, *req, seed, token, candidate, mode == PreviewMode::Store ? &pending : nullptr);
+        bytes += candidate.ByteSizeLong();
+        if (bytes > GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH) {
+          break;
+        }
+      }
+    });
+    while (task.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
+      if (context->IsCancelled()) {
+        cancellation.requestCancellation();
+        break;
+      }
+    }
+    task.get();
+  }
+  catch (const ZCancellationException&) {
+    return {StatusCode::CANCELLED, "Seed preview cancelled"};
+  }
+  catch (const std::exception& e) {
+    return {StatusCode::FAILED_PRECONDITION, e.what()};
+  }
+  if (context->IsCancelled()) {
+    return {StatusCode::CANCELLED, "Seed preview cancelled"};
+  }
+  if (results.ByteSizeLong() > GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH) {
+    return {StatusCode::RESOURCE_EXHAUSTED, "Request fewer seeds or use resampled output"};
+  }
+  // Publish only a complete batch and only if the document is still current.
+  return onUi(dispatcher,
+              context,
+              reply,
+              [src = req->source(),
+               results = std::move(results),
+               image = std::weak_ptr(job.read),
+               store = mode == PreviewMode::Store && !req->fit_only(),
+               host = req->has_version() ? std::optional(req->version()) : std::nullopt,
+               batch = std::move(pending)](ZMainWindow& w, rpc::TraceSeedBatch& out) mutable -> Status {
+                auto& images = w.doc()->imgDoc();
+                if (!images.hasObjWithID(src.image_id()) ||
+                    images.imgPackShared(src.image_id())->acquireVoxelRead() != image.lock()) {
+                  return {StatusCode::ABORTED, "Image changed during seed preview"};
+                }
+                out = std::move(results);
+                if (host) {
+                  return editTree(*w.doc(), *host, [&](ZSwcPack&, TraceSession& session) {
+                    if (store) {
+                      session.pending = std::move(batch);
+                    }
+                    return Status::OK;
+                  });
+                }
+                if (store) {
+                  TraceImageSession::get(*images.imgPackShared(src.image_id()), src.image_id()).pending =
+                    std::move(batch);
+                }
+                return Status::OK;
+              });
+}
+
+Status previewExtension(ZRpcUiDispatcher* dispatcher,
+                        PreviewMode mode,
+                        grpc::ServerContext* context,
+                        const rpc::TracePreviewRequest* req,
+                        rpc::TraceProposal* reply)
 {
   CHECK(req);
   if (!req->has_parent_index() || !req->has_target() ||
@@ -630,7 +970,7 @@ Status ZRpcTraceService::TracePreview(grpc::ServerContext* context,
     std::function<std::vector<SwcNode>()> compute;
   };
   Job job;
-  auto status = onUi(uiDispatcher(), context, &job, [r = *req, method](ZMainWindow& w, Job& out) {
+  auto status = onUi(dispatcher, context, &job, [r = *req, method](ZMainWindow& w, Job& out) {
     return editTree(*w.doc(), r.version(), [&](ZSwcPack& tree, TraceSession& session) -> Status {
       std::shared_ptr<const ZImgPack> image;
       auto valid = sourceImage(*w.doc(), r.source(), image);
@@ -694,12 +1034,12 @@ Status ZRpcTraceService::TracePreview(grpc::ServerContext* context,
   if (context->IsCancelled()) {
     return {StatusCode::CANCELLED, "Preview cancelled"};
   }
-  Proposal proposal{uniqueId(), req->source(), job.image, req->parent_index(), method, std::move(chain)};
+  Proposal proposal{{}, req->source(), job.image, req->parent_index(), method, std::move(chain)};
   return onUi(
-    uiDispatcher(),
+    dispatcher,
     context,
     reply,
-    [version = req->version(), proposal = std::move(proposal)](ZMainWindow& w, rpc::TraceProposal& out) mutable {
+    [version = req->version(), mode, proposal = std::move(proposal)](ZMainWindow& w, rpc::TraceProposal& out) mutable {
       return editTree(*w.doc(), version, [&](ZSwcPack&, TraceSession& session) -> Status {
         auto& images = w.doc()->imgDoc();
         if (!images.hasObjWithID(proposal.source.image_id()) ||
@@ -707,29 +1047,326 @@ Status ZRpcTraceService::TracePreview(grpc::ServerContext* context,
           return {StatusCode::ABORTED, "Image changed during preview"};
         }
         *out.mutable_version() = version;
-        out.set_proposal_id(proposal.id);
+        out.set_parent_index(*proposal.anchor);
         for (const auto& node : proposal.chain) {
           writePoint(*out.add_chain(), node);
         }
-        session.pending = std::move(proposal);
+        if (mode == PreviewMode::Store) {
+          proposal.id = uniqueId();
+          out.set_proposal_id(proposal.id);
+          session.pending.clear();
+          session.pending.push_back(std::move(proposal));
+        }
         return Status::OK;
       });
     });
+}
+
+} // namespace
+
+Status ZRpcTraceService::TraceSeedPreview(grpc::ServerContext* context,
+                                          const rpc::TraceSeedPreviewRequest* req,
+                                          rpc::TraceSeedBatch* reply)
+{
+  return previewSeeds(uiDispatcher(), PreviewMode::Store, context, req, reply);
+}
+
+Status ZRpcTraceService::TraceEvaluateSeeds(grpc::ServerContext* context,
+                                            const rpc::TraceSeedPreviewRequest* req,
+                                            rpc::TraceSeedBatch* reply)
+{
+  return previewSeeds(uiDispatcher(), PreviewMode::Evaluate, context, req, reply);
+}
+
+Status ZRpcTraceService::TracePreview(grpc::ServerContext* context,
+                                      const rpc::TracePreviewRequest* req,
+                                      rpc::TraceProposal* reply)
+{
+  return previewExtension(uiDispatcher(), PreviewMode::Store, context, req, reply);
+}
+
+Status ZRpcTraceService::TraceEvaluate(grpc::ServerContext* context,
+                                       const rpc::TracePreviewRequest* req,
+                                       rpc::TraceProposal* reply)
+{
+  return previewExtension(uiDispatcher(), PreviewMode::Evaluate, context, req, reply);
 }
 
 Status
 ZRpcTraceService::TraceCommit(grpc::ServerContext* context, const rpc::TraceCommitRequest* req, rpc::TraceState* reply)
 {
   CHECK(req);
+  if (req->has_version() == req->has_new_tree_source() || req->proposal_id().empty()) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify the proposal and either a host revision or a new tree source"};
+  }
   return onUi(uiDispatcher(), context, reply, [r = *req](ZMainWindow& w, rpc::TraceState& out) {
-    return useProposal(*w.doc(), r.version(), r.proposal_id(), [&](ZSwcPack& tree, Proposal& pending) {
-      // Applying an edit clears the pending proposal via swcChanged.
-      auto proposal = std::move(pending);
-      tree.applyExtension(proposal.anchor, proposal.chain, proposal.method);
+    return useProposal(*w.doc(),
+                       r.has_version() ? &r.version() : nullptr,
+                       r.new_tree_source(),
+                       r.proposal_id(),
+                       [&](/*nullable*/ ZSwcPack* tree, Proposal& pending) -> Status {
+                         if (tree && !pending.anchor && !r.allow_disconnected()) {
+                           return {StatusCode::FAILED_PRECONDITION,
+                                   "Seed did not attach. Review it before accepting a separate root"};
+                         }
+                         // Applying an edit clears the whole batch via swcChanged.
+                         auto proposal = std::move(pending);
+                         if (!tree) {
+                           const auto imageId = proposal.source.image_id();
+                           TraceImageSession::get(*w.doc()->imgDoc().imgPackShared(imageId), imageId).pending.clear();
+                           ZSwc swc;
+                           auto parent = swc.end();
+                           for (const auto& node : proposal.chain) {
+                             parent = parent == swc.end() ? swc.appendRoot(node) : swc.appendChild(parent, node);
+                             parent->selected = false;
+                           }
+                           addTrace(w, proposal.source, std::move(swc), out);
+                         } else {
+                           if (proposal.method) {
+                             tree->applyExtension(*proposal.anchor, proposal.chain, *proposal.method);
+                           } else {
+                             tree->applySeedBranch(proposal.anchor, proposal.chain);
+                           }
+                           writeState(out, *tree, r.version().tree_id());
+                         }
+                         return Status::OK;
+                       });
+  });
+}
+
+Status
+ZRpcTraceService::TraceReroot(grpc::ServerContext* context, const rpc::TraceRerootRequest* req, rpc::TraceState* reply)
+{
+  CHECK(req);
+  if (!req->has_node_index()) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify the new root index"};
+  }
+  return onUi(uiDispatcher(), context, reply, [r = *req](ZMainWindow& w, rpc::TraceState& out) {
+    return editTree(*w.doc(), r.version(), [&](ZSwcPack& tree, TraceSession&) -> Status {
+      const auto& nodes = tree.decomposedNodes();
+      if (r.node_index() >= nodes.size()) {
+        return {StatusCode::OUT_OF_RANGE, "Invalid root index"};
+      }
+      tree.rerootComponent(nodes[r.node_index()]);
       writeState(out, tree, r.version().tree_id());
       return Status::OK;
     });
   });
+}
+
+Status ZRpcTraceService::TraceConnect(grpc::ServerContext* context,
+                                      const rpc::TraceConnectRequest* req,
+                                      rpc::TraceState* reply)
+{
+  CHECK(req);
+  if (!req->has_parent_index() || !req->has_child_index()) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify both endpoints of the connection"};
+  }
+  return onUi(uiDispatcher(), context, reply, [r = *req](ZMainWindow& w, rpc::TraceState& out) {
+    return editTree(*w.doc(), r.version(), [&](ZSwcPack& tree, TraceSession&) -> Status {
+      const auto& nodes = tree.decomposedNodes();
+      if (r.parent_index() >= nodes.size() || r.child_index() >= nodes.size()) {
+        return {StatusCode::OUT_OF_RANGE, "Invalid connection endpoint"};
+      }
+      if (!tree.connectComponents(nodes[r.parent_index()], nodes[r.child_index()])) {
+        return {StatusCode::FAILED_PRECONDITION, "Nodes already belong to the same component"};
+      }
+      writeState(out, tree, r.version().tree_id());
+      return Status::OK;
+    });
+  });
+}
+
+Status ZRpcTraceService::TraceDuplicate(grpc::ServerContext* context,
+                                        const rpc::TraceDuplicateRequest* req,
+                                        rpc::TraceState* reply)
+{
+  CHECK(req);
+  return onUi(uiDispatcher(), context, reply, [version = req->version()](ZMainWindow& w, rpc::TraceState& out) {
+    return withTree(*w.doc(), version, [&](ZSwcPack& original, TraceSession& session) {
+      auto& trees = w.doc()->swcDoc();
+      // Clear GUI selection before insertion. Creating selected graphics items
+      // can otherwise change the source selection through the shared 2D scene.
+      ZSwc snapshot = original.swc();
+      for (auto& node : snapshot) {
+        node.selected = false;
+      }
+      const auto id = trees.addUnsavedTrace(std::move(snapshot));
+      w.doc()->setObjVisible(id, false);
+      auto& copy = trees.swcPack(id);
+      auto& separate = TraceSession::get(copy);
+      separate.source = session.source;
+      separate.image = session.image;
+      if (auto* view = w.get3DWindow(); view && view->engine()) {
+        initializeTracedSwcView(*view->engine(), version.tree_id(), id, trees.typeName());
+      }
+      writeState(out, copy, id);
+      return Status::OK;
+    });
+  });
+}
+
+Status ZRpcTraceService::TraceCopyBranch(grpc::ServerContext* context,
+                                         const rpc::TraceCopyBranchRequest* req,
+                                         rpc::TraceState* reply)
+{
+  CHECK(req);
+  if (!req->has_parent_index() || !req->has_root_index() || !req->has_donor_version()) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify the donor revision, subtree root and destination parent"};
+  }
+  return onUi(uiDispatcher(), context, reply, [r = *req](ZMainWindow& w, rpc::TraceState& out) {
+    return editTree(*w.doc(), r.version(), [&](ZSwcPack& tree, TraceSession& target) {
+      return withTree(*w.doc(), r.donor_version(), [&](ZSwcPack& donor, TraceSession& from) -> Status {
+        if (&tree == &donor) {
+          return {StatusCode::INVALID_ARGUMENT, "Copy from a different SWC"};
+        }
+        if (target.source && from.source &&
+            (!sameSource(*target.source, *from.source) || target.image.expired() ||
+             target.image.lock() != from.image.lock())) {
+          return {StatusCode::FAILED_PRECONDITION, "Different tracing sources"};
+        }
+        if (r.parent_index() >= tree.decomposedNodes().size() || r.root_index() >= donor.decomposedNodes().size()) {
+          return {StatusCode::OUT_OF_RANGE, "Invalid parent or subtree index"};
+        }
+        const auto root = donor.decomposedNodes()[r.root_index()];
+        if (auto image = target.image.lock()) {
+          const auto info = image->imgInfo();
+          for (auto it = donor.swc().begin(root); it != donor.swc().end(root); ++it) {
+            if (!validPoint(info, {it->x, it->y, it->z}, it->radius, true)) {
+              return {StatusCode::INVALID_ARGUMENT, "Branch outside the destination image or invalid radius"};
+            }
+          }
+        }
+        tree.copyBranch(tree.decomposedNodes()[r.parent_index()], donor.swc(), root);
+        writeState(out, tree, r.version().tree_id());
+        return Status::OK;
+      });
+    });
+  });
+}
+
+Status ZRpcTraceService::TraceUpdateNodes(grpc::ServerContext* context,
+                                          const rpc::TraceUpdateNodesRequest* req,
+                                          rpc::TraceState* reply)
+{
+  CHECK(req);
+  if (req->updates().empty()) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify at least one node update"};
+  }
+  return onUi(uiDispatcher(), context, reply, [r = *req](ZMainWindow& w, rpc::TraceState& out) {
+    return editTree(*w.doc(), r.version(), [&](ZSwcPack& tree, TraceSession& session) -> Status {
+      const auto& nodes = tree.decomposedNodes();
+      std::unordered_set<size_t> seen;
+      std::vector<std::pair<ZSwc::SwcTreeNode, SwcNode>> changes;
+      const auto image = session.image.lock();
+      // Resolve and validate every field before changing any live node.
+      for (const auto& u : r.updates()) {
+        if (!u.has_index() || !(u.has_type() || u.has_position() || u.has_radius())) {
+          return {StatusCode::INVALID_ARGUMENT, "Specify a node index and at least one field"};
+        }
+        if (u.index() >= nodes.size()) {
+          return {StatusCode::OUT_OF_RANGE, "Invalid node index"};
+        }
+        if (!seen.insert(u.index()).second) {
+          return {StatusCode::INVALID_ARGUMENT, "Duplicate node update"};
+        }
+        const auto n = nodes[u.index()];
+        auto& value = changes.emplace_back(n, *n).second;
+        if (u.has_type()) {
+          if (u.type() < 0 || u.type() > std::numeric_limits<int>::max()) {
+            return {StatusCode::INVALID_ARGUMENT, "SWC type outside the editor range"};
+          }
+          value.type = u.type();
+        }
+        if (u.has_position()) {
+          value.x = u.position().x();
+          value.y = u.position().y();
+          value.z = u.position().z();
+        }
+        if (u.has_radius()) {
+          value.radius = u.radius();
+        }
+        if (u.has_position() || u.has_radius()) {
+          // The SWC editor permits zero radius. Fitting from such a node
+          // still requires setting a positive radius first.
+          const glm::dvec3 pos(value.x, value.y, value.z);
+          // Keep the SWC bounding box representable in integer coordinates.
+          const double extent = std::numeric_limits<int>::max() - std::max(0.5, value.radius);
+          if (!(value.radius >= 0) || !glm::all(glm::lessThanEqual(glm::abs(pos), glm::dvec3(extent))) ||
+              (image && !validPoint(image->imgInfo(), pos, value.radius, true))) {
+            return {StatusCode::INVALID_ARGUMENT, "Invalid SWC position or radius"};
+          }
+        }
+      }
+      tree.updateNodes(changes, QStringLiteral("Edit SWC nodes"));
+      writeState(out, tree, r.version().tree_id());
+      return Status::OK;
+    });
+  });
+}
+
+namespace {
+
+enum class NodeAction
+{
+  Detach,
+  Delete
+};
+
+Status editNodes(ZRpcUiDispatcher* dispatcher,
+                 grpc::ServerContext* context,
+                 const rpc::TraceNodeIndicesRequest* req,
+                 rpc::TraceState* reply,
+                 NodeAction action)
+{
+  CHECK(req);
+  if (req->indices().empty()) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify at least one node"};
+  }
+  return onUi(dispatcher, context, reply, [r = *req, action](ZMainWindow& w, rpc::TraceState& out) {
+    return editTree(*w.doc(), r.version(), [&](ZSwcPack& tree, TraceSession&) -> Status {
+      const auto& nodes = tree.decomposedNodes();
+      std::set<ZSwc::SwcTreeNode> targets;
+      for (auto index : r.indices()) {
+        if (index >= nodes.size()) {
+          return {StatusCode::OUT_OF_RANGE, "Invalid node index"};
+        }
+        if (!targets.insert(nodes[index]).second) {
+          return {StatusCode::INVALID_ARGUMENT, "Duplicate node index"};
+        }
+        if (action == NodeAction::Detach && ZSwc::isRoot(nodes[index])) {
+          return {StatusCode::FAILED_PRECONDITION, "A root has no incoming edge"};
+        }
+      }
+      if (action == NodeAction::Detach) {
+        std::vector<ZSwc::SwcTreeNode> children;
+        for (auto index : r.indices()) {
+          children.push_back(nodes[index]);
+        }
+        tree.detachNodes(children);
+      } else {
+        tree.deleteNodes(targets);
+      }
+      writeState(out, tree, r.version().tree_id());
+      return Status::OK;
+    });
+  });
+}
+
+} // namespace
+
+Status ZRpcTraceService::TraceDetach(grpc::ServerContext* context,
+                                     const rpc::TraceNodeIndicesRequest* req,
+                                     rpc::TraceState* reply)
+{
+  return editNodes(uiDispatcher(), context, req, reply, NodeAction::Detach);
+}
+
+Status ZRpcTraceService::TraceDelete(grpc::ServerContext* context,
+                                     const rpc::TraceNodeIndicesRequest* req,
+                                     rpc::TraceState* reply)
+{
+  return editNodes(uiDispatcher(), context, req, reply, NodeAction::Delete);
 }
 
 Status ZRpcTraceService::TraceHistory(grpc::ServerContext* context,

@@ -256,16 +256,64 @@ reply exceeds the gRPC receive limit.
 4. `TracePreview` proposes a chain starting after the specified parent. `PLAIN` adds
    one point. `SMART` fits the path and radii with the GUI tracer. An optional
    `z_to_xy_ratio` overrides the spacing for this fit only. Inspect the returned
-   coordinates before accepting. To see the proposed centerline in each slab, send
-   its version and ID to `TraceInspect` with the same source. Neither operation edits
-   the tree.
-5. `TraceCommit` applies the stored proposal in one undo step. Only the latest
-   completed proposal for each tree can be accepted. `TraceHistory` uses the same
-   undo and redo stack as the GUI, including manual edits.
+   coordinates before accepting.
+5. `TraceSeedPreview` fits a local tube at each seed in input order. Set `fit_only`
+   to compare centers, axes, contrast and correlation before tracing. Local fits
+   take neither a tree version nor `dense_output` and preserve pending proposals.
+   An optional `seed_radius` in XY voxels guides the initial search on thick
+   branches. Atlas continues to fit the radius as it traces.
+6. For a full seed preview, omit `fit_only`. Each seed grows independently in
+   both directions. Include the host version to test attachment, or omit it to
+   propose a new tree. Check the stop reasons, the returned path and any
+   `parent_index`. Rejected candidates include a reason and have no proposal ID.
+   Use `dense_output` to keep samples before GUI resampling.
+7. Send the proposal ID and its version, if present, to `TraceInspect` on the same
+   source to review the proposed line in each slab. `TraceCommit` uses the stored
+   geometry. Supply its host version or, for a new tree, its `new_tree_source`.
+   A host branch without a parent requires explicit `allow_disconnected` consent.
+   Accepting one alternative invalidates its siblings. A new full preview replaces
+   the batch for that tree, or for that image view when proposing a new tree.
+8. One chain can span both arms of a fork. After adding the trunk, use
+   `TraceGet` to check connectivity and the soma root. If two components in
+   the same SWC need a short, verified link, `TraceConnect` reroots the child
+   component at `child_index` and adds a straight edge from `parent_index`.
+   It rejects connections within one component. Use `TraceReroot` with
+   `node_index` to change the root of a component without adding an edge.
+   Both edits require the current version. Refresh indices after an edit.
+9. `TraceHistory` uses the GUI undo stack. Adding a branch to an existing tree,
+   connecting two components or changing a root each takes one edit. Committing
+   a new tree creates an unsaved SWC.
 
 On `ABORTED`, read the tree again and review the intended attachment. After a timeout,
 check the tree before retrying a mutation. The Python SWC exporter writes a separate
 snapshot. Saving the live tree in Atlas still requires a destination.
+
+### Independent tracing and editing
+
+For parallel seed or waypoint trials, `TraceEvaluateSeeds` and `TraceEvaluate`
+use the same requests as the corresponding full previews. They return geometry,
+attachment and diagnostics without a proposal ID. They leave pending proposals
+intact. To commit a result, preview it again and verify the chain and parent.
+
+Use `TraceDuplicate` on a pinned revision for independent multi-step work. The
+result is a new hidden, unsaved SWC in the same document with a separate revision,
+proposal batch and undo history. It starts with no GUI selection and shares the original tracing source when one
+is bound. Camera and capture state remain shared. Assign one writer per SWC.
+
+Each of these operations returns the destination state and is undoable in one
+step. Refresh indices before further edits.
+
+- `TraceUpdateNodes` applies absolute positions, radii and types in one batch.
+  Supply each index once. Unspecified fields stay unchanged. The editor permits
+  zero radius. Fitting from a node requires a positive radius.
+- `TraceDetach` removes each listed node's incoming edge. The nodes become roots.
+- `TraceDelete` removes only the listed nodes. Surviving children of deleted
+  parents become roots. Review changes involving branch points carefully.
+- `TraceCopyBranch` copies the donor's `root_index` and **all descendants** under
+  the destination's `parent_index`. Supply both `donor_version` and `version`.
+  The donor is unchanged. Inspect branch direction and the straight connecting
+  edge first. Use separate SWCs in the same voxel frame. Atlas checks known
+  source bindings, but an imported SWC may carry no image association.
 
 ## Timeline (Animation) Operations
 

@@ -1,14 +1,18 @@
 """Set ATLAS_TEST_LIVE_TRACING=1 only with a disposable, empty local Atlas."""
 
+import math
 import os
 import struct
 import unittest
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import grpc
 from atlas_agent.scene_rpc import SceneClient, export_trace_swc
+from atlas_agent.trace_soma import soma_candidates
 
 
 def write_crossing(path):
@@ -23,6 +27,58 @@ def write_crossing(path):
         "<H4I", 1, width, height, depth, 1
     )
     path.write_bytes(header + voxels)
+
+
+def write_tubes(path):
+    # Two fibers overlap in projection but lie well apart in Z.
+    width, height, depth = 64, 128, 64
+    voxels = bytearray(width * height * depth)
+    for z in range(depth):
+        dz = min(abs(z - 16), abs(z - 48))
+        row = bytes(
+            round(240 * math.exp(-((x - 32) ** 2 + dz**2) / 12)) for x in range(width)
+        )
+        start = (z * height + 16) * width
+        voxels[start : start + 96 * width] = row * 96
+    header = b"raw_image_stack_by_hpengL" + struct.pack(
+        "<H4I", 1, width, height, depth, 1
+    )
+    path.write_bytes(header + voxels)
+
+
+def write_fork(path):
+    # A continuous horizontal cable with a perpendicular stem to the soma.
+    width, height, depth = 241, 241, 45
+    voxels = bytearray(width * height * depth)
+    for z in range(depth):
+        dz = (z - 14) ** 2
+        for y in range(height):
+            start = (z * height + y) * width
+            # A brighter, unrelated fiber crosses the left arm in XY only.
+            other = (z - 33) ** 2 + max(0, abs(y - 140) - 70) ** 2
+            for x in range(width):
+                arm = (y - 140) ** 2 + max(0, abs(x - 120) - 100) ** 2
+                stem = (x - 120) ** 2 + max(0, abs(y - 80) - 60) ** 2
+                soma = (x - 120) ** 2 + (y - 20) ** 2
+                r2 = min((min(arm, stem) + dz) / 9, (soma + dz) / 36)
+                distractor = 255 * 2 ** (-(other + (x - 68) ** 2) / 16)
+                voxels[start + x] = round(max(215 * 2 ** (-r2), distractor))
+    header = b"raw_image_stack_by_hpengL" + struct.pack(
+        "<H4I", 1, width, height, depth, 1
+    )
+    path.write_bytes(header + voxels)
+
+
+def undirected_edges(tree):
+    def point(node):
+        p = node.point.position
+        return p.x, p.y, p.z, node.point.radius, node.point.type
+
+    return Counter(
+        frozenset((point(node), point(tree.nodes[node.parent_index])))
+        for node in tree.nodes
+        if node.HasField("parent_index")
+    )
 
 
 @unittest.skipUnless(
@@ -92,7 +148,7 @@ class LiveTracingTest(unittest.TestCase):
             client.trace_pick(frame=frame, **pixel)
         self.assertEqual(superseded.exception.code(), grpc.StatusCode.ABORTED)
 
-    def test_follow_dim_fiber(self):
+    def load_fixture(self, write):
         # Prevent SceneClient from launching a regular user session on connection failure.
         with patch(
             "atlas_agent.scene_rpc._resolve_install_dir_for_launch", return_value=None
@@ -105,8 +161,8 @@ class LiveTracingTest(unittest.TestCase):
         )
 
         work = Path(self.enterContext(TemporaryDirectory()))
-        path = work / "crossing.v3draw"
-        write_crossing(path)
+        path = work / "fibers.v3draw"
+        write(path)
         load = client.load_sources([str(path)])
         owned = list(load["loaded_ids"])
         if owned:
@@ -117,6 +173,417 @@ class LiveTracingTest(unittest.TestCase):
             )
         self.assertTrue(load["ok"], load)
         (image,) = owned
+        return client, image, owned, work
+
+    def test_seed_candidates(self):
+        client, image, owned, _ = self.load_fixture(write_tubes)
+        source = {"image_id": image}
+        first, second = (32, 64, 16), (32, 64, 48)
+        stale = client.trace_seed_preview(**source, seed=first)
+        candidates = client.trace_seed_previews(
+            **source, seeds=[first, second], seed_radius=3, dense_output=True
+        )
+        self.assertEqual(len(candidates), 2)
+        evaluations = client.trace_seed_previews(
+            **source,
+            seeds=[first, second],
+            seed_radius=3,
+            dense_output=True,
+            evaluate_only=True,
+        )
+        for trial, candidate in zip(evaluations, candidates):
+            self.assertEqual(trial.chain, candidate.chain)
+            self.assertFalse(trial.proposal_id)
+        local = client.trace_seed_previews(
+            **source, seeds=[first, second], seed_radius=3, fit_only=True
+        )
+        self.assertEqual(len(local), len(candidates))
+        for fit, branch in zip(local, candidates):
+            self.assertFalse(fit.proposal_id or fit.rejection or fit.chain)
+            self.assertFalse(
+                fit.seed_fit.forward_status or fit.seed_fit.backward_status
+            )
+            self.assertEqual(fit.seed_fit.native_nodes, 0)
+            self.assertEqual(fit.seed_fit.center, branch.seed_fit.center)
+            self.assertEqual(fit.seed_fit.correlation, branch.seed_fit.correlation)
+        self.assertEqual(len(client.list_objects().objects), 1)
+        for candidate, xyz in zip(candidates, (first, second)):
+            self.assertTrue(candidate.proposal_id, candidate.rejection)
+            self.assertFalse(candidate.HasField("version"))
+            self.assertFalse(candidate.HasField("parent_index"))
+            fit = candidate.seed_fit
+            self.assertEqual(fit.seed.z, xyz[2])
+            self.assertAlmostEqual(fit.center.z, xyz[2], delta=1)
+            self.assertGreater(abs(fit.axis.y), 0.9)
+            self.assertGreater(fit.inner_signal, fit.outer_signal)
+            self.assertTrue(fit.forward_status and fit.backward_status)
+            self.assertGreater(fit.native_nodes, 10)
+            self.assertEqual(fit.native_nodes, len(candidate.chain))
+            y = [n.position.y for n in candidate.chain]
+            self.assertGreater(max(y) - min(y), 80)
+            self.assertTrue(
+                all(abs(n.position.z - xyz[2]) < 2 for n in candidate.chain)
+            )
+
+        review = dict(**source, center=first, radius=(12, 50, 5), slab_radius=(2, 2, 2))
+        self.assertNotEqual(
+            client.trace_inspect(**review, proposal=candidates[0]).xy_png,
+            client.trace_inspect(**review).xy_png,
+        )
+        with self.assertRaises(grpc.RpcError) as superseded:
+            client.trace_commit(proposal=stale)
+        self.assertEqual(superseded.exception.code(), grpc.StatusCode.ABORTED)
+        state = client.trace_commit(proposal=candidates[0])
+        tree_id = state.version.tree_id
+        owned.append(tree_id)
+        with self.assertRaises(grpc.RpcError) as sibling:
+            client.trace_commit(proposal=candidates[1])
+        self.assertEqual(sibling.exception.code(), grpc.StatusCode.ABORTED)
+        before = client.trace_get(tree_id=tree_id)
+        self.assertEqual([n.point for n in before.nodes], list(candidates[0].chain))
+        masked, detached = client.trace_seed_previews(
+            **source, seeds=[first, second], version=state.version
+        )
+        self.assertFalse(masked.proposal_id)
+        self.assertTrue(masked.rejection)
+        self.assertTrue(masked.seed_fit.forward_status)
+        self.assertTrue(detached.proposal_id)
+        self.assertFalse(detached.HasField("parent_index"))
+        with self.assertRaises(grpc.RpcError) as separate:
+            client.trace_commit(proposal=detached)
+        self.assertEqual(separate.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(client.trace_get(tree_id=tree_id), before)
+        added = client.trace_commit(proposal=detached, allow_disconnected=True)
+        self.assertEqual(added.node_count, state.node_count + len(detached.chain))
+        client.trace_history(version=added.version, action="undo")
+        self.assertEqual(client.trace_get(tree_id=tree_id).nodes, before.nodes)
+
+    def test_seed_attachment(self):
+        client, image, owned, _ = self.load_fixture(write_tubes)
+        source = {"image_id": image}
+        root = client.trace_create(**source, soma=(32, 4, 16), radius=2)
+        tree_id = root.version.tree_id
+        owned.append(tree_id)
+        stem = client.trace_preview(
+            **source,
+            version=root.version,
+            parent_index=0,
+            target=(32, 19, 16),
+            method="plain",
+            radius=2,
+        )
+        state = client.trace_commit(proposal=stem)
+        before = client.trace_get(tree_id=tree_id)
+        proposal = client.trace_seed_preview(
+            **source, seed=(32, 64, 16), version=state.version
+        )
+        self.assertTrue(proposal.proposal_id, proposal.rejection)
+        self.assertTrue(proposal.HasField("parent_index"))
+        self.assertEqual(proposal.parent_index, 1)
+        self.assertEqual(client.trace_get(tree_id=tree_id), before)
+        added = client.trace_commit(proposal=proposal)
+        actual = client.trace_get(tree_id=tree_id)
+        self.assertEqual(actual.nodes[2].parent_index, proposal.parent_index)
+        self.assertEqual([n.point for n in actual.nodes[2:]], list(proposal.chain))
+        undone = client.trace_history(version=added.version, action="undo")
+        self.assertEqual(client.trace_get(tree_id=tree_id).nodes, before.nodes)
+        client.trace_history(version=undone.version, action="redo")
+        self.assertEqual(client.trace_get(tree_id=tree_id).nodes, actual.nodes)
+
+    def test_independent_trace_copies(self):
+        client, image, owned, _ = self.load_fixture(write_tubes)
+        source = {"image_id": image}
+        root = client.trace_create(**source, soma=(32, 4, 16), radius=2)
+        owned.append(root.version.tree_id)
+        opts = dict(
+            **source, parent_index=0, target=(32, 19, 16), method="plain", radius=2
+        )
+        stem = client.trace_preview(version=root.version, **opts)
+        base = client.trace_commit(proposal=stem)
+        original = client.trace_get(tree_id=base.version.tree_id)
+        seed = (32, 64, 16)
+        pending = client.trace_seed_preview(**source, seed=seed, version=base.version)
+        self.assertTrue(pending.proposal_id, pending.rejection)
+        copies = []
+        for _ in range(2):
+            state = client.trace_duplicate(version=base.version)
+            owned.append(state.version.tree_id)
+            copies.append(state)
+            self.assertFalse(state.can_undo or state.can_redo)
+            self.assertFalse(state.HasField("selected_index"))
+            self.assertTrue(original.state.HasField("selected_index"))
+            self.assertEqual(client.trace_get(tree_id=base.version.tree_id), original)
+            self.assertEqual(
+                client.trace_get(tree_id=state.version.tree_id).nodes, original.nodes
+            )
+        self.assertEqual(len(set(owned)), len(owned))
+        visible = {obj.id: obj.visible for obj in client.list_objects().objects}
+        self.assertTrue(all(not visible[s.version.tree_id] for s in copies))
+        with self.assertRaises(grpc.RpcError) as stale:
+            client.trace_duplicate(version=root.version)
+        self.assertEqual(stale.exception.code(), grpc.StatusCode.ABORTED)
+
+        def preview(state):
+            return client.trace_seed_preview(
+                **source, seed=seed, version=state.version, evaluate_only=state == base
+            )
+
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            trial, first, second = workers.map(preview, [base, *copies])
+        self.assertFalse(trial.proposal_id)
+        for proposal in (trial, first, second):
+            self.assertEqual(proposal.chain, pending.chain)
+            self.assertEqual(proposal.parent_index, pending.parent_index)
+        self.assertNotEqual(first.proposal_id, second.proposal_id)
+        with self.assertRaises(ValueError):
+            client.trace_commit(proposal=trial)
+        plain = client.trace_preview(
+            version=base.version, evaluate_only=True, **{**opts, "target": (32, 20, 16)}
+        )
+        self.assertTrue(plain.chain)
+        self.assertFalse(plain.proposal_id)
+        added = client.trace_commit(proposal=first)
+        self.assertEqual(client.trace_get(tree_id=base.version.tree_id), original)
+        client.trace_history(version=added.version, action="undo")
+        client.trace_commit(proposal=second)
+        self.assertEqual(
+            client.trace_get(tree_id=copies[0].version.tree_id).nodes, original.nodes
+        )
+        self.assertEqual(client.trace_get(tree_id=base.version.tree_id), original)
+        client.trace_commit(proposal=pending)
+        self.assertEqual(
+            client.trace_get(tree_id=base.version.tree_id).nodes,
+            client.trace_get(tree_id=copies[1].version.tree_id).nodes,
+        )
+
+        # A hidden duplicate may replace its entire SWC before display.
+        worker = client.trace_get(tree_id=copies[1].version.tree_id)
+        pruned = client.trace_delete(version=worker.state.version, indices=[1])
+        worker_id = pruned.version.tree_id
+        self.assertTrue(client.set_visibility([worker_id], True))
+        self.assertEqual(
+            client.trace_get(tree_id=worker_id).state.node_count, len(worker.nodes) - 1
+        )
+        self.assertTrue(client.set_visibility([worker_id], False))
+        client.trace_history(version=pruned.version, action="undo")
+        self.assertTrue(client.set_visibility([worker_id], True))
+        self.assertEqual(client.trace_get(tree_id=worker_id).nodes, worker.nodes)
+
+    def test_copy_reviewed_subtree(self):
+        client, image, owned, _ = self.load_fixture(write_tubes)
+        target = client.trace_create(image_id=image, soma=(32, 4, 16), radius=5)
+        owned.append(target.version.tree_id)
+        worker = client.trace_duplicate(version=target.version)
+        owned.append(worker.version.tree_id)
+        for parent, xyz in [
+            (0, (32, 20, 16)),
+            (1, (32, 40, 16)),
+            (1, (31, 40, 17)),
+            (0, (32, 10, 15)),
+        ]:
+            p = client.trace_preview(
+                version=worker.version,
+                image_id=image,
+                parent_index=parent,
+                target=xyz,
+                method="plain",
+                radius=2,
+            )
+            worker = client.trace_commit(proposal=p)
+        donor = client.trace_get(tree_id=worker.version.tree_id)
+        original = client.trace_get(tree_id=target.version.tree_id)
+        options = {"parent_index": 0, "root_index": 1}
+        with self.assertRaises(grpc.RpcError):
+            client.trace_copy_branch(
+                version=worker.version, donor_version=worker.version, **options
+            )
+        added = client.trace_copy_branch(
+            version=target.version, donor_version=worker.version, **options
+        )
+        self.assertEqual(client.trace_get(tree_id=worker.version.tree_id), donor)
+        result = client.trace_get(tree_id=added.version.tree_id)
+        self.assertEqual(result.state.node_count, 4)
+        self.assertEqual(result.nodes, donor.nodes[:4])
+        self.assertFalse(added.HasField("selected_index"))
+        reverted = client.trace_history(version=added.version, action="undo")
+        self.assertEqual(
+            client.trace_get(tree_id=added.version.tree_id).nodes, original.nodes
+        )
+        client.trace_history(version=worker.version, action="undo")
+        with self.assertRaises(grpc.RpcError) as stale:
+            client.trace_copy_branch(
+                version=reverted.version, donor_version=worker.version, **options
+            )
+        self.assertEqual(stale.exception.code(), grpc.StatusCode.ABORTED)
+        client.trace_history(version=reverted.version, action="redo")
+        self.assertEqual(
+            client.trace_get(tree_id=added.version.tree_id).nodes, result.nodes
+        )
+
+    def test_batch_edits_and_soma(self):
+        client, image, owned, _ = self.load_fixture(write_tubes)
+        state = client.trace_create(image_id=image, soma=(32, 4, 16), radius=6)
+        tree_id = state.version.tree_id
+        owned.append(tree_id)
+        for i, radius in enumerate((4, 1, 1, 1)):
+            p = client.trace_preview(
+                version=state.version,
+                image_id=image,
+                parent_index=i,
+                target=(32, 12 + i * 8, 16),
+                method="plain",
+                radius=radius,
+            )
+            state = client.trace_commit(proposal=p)
+        before = client.trace_get(tree_id=tree_id)
+        region = soma_candidates(before, anchor_index=4)
+        self.assertEqual(region.candidate_indices, (0, 1))
+        self.assertEqual(region.exit_edges, ((1, 2),))
+        version = before.state.version
+        for bad in [
+            {"index": 2, "radius": -1},
+            {"index": 3, "radius": float("nan")},
+            {"index": 1, "position": (64, 4, 16)},
+            {"index": 7, "type": 1},
+            {"index": 1, "type": -1},
+        ]:
+            with self.assertRaises(grpc.RpcError):
+                client.trace_update_nodes(
+                    version=version, updates=[{"index": 0, "type": 4}, bad]
+                )
+        with self.assertRaises(grpc.RpcError):
+            client.trace_detach(version=version, indices=[2, 0])
+        with self.assertRaises(grpc.RpcError):
+            client.trace_delete(version=version, indices=[1, 5])
+        self.assertEqual(client.trace_get(tree_id=tree_id), before)
+        updates = [
+            {"index": 0, "radius": 7.5, "type": 1},
+            {"index": 1, "type": 1, "position": (32.25, 12, 16)},
+            {"index": 3, "radius": 0, "type": 0},
+        ]
+        edited = client.trace_update_nodes(version=version, updates=updates)
+        tree = client.trace_get(tree_id=tree_id)
+        self.assertEqual(tree.nodes[0].point.radius, 7.5)
+        self.assertEqual(tree.nodes[1].point.position.x, 32.25)
+        self.assertEqual(tree.nodes[1].point.type, 1)
+        self.assertEqual(tree.nodes[2], before.nodes[2])
+        self.assertEqual(tree.nodes[3].point.radius, 0)
+        self.assertEqual(tree.nodes[3].point.type, 0)
+        self.assertEqual(
+            client.trace_update_nodes(version=edited.version, updates=updates), edited
+        )
+        with self.assertRaises(grpc.RpcError) as stale:
+            client.trace_detach(version=version, indices=[2])
+        self.assertEqual(stale.exception.code(), grpc.StatusCode.ABORTED)
+        cut = client.trace_detach(version=edited.version, indices=[2, 3])
+        forest = client.trace_get(tree_id=tree_id)
+        self.assertEqual(sum(not n.HasField("parent_index") for n in forest.nodes), 3)
+        self.assertEqual(len(undirected_edges(tree) - undirected_edges(forest)), 2)
+        restored = client.trace_history(version=cut.version, action="undo")
+        self.assertEqual(client.trace_get(tree_id=tree_id).nodes, tree.nodes)
+        state = client.trace_delete(version=restored.version, indices=[1, 2])
+        pruned = client.trace_get(tree_id=tree_id)
+        self.assertEqual(
+            [n.point for n in pruned.nodes], [tree.nodes[i].point for i in (0, 3, 4)]
+        )
+        self.assertFalse(pruned.nodes[1].HasField("parent_index"))
+        self.assertEqual(pruned.nodes[2].parent_index, 1)
+        for action, expected in [
+            ("undo", tree),
+            ("undo", before),
+            ("redo", tree),
+            ("redo", pruned),
+        ]:
+            state = client.trace_history(version=state.version, action=action)
+            self.assertEqual(client.trace_get(tree_id=tree_id).nodes, expected.nodes)
+
+    def test_trace_both_arms_before_stem(self):
+        client, image, owned, _ = self.load_fixture(write_fork)
+        state = client.trace_create(image_id=image, soma=(120, 20, 14), radius=6)
+        tree_id = state.version.tree_id
+        owned.append(tree_id)
+        arms = client.trace_seed_preview(
+            image_id=image, version=state.version, seed=(56, 140, 14), dense_output=True
+        )
+        self.assertTrue(arms.proposal_id)
+        self.assertFalse(arms.HasField("parent_index"))
+        xs = [node.position.x for node in arms.chain]
+        self.assertLess(min(xs), 30)
+        self.assertGreater(max(xs), 210)
+        state = client.trace_commit(proposal=arms, allow_disconnected=True)
+        trunk = client.trace_seed_preview(
+            image_id=image, version=state.version, seed=(120, 70, 14), dense_output=True
+        )
+        self.assertTrue(trunk.HasField("parent_index"))
+        state = client.trace_commit(proposal=trunk)
+        forest = client.trace_get(tree_id=tree_id)
+        self.assertEqual(sum(not n.HasField("parent_index") for n in forest.nodes), 2)
+        # The native connector can attach either end. Join the other end
+        # explicitly, keeping the component containing the soma as parent.
+        nodes = forest.nodes
+
+        free_end = next(n.index for n in nodes if n.point == trunk.chain[-1])
+        if trunk.parent_index == 0:
+            parent = free_end
+            child = min(
+                (n.index for n in nodes if n.point in arms.chain),
+                key=lambda i: math.hypot(
+                    nodes[i].point.position.x - 120, nodes[i].point.position.y - 140
+                ),
+            )
+        else:
+            parent, child = 0, free_end
+        connected = client.trace_connect(
+            version=state.version, parent_index=parent, child_index=child
+        )
+        tree = client.trace_get(tree_id=tree_id)
+        self.assertEqual(connected.node_count, state.node_count)
+        self.assertEqual(sum(not n.HasField("parent_index") for n in tree.nodes), 1)
+        self.assertEqual(tree.nodes[0].point, nodes[0].point)
+        self.assertLess(max(abs(n.point.position.z - 14) for n in tree.nodes), 2)
+        self.assertFalse(undirected_edges(forest) - undirected_edges(tree))
+        self.assertEqual(len(undirected_edges(tree) - undirected_edges(forest)), 1)
+        degree = Counter()
+        for n in tree.nodes:
+            if n.HasField("parent_index"):
+                degree.update([n.index, n.parent_index])
+        self.assertEqual(sum(v == 1 for v in degree.values()), 3)
+        (fork,) = [i for i, v in degree.items() if v == 3]
+        joint = tree.nodes[fork].point.position
+        self.assertLess(math.dist((joint.x, joint.y, joint.z), (120, 140, 14)), 7)
+        for target in (0, fork):
+            with self.assertRaises(grpc.RpcError) as cycle:
+                client.trace_connect(
+                    version=connected.version, parent_index=0, child_index=target
+                )
+            self.assertEqual(
+                cycle.exception.code(), grpc.StatusCode.FAILED_PRECONDITION
+            )
+        with self.assertRaises(grpc.RpcError) as stale:
+            client.trace_reroot(version=state.version, node_index=child)
+        self.assertEqual(stale.exception.code(), grpc.StatusCode.ABORTED)
+        with self.assertRaises(grpc.RpcError) as invalid:
+            client.trace_reroot(version=connected.version, node_index=len(tree.nodes))
+        self.assertEqual(invalid.exception.code(), grpc.StatusCode.OUT_OF_RANGE)
+        self.assertEqual(
+            client.trace_reroot(version=connected.version, node_index=0), connected
+        )
+        moved = client.trace_reroot(version=connected.version, node_index=fork)
+        rerooted = client.trace_get(tree_id=tree_id)
+        self.assertEqual(rerooted.nodes[0].point, tree.nodes[fork].point)
+        self.assertEqual(undirected_edges(tree), undirected_edges(rerooted))
+
+        for action, expected in [
+            ("undo", tree),
+            ("undo", forest),
+            ("redo", tree),
+            ("redo", rerooted),
+        ]:
+            moved = client.trace_history(version=moved.version, action=action)
+            self.assertEqual(client.trace_get(tree_id=tree_id).nodes, expected.nodes)
+
+    def test_follow_dim_fiber(self):
+        client, image, owned, work = self.load_fixture(write_crossing)
         self.check_tracing_views(client, image, work)
 
         start, end = (20, 16, 0), (20, 16, 31)

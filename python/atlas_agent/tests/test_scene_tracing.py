@@ -120,6 +120,211 @@ class SceneTracingTest(unittest.TestCase):
             self.pb.TraceCreateRequest(source=req.source, soma=req.end, radius=1.5),
         )
 
+    def test_seed_preview_new_tree_inspects_and_commits_without_a_version(self):
+        source = {"image_id": 2**63 + 7, "channel": 2, "time": 1}
+        batch = self.pb.TraceSeedBatch()
+        candidate = batch.candidates.add(proposal_id="new", seed_source=source)
+        candidate.chain.add(position={"x": 12.5}, radius=2.0)
+        self.rpc.TraceSeedPreview.return_value = batch
+        proposal = self.client.trace_seed_preview(
+            **source, seed=(12.5, 4, 3), seed_radius=8.5, timeout_sec=70
+        )
+        req = self.pb.TraceSeedPreviewRequest(
+            source=source, seeds=[self.pb.Vec3(x=12.5, y=4, z=3)], seed_radius=8.5
+        )
+        self.rpc.TraceSeedPreview.assert_called_once_with(req, timeout=70)
+        self.client._log_rpc.assert_called_once_with(
+            "TraceSeedPreview", req, {"candidates": 1}
+        )
+        self.assertEqual(proposal, candidate)
+        self.rpc.TraceCreate.assert_not_called()
+        self.rpc.TraceCommit.assert_not_called()
+
+        self.client.trace_inspect(
+            **source, center=(12, 4, 3), radius=(5, 5, 1), proposal=proposal
+        )
+        overlay = self.rpc.TraceInspect.call_args.args[0]
+        self.assertFalse(overlay.HasField("preview_version"))
+        self.assertEqual(overlay.proposal_id, "new")
+        self.assertEqual(overlay.source, req.source)
+
+        with self.assertRaisesRegex(ValueError, "allow_disconnected"):
+            self.client.trace_commit(proposal=proposal, allow_disconnected=True)
+        self.rpc.TraceCommit.return_value = self.pb.TraceState(version=self.version)
+        state = self.client.trace_commit(proposal=proposal, timeout_sec=18)
+        self.rpc.TraceCommit.assert_called_once_with(
+            self.pb.TraceCommitRequest(proposal_id="new", new_tree_source=req.source),
+            timeout=18,
+        )
+        self.assertEqual(state.version, self.version)
+
+    def test_seed_batch_keeps_order_and_diagnostics_on_a_host(self):
+        source = self.pb.TraceSource(image_id=42)
+        batch = self.pb.TraceSeedBatch()
+        batch.candidates.add(
+            version=self.version,
+            seed_source=source,
+            rejection="low score",
+            seed_fit={"correlation": 0.0},
+        )
+        batch.candidates.add(
+            version=self.version, seed_source=source, proposal_id="separate"
+        )
+        self.rpc.TraceSeedPreview.return_value = batch
+        rejected, proposal = self.client.trace_seed_previews(
+            image_id=42,
+            seeds=iter([(0, 0, 0), (1, 2.5, 3)]),
+            version=self.version,
+            z_to_xy_ratio=5.047,
+            dense_output=True,
+            timeout_sec=45,
+        )
+        self.rpc.TraceSeedPreview.assert_called_once_with(
+            self.pb.TraceSeedPreviewRequest(
+                source=source,
+                version=self.version,
+                seeds=[self.pb.Vec3(), self.pb.Vec3(x=1, y=2.5, z=3)],
+                z_to_xy_ratio=5.047,
+                dense_output=True,
+            ),
+            timeout=45,
+        )
+        self.assertEqual(rejected.rejection, "low score")
+        self.assertTrue(rejected.seed_fit.HasField("correlation"))
+        with self.assertRaisesRegex(ValueError, "proposal ID"):
+            self.client.trace_commit(proposal=rejected)
+        self.rpc.TraceCommit.assert_not_called()
+        self.client.trace_inspect(
+            image_id=42, center=(1, 2, 3), radius=(4, 4, 2), proposal=proposal
+        )
+        overlay = self.rpc.TraceInspect.call_args.args[0]
+        self.assertEqual(overlay.preview_version, self.version)
+        self.assertEqual(overlay.proposal_id, "separate")
+
+        self.rpc.TraceCommit.side_effect = [grpc.RpcError(), self.pb.TraceState()]
+        with self.assertRaises(grpc.RpcError):
+            self.client.trace_commit(proposal=proposal)
+        req = self.rpc.TraceCommit.call_args.args[0]
+        self.assertFalse(req.allow_disconnected)
+        self.client.trace_commit(proposal=proposal, allow_disconnected=True)
+        self.assertEqual(
+            self.rpc.TraceCommit.call_args.args[0],
+            self.pb.TraceCommitRequest(
+                version=self.version, proposal_id="separate", allow_disconnected=True
+            ),
+        )
+
+    def test_fit_only_returns_diagnostics_without_a_committable_branch(self):
+        batch = self.pb.TraceSeedBatch()
+        batch.candidates.add(seed_fit={"correlation": 0.75, "radius": 4.5})
+        self.rpc.TraceSeedPreview.return_value = batch
+        fit = self.client.trace_seed_preview(
+            image_id=42, seed=(1, 2, 3), seed_radius=4, fit_only=True, timeout_sec=12
+        )
+        self.rpc.TraceSeedPreview.assert_called_once_with(
+            self.pb.TraceSeedPreviewRequest(
+                source={"image_id": 42},
+                seeds=[self.pb.Vec3(x=1, y=2, z=3)],
+                seed_radius=4,
+                fit_only=True,
+            ),
+            timeout=12,
+        )
+        self.assertEqual(fit.seed_fit.correlation, 0.75)
+        self.assertFalse(fit.proposal_id or fit.chain or fit.rejection)
+        self.assertFalse(fit.seed_fit.backward_status or fit.seed_fit.forward_status)
+        with self.assertRaisesRegex(ValueError, "proposal ID"):
+            self.client.trace_commit(proposal=fit)
+        self.rpc.TraceCommit.assert_not_called()
+
+    def test_fit_only_rejects_host_and_dense_output(self):
+        args = {"image_id": 42, "seeds": [(1, 2, 3)], "fit_only": True}
+        with self.assertRaisesRegex(ValueError, "version"):
+            self.client.trace_seed_previews(**args, version=self.version)
+        with self.assertRaisesRegex(ValueError, "dense_output"):
+            self.client.trace_seed_previews(**args, dense_output=True)
+        self.rpc.TraceSeedPreview.assert_not_called()
+
+    def test_evaluate_seeds_returns_paths_without_publishing_or_committing(self):
+        source = {"image_id": 42, "time": 2}
+        batch = self.pb.TraceSeedBatch()
+        candidate = batch.candidates.add(version=self.version, parent_index=0)
+        candidate.chain.add(position={"x": 3}, radius=1)
+        self.rpc.TraceEvaluateSeeds.return_value = batch
+        branch = self.client.trace_seed_preview(
+            **source,
+            seed=(1, 2, 3),
+            version=self.version,
+            dense_output=True,
+            evaluate_only=True,
+            seed_radius=5,
+            timeout_sec=20,
+        )
+        req = self.pb.TraceSeedPreviewRequest(
+            source=source,
+            version=self.version,
+            seeds=[self.pb.Vec3(x=1, y=2, z=3)],
+            seed_radius=5,
+            dense_output=True,
+        )
+        self.rpc.TraceEvaluateSeeds.assert_called_once_with(req, timeout=20)
+        self.client._log_rpc.assert_called_once_with(
+            "TraceEvaluateSeeds", req, {"candidates": 1}
+        )
+        self.assertEqual(branch, candidate)
+        with self.assertRaisesRegex(ValueError, "proposal ID"):
+            self.client.trace_commit(proposal=branch)
+        with self.assertRaisesRegex(ValueError, "evaluate_only"):
+            self.client.trace_seed_previews(
+                **source, seeds=[(1, 2, 3)], fit_only=True, evaluate_only=True
+            )
+        self.rpc.TraceEvaluateSeeds.assert_called_once()
+        self.rpc.TraceSeedPreview.assert_not_called()
+        self.rpc.TraceCommit.assert_not_called()
+
+    def test_evaluate_extension_never_falls_back_to_pending_preview(self):
+        args = {
+            "version": self.version,
+            "image_id": 42,
+            "parent_index": 0,
+            "target": (0, 1, 2),
+            "radius": 1,
+            "method": "smart",
+            "evaluate_only": True,
+        }
+        result = self.pb.TraceProposal(version=self.version, parent_index=0)
+        result.chain.add(position={"y": 1, "z": 2}, radius=1)
+        self.rpc.TraceEvaluate.return_value = result
+        self.assertIs(self.client.trace_preview(**args, timeout_sec=15), result)
+        req = self.pb.TracePreviewRequest(
+            version=self.version,
+            source={"image_id": 42},
+            parent_index=0,
+            target={"y": 1, "z": 2},
+            radius=1,
+            method="SMART",
+        )
+        self.rpc.TraceEvaluate.assert_called_once_with(req, timeout=15)
+        self.client._log_rpc.assert_called_once_with(
+            "TraceEvaluate", req, {"points": 1}
+        )
+        self.rpc.TraceEvaluate = None
+        with self.assertRaisesRegex(RuntimeError, "not supported"):
+            self.client.trace_preview(**args)
+        self.rpc.TracePreview.assert_not_called()
+
+    def test_seed_preview_requires_seeds_and_one_result_each(self):
+        with self.assertRaisesRegex(ValueError, "at least one seed"):
+            self.client.trace_seed_previews(image_id=42, seeds=[])
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.client.trace_seed_preview(
+                image_id=42, seed=(1, 2, 3), version=self.pb.TraceVersion(tree_id=7)
+            )
+        self.rpc.TraceSeedPreview.assert_not_called()
+        self.rpc.TraceSeedPreview.return_value = self.pb.TraceSeedBatch()
+        with self.assertRaisesRegex(RuntimeError, "one candidate per seed"):
+            self.client.trace_seed_preview(image_id=42, seed=(1, 2, 3))
+
     def test_preview_commit_and_stale_history(self):
         self.rpc.TracePreview.return_value = self.pb.TraceProposal(
             version=self.version, proposal_id="proposal"
@@ -138,8 +343,17 @@ class SceneTracingTest(unittest.TestCase):
         self.assertEqual(req.version, self.version)
         self.assertEqual(req.method, self.pb.TracePreviewRequest.SMART)
         self.assertEqual(req.source, self.pb.TraceSource(image_id=42))
+        self.client._log_rpc.assert_called_once_with("TracePreview", req, {"points": 0})
 
-        self.client.trace_commit(proposal=proposal, timeout_sec=12)
+        # The older generated TraceCommitRequest rejects even default-valued
+        # keywords for fields that were added with seed tracing.
+        with patch.object(
+            self.client, "_trace_rpc", wraps=self.client._trace_rpc
+        ) as rpc:
+            self.client.trace_commit(proposal=proposal, timeout_sec=12)
+        rpc.assert_called_once_with(
+            "TraceCommit", 12, proposal_id="proposal", version=self.version
+        )
         self.rpc.TraceCommit.assert_called_once_with(
             self.pb.TraceCommitRequest(version=self.version, proposal_id="proposal"),
             timeout=12,
@@ -154,6 +368,160 @@ class SceneTracingTest(unittest.TestCase):
         self.assertEqual(req.version, self.version)
         self.assertEqual(req.action, self.pb.TraceHistoryRequest.UNDO)
 
+    def test_reroot_and_connect_use_explicit_indices_and_versions(self):
+        # Index zero is already a root, so this edit leaves the revision intact.
+        rerooted = self.pb.TraceState(version=self.version)
+        self.rpc.TraceReroot.return_value = rerooted
+        state = self.client.trace_reroot(
+            version=self.version, node_index=0, timeout_sec=11
+        )
+        self.assertIs(state, rerooted)
+        self.rpc.TraceReroot.assert_called_once_with(
+            self.pb.TraceRerootRequest(version=self.version, node_index=0), timeout=11
+        )
+
+        connected = self.pb.TraceState(
+            version={"tree_id": self.version.tree_id, "revision": "r2"}
+        )
+        self.rpc.TraceConnect.return_value = connected
+        result = self.client.trace_connect(
+            version=state.version, parent_index=3, child_index=0, timeout_sec=12
+        )
+        self.assertIs(result, connected)
+        self.rpc.TraceConnect.assert_called_once_with(
+            self.pb.TraceConnectRequest(
+                version=state.version, parent_index=3, child_index=0
+            ),
+            timeout=12,
+        )
+
+    def test_connect_propagates_same_component_error_without_retry(self):
+        error = grpc.RpcError("same component")
+        self.rpc.TraceConnect.side_effect = error
+        with self.assertRaises(grpc.RpcError) as raised:
+            self.client.trace_connect(
+                version=self.version, parent_index=0, child_index=1
+            )
+        self.assertIs(raised.exception, error)
+        self.rpc.TraceConnect.assert_called_once()
+        req = self.rpc.TraceConnect.call_args.args[0]
+        self.assertTrue(req.HasField("parent_index"))
+        self.rpc.TraceReroot.assert_not_called()
+
+    def test_reroot_and_connect_require_indices_and_revision(self):
+        with self.assertRaisesRegex(ValueError, "node_index"):
+            self.client.trace_reroot(version=self.version, node_index=None)
+        for parent, child in ((None, 0), (0, None)):
+            with self.assertRaisesRegex(ValueError, "parent_index and child_index"):
+                self.client.trace_connect(
+                    version=self.version, parent_index=parent, child_index=child
+                )
+        self.version.ClearField("revision")
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.client.trace_reroot(version=self.version, node_index=0)
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.client.trace_connect(
+                version=self.version, parent_index=0, child_index=1
+            )
+        self.rpc.TraceReroot.assert_not_called()
+        self.rpc.TraceConnect.assert_not_called()
+
+    def test_duplicate_uses_source_revision_and_returns_new_tree(self):
+        copy = self.pb.TraceState(version={"tree_id": 13, "revision": "copy"})
+        self.rpc.TraceDuplicate.return_value = copy
+        result = self.client.trace_duplicate(version=self.version, timeout_sec=11)
+        self.assertIs(result, copy)
+        self.rpc.TraceDuplicate.assert_called_once_with(
+            self.pb.TraceDuplicateRequest(version=self.version), timeout=11
+        )
+        self.version.ClearField("revision")
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.client.trace_duplicate(version=self.version)
+        self.rpc.TraceDuplicate.assert_called_once()
+
+    def test_copy_branch_requires_both_revisions(self):
+        donor = self.pb.TraceVersion(tree_id=43, revision="branch")
+        state = self.pb.TraceState(version=self.version)
+        self.rpc.TraceCopyBranch.return_value = state
+        fields = {
+            "version": self.version,
+            "parent_index": 0,
+            "donor_version": donor,
+            "root_index": 0,
+        }
+        self.assertIs(self.client.trace_copy_branch(**fields, timeout_sec=11), state)
+        self.rpc.TraceCopyBranch.assert_called_once_with(
+            self.pb.TraceCopyBranchRequest(**fields), timeout=11
+        )
+        donor.ClearField("revision")
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.client.trace_copy_branch(**fields)
+        self.rpc.TraceCopyBranch.assert_called_once()
+
+    def test_batch_update_preserves_omitted_fields_and_zero_values(self):
+        updates = [
+            {"index": 0, "type": 0},
+            {"index": 3, "position": (0, 0, 0), "radius": 2.5},
+        ]
+        state = self.pb.TraceState(version=self.version)
+        self.rpc.TraceUpdateNodes.return_value = state
+        result = self.client.trace_update_nodes(
+            version=self.version, updates=iter(updates), timeout_sec=14
+        )
+        self.assertIs(result, state)
+        self.assertEqual(updates[1]["position"], (0, 0, 0))
+        self.rpc.TraceUpdateNodes.assert_called_once_with(
+            self.pb.TraceUpdateNodesRequest(
+                version=self.version,
+                updates=[
+                    self.pb.TraceNodeUpdate(index=0, type=0),
+                    self.pb.TraceNodeUpdate(
+                        index=3, position=self.pb.Vec3(), radius=2.5
+                    ),
+                ],
+            ),
+            timeout=14,
+        )
+        self.client._log_rpc.assert_called_once_with(
+            "TraceUpdateNodes", {"updates": 2}, state
+        )
+
+    def test_detach_and_delete_preserve_indices_and_use_one_revision(self):
+        req = self.pb.TraceNodeIndicesRequest(version=self.version, indices=[7, 2])
+        for call, rpc in [
+            (self.client.trace_detach, self.rpc.TraceDetach),
+            (self.client.trace_delete, self.rpc.TraceDelete),
+        ]:
+            state = self.pb.TraceState(version=self.version)
+            rpc.return_value = state
+            self.assertIs(
+                call(version=self.version, indices=iter([7, 2]), timeout_sec=12), state
+            )
+            rpc.assert_called_once_with(req, timeout=12)
+
+    def test_invalid_node_batches_are_rejected_as_a_whole(self):
+        valid = {"index": 1, "type": 1}
+        invalid = [
+            [],
+            [valid, {"index": 2}],
+            [valid, {"radius": 3}],
+            [valid, {"index": 1, "position": (1, 2, 3)}],
+            [valid, {"index": 0, "radius": None}],
+        ]
+        for updates in invalid:
+            with self.assertRaises(ValueError):
+                self.client.trace_update_nodes(version=self.version, updates=updates)
+        for call in (self.client.trace_detach, self.client.trace_delete):
+            for indices in ([], [0, 0], [-1]):
+                with self.assertRaises(ValueError):
+                    call(version=self.version, indices=indices)
+        self.version.ClearField("revision")
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.client.trace_update_nodes(version=self.version, updates=[valid])
+        self.rpc.TraceUpdateNodes.assert_not_called()
+        self.rpc.TraceDelete.assert_not_called()
+        self.rpc.TraceDetach.assert_not_called()
+
     def test_reject_missing_revision_and_negative_index(self):
         args = {"image_id": 42, "target": (1, 2, 3), "radius": 1, "method": "plain"}
         with self.assertRaises(ValueError):
@@ -165,9 +533,15 @@ class SceneTracingTest(unittest.TestCase):
 
     def test_paging_keeps_revision(self):
         tree_id = self.version.tree_id
+        self.rpc.TraceGet.return_value = self.pb.TraceTree(
+            state={"version": self.version, "node_count": 3}
+        )
         self.client.trace_get(tree_id=tree_id)
         first = self.rpc.TraceGet.call_args.args[0]
         self.assertEqual(first, self.pb.TraceGetRequest(tree_id=tree_id))
+        self.client._log_rpc.assert_called_once_with(
+            "TraceGet", first, {"node_count": 3}
+        )
         with self.assertRaisesRegex(ValueError, "expected_revision"):
             self.client.trace_get(tree_id=tree_id, offset=1)
         self.client.trace_get(

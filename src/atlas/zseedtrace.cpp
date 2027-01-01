@@ -13,6 +13,8 @@
 #include "zswcpack.h"
 #include "zswcresampler.h"
 #include "ztracesettings.h"
+#include "zsysteminfo.h"
+#include <QDir>
 #include "zneutubetraceconfig.h"
 #include "zneutubetraceinteractive.h"
 #include "zneutubetracezscale.h"
@@ -139,6 +141,33 @@ struct SeededTraceAsyncResult
   return true;
 }
 
+TraceConfig
+resolveTraceConfig(const QString& traceConfigPath, bool haveAlgoConfig, const ZTraceSettings::AlgoConfig& algoCfg)
+{
+  TraceConfig cfg;
+  if (!traceConfigPath.isEmpty() && !loadTraceConfigLegacyLike(traceConfigPath, cfg)) {
+    cfg = TraceConfig{};
+  }
+  if (haveAlgoConfig) {
+    cfg.minAutoScore = algoCfg.minAutoScore;
+    cfg.minManualScore = algoCfg.minManualScore;
+    cfg.minSeedScore = algoCfg.minSeedScore;
+    cfg.min2dScore = algoCfg.min2dScore;
+    cfg.refit = algoCfg.refit;
+    cfg.spTest = algoCfg.spTest;
+    cfg.crossoverTest = algoCfg.crossoverTest;
+    cfg.tuneEnd = algoCfg.tuneEnd;
+    cfg.edgePath = algoCfg.edgePath;
+    cfg.enhanceMask = algoCfg.enhanceMask;
+    cfg.seedMethod = algoCfg.seedMethod;
+    cfg.recover = algoCfg.recover;
+    cfg.chainScreenCount = algoCfg.chainScreenCount;
+    cfg.maxEucDist = algoCfg.maxEucDist;
+  }
+
+  return cfg;
+}
+
 [[nodiscard]] SeededTraceAsyncResult runSeedTraceLegacyLike(const std::shared_ptr<ZImgPack>& imgPack,
                                                             size_t sc,
                                                             size_t t,
@@ -163,33 +192,7 @@ struct SeededTraceAsyncResult
       return res;
     }
 
-    TraceConfig cfg;
-    if (!traceConfigPath.isEmpty()) {
-      const bool ok = loadTraceConfigLegacyLike(traceConfigPath, cfg);
-      if (!ok) {
-        cfg = TraceConfig{};
-      }
-    } else {
-      cfg = TraceConfig{};
-    }
-
-    if (haveAlgoConfig) {
-      cfg.minAutoScore = algoCfg.minAutoScore;
-      cfg.minManualScore = algoCfg.minManualScore;
-      cfg.minSeedScore = algoCfg.minSeedScore;
-      cfg.min2dScore = algoCfg.min2dScore;
-      cfg.refit = algoCfg.refit;
-      cfg.spTest = algoCfg.spTest;
-      cfg.crossoverTest = algoCfg.crossoverTest;
-      cfg.tuneEnd = algoCfg.tuneEnd;
-      cfg.edgePath = algoCfg.edgePath;
-      cfg.enhanceMask = algoCfg.enhanceMask;
-      cfg.seedMethod = algoCfg.seedMethod;
-      cfg.recover = algoCfg.recover;
-      cfg.chainScreenCount = algoCfg.chainScreenCount;
-      cfg.maxEucDist = algoCfg.maxEucDist;
-    }
-
+    const auto cfg = resolveTraceConfig(traceConfigPath, haveAlgoConfig, algoCfg);
     maybeCancel(cancellationToken);
     if (hostSwcOpt.has_value()) {
       SeedTraceResult tr;
@@ -206,13 +209,9 @@ struct SeededTraceAsyncResult
           traceSeedIntoHostSwcLegacyLike(signal, hostSwcOpt->second, seed, cfg, zToXYRatio, sc, t, cancellationToken);
       }
       if (tr.swc) {
-        size_t resampledNewNodes = tr.newNodes;
-        size_t tmpNewNodes = 0;
-        if (resampleSelectedBranchInPlace(*tr.swc, &tmpNewNodes)) {
-          resampledNewNodes = tmpNewNodes;
-        }
-        res.swc = std::shared_ptr<ZSwc>(tr.swc.release());
-        res.newNodes = resampledNewNodes;
+        resampleSeedTrace(tr, true);
+        res.swc = std::move(tr.swc);
+        res.newNodes = tr.newNodes;
       }
     } else {
       SeedTraceResult tr;
@@ -228,10 +227,9 @@ struct SeededTraceAsyncResult
         tr = traceSeedNewSwcLegacyLike(signal, seed, cfg, zToXYRatio, sc, t, cancellationToken);
       }
       if (tr.swc) {
-        ZNeutubeSwcResampler resampler;
-        resampler.optimalDownsample(*tr.swc);
-        res.swc = std::shared_ptr<ZSwc>(tr.swc.release());
-        res.newNodes = res.swc ? res.swc->size() : 0;
+        resampleSeedTrace(tr, false);
+        res.swc = std::move(tr.swc);
+        res.newNodes = tr.newNodes;
       }
     }
   }
@@ -246,6 +244,27 @@ struct SeededTraceAsyncResult
 }
 
 } // namespace
+
+TraceConfig interactiveTraceConfig(const ZTraceSettings& settings)
+{
+  const auto path = QDir(ZSystemInfo::jsonDirPath()).absoluteFilePath(QStringLiteral("trace_config.json"));
+  return resolveTraceConfig(path, settings.algoConfigInitialized(), settings.algoConfig());
+}
+
+void resampleSeedTrace(SeedTraceResult& trace, bool attaching)
+{
+  CHECK(trace.swc);
+  if (attaching) {
+    size_t count = 0;
+    if (resampleSelectedBranchInPlace(*trace.swc, &count)) {
+      trace.newNodes = count;
+    }
+  } else {
+    ZNeutubeSwcResampler resampler;
+    resampler.optimalDownsample(*trace.swc);
+    trace.newNodes = trace.swc->size();
+  }
+}
 
 void initializeTracedSwcView(Z3DRenderingEngine& engine, size_t imageId, size_t treeId, const QString& swcTypeName)
 {
