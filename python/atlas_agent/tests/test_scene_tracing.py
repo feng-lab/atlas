@@ -520,6 +520,53 @@ class SceneTracingTest(unittest.TestCase):
             self.client.trace_copy_branch(**fields)
         self.rpc.TraceCopyBranch.assert_called_once()
 
+    def test_append_nodes_distinguishes_existing_and_batch_indices(self):
+        first = {"parent_index": 0, "position": (0, 1, 2), "radius": 0}
+        second = {
+            "batch_parent_index": 0,
+            "position": (3, 4, 5),
+            "radius": 1,
+            "type": 3,
+        }
+        state = self.pb.TraceState(version=self.version)
+        self.rpc.TraceAppendNodes.return_value = state
+        result = self.client.trace_append_nodes(
+            version=self.version, nodes=iter([first, second]), timeout_sec=12
+        )
+        self.assertIs(result, state)
+        self.assertEqual(first["position"], (0, 1, 2))
+        self.rpc.TraceAppendNodes.assert_called_once_with(
+            self.pb.TraceAppendNodesRequest(
+                version=self.version,
+                nodes=[
+                    self.pb.TraceAppendNode(
+                        parent_index=0, position=self.pb.Vec3(y=1, z=2), radius=0
+                    ),
+                    self.pb.TraceAppendNode(
+                        batch_parent_index=0,
+                        position=self.pb.Vec3(x=3, y=4, z=5),
+                        radius=1,
+                        type=3,
+                    ),
+                ],
+            ),
+            timeout=12,
+        )
+        self.client._log_rpc.assert_called_once_with(
+            "TraceAppendNodes", {"nodes": 2}, state
+        )
+        for nodes in (
+            [],
+            [first | second],
+            [first | {"parent_index": None}],
+            [{"parent_index": 0, "position": (1, 1, 1)}],
+            [{"parent_index": 0, "radius": 3}],
+            [{"position": (0, 0, 0), "radius": 1}],
+        ):
+            with self.assertRaises(ValueError):
+                self.client.trace_append_nodes(version=self.version, nodes=nodes)
+        self.rpc.TraceAppendNodes.assert_called_once()
+
     def test_batch_update_preserves_omitted_fields_and_zero_values(self):
         updates = [
             {"index": 0, "type": 0},

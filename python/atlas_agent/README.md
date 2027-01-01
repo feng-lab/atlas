@@ -205,6 +205,31 @@ updated = client.trace_copy_branch(
 )
 ```
 
+### Attach points from several reviewed traces
+
+Use `trace_append_nodes` when the reviewed geometry is already in memory.
+In this example a new fork attaches to an existing node, then both daughters
+start from the first point of the batch. All positions are absolute XYZ.
+
+```python
+updated = client.trace_append_nodes(
+    version=tree.state.version,
+    nodes=[
+        {"parent_index": attachment, "position": fork_xyz, "radius": 4.0},
+        {"batch_parent_index": 0, "position": left_xyz, "radius": 2.5},
+        {"batch_parent_index": 0, "position": right_xyz, "radius": 2.0},
+    ],
+)
+tree = client.trace_get(
+    tree_id=updated.version.tree_id, expected_revision=updated.version.revision
+)
+```
+
+Use exactly one parent field per point. Existing indices refer to the input
+revision. Batch indices are zero-based and can only refer to earlier points.
+Atlas checks the entire batch before editing and preserves the supplied
+geometry. Review the connecting segments first. Undo reverts the whole batch.
+
 ## Configuration
 
 The agent requires an OpenAI-compatible API key:

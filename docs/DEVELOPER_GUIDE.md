@@ -187,6 +187,8 @@ Entry Points
     packs and undo histories. Keep edits on the UI thread and validate both revisions for branch copies.
     For numerical inspection, acquire the source and its read guard on the UI thread. Keep both
     alive for the entire worker-side voxel stream, including when the image closes mid-read.
+    For reviewed additions, resolve existing parents against the pinned revision and new parents
+    against earlier entries in the same batch. Validate all links before creating an undo step.
   - `zToXYRatio = voxelSizeZ / voxelSizeXY` is explicit at the tracing API boundary. Entry points decide it once; the
     tracing stack then passes that value through consistently instead of recomputing anisotropy from signal metadata in
     inner loops.

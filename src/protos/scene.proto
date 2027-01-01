@@ -262,6 +262,7 @@ service Scene {
   rpc TraceConnect(TraceConnectRequest) returns (TraceState);
   rpc TraceDuplicate(TraceDuplicateRequest) returns (TraceState);
   rpc TraceCopyBranch(TraceCopyBranchRequest) returns (TraceState);
+  rpc TraceAppendNodes(TraceAppendNodesRequest) returns (TraceState);
   rpc TraceUpdateNodes(TraceUpdateNodesRequest) returns (TraceState);
   rpc TraceDetach(TraceNodeIndicesRequest) returns (TraceState);
   rpc TraceDelete(TraceNodeIndicesRequest) returns (TraceState);
@@ -1054,6 +1055,23 @@ message TraceCopyBranchRequest
   optional uint64 parent_index = 2;
   TraceVersion donor_version = 3;
   optional uint64 root_index = 4; // includes this node and all descendants
+}
+
+// Attach reviewed geometry in one undo step. Choose exactly one parent
+// for each point. Batch indices do not become permanent tree indices.
+message TraceAppendNode
+{
+  optional uint64 parent_index = 1; // Existing node in the pinned revision.
+  optional uint64 batch_parent_index = 2; // Earlier node in this request.
+  Vec3 position = 3;
+  optional double radius = 4;
+  int64 type = 5;
+}
+
+message TraceAppendNodesRequest
+{
+  TraceVersion version = 1;
+  repeated TraceAppendNode nodes = 2;
 }
 
 // Absolute node values. Omitted fields retain their previous values.

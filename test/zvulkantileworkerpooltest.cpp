@@ -110,6 +110,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <span>
@@ -5083,6 +5084,45 @@ TEST(Z3DGeometryTest, VulkanQueuedSwcScrubAndKeyCapture)
     GTEST_SKIP() << "Set ATLAS_ENABLE_VULKAN_SMOKE_TEST=1 to run the SWC timeline smoke";
   }
   runQueuedSwcAnimationSmoke(RenderBackend::Vulkan);
+}
+
+TEST(Z3DGeometryTest, SwcAppendKeepsIdsAndSelectionAcrossForkUndo)
+{
+  auto app = makeSmokeTestApplicationIfNeeded();
+  ZDoc doc;
+  ZSwc swc;
+  auto root = swc.appendRoot(SwcNode(1, 0, 0, 0, 0, 1, -1));
+  swc.appendChild(root, SwcNode(std::numeric_limits<int64_t>::max(), 0, 1, 0, 0, 1, 1));
+  const auto id = doc.swcDoc().addUnsavedTrace(std::move(swc));
+  auto& pack = doc.swcDoc().swcPack(id);
+  pack.setLocked(false);
+  ASSERT_EQ(pack.decomposedNodes().size(), 2u);
+  pack.setSelectedNodes({pack.decomposedNodes()[1]});
+  const SwcNode point(0, 0, 2, 1, 0, 1);
+  pack.appendNodes({
+    {0, point},
+    {2, point},
+    {1, point},
+    {2, point}
+  });
+  ASSERT_EQ(pack.undoStack()->count(), 1);
+  const auto verify = [&] {
+    ASSERT_EQ(pack.decomposedNodes().size(), 6u);
+    std::set<int64_t> ids;
+    for (auto it = pack.swc().begin(); it != pack.swc().end(); ++it) {
+      EXPECT_GT(it->id, 0);
+      EXPECT_TRUE(ids.insert(it->id).second);
+      EXPECT_EQ(it->parentID, ZSwc::parentID(it));
+    }
+    EXPECT_EQ(pack.swc().begin()->id, 1);
+    ASSERT_EQ(pack.selectedNodes().size(), 1u);
+    EXPECT_EQ((*pack.selectedNodes().begin())->id, std::numeric_limits<int64_t>::max());
+  };
+  verify();
+  pack.undoStack()->undo();
+  ASSERT_EQ(pack.decomposedNodes().size(), 2u);
+  pack.undoStack()->redo();
+  verify();
 }
 
 TEST(Z3DGeometryTest, SwcExtensionPreviewPreservesSelectionAndMatchesGui)

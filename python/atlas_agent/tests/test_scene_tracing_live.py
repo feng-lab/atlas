@@ -459,6 +459,94 @@ class LiveTracingTest(unittest.TestCase):
             client.trace_get(tree_id=added.version.tree_id).nodes, result.nodes
         )
 
+    def test_append_reviewed_fork(self):
+        client, image, owned, _ = self.load_fixture(write_tubes)
+        state = client.trace_create(image_id=image, soma=(32, 4, 16), radius=6)
+        tree_id = state.version.tree_id
+        owned.append(tree_id)
+        before = client.trace_get(tree_id=tree_id)
+        first = {"parent_index": 0, "position": (31, 8, 16), "radius": 3}
+        child = {"batch_parent_index": 0, "position": (28, 12, 16), "radius": 2}
+        # A late failure must leave the full tree, revision and undo history intact.
+        for bad in (
+            {"parent_index": 1},
+            {"batch_parent_index": 1},
+            {"batch_parent_index": 2},
+            {"position": (64, 12, 16)},
+            {"position": (32, float("nan"), 16)},
+            {"radius": -1},
+            {"radius": float("inf")},
+            {"type": -1},
+            {"type": 2**31},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(grpc.RpcError) as failure:
+                    client.trace_append_nodes(
+                        version=state.version,
+                        nodes=[
+                            first,
+                            first | bad if "parent_index" in bad else child | bad,
+                        ],
+                    )
+                self.assertIn(
+                    failure.exception.code(),
+                    (grpc.StatusCode.OUT_OF_RANGE, grpc.StatusCode.INVALID_ARGUMENT),
+                )
+                self.assertEqual(client.trace_get(tree_id=tree_id), before)
+
+        # A raw caller must not be able to omit the parent or radius, or
+        # supply both parent namespaces and let the server guess.
+        for bad in (
+            {"position": {}, "radius": 1},
+            {"parent_index": 0, "position": {}},
+            {"parent_index": 0, "radius": 1},
+            {"parent_index": 0, "batch_parent_index": 0, "position": {}, "radius": 1},
+        ):
+            with self.assertRaises(grpc.RpcError) as failure:
+                client._trace_rpc(
+                    "TraceAppendNodes", 10, version=state.version, nodes=[bad]
+                )
+            self.assertEqual(failure.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+            self.assertEqual(client.trace_get(tree_id=tree_id), before)
+
+        nodes = [
+            first,
+            child,
+            first | {"position": (40, 8, 16), "radius": 0},
+            child | {"position": (36, 12, 16), "type": 2},
+            {"batch_parent_index": 1, "position": (24, 16, 16), "radius": 1},
+        ]
+        added = client.trace_append_nodes(version=state.version, nodes=nodes)
+        result = client.trace_get(tree_id=tree_id)
+        self.assertEqual(added.node_count, 6)
+        self.assertEqual(added, result.state)
+        self.assertEqual(
+            {
+                (
+                    result.nodes[n.parent_index].point.position.x,
+                    n.point.position.x,
+                    n.point.radius,
+                    n.point.type,
+                )
+                for n in result.nodes
+                if n.HasField("parent_index")
+            },
+            {
+                (32, 31, 3, 0),
+                (31, 28, 2, 0),
+                (32, 40, 0, 0),
+                (31, 36, 2, 2),
+                (28, 24, 1, 0),
+            },
+        )
+        with self.assertRaises(grpc.RpcError) as stale:
+            client.trace_append_nodes(version=state.version, nodes=nodes)
+        self.assertEqual(stale.exception.code(), grpc.StatusCode.ABORTED)
+        undone = client.trace_history(version=added.version, action="undo")
+        self.assertEqual(client.trace_get(tree_id=tree_id).nodes, before.nodes)
+        client.trace_history(version=undone.version, action="redo")
+        self.assertEqual(client.trace_get(tree_id=tree_id).nodes, result.nodes)
+
     def test_batch_edits_and_soma(self):
         client, image, owned, _ = self.load_fixture(write_tubes)
         state = client.trace_create(image_id=image, soma=(32, 4, 16), radius=6)

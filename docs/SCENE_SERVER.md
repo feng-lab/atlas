@@ -318,6 +318,12 @@ step. Refresh indices before further edits.
 - `TraceDetach` removes each listed node's incoming edge. The nodes become roots.
 - `TraceDelete` removes only the listed nodes. Surviving children of deleted
   parents become roots. Review changes involving branch points carefully.
+- `TraceAppendNodes` attaches reviewed points without running the fitter.
+  Each needs a position, nonnegative radius and exactly one parent.
+  `parent_index` addresses the destination revision. `batch_parent_index`
+  addresses an earlier point in this request, starting at zero. Type defaults
+  to zero. Invalid entries reject the entire request. For imported trees
+  without an associated image, check the coordinate frame and bounds yourself.
 - `TraceCopyBranch` copies the donor's `root_index` and **all descendants** under
   the destination's `parent_index`. Supply both `donor_version` and `version`.
   The donor is unchanged. Inspect branch direction and the straight connecting

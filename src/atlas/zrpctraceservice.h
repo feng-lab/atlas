@@ -22,6 +22,8 @@ protected:
 
 private:
   grpc::Status
+  TraceAppendNodes(grpc::ServerContext*, const atlas::rpc::TraceAppendNodesRequest*, atlas::rpc::TraceState*) override;
+  grpc::Status
   TraceCopyBranch(grpc::ServerContext*, const atlas::rpc::TraceCopyBranchRequest*, atlas::rpc::TraceState*) override;
   grpc::Status
   TraceCapture(grpc::ServerContext*, const atlas::rpc::TraceCaptureRequest*, atlas::rpc::TraceFrame*) override;

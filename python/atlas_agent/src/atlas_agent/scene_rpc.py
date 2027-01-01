@@ -1354,6 +1354,8 @@ class SceneClient:
             summary = {"points": len(resp.chain)}
         elif name == "TraceGet":
             summary = {"node_count": resp.state.node_count}
+        if name == "TraceAppendNodes":
+            req = {"nodes": len(req.nodes)}
         if name == "TraceUpdateNodes":
             req = {"updates": len(req.updates)}
         self._log_rpc(name, req, summary)
@@ -1796,6 +1798,38 @@ class SceneClient:
             parent_index=parent_index,
             donor_version=donor_version,
             root_index=root_index,
+        )
+
+    def trace_append_nodes(
+        self,
+        *,
+        version: Any,
+        nodes: Iterable[dict[str, Any]],
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> Any:
+        """Attach reviewed points as one undoable edit, without refitting.
+
+        Each node needs position (XYZ), radius, and either parent_index in
+        the given revision or batch_parent_index in the preceding entries
+        of this batch. Type defaults to 0. Read the tree again after editing.
+        """
+        batch = []
+        for node in nodes:
+            fields = dict(node)
+            if ("parent_index" in fields) == ("batch_parent_index" in fields):
+                raise ValueError("Specify exactly one existing or batch parent")
+            if (
+                "position" not in fields
+                or "radius" not in fields
+                or any(value is None for value in fields.values())
+            ):
+                raise ValueError("Each new node needs a parent, position and radius")
+            fields["position"] = _trace_position(fields["position"])
+            batch.append(fields)
+        if not batch:
+            raise ValueError("Specify at least one new node")
+        return self._trace_rpc(
+            "TraceAppendNodes", timeout_sec, version=version, nodes=batch
         )
 
     def trace_update_nodes(

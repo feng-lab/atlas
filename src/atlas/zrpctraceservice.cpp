@@ -164,6 +164,15 @@ bool validPoint(const ZImgInfo& info, const glm::dvec3& p, double radius, bool a
          std::max(dims.x, dims.y) + 2 * radius + 3 <= std::numeric_limits<int>::max();
 }
 
+bool validEditGeometry(const glm::dvec3& pos, double radius, const std::shared_ptr<const ZImgPack>& image)
+{
+  // The editor permits zero radius. Keep the SWC bounding box representable
+  // in integer coordinates even for standalone trees without an image.
+  const double extent = std::numeric_limits<int>::max() - std::max(0.5, radius);
+  return radius >= 0 && glm::all(glm::lessThanEqual(glm::abs(pos), glm::dvec3(extent))) &&
+         (!image || validPoint(image->imgInfo(), pos, radius, true));
+}
+
 void writePoint(rpc::TracePoint& dest, const SwcNode& n)
 {
   writeXYZ(*dest.mutable_position(), {n.x, n.y, n.z});
@@ -1326,6 +1335,49 @@ Status ZRpcTraceService::TraceCopyBranch(grpc::ServerContext* context,
   });
 }
 
+Status ZRpcTraceService::TraceAppendNodes(grpc::ServerContext* context,
+                                          const rpc::TraceAppendNodesRequest* req,
+                                          rpc::TraceState* reply)
+{
+  CHECK(req);
+  if (req->nodes().empty()) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify at least one new node"};
+  }
+  return onUi(uiDispatcher(), context, reply, [r = *req](ZMainWindow& w, rpc::TraceState& out) {
+    return editTree(*w.doc(), r.version(), [&](ZSwcPack& tree, TraceSession& session) -> Status {
+      const auto image = session.image.lock();
+      if (session.source && !image) {
+        return {StatusCode::FAILED_PRECONDITION, "Tracing image is no longer available"};
+      }
+      const size_t count = tree.decomposedNodes().size();
+      std::vector<std::pair<size_t, SwcNode>> additions;
+      additions.reserve(r.nodes_size());
+      for (const auto& n : r.nodes()) {
+        if (n.has_parent_index() == n.has_batch_parent_index()) {
+          return {StatusCode::INVALID_ARGUMENT, "Specify exactly one existing or batch parent"};
+        }
+        // Every path through new parents must terminate at an existing node.
+        if ((n.has_parent_index() && n.parent_index() >= count) ||
+            (n.has_batch_parent_index() && n.batch_parent_index() >= additions.size())) {
+          return {StatusCode::OUT_OF_RANGE, "Parent must be an existing node or an earlier batch node"};
+        }
+        const auto pos = xyz(n.position());
+        if (!n.has_position() || !n.has_radius() || !validEditGeometry(pos, n.radius(), image)) {
+          return {StatusCode::INVALID_ARGUMENT, "Invalid SWC position or radius"};
+        }
+        if (n.type() < 0 || n.type() > std::numeric_limits<int>::max()) {
+          return {StatusCode::INVALID_ARGUMENT, "SWC type outside the editor range"};
+        }
+        const size_t parent = n.has_parent_index() ? n.parent_index() : count + n.batch_parent_index();
+        additions.emplace_back(parent, SwcNode(0, n.type(), pos.x, pos.y, pos.z, n.radius()));
+      }
+      tree.appendNodes(additions);
+      writeState(out, tree, r.version().tree_id());
+      return Status::OK;
+    });
+  });
+}
+
 Status ZRpcTraceService::TraceUpdateNodes(grpc::ServerContext* context,
                                           const rpc::TraceUpdateNodesRequest* req,
                                           rpc::TraceState* reply)
@@ -1367,16 +1419,9 @@ Status ZRpcTraceService::TraceUpdateNodes(grpc::ServerContext* context,
         if (u.has_radius()) {
           value.radius = u.radius();
         }
-        if (u.has_position() || u.has_radius()) {
-          // The SWC editor permits zero radius. Fitting from such a node
-          // still requires setting a positive radius first.
-          const glm::dvec3 pos(value.x, value.y, value.z);
-          // Keep the SWC bounding box representable in integer coordinates.
-          const double extent = std::numeric_limits<int>::max() - std::max(0.5, value.radius);
-          if (!(value.radius >= 0) || !glm::all(glm::lessThanEqual(glm::abs(pos), glm::dvec3(extent))) ||
-              (image && !validPoint(image->imgInfo(), pos, value.radius, true))) {
-            return {StatusCode::INVALID_ARGUMENT, "Invalid SWC position or radius"};
-          }
+        if ((u.has_position() || u.has_radius()) &&
+            !validEditGeometry({value.x, value.y, value.z}, value.radius, image)) {
+          return {StatusCode::INVALID_ARGUMENT, "Invalid SWC position or radius"};
         }
       }
       tree.updateNodes(changes, QStringLiteral("Edit SWC nodes"));

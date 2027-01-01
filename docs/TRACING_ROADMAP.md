@@ -376,6 +376,23 @@ to compare adjacent ridges and widths along the entire path. Inspect joins
 separately from shaft fits. The two can have very different image support,
 especially in saturated regions. Keep estimated depth calibration explicit.
 
+### Keep competing attachments separate
+
+Three further sites in that partial tree were reviewed independently,
+using seed trials both with and without the host. The reviewers froze their
+branches before comparison. On one daughter, two crossing fibers were
+separable in depth and the resulting fork agreed with the human grouping.
+At another site, the higher of two northern arms was traced back to a
+western branch. The annotation instead connects both northern arms. The
+cores blend near the proposed joint and the image supports both paths.
+
+Reattaching the higher arm on a separate, reference-informed copy changed
+whole-tree centerline F1 by less than 0.0005 at five XY units with estimated
+depth weighting. The two choices changed which distal branches share a
+stem. Record this uncertainty even if the centerline scores look equivalent.
+Use [a batch edit](../python/atlas_agent/README.md#attach-points-from-several-reviewed-traces)
+on each working copy to keep the alternatives independently reviewable.
+
 ### Next evaluation
 
 On the 12 development stacks, specify the start and target before each run.

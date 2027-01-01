@@ -172,6 +172,9 @@ public:
   void rerootComponent(ZSwc::SwcTreeNode node);
   void copyBranch(ZSwc::SwcTreeNode parent, const ZSwc& donor, ZSwc::SwcTreeNode root);
 
+  // Parents index the original decomposed nodes followed by earlier additions.
+  void appendNodes(const std::vector<std::pair<size_t, SwcNode>>& additions);
+
   // Each batch is one undo step. Inputs refer to the current tree before the edit.
   void updateNodes(const std::vector<std::pair<ZSwc::SwcTreeNode, SwcNode>>& updates, const QString& description);
   void detachNodes(const std::vector<ZSwc::SwcTreeNode>& children);

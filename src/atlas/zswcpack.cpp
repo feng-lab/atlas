@@ -767,6 +767,36 @@ bool ZSwcPack::connectComponents(ZSwc::SwcTreeNode parent, ZSwc::SwcTreeNode chi
   return true;
 }
 
+void ZSwcPack::appendNodes(const std::vector<std::pair<size_t, SwcNode>>& additions)
+{
+  CHECK(!additions.empty());
+  ZSwc before = m_swc;
+  // Traversal indices can move as we add siblings. Keep the original
+  // handles until the undo command refreshes the derived data.
+  auto nodes = m_decomposedNodes;
+  nodes.reserve(nodes.size() + additions.size());
+  // The tree view displays raw SWC IDs. Use free positive IDs without
+  // renumbering existing nodes or overflowing a sparse imported ID.
+  std::vector<bool> used(nodes.size() + additions.size() + 1);
+  for (const auto& n : nodes) {
+    if (n->id > 0 && static_cast<size_t>(n->id) < used.size()) {
+      used[n->id] = true;
+    }
+  }
+  size_t id = 1;
+  for (const auto& [parent, node] : additions) {
+    CHECK_LT(parent, nodes.size());
+    while (used[id]) {
+      ++id;
+    }
+    const auto added = m_swc.appendChild(nodes[parent], node);
+    added->id = id++;
+    added->parentID = nodes[parent]->id;
+    nodes.push_back(added);
+  }
+  m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Append SWC nodes"), *this, before));
+}
+
 void ZSwcPack::copyBranch(ZSwc::SwcTreeNode parent, const ZSwc& donor, ZSwc::SwcTreeNode root)
 {
   CHECK_NE(&donor, &m_swc);
