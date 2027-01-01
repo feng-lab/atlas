@@ -248,6 +248,7 @@ service Scene {
   rpc TraceCapture(TraceCaptureRequest) returns (TraceFrame);
   rpc TracePick(TracePickRequest) returns (TracePeaks);
   rpc TraceInspect(TraceInspectRequest) returns (TraceInspection);
+  rpc TraceVoxels(TraceVoxelsRequest) returns (stream TraceVoxelChunk);
   rpc TraceProbe(TraceProbeRequest) returns (TracePeaks);
   rpc TraceCreate(TraceCreateRequest) returns (TraceState);
   rpc TraceGet(TraceGetRequest) returns (TraceTree);
@@ -853,6 +854,32 @@ message TraceInspection
   bytes xy_png = 8;
   bytes xz_png = 9;
   bytes yz_png = 10;
+}
+
+// Exact base-level region, independent of display range, current view or paging.
+message TraceVoxelsRequest
+{
+  TraceSource source = 1;
+  Vec3 origin = 2; // First voxel, nonnegative integer XYZ.
+  Vec3 size = 3; // Positive integer XYZ. The entire box must be in bounds.
+}
+
+message TraceVoxelChunk
+{
+  enum Scalar
+  {
+    UNKNOWN = 0;
+    U8 = 1;
+    U16 = 2;
+    F32 = 3;
+    F64 = 4;
+  }
+  Vec3 volume_size = 1; // Full source dimensions, in voxels.
+  Vec3 spacing = 2;
+  Scalar scalar = 3;
+  // Concatenate in stream order. Little-endian, X fastest, then Y, then Z.
+  // Chunks can divide a row but never divide one scalar.
+  bytes data = 4;
 }
 
 message TraceProbeRequest

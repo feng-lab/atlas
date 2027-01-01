@@ -21,6 +21,7 @@
 #include "ztraceinspection.h"
 #include "z3dtraceview.h"
 #include <QBuffer>
+#include <QtEndian>
 #include <QImage>
 #include <QPainter>
 #include <QUuid>
@@ -580,6 +581,86 @@ Status ZRpcTraceService::TraceInspect(grpc::ServerContext* context,
     return {context->IsCancelled() ? StatusCode::CANCELLED : StatusCode::INVALID_ARGUMENT, e.what()};
   }
   return Status::OK;
+}
+
+Status ZRpcTraceService::TraceVoxels(grpc::ServerContext* context,
+                                     const rpc::TraceVoxelsRequest* req,
+                                     grpc::ServerWriter<rpc::TraceVoxelChunk>* writer)
+{
+  CHECK(req);
+  CHECK(writer);
+  if (!req->has_origin() || !indexTriple(req->origin()) || !indexTriple(req->size()) ||
+      glm::any(glm::lessThanEqual(xyz(req->size()), glm::dvec3(0)))) {
+    return {StatusCode::INVALID_ARGUMENT, "Expected a nonnegative integer origin and positive integer size"};
+  }
+
+  // Pin the same source across the whole stream, including disk-backed reads.
+  VoxelRead job;
+  auto status = onUi(uiDispatcher(), context, &job, [source = req->source()](ZMainWindow& w, VoxelRead& out) {
+    return prepareRead(*w.doc(), source, out);
+  });
+  if (!status.ok()) {
+    return status;
+  }
+  const auto& volume = *job.volume;
+  const glm::dvec3 extent(volume.width(), volume.height(), volume.depth());
+  const auto end = xyz(req->origin()) + xyz(req->size());
+  if (glm::any(glm::greaterThan(end, extent))) {
+    return {StatusCode::OUT_OF_RANGE, "Requested voxel box extends outside the image"};
+  }
+  const glm::ivec3 lo(xyz(req->origin()));
+  const glm::ivec3 hi(end);
+  rpc::TraceVoxelChunk chunk;
+  writeXYZ(*chunk.mutable_volume_size(), extent);
+  writeXYZ(*chunk.mutable_spacing(), {volume.voxelSizeX(), volume.voxelSizeY(), volume.voxelSizeZ()});
+
+  // Leave room for metadata and framing. Bound each message independently
+  // of the requested box so neither the volume nor even a row must fit.
+  constexpr size_t chunkBytes = GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH / 2;
+  auto send = [&]<typename T>(rpc::TraceVoxelChunk::Scalar scalar) -> Status {
+    static_assert(chunkBytes > 0 && chunkBytes % sizeof(T) == 0);
+    chunk.set_scalar(scalar);
+    auto& data = *chunk.mutable_data();
+    for (int z = lo.z; z < hi.z; ++z) {
+      for (int y = lo.y; y < hi.y; ++y) {
+        for (int x = lo.x; x < hi.x;) {
+          if (context->IsCancelled()) {
+            return Status::CANCELLED;
+          }
+          const size_t count = std::min<size_t>(hi.x - x, (chunkBytes - data.size()) / sizeof(T));
+          const size_t start = data.size();
+          data.resize(start + count * sizeof(T));
+          for (size_t i = 0; i < count; ++i, ++x) {
+            qToLittleEndian(static_cast<T>(volume.valueAsDouble(x, y, z)), data.data() + start + i * sizeof(T));
+          }
+          if (data.size() == chunkBytes) {
+            if (!writer->Write(chunk)) {
+              return Status::CANCELLED;
+            }
+            data.clear();
+          }
+        }
+      }
+    }
+    return data.empty() || writer->Write(chunk) ? Status::OK : Status::CANCELLED;
+  };
+  using Chunk = rpc::TraceVoxelChunk;
+  try {
+    switch (volume.valueType()) {
+      case ZVoxelValueType::Uint8:
+        return send.operator()<quint8>(Chunk::U8);
+      case ZVoxelValueType::Uint16:
+        return send.operator()<quint16>(Chunk::U16);
+      case ZVoxelValueType::Float32:
+        return send.operator()<float>(Chunk::F32);
+      case ZVoxelValueType::Float64:
+        return send.operator()<double>(Chunk::F64);
+    }
+  }
+  catch (const ZException& e) {
+    return {StatusCode::INTERNAL, e.what()};
+  }
+  return {StatusCode::UNIMPLEMENTED, "Unsupported tracing voxel type"};
 }
 
 Status

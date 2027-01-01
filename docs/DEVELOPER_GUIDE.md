@@ -185,6 +185,8 @@ Entry Points
     branch with its source and host revision so acceptance can apply the reviewed geometry without refitting.
     Read-only evaluations leave proposal batches alone. Duplicate SWCs share the image and have distinct
     packs and undo histories. Keep edits on the UI thread and validate both revisions for branch copies.
+    For numerical inspection, acquire the source and its read guard on the UI thread. Keep both
+    alive for the entire worker-side voxel stream, including when the image closes mid-read.
   - `zToXYRatio = voxelSizeZ / voxelSizeXY` is explicit at the tracing API boundary. Entry points decide it once; the
     tracing stack then passes that value through consistently instead of recomputing anisotropy from signal metadata in
     inner loops.

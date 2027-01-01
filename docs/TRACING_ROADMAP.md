@@ -354,12 +354,29 @@ take this route and have identical local coordinates. Centerline F1 moved
 by less than 0.0005 at two voxels despite the change in attachment. Keep
 the frozen agent output separate from this reference-informed trial.
 
-### Next evaluation
+### Check the whole partial tree
 
-Test whether an image-only worker can detect a missing daughter and recover
-the fork without being given the disputed region. Include nearby unrelated
-fibers and review the full path between checkpoints. A candidate can hit
-both checkpoints while switching tracks in between.
+A second reviewer received the real stack and the 803-node partial SWC
+without a location hint or reference. The reviewer ranked the known switch
+first among 17 sites. The original path jumped between ridges near nodes
+63–65. At the same XY position the two intensity peaks were three Z planes
+apart. The proposed fork kept 802 source positions and continued both arms.
+
+After freezing the ranking and fork, we compared two additional daughter
+sketches at nodes 282 and 480 with the image and the human trace. Both
+followed distinct paths missing from the partial tree. A separate 902-node
+copy combined the three proposals using the reviewed attachment points.
+The corresponding three branch groupings agreed with the reference across
+seven matching tolerances and three depth weightings. The exact split
+locations and radii remain uncertain. Agreement on these groupings says
+little about the rest of the neuron.
+
+Use [numerical sections](../python/atlas_agent/README.md#inspect-a-branch-numerically)
+to compare adjacent ridges and widths along the entire path. Inspect joins
+separately from shaft fits. The two can have very different image support,
+especially in saturated regions. Keep estimated depth calibration explicit.
+
+### Next evaluation
 
 On the 12 development stacks, specify the start and target before each run.
 Allow additional seed trials and review where candidates disagree. Freeze the

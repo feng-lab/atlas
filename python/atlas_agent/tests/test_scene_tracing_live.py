@@ -2,6 +2,7 @@
 
 import math
 import os
+import random
 import struct
 import unittest
 from collections import Counter
@@ -175,6 +176,42 @@ class LiveTracingTest(unittest.TestCase):
         (image,) = owned
         return client, image, owned, work
 
+    def test_voxel_stream(self):
+        # A channel larger than the default gRPC message limit, with chunks
+        # crossing row boundaries. Each axis and both bytes matter.
+        w, h, d = 257, 259, 33
+        data = random.Random(123).randbytes(2 * w * h * d)
+
+        def write(path):
+            header = b"raw_image_stack_by_hpengL" + struct.pack("<H4I", 2, w, h, d, 2)
+            path.write_bytes(header + bytes(len(data)) + data)
+
+        client, image, _, _ = self.load_fixture(write)
+        block = client.trace_voxels(
+            image_id=image, channel=1, origin=(0, 0, 0), size=(w, h, d)
+        )
+        self.assertEqual(block.volume_size, (w, h, d))
+        self.assertEqual(block.dtype, "<u2")
+        self.assertEqual(block.data, data)
+        end = {"image_id": image, "origin": (w - 3, h - 2, d - 1), "size": (3, 2, 1)}
+        self.assertEqual(client.trace_voxels(**end).data, bytes(12))
+        self.assertEqual(
+            client.trace_voxels(**end, channel=1).data,
+            data[-2 * w - 6 : -2 * w] + data[-6:],
+        )
+        for override, status in (
+            ({"size": (4, 2, 1)}, grpc.StatusCode.OUT_OF_RANGE),
+            ({"size": (0, 2, 1)}, grpc.StatusCode.INVALID_ARGUMENT),
+            ({"origin": (-1, 0, 0)}, grpc.StatusCode.INVALID_ARGUMENT),
+            ({"origin": (0, 0.5, 0)}, grpc.StatusCode.INVALID_ARGUMENT),
+            ({"channel": 2}, grpc.StatusCode.INVALID_ARGUMENT),
+            ({"time": 1}, grpc.StatusCode.INVALID_ARGUMENT),
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(grpc.RpcError) as failure:
+                    client.trace_voxels(**(end | override))
+                self.assertEqual(failure.exception.code(), status)
+
     def test_seed_candidates(self):
         client, image, owned, _ = self.load_fixture(write_tubes)
         source = {"image_id": image}
@@ -225,6 +262,8 @@ class LiveTracingTest(unittest.TestCase):
                 all(abs(n.position.z - xyz[2]) < 2 for n in candidate.chain)
             )
 
+        block = client.trace_voxels(**source, origin=first, size=(1, 1, 1))
+        self.assertEqual((block.dtype, block.data), ("u1", bytes([240])))
         review = dict(**source, center=first, radius=(12, 50, 5), slab_radius=(2, 2, 2))
         self.assertNotEqual(
             client.trace_inspect(**review, proposal=candidates[0]).xy_png,

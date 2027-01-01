@@ -245,6 +245,15 @@ share an intensity window. Set it explicitly to compare different regions. Reque
 smaller regions if the three planes exceed 4,194,304 pixels combined or the encoded
 reply exceeds the gRPC receive limit.
 
+Use `TraceVoxels` for numerical inspection. Supply a source, a nonnegative
+integer XYZ origin and positive integer XYZ size. The entire box must fit
+in the base image. The server streams one channel and time point in source
+intensity units. Each chunk repeats the full XYZ dimensions, spacing and
+scalar type. Concatenate the bytes in order, with X varying fastest, then
+Y and Z. Scalars are little-endian unsigned 8- or 16-bit integers or 32-
+or 64-bit floats. A row can span chunks. Discard partial data on any RPC
+error. Reading a region leaves the camera and pending proposals intact.
+
 1. `TraceProbe` returns local maxima strictly above the raw intensity threshold along
    a segment, in traversal order. Equal consecutive samples give one midpoint.
    Inspect multiple peaks in another view before choosing a depth at a crossing.

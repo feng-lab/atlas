@@ -77,6 +77,33 @@ before reusing node indices. For paged reads, pass `limit` and pin every later
 `offset` to the first page's revision with `expected_revision`. SWC export accepts
 a complete snapshot and creates a new file, leaving existing files untouched.
 
+### Inspect a branch numerically
+
+Read the original intensity values around an ordered path. Specify the
+box in absolute XYZ coordinates, with enough margin for oblique sections.
+The entire box must fit in the image and in client memory. The returned
+`TraceVoxelBlock` exposes raw bytes and metadata without NumPy.
+
+With NumPy installed, sample perpendicular sections at the path points.
+
+```python
+from atlas_agent.trace_sections import sample_trace_sections
+
+block = client.trace_voxels(**source, origin=origin_xyz, size=size_xyz)
+values, xyz = sample_trace_sections(
+    block.as_numpy(), path_xyz, origin_xyz=block.origin,
+    spacing_xyz=block.spacing, half_width=12, step=block.spacing[0],
+)
+# Center intensity and absolute position at the first path point.
+print(values[0, 12, 12], xyz[0, 12, 12])
+```
+
+The array indexes voxels as `[z, y, x]`. Give at least two distinct XYZ
+points along one path. Section pixels use trilinear interpolation and
+return NaN outside the block. Keep the matching XYZ grid to locate
+competing peaks. The step and voxel spacing must use the same units.
+Check calibration before drawing conclusions about widths or angles.
+
 ### Trace from a seed
 
 Use `client.trace_seed_preview(**source, seed=seed_xyz)` to preview a branch

@@ -1,0 +1,123 @@
+"""Optional NumPy sampling for read-only inspection of an ordered SWC path."""
+
+import numpy as np
+from numpy.typing import ArrayLike
+
+
+def _section_axes(path, spacing):
+    """Transport a pair of in-plane unit vectors along the physical path."""
+    previous = None
+    for i, point in enumerate(path):
+        before = path[max(i - 1, 0)]
+        after = path[min(i + 1, len(path) - 1)]
+        # At an exact turnaround the centered difference vanishes.
+        direction = point - before if np.array_equal(before, after) else after - before
+        normal = direction * spacing
+        length = np.hypot.reduce(normal)
+        if not np.isfinite(length) or length == 0:
+            raise ValueError("Cannot represent the physical direction at this point")
+        normal /= length
+        if previous is None:
+            # Choose a reproducible initial orientation even for a reversed line.
+            if normal[np.argmax(abs(normal))] < 0:
+                normal = -normal
+            column = np.eye(3)[np.argmin(abs(normal))]
+        else:
+            # Either normal defines the same plane. Choose the shorter rotation
+            # and transport the column by reflecting it across the bisector.
+            if previous @ normal < 0:
+                normal = -normal
+            bisector = previous + normal
+            column = column - 2 * (column @ bisector) / (bisector @ bisector) * bisector
+        row = np.cross(normal, column)
+        row /= np.linalg.norm(row)
+        column = np.cross(row, normal)
+        yield column, row
+        previous = normal
+
+
+def _trilinear(volume, local_xyz):
+    inside = np.all(
+        (local_xyz >= 0) & (local_xyz <= np.array(volume.shape[::-1]) - 1), axis=-1
+    )
+    positions = local_xyz[inside]
+    low = np.floor(positions).astype(np.intp)
+    # Ceil keeps exact samples on the last voxel and works for singleton axes.
+    x1, y1, z1 = np.ceil(positions).astype(np.intp).T
+    x0, y0, z0 = low.T
+    fx, fy, fz = (positions - low).T
+
+    def line(z, y):
+        return (1 - fx) * volume[z, y, x0] + fx * volume[z, y, x1]
+
+    def plane(z):
+        return (1 - fy) * line(z, y0) + fy * line(z, y1)
+
+    result = np.full(inside.shape, np.nan)
+    result[inside] = (1 - fz) * plane(z0) + fz * plane(z1)
+    return result
+
+
+def sample_trace_sections(
+    volume_zyx: np.ndarray,
+    points_xyz: ArrayLike,
+    *,
+    origin_xyz: ArrayLike,
+    spacing_xyz: ArrayLike,
+    half_width: int,
+    step: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample a transverse square at every supplied point of an ordered path.
+
+    Points and the center of volume_zyx[0, 0, 0] (origin_xyz) are absolute XYZ
+    base-voxel coordinates. spacing_xyz gives the physical length of one voxel
+    along each axis. step is the pixel pitch in those same physical units.
+
+    Return float64 values[point, row, column] and matching absolute xyz[..., 3].
+    The center pixel is [half_width, half_width]. Samples outside the voxel
+    centers of the block have NaN values and retain their requested positions.
+
+    The plane is perpendicular to the chord between adjacent distinct points.
+    Endpoints use one segment. At an exact reversal use the incoming segment.
+    Each plane follows the preceding frame by the shorter rotation, so reversing
+    direction does not flip the image. Consecutive repeats get identical sections.
+    Two distinct points are required.
+    """
+    volume = np.asarray(volume_zyx)
+    if volume.ndim != 3 or not volume.size or volume.dtype.kind not in "iuf":
+        raise ValueError("volume_zyx must be a nonempty real numeric 3D array")
+    points = np.asarray(points_xyz, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all():
+        raise ValueError("points_xyz must be a finite N by 3 array")
+    origin = np.asarray(origin_xyz, dtype=float)
+    if origin.shape != (3,) or not np.isfinite(origin).all():
+        raise ValueError("origin_xyz must contain three finite values")
+    spacing = np.asarray(spacing_xyz, dtype=float)
+    if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0):
+        raise ValueError("spacing_xyz must contain three finite positive values")
+    if type(half_width) is not int or half_width < 0:
+        raise ValueError("half_width must be a nonnegative integer")
+    step = np.asarray(step)
+    if step.ndim or step.dtype.kind not in "iuf" or not np.isfinite(step) or step <= 0:
+        raise ValueError("step must be finite and positive")
+
+    # Work once per run of identical points and broadcast back to its input slots.
+    starts = np.flatnonzero(np.any(points[1:] != points[:-1], axis=1)) + 1
+    if not starts.size:
+        raise ValueError("points_xyz must contain at least two distinct points")
+    bounds = np.r_[0, starts, len(points)]
+    path = points[bounds[:-1]]
+    # Convert the pitch once so equal step and spacing give exact unit
+    # strides. Decimal multiples can also miss an integer by one ULP.
+    pitch = step / spacing
+    nearest = np.rint(pitch)
+    pitch = np.where(np.abs(pitch - nearest) <= np.spacing(pitch), nearest, pitch)
+    offsets = np.arange(-half_width, half_width + 1, dtype=float)[:, None] * pitch
+    values = np.empty((len(points), len(offsets), len(offsets)))
+    xyz = np.empty((*values.shape, 3))
+    for i, (column, row) in enumerate(_section_axes(path, spacing)):
+        slots = slice(bounds[i], bounds[i + 1])
+        grid = path[i] + (offsets * column + offsets[:, None] * row)
+        xyz[slots] = grid
+        values[slots] = _trilinear(volume, grid - origin)
+    return values, xyz

@@ -25,6 +25,68 @@ class SceneTracingTest(unittest.TestCase):
         self.client._log_rpc = Mock()
         self.version = self.pb.TraceVersion(tree_id=2**63 + 1, revision="r1")
 
+    def test_voxel_stream_preserves_source_and_layout(self):
+        chunk = self.pb.TraceVoxelChunk
+        for scalar, dtype, width in (
+            (chunk.U8, "u1", 1),
+            (chunk.U16, "<u2", 2),
+            (chunk.F32, "<f4", 4),
+            (chunk.F64, "<f8", 8),
+        ):
+            with self.subTest(dtype=dtype):
+                meta = {
+                    "scalar": scalar,
+                    "volume_size": {"x": 18, "y": 11, "z": 7},
+                    "spacing": {"x": 0.25, "y": 0.25, "z": 2},
+                }
+                data = bytes(range(6 * width))
+                self.rpc.TraceVoxels.return_value = iter(
+                    [chunk(**meta, data=data[:width]), chunk(**meta, data=data[width:])]
+                )
+                result = self.client.trace_voxels(
+                    image_id=42,
+                    channel=2,
+                    time=3,
+                    origin=(5, 6, 0),
+                    size=(3, 1, 2),
+                    timeout_sec=90,
+                )
+                request = self.pb.TraceVoxelsRequest(
+                    source={"image_id": 42, "channel": 2, "time": 3},
+                    origin={"x": 5, "y": 6, "z": 0},
+                    size={"x": 3, "y": 1, "z": 2},
+                )
+                self.rpc.TraceVoxels.assert_called_with(request, timeout=90)
+                self.assertEqual(result.origin, (5, 6, 0))
+                self.assertEqual(result.size, (3, 1, 2))
+                self.assertEqual(result.volume_size, (18, 11, 7))
+                self.assertEqual(result.spacing, (0.25, 0.25, 2))
+                self.assertEqual(result.dtype, dtype)
+                self.assertEqual(result.data, data)
+                self.client._log_rpc.assert_called_with(
+                    "TraceVoxels", request, {"bytes": len(data), "dtype": dtype}
+                )
+
+    def test_incomplete_or_inconsistent_voxel_stream(self):
+        chunk = self.pb.TraceVoxelChunk
+        part = chunk(scalar=chunk.U16, data=b"ab")
+        for parts in (
+            [],
+            [part],
+            [part, part, part],
+            [chunk(scalar=chunk.U16, data=b"a"), chunk(scalar=chunk.U16, data=b"bcd")],
+            [chunk(data=b"abcd")],
+            [part, chunk(scalar=chunk.U8, data=b"cd")],
+            [part, chunk(scalar=chunk.U16, spacing={"x": 1}, data=b"cd")],
+            [part, chunk(scalar=chunk.U16, volume_size={"x": 2}, data=b"cd")],
+        ):
+            self.rpc.TraceVoxels.return_value = parts
+            with self.subTest(parts=parts), self.assertRaises(ValueError):
+                self.client.trace_voxels(image_id=1, origin=(0, 0, 0), size=(2, 1, 1))
+        del self.rpc.TraceVoxels
+        with self.assertRaisesRegex(RuntimeError, "TraceVoxels"):
+            self.client.trace_voxels(image_id=1, origin=(0, 0, 0), size=(2, 1, 1))
+
     def test_pick_uses_the_saved_frame_and_its_source(self):
         source = self.pb.TraceSource(image_id=2**63 + 7, channel=2, time=1)
         self.rpc.TraceCapture.return_value = self.pb.TraceFrame(

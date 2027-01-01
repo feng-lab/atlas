@@ -10,8 +10,9 @@ import tempfile
 import time
 from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.resources import as_file, files
+from itertools import chain
 from pathlib import Path
 from typing import Any, Optional
 
@@ -340,6 +341,24 @@ def _launch_atlas(*, atlas_dir: Path) -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+
+
+@dataclass(frozen=True)
+class TraceVoxelBlock:
+    """One raw XYZ region. NumPy is optional and uses ZYX array indexing."""
+
+    origin: tuple[int, int, int]
+    size: tuple[int, int, int]
+    volume_size: tuple[int, int, int]
+    spacing: tuple[float, float, float]
+    dtype: str
+    data: bytes = field(repr=False)
+
+    def as_numpy(self):
+        """Return a read-only ZYX view of the voxel data."""
+        import numpy as np
+
+        return np.frombuffer(self.data, dtype=self.dtype).reshape(self.size[::-1])
 
 
 def _trace_position(xyz: tuple[float, float, float]) -> dict[str, float]:
@@ -1429,6 +1448,72 @@ class SceneClient:
             slab_radius=_trace_position(slab_radius),
             window=intensity_window,
             **overlay,
+        )
+
+    def trace_voxels(
+        self,
+        *,
+        image_id: int,
+        origin: tuple[int, int, int],
+        size: tuple[int, int, int],
+        channel: int = 0,
+        time: int = 0,
+        timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
+    ) -> TraceVoxelBlock:
+        """Read one in-bounds, base-level box in XYZ, without a display window.
+
+        The server streams chunks from a single source snapshot. The entire
+        requested box must fit in the calling process.
+        """
+        rpc = getattr(self._stub, "TraceVoxels", None)
+        if rpc is None:
+            raise RuntimeError("TraceVoxels is not supported by this Atlas version")
+        req = self._pb2.TraceVoxelsRequest(
+            source={"image_id": image_id, "channel": channel, "time": time},
+            origin=_trace_position(origin),
+            size=_trace_position(size),
+        )
+        chunk = self._pb2.TraceVoxelChunk
+        formats = {
+            chunk.U8: ("u1", 1),
+            chunk.U16: ("<u2", 2),
+            chunk.F32: ("<f4", 4),
+            chunk.F64: ("<f8", 8),
+        }
+        stream = iter(rpc(req, timeout=timeout_sec))
+        first = next(stream, None)
+        if first is None:
+            raise ValueError("Incomplete TraceVoxels response")
+        if first.scalar not in formats:
+            raise ValueError("Unknown TraceVoxels scalar type")
+        dtype, width = formats[first.scalar]
+        expected = int(req.size.x) * int(req.size.y) * int(req.size.z) * width
+        parts = []
+        received = 0
+        for part in chain((first,), stream):
+            if (
+                part.scalar != first.scalar
+                or part.spacing != first.spacing
+                or part.volume_size != first.volume_size
+            ):
+                raise ValueError("TraceVoxels metadata changed during the read")
+            data = part.data
+            received += len(data)
+            if not data or len(data) % width or received > expected:
+                raise ValueError("Invalid TraceVoxels chunk length")
+            parts.append(data)
+        if received != expected:
+            raise ValueError("Incomplete TraceVoxels response")
+        volume = first.volume_size
+        spacing = first.spacing
+        self._log_rpc("TraceVoxels", req, {"bytes": received, "dtype": dtype})
+        return TraceVoxelBlock(
+            origin=(int(req.origin.x), int(req.origin.y), int(req.origin.z)),
+            size=(int(req.size.x), int(req.size.y), int(req.size.z)),
+            volume_size=(int(volume.x), int(volume.y), int(volume.z)),
+            spacing=(spacing.x, spacing.y, spacing.z),
+            dtype=dtype,
+            data=b"".join(parts),
         )
 
     def trace_probe(
