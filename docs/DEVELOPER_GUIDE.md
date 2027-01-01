@@ -187,6 +187,10 @@ Entry Points
     packs and undo histories. Keep edits on the UI thread and validate both revisions for branch copies.
     For numerical inspection, acquire the source and its read guard on the UI thread. Keep both
     alive for the entire worker-side voxel stream, including when the image closes mid-read.
+    [Connection inspection](../python/atlas_agent/README.md#check-whether-a-weak-join-follows-a-bend)
+    uses fixed endpoints and raw intensities. Keep numerical searches read-only
+    and independent of the fitter's access to the full image. A continuous voxel
+    path can pass through another fiber, so preserve competing attachments.
     For reviewed additions, resolve existing parents against the pinned revision and new parents
     against earlier entries in the same batch. Validate all links before creating an undo step.
     [Offline reviews](../python/atlas_agent/README.md#review-alternative-connections) compare each

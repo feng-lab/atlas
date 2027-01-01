@@ -453,6 +453,20 @@ growth stop reasons. With less padding only 198 matched. These controls
 used six image-derived seeds per block and three scales. They test numerical
 repeatability. Use the full source to resolve differences near a crop edge.
 
+### Inspecting weak connections
+
+[Compare nearby routes](../python/atlas_agent/README.md#check-whether-a-weak-join-follows-a-bend)
+with the straight join. Each route scores as its weakest intensity, including
+both endpoint links. The best route is a lower bound on what a continuous
+path could achieve. A six-connected voxel search can miss oblique subvoxel
+routes. Neither a low score nor a bright detour establishes branch identity.
+
+In the real volume two overlapping arms stayed bright along their own
+paths and had a much weaker connection across depth. At a different fork
+two competing attachments reached equal scores by sharing the same final
+voxels. Review the route and the branch-specific intermediate points.
+Keep ambiguous joins separate from the accepted tree.
+
 ### Next evaluation
 
 On the 12 development stacks, specify the start and target before each run.

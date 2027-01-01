@@ -208,6 +208,38 @@ in the crop for the entire fit and trace. The default uses image coordinates
 throughout. When the paths diverge, check both against the voxels before
 accepting a join. A reproducible path can still cross a gap.
 
+#### Check whether a weak join follows a bend
+
+Keep tracing on the original image. For a numerical check, choose one point
+on each side of the dip and use [raw voxels](#inspect-a-branch-numerically)
+from the same image, channel and time. With `atlas-agent[tracing]` installed,
+compare a straight join with a route that can follow a nearby bend.
+
+```python
+from atlas_agent.trace_connection import inspect_trace_connection
+
+for distance in (shaft_radius, 2 * shaft_radius):
+    check = inspect_trace_connection(
+        block.as_numpy(), [before_xyz, after_xyz],
+        origin_xyz=block.origin, spacing_xyz=(1, 1, ratio), radius=distance,
+    )
+    print(check.endpoint_signals, check.direct_minimum, check.supported_minimum)
+    print(check.bounds_clipped, check.path_xyz)
+```
+
+Here `ratio` is the tracing Z/XY spacing ratio and distances are in XY
+voxel units. The radius limits how far this check can look from the straight
+line. It has no effect on seed tracing. If `bounds_clipped` is true, the
+block omits part of the search box. Request more voxels where available
+before interpreting a low value.
+
+Both minima use raw intensity. The dimmer endpoint limits the best possible
+score. A higher `supported_minimum` means a route avoids some of the dip.
+Look at `path_xyz` in depth. It can run through a neighboring fiber, and two
+competing joins can share the same detour. Check intermediate points on
+each proposed branch separately. The returned voxel path is evidence for
+review. Keep the fitted geometry and radii for editing.
+
 ### Join branches traced in any order
 
 Use `client.trace_reroot(version=state.version, node_index=i)` to make node
