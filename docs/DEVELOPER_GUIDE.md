@@ -200,6 +200,10 @@ Entry Points
     use the same prominence rule on a connected surface in physical space.
     Preserve adjacency across seams and treat missing samples as escapes.
     A strong peak alone cannot assign a branch.
+    [Transverse profiles](../python/atlas_agent/README.md#inspect-widths-on-a-fixed-path)
+    share the section tangent in physical space. Keep the lateral diameter in XY
+    and return the two edge distances independently. Missing data must never
+    masquerade as an intensity edge or silently change the SWC.
     [Path comparisons](../python/atlas_agent/README.md#compare-independent-paths)
     use sampling to propose ordered matches. Check both paths at every original
     bend and radius change inside each match before reporting its bounds.

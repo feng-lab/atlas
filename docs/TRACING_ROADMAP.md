@@ -557,6 +557,31 @@ endpoint criteria on the dimmer arm of the broad fork. Compare radius
 estimates at native resolution along the reviewed route before deciding
 how to combine scales.
 
+### Radius evidence on fixed paths
+
+A fixed-axis native score sweep confirmed that fitting scale changes the
+sampled surround and the relative weights of the bright core. Even on the
+same continuous radial signal a larger scale can favor a larger or a
+smaller radius. Keep scale as a way to explore paths. Avoid a global
+correction factor.
+
+On 56 separate synthetic volumes with known paths, the median of per-volume
+median absolute percentage errors was 4.3% for the existing seed-radius
+hint, 6.5% for the [lateral half-width](../python/atlas_agent/README.md#inspect-widths-on-a-fixed-path)
+and 6.5% for the median across 16 diameters. This used the 834 of 840
+positions measurable by all three. Errors were much larger on poorly
+resolved thin shafts. On the real 0515 spans the out-of-plane width often
+exceeded the lateral width. Retain directional evidence for review. No
+automatic change to stored radii follows from these tests.
+
+A separate replay of 336 native trials on those volumes returned 263
+paths. All 73 rejections had exterior terminal centers, with valid
+radii and interior nodes. Of the returned paths, 219 covered the central
+evaluation sites. Offline removal of just the exterior endpoints would
+have recovered 66 additional paths meeting that test. Investigate how to
+report partial results explicitly for independent trials while preserving
+strict bounds on all edits. Count rejected trials in comparisons.
+
 ### Next evaluation
 
 Follow successive junctions from a shared start. Track unresolved exits,

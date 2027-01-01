@@ -4,9 +4,8 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 
-def _section_axes(path, spacing):
-    """Transport a pair of in-plane unit vectors along the physical path."""
-    previous = None
+def _path_tangents(path, spacing):
+    """Unit tangents for a physical path without consecutive repeats."""
     for i, point in enumerate(path):
         before = path[max(i - 1, 0)]
         after = path[min(i + 1, len(path) - 1)]
@@ -16,7 +15,13 @@ def _section_axes(path, spacing):
         length = np.hypot.reduce(normal)
         if not np.isfinite(length) or length == 0:
             raise ValueError("Cannot represent the physical direction at this point")
-        normal /= length
+        yield normal / length
+
+
+def _section_axes(path, spacing):
+    """Transport a pair of in-plane unit vectors along the physical path."""
+    previous = None
+    for normal in _path_tangents(path, spacing):
         if previous is None:
             # Choose a reproducible initial orientation even for a reversed line.
             if normal[np.argmax(abs(normal))] < 0:
@@ -156,6 +161,29 @@ def trace_edge_minima(
     return values, xyz
 
 
+def _section_inputs(volume_zyx, points_xyz, origin_xyz, spacing_xyz, half_width, step):
+    volume, points, origin = _path_inputs(volume_zyx, points_xyz, origin_xyz)
+    spacing = np.asarray(spacing_xyz, dtype=float)
+    if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0):
+        raise ValueError("spacing_xyz must contain three finite positive values")
+    if type(half_width) is not int or half_width < 0:
+        raise ValueError("half_width must be a nonnegative integer")
+    step = np.asarray(step)
+    if step.ndim or step.dtype.kind not in "iuf" or not np.isfinite(step) or step <= 0:
+        raise ValueError("step must be finite and positive")
+
+    # Work once per run of identical points and broadcast back to its input slots.
+    starts = np.flatnonzero(np.any(points[1:] != points[:-1], axis=1)) + 1
+    if not starts.size:
+        raise ValueError("points_xyz must contain at least two distinct points")
+    # Convert the pitch once so equal step and spacing give exact unit
+    # strides. Decimal multiples can also miss an integer by one ULP.
+    pitch = step / spacing
+    nearest = np.rint(pitch)
+    pitch = np.where(np.abs(pitch - nearest) <= np.spacing(pitch), nearest, pitch)
+    return volume, points, origin, spacing, np.r_[0, starts, len(points)], pitch
+
+
 def sample_trace_sections(
     volume_zyx: np.ndarray,
     points_xyz: ArrayLike,
@@ -181,27 +209,10 @@ def sample_trace_sections(
     direction does not flip the image. Consecutive repeats get identical sections.
     Two distinct points are required.
     """
-    volume, points, origin = _path_inputs(volume_zyx, points_xyz, origin_xyz)
-    spacing = np.asarray(spacing_xyz, dtype=float)
-    if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0):
-        raise ValueError("spacing_xyz must contain three finite positive values")
-    if type(half_width) is not int or half_width < 0:
-        raise ValueError("half_width must be a nonnegative integer")
-    step = np.asarray(step)
-    if step.ndim or step.dtype.kind not in "iuf" or not np.isfinite(step) or step <= 0:
-        raise ValueError("step must be finite and positive")
-
-    # Work once per run of identical points and broadcast back to its input slots.
-    starts = np.flatnonzero(np.any(points[1:] != points[:-1], axis=1)) + 1
-    if not starts.size:
-        raise ValueError("points_xyz must contain at least two distinct points")
-    bounds = np.r_[0, starts, len(points)]
+    volume, points, origin, spacing, bounds, pitch = _section_inputs(
+        volume_zyx, points_xyz, origin_xyz, spacing_xyz, half_width, step
+    )
     path = points[bounds[:-1]]
-    # Convert the pitch once so equal step and spacing give exact unit
-    # strides. Decimal multiples can also miss an integer by one ULP.
-    pitch = step / spacing
-    nearest = np.rint(pitch)
-    pitch = np.where(np.abs(pitch - nearest) <= np.spacing(pitch), nearest, pitch)
     offsets = np.arange(-half_width, half_width + 1, dtype=float)[:, None] * pitch
     values = np.empty((len(points), len(offsets), len(offsets)))
     xyz = np.empty((*values.shape, 3))

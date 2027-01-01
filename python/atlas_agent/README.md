@@ -244,6 +244,41 @@ the actual radii along each path. A weak signal or missing edges can give
 paths against the original planes and surrounding branches before requesting
 a proposal. These trials leave existing proposals and the SWC unchanged.
 
+#### Inspect widths on a fixed path
+
+Use the original voxel block to measure a shaft without moving its
+centerline. Choose a background intensity from nearby empty space and a
+span that extends beyond both edges. Inspect one continuous path at a time.
+
+```python
+from atlas_agent.trace_profiles import sample_trace_profiles
+
+profiles = sample_trace_profiles(
+    block.as_numpy(), path_xyz, origin_xyz=block.origin,
+    spacing_xyz=block.spacing, half_width=96, step=block.spacing[0] / 4,
+    diameters=16,
+)
+sides = profiles.edge_distances(background=background_intensity)
+# One row per point, one column per diameter. Convert to XY pixels
+# when X and Y have equal voxel spacing.
+half_widths = sides.mean(axis=2) / block.spacing[0]
+print(half_widths[:, 0])  # Width along the lateral axis, divided by two.
+```
+
+Verify voxel spacing first. The first diameter is lateral in XY, along X
+when the path is vertical. For an even count, the middle diameter is
+perpendicular to the first within the same cross section. Check both,
+especially when Z planes are far apart. The directions can turn sharply
+near a vertical tangent. Consecutive repeated positions share one section.
+
+`edge_distances` measures the first drop to half the center contrast on
+each side. Supply `fraction` to inspect another level, or a separate
+background value per point. A missing edge gives NaN. Keep that side
+missing instead of mirroring the other. Inspect `profiles.values` for
+overlapping peaks and saturation. The apparent width can reflect blur,
+a nearby fiber or an off-center path. Review radius edits on an
+[independent copy](#explore-alternatives-in-parallel) before applying them.
+
 #### Compare fitting scales and inspect weak links
 
 If a good seed stops early, try a wider model on the same native image.
