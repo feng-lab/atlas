@@ -141,6 +141,65 @@ seeds in the request. Use `z_to_xy_ratio` to override the spacing ratio and
 `dense_output=True` to keep the native trace samples. The fitted center is in
 base voxels. The unit axis uses coordinates with Z multiplied by the ratio.
 
+#### Try a radius from the image
+
+Install `atlas-agent[tracing]` for NumPy and SciPy. Choose a seed on an
+isolated shaft. Read a [voxel block](#inspect-a-branch-numerically) with
+48 pixels of XY margin and a few Z planes on both sides. Use the same
+calibrated Z/XY spacing ratio for measurement and tracing.
+
+```python
+from atlas_agent.trace_radius import estimate_seed_radius
+
+hint = estimate_seed_radius(
+    block.as_numpy(), seed_xyz, origin_xyz=block.origin, z_to_xy_ratio=ratio,
+)
+trials = [
+    client.trace_seed_preview(
+        **source, seed=seed_xyz, seed_radius=radius, z_to_xy_ratio=ratio,
+        dense_output=True, evaluate_only=True,
+    )
+    for radius in ([None, hint] if hint is not None else [None])
+]
+```
+
+The estimate uses opposing half-height edges in a short Z projection.
+It can help a wide shaft start in the right direction. Atlas still fits
+the actual radii along each path. A weak signal or missing edges can give
+`None`. Crossings, forks and soma can mix several widths. Compare the
+paths against the original planes and surrounding branches before requesting
+a proposal. These trials leave existing proposals and the SWC unchanged.
+
+#### Compare fitting scales and inspect weak links
+
+If a good seed stops early, try a wider model on the same native image.
+`fit_scale` changes the fitter throughout growth, including the distance
+between segments and the radius used in its score test. A larger model can
+bridge disconnected shafts or cut across a bend. Keep the original trial.
+
+```python
+from atlas_agent.trace_sections import trace_edge_minima
+
+for scale in (1, 1.5, 2, 2.5):
+    branch = client.trace_seed_preview(
+        **source, seed=seed_xyz, fit_scale=scale, z_to_xy_ratio=ratio,
+        dense_output=True, evaluate_only=True,
+    )
+    points = [(n.position.x, n.position.y, n.position.z) for n in branch.chain]
+    if len(points) >= 2:
+        minima, locations = trace_edge_minima(
+            block.as_numpy(), points, origin_xyz=block.origin,
+        )
+```
+
+Use a block covering the path. Entry `i` gives the weakest interpolated
+intensity between points `i` and `i + 1` and its absolute XYZ location.
+NaN means the edge lacks complete data. Inspect dips between bright nodes
+in the original planes and transverse sections. A dip can also indicate
+a curve that needs another point. Compare the competing routes and their
+connections before choosing one. For a wider fit, omit the host version
+and [review the attachment separately](#join-branches-traced-in-any-order).
+
 ### Join branches traced in any order
 
 Use `client.trace_reroot(version=state.version, node_index=i)` to make node

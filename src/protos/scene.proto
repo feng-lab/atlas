@@ -984,6 +984,7 @@ message TraceSeedPreviewRequest
   bool dense_output = 5; // keep the original samples instead of GUI resampling
   optional double seed_radius = 6; // initial fit hint in XY voxels
   bool fit_only = 7; // score the local fits without growing branches or replacing pending proposals
+  optional double fit_scale = 8; // native XY voxels per model unit, default 1, independent seeds only
 }
 
 message TraceSeedFit
@@ -1000,6 +1001,7 @@ message TraceSeedFit
   string forward_status = 10;
   double z_to_xy_ratio = 11;
   uint64 native_nodes = 12; // branch nodes before GUI resampling
+  double fit_scale = 13; // actual fitting scale, 0 for old servers
 }
 
 message TraceSeedBatch

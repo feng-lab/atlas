@@ -58,6 +58,9 @@ struct SeedTraceResult
 // Initial radii use the bounds of the native seed fitter, in XY voxels.
 [[nodiscard]] bool isValidSeedRadius(double radius);
 
+// Independent seed fits can widen the model while sampling the original voxels.
+[[nodiscard]] bool isValidSeedFitScale(double scale);
+
 // In-memory seeded tracing (GUI-facing).
 //
 // These are ports of the legacy neuTube interactive seeded-trace behavior, but expressed purely in terms of
@@ -73,6 +76,9 @@ struct SeedTraceResult
 // - `seedRadius`: optional starting radius in XY voxels. The fitter refines this radius directly, skipping
 //   the coarse radius/scale grid. Omitting the hint preserves the full legacy search.
 //
+// - fitScale: native XY voxels per model unit. Applies only to independent traces. Input positions,
+//   optional radii, diagnostics and SWC output always use the original image coordinates.
+//
 // Output:
 // - `SeedTraceResult::swc` is null when no branch was produced.
 // - For the host-SWC variant, `SeedTraceResult::swc` is always non-null (returns a copy of `hostSwc` when no-op).
@@ -85,7 +91,8 @@ traceSeedNewSwcLegacyLike(const ZImg& signal,
                           size_t t = 0,
                           folly::CancellationToken cancellationToken = folly::CancellationToken(),
                           SeedTraceMode mode = SeedTraceMode::Trace,
-                          std::optional<double> seedRadius = std::nullopt);
+                          std::optional<double> seedRadius = std::nullopt,
+                          double fitScale = 1.0);
 
 // Overload for read-only voxel volumes (single-channel/time view).
 [[nodiscard]] SeedTraceResult
@@ -95,7 +102,8 @@ traceSeedNewSwcLegacyLike(const ZVoxelVolume& signal,
                           double zToXYRatio,
                           folly::CancellationToken cancellationToken = folly::CancellationToken(),
                           SeedTraceMode mode = SeedTraceMode::Trace,
-                          std::optional<double> seedRadius = std::nullopt);
+                          std::optional<double> seedRadius = std::nullopt,
+                          double fitScale = 1.0);
 
 [[nodiscard]] SeedTraceResult
 traceSeedIntoHostSwcLegacyLike(const ZImg& signal,

@@ -408,6 +408,29 @@ the two trees differed by less than 0.001 in centerline F1 but by one shared
 branch grouping. At a tolerance of ten even that difference disappeared.
 Inspect individual joins across tolerances and keep weak alternatives separate.
 
+### Radius and tracing scale
+
+The human annotation used a 2×2×1 image and rescaled radii. On the same four
+arms, tracing the stored half-resolution level with the current fitter brought
+all four median radii closer to the annotation. The difference was much smaller
+on the thick trunk. Keep native XY units and record the tracing scale. Avoid
+a global correction based on agreement with a single annotation.
+
+On synthetic shafts of radius 8–20 XY voxels, an
+[image-derived seed radius](../python/atlas_agent/README.md#try-a-radius-from-the-image)
+raised the number of native trials covering at least 95% of the centerline
+from 2 to 24 out of 24. Two of four radius-24 trials still stopped early.
+On the real arms a hint sometimes shortened a trace. Retain both candidates
+and inspect continuity, branch assignment and radius separately.
+
+[Independent fitting scales](../python/atlas_agent/README.md#compare-fitting-scales-and-inspect-weak-links)
+let agents try a wider model on the original voxels. Keep the default trial.
+Wide fits reached farther on some arms and crossed gaps more often on
+disconnected synthetic shafts. Check signal between nodes, especially at
+bends, tips and possible switches to another fiber. Record the image origin
+with each trial. Moving a seed and its image into crop coordinates can change
+the optimizer's path. Prefer the full source for final comparisons.
+
 ### Next evaluation
 
 On the 12 development stacks, specify the start and target before each run.

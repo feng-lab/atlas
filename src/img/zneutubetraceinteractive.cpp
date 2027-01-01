@@ -1,6 +1,7 @@
 #include "zneutubetraceinteractive.h"
 
 #include "zneutube3dgeom.h"
+#include "zneutubeimgsampling.h"
 #include "zneutubelocalneuroseg.h"
 #include "zneutubelocsegchain.h"
 #include "zneutubelocsegchaincircle.h"
@@ -23,6 +24,7 @@
 
 #include <array>
 #include <cmath>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -66,6 +68,101 @@ measureSeedFit(const LocalNeuroseg& seed, const TSignal& signal, double zToXYRat
           .forwardStatus = tw.traceStatus[1]};
 }
 
+// Map the model's continuous sample positions directly into the source. Interpolating
+// eight already scaled voxel values would instead fit an aliased, coarser image.
+template<typename Source>
+class ScaledSeedSignal final : public ZVoxelVolume
+{
+public:
+  ScaledSeedSignal(const Source& source, double scale)
+    : m_source(source)
+    , m_scale(scale)
+  {}
+
+  bool isEmpty() const override
+  {
+    return m_source.isEmpty();
+  }
+  size_t width() const override
+  {
+    return static_cast<size_t>(lastX()) + 1;
+  }
+  size_t height() const override
+  {
+    return static_cast<size_t>(lastY()) + 1;
+  }
+  size_t depth() const override
+  {
+    return m_source.depth();
+  }
+  double voxelSizeX() const override
+  {
+    return m_source.voxelSizeX() * m_scale;
+  }
+  double voxelSizeY() const override
+  {
+    return m_source.voxelSizeY() * m_scale;
+  }
+  double voxelSizeZ() const override
+  {
+    return m_source.voxelSizeZ();
+  }
+  ZVoxelValueType valueType() const override
+  {
+    return ZVoxelValueType::Float64;
+  }
+
+  double sampleInterior(double x, double y, double z) const override
+  {
+    return pointSampleLegacyLike(m_source, x * m_scale, y * m_scale, z);
+  }
+
+  double valueAsDouble(int x, int y, int z) const override
+  {
+    if (x < 0 || y < 0 || z < 0 || x > lastX() || y > lastY() || static_cast<size_t>(z) >= depth()) {
+      return 0.;
+    }
+    // Integer voxel reads include the border, unlike interior fitting samples.
+    const double px = x * m_scale;
+    const double py = y * m_scale;
+    const int x0 = static_cast<int>(px);
+    const int y0 = static_cast<int>(py);
+    auto voxel = [&](int i, int j) {
+      if constexpr (std::is_same_v<Source, ZImg>) {
+        return m_source.valueWithPad(i, j, z);
+      } else {
+        return m_source.valueAsDouble(i, j, z);
+      }
+    };
+    auto row = [&](int j) {
+      return std::lerp(voxel(x0, j), voxel(x0 + 1, j), px - x0);
+    };
+    return std::lerp(row(y0), row(y0 + 1), py - y0);
+  }
+
+  void setTraceBounds(TraceWorkspace& tw) const
+  {
+    // The last native voxel can fall between model-grid points. Preserve the
+    // fractional extent and the existing maximum radius in native XY units.
+    tw.traceRange[3] = lastX();
+    tw.traceRange[4] = lastY();
+    tw.dyvar[0] /= m_scale;
+  }
+
+private:
+  double lastX() const
+  {
+    return static_cast<double>(m_source.width() - 1) / m_scale;
+  }
+  double lastY() const
+  {
+    return static_cast<double>(m_source.height() - 1) / m_scale;
+  }
+
+  const Source& m_source;
+  double m_scale;
+};
+
 struct TraceCirclesResult
 {
   std::vector<Geo3dCircle> circles;
@@ -89,6 +186,9 @@ template<typename TSignal>
   CHECK(!seedRadius || isValidSeedRadius(*seedRadius));
 
   locsegChainDefaultTraceWorkspaceLegacyLike(res.tw, signal);
+  if constexpr (requires { signal.setTraceBounds(res.tw); }) {
+    signal.setTraceBounds(res.tw);
+  }
   res.tw.cancellationToken = cancellationToken;
   res.tw.refit = cfg.refit;
   res.tw.tuneEnd = cfg.tuneEnd;
@@ -383,6 +483,45 @@ template<typename TSignal>
   return res;
 }
 
+template<typename Source>
+[[nodiscard]] SeedTraceResult traceScaledSeed(const Source& signal,
+                                              std::array<double, 3> position,
+                                              const TraceConfig& cfg,
+                                              double zToXYRatio,
+                                              const folly::CancellationToken& token,
+                                              SeedTraceMode mode,
+                                              std::optional<double> seedRadius,
+                                              double scale)
+{
+  CHECK(isValidSeedFitScale(scale));
+  if (signal.isEmpty()) {
+    return {};
+  }
+  position[0] /= scale;
+  position[1] /= scale;
+  if (seedRadius) {
+    *seedRadius /= scale;
+  }
+  // Scaling both XY and the Z/XY ratio scales the entire isotropic trace
+  // space uniformly. Directions and image-plane indices in Z are unchanged.
+  const ScaledSeedSignal view(signal, scale);
+  auto result =
+    traceSeedNewSwcFromSignalViewLegacyLike(view, position, cfg, zToXYRatio / scale, token, mode, seedRadius);
+  if (result.diagnostics) {
+    result.diagnostics->center[0] *= scale;
+    result.diagnostics->center[1] *= scale;
+    result.diagnostics->radius *= scale;
+  }
+  if (result.swc) {
+    for (auto& node : *result.swc) {
+      node.x *= scale;
+      node.y *= scale;
+      node.radius *= scale;
+    }
+  }
+  return result;
+}
+
 } // namespace
 
 bool isValidSeedRadius(double radius)
@@ -393,6 +532,12 @@ bool isValidSeedRadius(double radius)
   return std::isfinite(radius) && radius >= fit.varMin[0] && radius <= fit.varMax[0];
 }
 
+bool isValidSeedFitScale(double scale)
+{
+  // The independent trial mode covers native through the tested wider models.
+  return std::isfinite(scale) && scale >= 1. && scale <= 2.5;
+}
+
 SeedTraceResult traceSeedNewSwcLegacyLike(const ZImg& signal,
                                           const std::array<double, 3>& position,
                                           const TraceConfig& cfg,
@@ -401,13 +546,17 @@ SeedTraceResult traceSeedNewSwcLegacyLike(const ZImg& signal,
                                           size_t t,
                                           folly::CancellationToken cancellationToken,
                                           SeedTraceMode mode,
-                                          std::optional<double> seedRadius)
+                                          std::optional<double> seedRadius,
+                                          double fitScale)
 {
   if (signal.isEmpty()) {
     return {};
   }
 
   const ZImg signalView = traceSignalViewLegacyLike(signal, c, t);
+  if (fitScale != 1.) {
+    return traceScaledSeed(signalView, position, cfg, zToXYRatio, cancellationToken, mode, seedRadius, fitScale);
+  }
   return traceSeedNewSwcFromSignalViewLegacyLike(signalView,
                                                  position,
                                                  cfg,
@@ -423,8 +572,12 @@ SeedTraceResult traceSeedNewSwcLegacyLike(const ZVoxelVolume& signal,
                                           double zToXYRatio,
                                           folly::CancellationToken cancellationToken,
                                           SeedTraceMode mode,
-                                          std::optional<double> seedRadius)
+                                          std::optional<double> seedRadius,
+                                          double fitScale)
 {
+  if (fitScale != 1.) {
+    return traceScaledSeed(signal, position, cfg, zToXYRatio, cancellationToken, mode, seedRadius, fitScale);
+  }
   return traceSeedNewSwcFromSignalViewLegacyLike(signal,
                                                  position,
                                                  cfg,

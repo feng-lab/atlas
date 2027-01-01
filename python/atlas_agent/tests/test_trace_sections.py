@@ -6,7 +6,7 @@ except ModuleNotFoundError:
     np = None
 else:
     from atlas_agent.scene_rpc import TraceVoxelBlock
-    from atlas_agent.trace_sections import sample_trace_sections
+    from atlas_agent.trace_sections import sample_trace_sections, trace_edge_minima
 
 
 @unittest.skipIf(np is None, "Trace sections require NumPy")
@@ -24,6 +24,49 @@ class TraceSectionsTest(unittest.TestCase):
         self.assertFalse(volume.flags.writeable)
         self.assertEqual(volume.shape, (2, 1, 3))
         self.assertEqual(volume[1, 0, 1], 8 + (9 << 8))
+
+    def test_edge_minimum_inside_one_cell(self):
+        # Along the diagonal this has a cubic restriction with an off-grid minimum.
+        z, y, x = np.indices((2, 2, 2), dtype=float)
+        for field in (1 + z, 1):
+            volume = 100 + (x - 0.37) * (y - 0.37) * field
+            values, xyz = trace_edge_minima(
+                volume, [[1, 2, 3], [2, 3, 4], [1, 2, 3]], origin_xyz=(1, 2, 3)
+            )
+            np.testing.assert_allclose(values, 100, atol=1e-12, rtol=0)
+            np.testing.assert_allclose(
+                xyz, [[1.37, 2.37, 3.37]] * 2, atol=1e-12, rtol=0
+            )
+
+    def test_edge_minimum_in_gap_between_bright_nodes(self):
+        volume = np.array([[[200, 200, 12, 240, 210]]], dtype=np.uint8)
+        path = [[0, 0, 0], [4, 0, 0], [4, 0, 0], [5, 0, 0]]
+        values, xyz = trace_edge_minima(volume, path, origin_xyz=(0, 0, 0))
+        np.testing.assert_equal(values, [12, 210, np.nan])
+        np.testing.assert_equal(xyz, [[2, 0, 0], [4, 0, 0], [np.nan] * 3])
+        volume = volume.astype(float)
+        volume[0, 0, 2] = np.nan
+        values, xyz = trace_edge_minima(volume, path, origin_xyz=(0, 0, 0))
+        self.assertTrue(np.isnan(values[0]) and np.isnan(xyz[0]).all())
+        self.assertEqual(values[1], 210)
+        with self.assertRaisesRegex(ValueError, "two points"):
+            trace_edge_minima(volume, path[:1], origin_xyz=(0, 0, 0))
+
+    def test_edge_minima_match_dense_oblique_samples(self):
+        from atlas_agent.trace_sections import _trilinear
+
+        rng = np.random.default_rng(77)
+        volume = rng.random((6, 7, 9))
+        path = rng.random((21, 3)) * [8, 6, 5]
+        values, xyz = trace_edge_minima(volume, path, origin_xyz=(0, 0, 0))
+        t = np.linspace(0, 1, 10001)[:, None]
+        samples = path[:-1, None] + t * np.diff(path, axis=0)[:, None]
+        dense = _trilinear(volume, samples).min(axis=1)
+        # The exact minimum can fall between samples, bounded by the
+        # maximum axis derivatives (one per voxel) and half a sample.
+        self.assertTrue((values <= dense + 1e-12).all())
+        self.assertTrue((dense - values <= (8 + 6 + 5) / 20000).all())
+        np.testing.assert_allclose(_trilinear(volume, xyz), values)
 
     def test_oblique_sections_in_anisotropic_voxels(self):
         # Trilinear interpolation reproduces this field at every fractional XYZ.

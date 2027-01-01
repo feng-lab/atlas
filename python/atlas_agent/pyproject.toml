@@ -29,6 +29,9 @@ dependencies = [
 ]
 version = "0.0.0"
 
+[project.optional-dependencies]
+tracing = ["numpy", "scipy"]
+
 [project.urls]
 Homepage = "https://github.com/feng-lab/atlas"
 

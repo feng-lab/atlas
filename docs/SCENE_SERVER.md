@@ -271,6 +271,11 @@ error. Reading a region leaves the camera and pending proposals intact.
    take neither a tree version nor `dense_output` and preserve pending proposals.
    An optional `seed_radius` in XY voxels guides the initial search on thick
    branches. Atlas continues to fit the radius as it traces.
+   Without a host, optional `fit_scale` selects 1 through 2.5 native XY voxels
+   per fitting unit (default 1). Seeds, fitted centers and radii retain their
+   original units. If supplied, `seed_radius / fit_scale` must be in [0.5, 50].
+   Check the returned `seed_fit.fit_scale` before comparing trials. Older
+   servers can ignore the option and return zero.
 6. For a full seed preview, omit `fit_only`. Each seed grows independently in
    both directions. Include the host version to test attachment, or omit it to
    propose a new tree. Check the stop reasons, the returned path and any

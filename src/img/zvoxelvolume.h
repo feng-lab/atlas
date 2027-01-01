@@ -21,6 +21,10 @@ class ZVoxelVolume
 public:
   virtual ~ZVoxelVolume() = default;
 
+  // Continuous tracing samples. Return NaN on or outside the volume border.
+  // Views may map the point to the source before interpolation.
+  [[nodiscard]] virtual double sampleInterior(double x, double y, double z) const;
+
   [[nodiscard]] virtual bool isEmpty() const = 0;
 
   [[nodiscard]] virtual size_t width() const = 0;

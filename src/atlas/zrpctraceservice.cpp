@@ -763,6 +763,7 @@ struct SeedJob
   std::optional<ZSwc> host;
   TraceConfig config;
   double ratio = 1.;
+  double fitScale = 1.;
 };
 
 Status prepareSeeds(ZDoc& doc, const rpc::TraceSeedPreviewRequest& req, SeedJob& job)
@@ -889,12 +890,21 @@ void seedCandidate(const SeedJob& job,
                                             mode,
                                             radius);
     }
-    return traceSeedNewSwcLegacyLike(signal, seed, job.config, job.ratio, channelTime..., token, mode, radius);
+    return traceSeedNewSwcLegacyLike(signal,
+                                     seed,
+                                     job.config,
+                                     job.ratio,
+                                     channelTime...,
+                                     token,
+                                     mode,
+                                     radius,
+                                     job.fitScale);
   };
   auto trace = job.tiled ? run(*job.tiled) : run(*job.dense, 0u, 0u);
   auto& fit = *out.mutable_seed_fit();
   *fit.mutable_seed() = position;
   fit.set_z_to_xy_ratio(job.ratio);
+  fit.set_fit_scale(job.fitScale);
   if (trace.diagnostics) {
     writeSeedFit(fit, *trace.diagnostics, req.fit_only());
     if (req.fit_only()) {
@@ -953,7 +963,14 @@ Status previewSeeds(ZRpcUiDispatcher* dispatcher,
 {
   CHECK(req);
   CHECK(reply);
-  if (req->seeds().empty() || (req->has_seed_radius() && !isValidSeedRadius(req->seed_radius()))) {
+  const double fitScale = req->has_fit_scale() ? req->fit_scale() : 1.;
+  if (!isValidSeedFitScale(fitScale)) {
+    return {StatusCode::INVALID_ARGUMENT, "Unsupported seed fitting scale"};
+  }
+  if (req->has_version() && fitScale != 1.) {
+    return {StatusCode::INVALID_ARGUMENT, "Scaled seed trials require an independent trace without a host"};
+  }
+  if (req->seeds().empty() || (req->has_seed_radius() && !isValidSeedRadius(req->seed_radius() / fitScale))) {
     return {StatusCode::INVALID_ARGUMENT, "Expected at least one seed and a valid initial radius"};
   }
   if (req->fit_only() && (req->has_version() || req->dense_output() || mode == PreviewMode::Evaluate)) {
@@ -966,6 +983,7 @@ Status previewSeeds(ZRpcUiDispatcher* dispatcher,
   if (!status.ok()) {
     return status;
   }
+  job.fitScale = fitScale;
   std::vector<Proposal> pending;
   rpc::TraceSeedBatch results;
   try {

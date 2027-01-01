@@ -124,6 +124,12 @@ bool pointHitMaskLegacyLike(const ZImg& img, double x, double y, double z, size_
 
 double pointSampleLegacyLike(const ZVoxelVolume& img, double x, double y, double z)
 {
+  return img.sampleInterior(x, y, z);
+}
+
+double ZVoxelVolume::sampleInterior(double x, double y, double z) const
+{
+  const auto& img = *this;
   if (img.isEmpty()) {
     return nanValue();
   }

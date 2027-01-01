@@ -3623,6 +3623,65 @@ TEST(NeutubeSeedDiagnostics, RefinesThickSeedBeyondTheCoarseRadiusGrid)
   EXPECT_DOUBLE_EQ(blank.diagnostics->correlation, 0.0);
 }
 
+TEST(NeutubeSeedDiagnostics, IndependentScaleSamplesTheNativeImageAndReturnsOriginalUnits)
+{
+  auto image = seedTraceTube(7);
+  // Sampling a decimated grid at scale two would see an entirely blank image.
+  for (size_t z = 0; z < image.depth(); ++z) {
+    for (size_t y = 0; y < image.height(); y += 2) {
+      for (size_t x = 0; x < image.width(); x += 2) {
+        *image.data<uint8_t>(x, y, z, 1, 1) = 0;
+      }
+    }
+  }
+  const std::array<double, 3> seed{24.0, 24.0, 24.0};
+  nim::TraceConfig cfg;
+  cfg.minManualScore = 1.; // expose only the original segment endpoints
+  const auto view = image.createView(1, 1);
+  const nim::ZDenseVoxelVolume volume(view);
+  for (const double scale : {1., 1.5, 2., 2.5}) {
+    SCOPED_TRACE(scale);
+    ASSERT_TRUE(nim::isValidSeedFitScale(scale));
+    const auto dense = nim::traceSeedNewSwcLegacyLike(image,
+                                                      seed,
+                                                      cfg,
+                                                      5.,
+                                                      1,
+                                                      1,
+                                                      {},
+                                                      nim::SeedTraceMode::TraceWithDiagnostics,
+                                                      7.,
+                                                      scale);
+    const auto blocked =
+      nim::traceSeedNewSwcLegacyLike(volume, seed, cfg, 5., {}, nim::SeedTraceMode::FitOnly, 7., scale);
+    ASSERT_TRUE(dense.diagnostics);
+    ASSERT_TRUE(blocked.diagnostics);
+    const auto& fit = *dense.diagnostics;
+    EXPECT_EQ(fit.center, blocked.diagnostics->center);
+    EXPECT_EQ(fit.axis, blocked.diagnostics->axis);
+    EXPECT_DOUBLE_EQ(fit.radius, blocked.diagnostics->radius);
+    EXPECT_DOUBLE_EQ(fit.correlation, blocked.diagnostics->correlation);
+    EXPECT_GT(fit.innerSignal, 20.);
+    // Removing the even samples creates competing ridges inside the shaft.
+    // The fitted center should stay in its inner half, in native coordinates.
+    EXPECT_LT(std::hypot(fit.center[0] - seed[0], fit.center[1] - seed[1]), 3.5);
+    EXPECT_NEAR(fit.center[2], seed[2], 1.);
+    ASSERT_TRUE(dense.swc);
+    ASSERT_EQ(dense.swc->size(), 2u);
+    auto it = dense.swc->begin();
+    for (const double sign : {-1., 1.}) {
+      EXPECT_NEAR(it->x, fit.center[0] + sign * 5 * scale * fit.axis[0], 1e-8);
+      EXPECT_NEAR(it->y, fit.center[1] + sign * 5 * scale * fit.axis[1], 1e-8);
+      EXPECT_NEAR(it->z, fit.center[2] + sign * scale * fit.axis[2], 1e-8);
+      EXPECT_DOUBLE_EQ(it->radius, fit.radius);
+      ++it;
+    }
+  }
+  EXPECT_FALSE(nim::isValidSeedFitScale(0.));
+  EXPECT_FALSE(nim::isValidSeedFitScale(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(nim::isValidSeedFitScale(std::numeric_limits<double>::infinity()));
+}
+
 TEST(NeutubeSeedDiagnostics, AcceptsOnlyInitialRadiiInsideFitterBounds)
 {
   EXPECT_TRUE(nim::isValidSeedRadius(0.5));

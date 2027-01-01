@@ -58,6 +58,100 @@ def _trilinear(volume, local_xyz):
     return result
 
 
+def _path_inputs(volume_zyx, points_xyz, origin_xyz):
+    volume = np.asarray(volume_zyx)
+    if volume.ndim != 3 or not volume.size or volume.dtype.kind not in "iuf":
+        raise ValueError("volume_zyx must be a nonempty real numeric 3D array")
+    points = np.asarray(points_xyz, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all():
+        raise ValueError("points_xyz must be a finite N by 3 array")
+    origin = np.asarray(origin_xyz, dtype=float)
+    if origin.shape != (3,) or not np.isfinite(origin).all():
+        raise ValueError("origin_xyz must contain three finite values")
+    return volume, points, origin
+
+
+def _cell_breaks(start, end):
+    """Split one edge where the trilinear interpolation cell changes."""
+    cuts = [np.array([0.0, 1.0])]
+    for a, b in zip(start, end):
+        if a != b:
+            planes = np.arange(np.floor(min(a, b)) + 1, max(a, b))
+            cuts.append((planes - a) / (b - a))
+    t = np.unique(np.concatenate(cuts))[:, None]
+    return np.vstack((start, start + t[1:-1] * (end - start), end))
+
+
+def _cell_minima(volume, lo, hi):
+    # Inside a single cell, restricting the trilinear interpolant to a
+    # straight edge gives a cubic. Fit it at t = 0, 1, 2, 3 using forward
+    # differences. Its minimum is at an endpoint or a root of its derivative.
+    def positions(t):
+        f = t[..., None] / 3
+        return np.where(f == 1, hi[:, None], lo[:, None] + f * (hi - lo)[:, None])
+
+    samples = _trilinear(volume, positions(np.arange(4.0)))
+    valid = np.isfinite(samples).all(axis=1)
+    samples[~valid] = 0
+    samples /= np.maximum(1.0, np.abs(samples).max(axis=1, keepdims=True))
+    first = np.diff(samples)
+    second = np.diff(first)
+    third = second[:, 1] - second[:, 0]
+    a = third / 2
+    b = second[:, 0] - third
+    c = first[:, 0] - second[:, 0] / 2 + third / 3
+    # Solve a*t*t + b*t + c = 0 without cancellation. For a linear
+    # derivative q = -b and c/q is the only root we need.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = -0.5 * (b + np.copysign(np.sqrt(b * b - 4 * a * c), b))
+        roots = np.column_stack((q / a, c / q))
+    roots = np.where((roots > 0) & (roots < 3), roots, 0.0)
+    t = np.column_stack((np.zeros(len(lo)), np.sort(roots), np.full(len(lo), 3.0)))
+    xyz = positions(t)
+    values = _trilinear(volume, xyz)
+    values[~valid] = np.nan
+    i = np.arange(len(lo)), values.argmin(axis=1)
+    return values[i], xyz[i]
+
+
+def trace_edge_minima(
+    volume_zyx: np.ndarray,
+    points_xyz: ArrayLike,
+    *,
+    origin_xyz: ArrayLike,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Locate the weakest continuous centerline signal on each consecutive edge.
+
+    Return float64 minima[N-1] and absolute XYZ voxel positions[N-1, 3].
+    Both endpoints are included. A repeated point gives its own intensity.
+    Edges extending outside this block or lacking finite signal return NaNs.
+    Inspect dim locations in context before deciding whether a gap is real.
+    """
+    volume, points, origin = _path_inputs(volume_zyx, points_xyz, origin_xyz)
+    if len(points) < 2:
+        raise ValueError("points_xyz must contain at least two points")
+    values = np.full(len(points) - 1, np.nan)
+    xyz = np.full((len(values), 3), np.nan)
+    local = points - origin
+    last = np.array(volume.shape[::-1]) - 1
+    inside = np.all((local >= 0) & (local <= last), axis=1)
+    edges = np.flatnonzero(inside[:-1] & inside[1:])
+    if edges.size:
+        cells = [_cell_breaks(local[i], local[i + 1]) for i in edges]
+        lo = np.vstack([cell[:-1] for cell in cells])
+        hi = np.vstack([cell[1:] for cell in cells])
+        low, pos = _cell_minima(volume, lo, hi)
+        offset = 0
+        for i, cell in zip(edges, cells):
+            stop = offset + len(cell) - 1
+            j = offset + low[offset:stop].argmin()
+            if np.isfinite(low[j]):
+                values[i] = low[j]
+                xyz[i] = pos[j] + origin
+            offset = stop
+    return values, xyz
+
+
 def sample_trace_sections(
     volume_zyx: np.ndarray,
     points_xyz: ArrayLike,
@@ -83,15 +177,7 @@ def sample_trace_sections(
     direction does not flip the image. Consecutive repeats get identical sections.
     Two distinct points are required.
     """
-    volume = np.asarray(volume_zyx)
-    if volume.ndim != 3 or not volume.size or volume.dtype.kind not in "iuf":
-        raise ValueError("volume_zyx must be a nonempty real numeric 3D array")
-    points = np.asarray(points_xyz, dtype=float)
-    if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all():
-        raise ValueError("points_xyz must be a finite N by 3 array")
-    origin = np.asarray(origin_xyz, dtype=float)
-    if origin.shape != (3,) or not np.isfinite(origin).all():
-        raise ValueError("origin_xyz must contain three finite values")
+    volume, points, origin = _path_inputs(volume_zyx, points_xyz, origin_xyz)
     spacing = np.asarray(spacing_xyz, dtype=float)
     if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0):
         raise ValueError("spacing_xyz must contain three finite positive values")

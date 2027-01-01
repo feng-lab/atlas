@@ -332,6 +332,53 @@ class LiveTracingTest(unittest.TestCase):
         client.trace_history(version=added.version, action="undo")
         self.assertEqual(client.trace_get(tree_id=tree_id).nodes, before.nodes)
 
+    def test_independent_seed_scale(self):
+        client, image, owned, _ = self.load_fixture(write_tubes)
+        source = {"image_id": image, "seed": (32, 64, 16), "seed_radius": 3}
+        baseline = client.trace_seed_preview(**source, evaluate_only=True)
+        self.assertEqual(baseline.seed_fit.fit_scale, 1)
+        scaled = dict(**source, fit_scale=1.75)
+        preview = client.trace_seed_preview(**scaled, dense_output=True)
+        self.assertTrue(preview.proposal_id, preview.rejection)
+        fit = client.trace_seed_preview(**scaled, fit_only=True).seed_fit
+        self.assertEqual(fit.fit_scale, 1.75)
+        self.assertEqual(fit.center, preview.seed_fit.center)
+        self.assertEqual(fit.radius, preview.seed_fit.radius)
+        self.assertAlmostEqual(fit.center.x, 32, delta=1)
+        self.assertAlmostEqual(fit.center.y, 64, delta=1)
+        self.assertAlmostEqual(fit.center.z, 16, delta=1)
+        trial = client.trace_seed_preview(
+            **scaled, dense_output=True, evaluate_only=True
+        )
+        self.assertEqual(preview.chain, trial.chain)
+        self.assertFalse(trial.proposal_id)
+        for scale, radius in [(0, 3), (float("nan"), 3), (3, 3), (2, 0.5)]:
+            with self.assertRaises(grpc.RpcError) as failure:
+                client.trace_seed_preview(
+                    image_id=image,
+                    seed=source["seed"],
+                    fit_scale=scale,
+                    seed_radius=radius,
+                )
+            self.assertEqual(failure.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        state = client.trace_commit(proposal=preview)
+        tree_id = state.version.tree_id
+        owned.append(tree_id)
+        with self.assertRaisesRegex(ValueError, "independent"):
+            client.trace_seed_preview(**scaled, version=state.version)
+        with self.assertRaises(grpc.RpcError) as failure:
+            client._trace_rpc(
+                "TraceEvaluateSeeds",
+                10,
+                source={"image_id": image},
+                seeds=[{"x": 32, "y": 64, "z": 16}],
+                fit_scale=2,
+                version=state.version,
+            )
+        self.assertEqual(failure.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        tree = client.trace_get(tree_id=tree_id)
+        self.assertEqual([n.point for n in tree.nodes], list(preview.chain))
+
     def test_seed_attachment(self):
         client, image, owned, _ = self.load_fixture(write_tubes)
         source = {"image_id": image}

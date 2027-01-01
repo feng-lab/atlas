@@ -1598,6 +1598,7 @@ class SceneClient:
         seed: tuple[float, float, float],
         version: Any | None = None,
         seed_radius: float | None = None,
+        fit_scale: float | None = None,
         z_to_xy_ratio: float | None = None,
         dense_output: bool = False,
         fit_only: bool = False,
@@ -1612,6 +1613,7 @@ class SceneClient:
             seeds=[seed],
             version=version,
             seed_radius=seed_radius,
+            fit_scale=fit_scale,
             z_to_xy_ratio=z_to_xy_ratio,
             dense_output=dense_output,
             fit_only=fit_only,
@@ -1628,6 +1630,7 @@ class SceneClient:
         seeds: Iterable[tuple[float, float, float]],
         version: Any | None = None,
         seed_radius: float | None = None,
+        fit_scale: float | None = None,
         z_to_xy_ratio: float | None = None,
         dense_output: bool = False,
         fit_only: bool = False,
@@ -1641,7 +1644,9 @@ class SceneClient:
         Omit version for a new tree or supply the host's TraceVersion. The
         optional seed_radius is a shared starting radius in XY voxels. Use
         dense_output to keep native samples. Rejected candidates retain their
-        diagnostics and have no proposal ID.
+        diagnostics and have no proposal ID. For independent fits, fit_scale
+        sets the number of native XY voxels per model unit. The server reports
+        center and radius in the original voxel coordinates at every scale.
 
         Use fit_only to compare seed fits without growing branches or replacing
         pending proposals. Use evaluate_only to grow full paths without
@@ -1655,6 +1660,17 @@ class SceneClient:
         if not positions:
             raise ValueError("TraceSeedPreview requires at least one seed")
         options = {"version": version} if version is not None else {}
+        if fit_scale is not None:
+            if version is not None and fit_scale != 1:
+                raise ValueError(
+                    "fit_scale requires an independent seed without a host"
+                )
+            if (
+                "fit_scale"
+                not in self._pb2.TraceSeedPreviewRequest.DESCRIPTOR.fields_by_name
+            ):
+                raise RuntimeError("This Atlas version does not support fit_scale")
+            options["fit_scale"] = fit_scale
         if fit_only:
             options["fit_only"] = True
         method = "TraceEvaluateSeeds" if evaluate_only else "TraceSeedPreview"
@@ -1670,6 +1686,10 @@ class SceneClient:
         )
         if len(batch.candidates) != len(positions):
             raise RuntimeError(f"{method} expected one candidate per seed")
+        if fit_scale is not None and any(
+            trial.seed_fit.fit_scale != fit_scale for trial in batch.candidates
+        ):
+            raise RuntimeError(f"{method} did not confirm the requested fit_scale")
         return batch.candidates
 
     def trace_preview(

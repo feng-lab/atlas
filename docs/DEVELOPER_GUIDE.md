@@ -201,6 +201,9 @@ Entry Points
     `zToXYRatio` to get back to image voxels.
     Evaluate each knot and its tapered radius on the fitted segment before converting the center back to voxels.
     The radius already uses XY units. Preserve the sign of the shaft's Z direction on both sides of the seed.
+    Independent scaled trials divide XY, the starting radius and the Z/XY ratio by the same
+    factor. Map fractional sample positions to the original voxels before interpolation and
+    convert XY and radius back once on output. Keep host masking in native coordinates.
   - Legacy workspace fields named `resolution` remain in a few tracing ports (`TraceWorkspace`, connection-test
     workspace, stack-graph workspace), but in the migrated tracing stack they are not generic voxel-metadata storage.
     They are explicit normalized step-length metrics, usually `{1, 1, zToXYRatio}`, used by specific legacy branches

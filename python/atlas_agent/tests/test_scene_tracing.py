@@ -221,6 +221,29 @@ class SceneTracingTest(unittest.TestCase):
         )
         self.assertEqual(state.version, self.version)
 
+    def test_independent_seed_scale_must_be_confirmed(self):
+        batch = self.pb.TraceSeedBatch()
+        candidate = batch.candidates.add(seed_fit={"fit_scale": 2.5})
+        self.rpc.TraceEvaluateSeeds.return_value = batch
+        args = {
+            "image_id": 42,
+            "seed": (11.5, 12, 4),
+            "seed_radius": 6,
+            "fit_scale": 2.5,
+            "evaluate_only": True,
+        }
+        self.assertEqual(self.client.trace_seed_preview(**args), candidate)
+        req = self.rpc.TraceEvaluateSeeds.call_args.args[0]
+        self.assertEqual(req.fit_scale, 2.5)
+        self.assertEqual(req.seed_radius, 6)
+        self.assertEqual(req.seeds[0].x, 11.5)
+        with self.assertRaisesRegex(ValueError, "without a host"):
+            self.client.trace_seed_preview(**args, version=self.version)
+        self.rpc.TraceEvaluateSeeds.assert_called_once()
+        candidate.seed_fit.ClearField("fit_scale")
+        with self.assertRaisesRegex(RuntimeError, "confirm"):
+            self.client.trace_seed_preview(**args)
+
     def test_seed_batch_keeps_order_and_diagnostics_on_a_host(self):
         source = self.pb.TraceSource(image_id=42)
         batch = self.pb.TraceSeedBatch()
