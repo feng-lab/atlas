@@ -16,6 +16,12 @@ namespace nim {
 
 class ZVoxelVolume;
 
+enum class SeedTraceFrame
+{
+  Image,
+  SeedRelative
+};
+
 enum class SeedTraceMode
 {
   Trace,
@@ -78,6 +84,8 @@ struct SeedTraceResult
 //
 // - fitScale: native XY voxels per model unit. Applies only to independent traces. Input positions,
 //   optional radii, diagnostics and SWC output always use the original image coordinates.
+// - frame: SeedRelative computes geometry near the seed and offsets only integer source indices.
+//   Image retains the existing coordinate arithmetic for direct comparison.
 //
 // Output:
 // - `SeedTraceResult::swc` is null when no branch was produced.
@@ -92,7 +100,8 @@ traceSeedNewSwcLegacyLike(const ZImg& signal,
                           folly::CancellationToken cancellationToken = folly::CancellationToken(),
                           SeedTraceMode mode = SeedTraceMode::Trace,
                           std::optional<double> seedRadius = std::nullopt,
-                          double fitScale = 1.0);
+                          double fitScale = 1.0,
+                          SeedTraceFrame frame = SeedTraceFrame::Image);
 
 // Overload for read-only voxel volumes (single-channel/time view).
 [[nodiscard]] SeedTraceResult
@@ -103,7 +112,8 @@ traceSeedNewSwcLegacyLike(const ZVoxelVolume& signal,
                           folly::CancellationToken cancellationToken = folly::CancellationToken(),
                           SeedTraceMode mode = SeedTraceMode::Trace,
                           std::optional<double> seedRadius = std::nullopt,
-                          double fitScale = 1.0);
+                          double fitScale = 1.0,
+                          SeedTraceFrame frame = SeedTraceFrame::Image);
 
 [[nodiscard]] SeedTraceResult
 traceSeedIntoHostSwcLegacyLike(const ZImg& signal,

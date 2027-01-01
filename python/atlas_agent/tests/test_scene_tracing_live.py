@@ -332,6 +332,40 @@ class LiveTracingTest(unittest.TestCase):
         client.trace_history(version=added.version, action="undo")
         self.assertEqual(client.trace_get(tree_id=tree_id).nodes, before.nodes)
 
+    def test_seed_relative_evaluation_preserves_reviewed_geometry(self):
+        client, image, owned, _ = self.load_fixture(write_tubes)
+        args = {"image_id": image, "seed": (32.25, 64.5, 16.25), "seed_relative": True}
+        preview = client.trace_seed_preview(**args, dense_output=True)
+        self.assertTrue(preview.proposal_id, preview.rejection)
+        trial = client.trace_seed_preview(**args, dense_output=True, evaluate_only=True)
+        self.assertEqual(trial.chain, preview.chain)
+        self.assertFalse(trial.proposal_id)
+        self.assertGreater(len(trial.chain), 8)
+        for scale in (1, 1.75):
+            fit = client.trace_seed_preview(
+                **args, fit_scale=scale, fit_only=True
+            ).seed_fit
+            self.assertTrue(fit.seed_relative)
+            self.assertAlmostEqual(fit.center.x, 32, delta=1)
+            self.assertAlmostEqual(fit.center.z, 16, delta=1)
+            if scale == 1:
+                self.assertEqual(fit.center, trial.seed_fit.center)
+                self.assertEqual(fit.radius, trial.seed_fit.radius)
+        state = client.trace_commit(proposal=preview)
+        owned.append(state.version.tree_id)
+        with self.assertRaises(grpc.RpcError) as failure:
+            client._trace_rpc(
+                "TraceEvaluateSeeds",
+                10,
+                source={"image_id": image},
+                seeds=[{"x": 32, "y": 64, "z": 16}],
+                seed_relative=True,
+                version=state.version,
+            )
+        self.assertEqual(failure.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        tree = client.trace_get(tree_id=state.version.tree_id)
+        self.assertEqual([n.point for n in tree.nodes], list(preview.chain))
+
     def test_independent_seed_scale(self):
         client, image, owned, _ = self.load_fixture(write_tubes)
         source = {"image_id": image, "seed": (32, 64, 16), "seed_radius": 3}

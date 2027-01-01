@@ -200,6 +200,14 @@ a curve that needs another point. Compare the competing routes and their
 connections before choosing one. For a wider fit, omit the host version
 and [review the attachment separately](#join-branches-traced-in-any-order).
 
+When comparing a crop with the full image, try `seed_relative=True` on
+both independent previews. Supply the seed in each image's coordinates.
+Atlas fits and grows the branch around the seed's integer voxel and
+returns the path in the input image's coordinates. Keep enough context
+in the crop for the entire fit and trace. The default uses image coordinates
+throughout. When the paths diverge, check both against the voxels before
+accepting a join. A reproducible path can still cross a gap.
+
 ### Join branches traced in any order
 
 Use `client.trace_reroot(version=state.version, node_index=i)` to make node

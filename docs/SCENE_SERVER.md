@@ -276,6 +276,10 @@ error. Reading a region leaves the camera and pending proposals intact.
    original units. If supplied, `seed_radius / fit_scale` must be in [0.5, 50].
    Check the returned `seed_fit.fit_scale` before comparing trials. Older
    servers can ignore the option and return zero.
+   For independent seeds, `seed_relative` runs fitting and growth near each
+   seed's integer voxel to reduce sensitivity to crop origins. It defaults
+   to false. Input and output stay in image coordinates. Check that
+   `seed_fit.seed_relative` is true when requested.
 6. For a full seed preview, omit `fit_only`. Each seed grows independently in
    both directions. Include the host version to test attachment, or omit it to
    propose a new tree. Check the stop reasons, the returned path and any

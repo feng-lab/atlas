@@ -56,6 +56,9 @@ struct TraceWorkspace
   std::array<double, 3> resolution = {-1.0, -1.0, -1.0};
 
   bool addHit = true;
+  // Independent seed fits have explicit signed limits. Negative coordinates
+  // are valid in this frame. Legacy bounds use negative sentinels.
+  bool seedRelative = false;
 
   // Default local-neuroseg fitting workspace (mirrors legacy `fit_workspace`).
   LocsegFitWorkspace fitWorkspace{};

@@ -152,7 +152,10 @@ template<typename StackLike>
     }
   }
 
-  if (chain != nullptr && pos[0] >= 0.0 && locseg != nullptr) {
+  const bool hasPosition = tw.seedRelative
+                             ? traceDirection == TraceDirection::Forward || traceDirection == TraceDirection::Backward
+                             : pos[0] >= 0.;
+  if (chain != nullptr && hasPosition && locseg != nullptr) {
     if ((locsegChainHitTestLegacyLike(*chain, TraceDirection::Backward, pos[0], pos[1], pos[2]) > 0) ||
         locsegChainFormLoopLegacyLike(*chain, *locseg, traceDirection)) {
       return TraceStatus::LoopFormed;
@@ -436,9 +439,12 @@ void traceLocsegLegacyLikeImpl(const StackLike& stack, double zToXYRatio, Locseg
 
       boundPos = localNeurosegAxisPositionLegacyLike(p->locseg, boundOffset);
 
-      if ((boundPos[0] >= 0.0) && (boundPos[1] >= 0.0) && (boundPos[2] >= 0.0) &&
-          (boundPos[0] < static_cast<double>(stack.width())) && (boundPos[1] < static_cast<double>(stack.height())) &&
-          (boundPos[2] / zToXYRatio < static_cast<double>(stack.depth()))) {
+      const bool inBounds = tw.seedRelative ? traceWorkspacePointInBoundZLegacyLike(tw, boundPos, zToXYRatio)
+                                            : ((boundPos[0] >= 0.0) && (boundPos[1] >= 0.0) && (boundPos[2] >= 0.0) &&
+                                               (boundPos[0] < static_cast<double>(stack.width())) &&
+                                               (boundPos[1] < static_cast<double>(stack.height())) &&
+                                               (boundPos[2] / zToXYRatio < static_cast<double>(stack.depth())));
+      if (inBounds) {
         double posStep = 1.0 - neurosegR2LegacyLike(p->locseg.seg) / p->locseg.seg.h;
         if (posStep < 0.75) {
           posStep = 0.75;

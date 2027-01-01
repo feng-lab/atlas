@@ -221,6 +221,20 @@ class SceneTracingTest(unittest.TestCase):
         )
         self.assertEqual(state.version, self.version)
 
+    def test_client_requires_confirmation_of_local_seed_frame(self):
+        batch = self.pb.TraceSeedBatch()
+        candidate = batch.candidates.add(seed_fit={"seed_relative": True})
+        self.rpc.TraceSeedPreview.return_value = batch
+        args = {"image_id": 42, "seed": (11.5, 12, 4), "seed_relative": True}
+        self.assertEqual(self.client.trace_seed_preview(**args), candidate)
+        self.assertTrue(self.rpc.TraceSeedPreview.call_args.args[0].seed_relative)
+        with self.assertRaisesRegex(ValueError, "without a host"):
+            self.client.trace_seed_preview(**args, version=self.version)
+        self.rpc.TraceSeedPreview.assert_called_once()
+        candidate.seed_fit.ClearField("seed_relative")
+        with self.assertRaisesRegex(RuntimeError, "confirm"):
+            self.client.trace_seed_preview(**args)
+
     def test_independent_seed_scale_must_be_confirmed(self):
         batch = self.pb.TraceSeedBatch()
         candidate = batch.candidates.add(seed_fit={"fit_scale": 2.5})

@@ -428,8 +428,30 @@ let agents try a wider model on the original voxels. Keep the default trial.
 Wide fits reached farther on some arms and crossed gaps more often on
 disconnected synthetic shafts. Check signal between nodes, especially at
 bends, tips and possible switches to another fiber. Record the image origin
-with each trial. Moving a seed and its image into crop coordinates can change
-the optimizer's path. Prefer the full source for final comparisons.
+with each trial. Prefer the full source for final comparisons.
+
+### Crop sensitivity
+
+A saturated patch can acquire a tiny contrast from interpolation roundoff.
+The fitter now gives such patches zero correlation. Small changes in a
+genuine correlation can still send optimization along different paths.
+For independent trials, compare the default with `seed_relative=True`.
+Translate the seed exactly and keep the same voxel neighborhoods available.
+
+Across 34 sites, two starting radii and four scales on the real volume,
+moving the same data by an integer offset changed working-path coverage
+by over ten percentage points in 26 of 272 pairs. The correlation fix
+reduced that to 24. The seed-relative trials had identical coverage in
+all 272 pairs. On the full image, 154 default trials and 155 seed-relative
+trials covered at least 95% of the working path. Either trial reached
+that threshold in 165 cases. These figures measure candidate availability.
+Check branch membership and connections independently.
+
+On 12 Gold166 development images, translated blocks with ample padding
+reproduced all 216 seed-relative trials, including the fitted radii and
+growth stop reasons. With less padding only 198 matched. These controls
+used six image-derived seeds per block and three scales. They test numerical
+repeatability. Use the full source to resolve differences near a crop edge.
 
 ### Next evaluation
 

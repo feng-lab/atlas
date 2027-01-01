@@ -898,13 +898,15 @@ void seedCandidate(const SeedJob& job,
                                      token,
                                      mode,
                                      radius,
-                                     job.fitScale);
+                                     job.fitScale,
+                                     req.seed_relative() ? SeedTraceFrame::SeedRelative : SeedTraceFrame::Image);
   };
   auto trace = job.tiled ? run(*job.tiled) : run(*job.dense, 0u, 0u);
   auto& fit = *out.mutable_seed_fit();
   *fit.mutable_seed() = position;
   fit.set_z_to_xy_ratio(job.ratio);
   fit.set_fit_scale(job.fitScale);
+  fit.set_seed_relative(req.seed_relative());
   if (trace.diagnostics) {
     writeSeedFit(fit, *trace.diagnostics, req.fit_only());
     if (req.fit_only()) {
@@ -967,8 +969,8 @@ Status previewSeeds(ZRpcUiDispatcher* dispatcher,
   if (!isValidSeedFitScale(fitScale)) {
     return {StatusCode::INVALID_ARGUMENT, "Unsupported seed fitting scale"};
   }
-  if (req->has_version() && fitScale != 1.) {
-    return {StatusCode::INVALID_ARGUMENT, "Scaled seed trials require an independent trace without a host"};
+  if (req->has_version() && (fitScale != 1. || req->seed_relative())) {
+    return {StatusCode::INVALID_ARGUMENT, "Wider or seed-relative trials require an independent trace without a host"};
   }
   if (req->seeds().empty() || (req->has_seed_radius() && !isValidSeedRadius(req->seed_radius() / fitScale))) {
     return {StatusCode::INVALID_ARGUMENT, "Expected at least one seed and a valid initial radius"};

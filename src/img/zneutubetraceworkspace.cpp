@@ -24,6 +24,7 @@ void defaultTraceWorkspaceLegacyLike(TraceWorkspace& tw)
   tw.traceStatus = {TraceStatus::Normal, TraceStatus::Normal};
   tw.minChainLength = NeurosegDefaultHLegacyLike * 2.5;
 
+  tw.seedRelative = false;
   tw.traceRange = {-1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
   tw.dyvar = {-1.0, -1.0, -1.0, -1.0, -1.0};
 
@@ -158,6 +159,14 @@ int traceWorkspaceMaskValueZLegacyLike(const TraceWorkspace& tw, std::array<doub
 
 bool traceWorkspacePointInBoundLegacyLike(const TraceWorkspace& tw, const std::array<double, 3>& pos)
 {
+  if (tw.seedRelative) {
+    for (size_t i = 0; i < 3; ++i) {
+      if (pos[i] < tw.traceRange[i] || pos[i] > tw.traceRange[i + 3]) {
+        return false;
+      }
+    }
+    return true;
+  }
   if (pos[0] >= 0.0 && pos[1] >= 0.0 && pos[2] >= 0.0) {
     for (size_t i = 0; i < 3; ++i) {
       if (tw.traceRange[i] >= 0.0 && pos[i] < tw.traceRange[i]) {

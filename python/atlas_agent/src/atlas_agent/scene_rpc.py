@@ -1599,6 +1599,7 @@ class SceneClient:
         version: Any | None = None,
         seed_radius: float | None = None,
         fit_scale: float | None = None,
+        seed_relative: bool = False,
         z_to_xy_ratio: float | None = None,
         dense_output: bool = False,
         fit_only: bool = False,
@@ -1614,6 +1615,7 @@ class SceneClient:
             version=version,
             seed_radius=seed_radius,
             fit_scale=fit_scale,
+            seed_relative=seed_relative,
             z_to_xy_ratio=z_to_xy_ratio,
             dense_output=dense_output,
             fit_only=fit_only,
@@ -1631,6 +1633,7 @@ class SceneClient:
         version: Any | None = None,
         seed_radius: float | None = None,
         fit_scale: float | None = None,
+        seed_relative: bool = False,
         z_to_xy_ratio: float | None = None,
         dense_output: bool = False,
         fit_only: bool = False,
@@ -1647,6 +1650,8 @@ class SceneClient:
         diagnostics and have no proposal ID. For independent fits, fit_scale
         sets the number of native XY voxels per model unit. The server reports
         center and radius in the original voxel coordinates at every scale.
+        Set seed_relative to fit a new branch near the seed's integer voxel
+        anchor. This reduces sensitivity to the choice of crop origin.
 
         Use fit_only to compare seed fits without growing branches or replacing
         pending proposals. Use evaluate_only to grow full paths without
@@ -1660,6 +1665,17 @@ class SceneClient:
         if not positions:
             raise ValueError("TraceSeedPreview requires at least one seed")
         options = {"version": version} if version is not None else {}
+        if seed_relative:
+            if version is not None:
+                raise ValueError(
+                    "seed_relative requires an independent seed without a host"
+                )
+            if (
+                "seed_relative"
+                not in self._pb2.TraceSeedPreviewRequest.DESCRIPTOR.fields_by_name
+            ):
+                raise RuntimeError("This Atlas version does not support seed_relative")
+            options["seed_relative"] = True
         if fit_scale is not None:
             if version is not None and fit_scale != 1:
                 raise ValueError(
@@ -1690,6 +1706,12 @@ class SceneClient:
             trial.seed_fit.fit_scale != fit_scale for trial in batch.candidates
         ):
             raise RuntimeError(f"{method} did not confirm the requested fit_scale")
+        if seed_relative and any(
+            not trial.seed_fit.seed_relative for trial in batch.candidates
+        ):
+            raise RuntimeError(
+                f"{method} did not confirm the requested seed_relative frame"
+            )
         return batch.candidates
 
     def trace_preview(

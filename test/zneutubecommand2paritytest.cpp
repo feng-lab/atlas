@@ -3707,6 +3707,82 @@ TEST(NeutubeSeedDiagnostics, IndependentScaleSamplesTheNativeImageAndReturnsOrig
   EXPECT_FALSE(nim::isValidSeedFitScale(std::numeric_limits<double>::infinity()));
 }
 
+TEST(NeutubeSeedDiagnostics, LocalFramePreservesGrowthAcrossIntegerTranslations)
+{
+  using namespace nim;
+  auto makeImage = [](int ox, int oy, int oz) {
+    ZImg image(ZImgInfo(112, 176, 56, 1, 1));
+    image.fill(0);
+    for (int y = 16; y <= 128; ++y) {
+      for (int x = 12; x < 60; ++x) {
+        for (int z = 6; z < 32; ++z) {
+          const double dx = x - 36. - (y - 72.) / 5.;
+          const double dz = (z - 18.) * 2. - (y - 72.) / 8.;
+          const double value = (210 + y % 29) * std::exp(-(dx * dx + dz * dz) / 35.);
+          *image.data<uint8_t>(x + ox, y + oy, z + oz, 0, 0) = static_cast<uint8_t>(std::round(value));
+        }
+      }
+    }
+    return image;
+  };
+  const auto a = makeImage(0, 0, 0);
+  const auto b = makeImage(31, 27, 11);
+  const ZDenseVoxelVolume blocked(b);
+  const std::array<double, 3> seed{36.25, 72.625, 18.125};
+  const std::array<double, 3> shifted{67.25, 99.625, 29.125};
+  TraceConfig cfg;
+  for (const double scale : {1., 1.75, 2.5}) {
+    SCOPED_TRACE(scale);
+    for (const bool refit : {false, true}) {
+      SCOPED_TRACE(refit);
+      cfg.refit = refit;
+      const auto mode = SeedTraceMode::TraceWithDiagnostics;
+      const auto frame = SeedTraceFrame::SeedRelative;
+      const auto first = traceSeedNewSwcLegacyLike(a, seed, cfg, 2., 0, 0, {}, mode, 4., scale, frame);
+      const auto second = traceSeedNewSwcLegacyLike(blocked, shifted, cfg, 2., {}, mode, 4., scale, frame);
+      ASSERT_TRUE(first.swc && second.swc && first.diagnostics && second.diagnostics);
+      const auto& f = *first.diagnostics;
+      const auto& g = *second.diagnostics;
+      EXPECT_EQ(f.axis, g.axis);
+      EXPECT_EQ(f.radius, g.radius);
+      EXPECT_EQ(f.correlation, g.correlation);
+      EXPECT_EQ(f.backwardStatus, g.backwardStatus);
+      EXPECT_EQ(f.forwardStatus, g.forwardStatus);
+      for (size_t i = 0; i < 3; ++i) {
+        EXPECT_NEAR(g.center[i] - f.center[i], shifted[i] - seed[i], 1.e-12);
+      }
+      ASSERT_GT(first.swc->size(), 4u);
+      ASSERT_EQ(first.swc->size(), second.swc->size());
+      auto it = second.swc->begin();
+      double minY = seed[1], maxY = seed[1];
+      for (const auto& n : *first.swc) {
+        EXPECT_NEAR(it->x - n.x, 31., 1.e-12);
+        EXPECT_NEAR(it->y - n.y, 27., 1.e-12);
+        EXPECT_NEAR(it->z - n.z, 11., 1.e-12);
+        EXPECT_EQ(it->radius, n.radius);
+        minY = std::min(minY, n.y);
+        maxY = std::max(maxY, n.y);
+        ++it;
+      }
+      EXPECT_LT(minY, 40.);
+      EXPECT_GT(maxY, 105.);
+    }
+  }
+}
+
+TEST(NeutubeSeedDiagnostics, LocalBoundsApplyToBothSidesOfTheSeed)
+{
+  nim::TraceWorkspace tw;
+  tw.seedRelative = true;
+  tw.traceRange = {-10., -20., -3., 5., 6., 7.};
+  EXPECT_TRUE(nim::traceWorkspacePointInBoundZLegacyLike(tw, {-10., -20., -6.}, 2.));
+  EXPECT_FALSE(nim::traceWorkspacePointInBoundZLegacyLike(tw, {-11., -20., -6.}, 2.));
+  EXPECT_FALSE(nim::traceWorkspacePointInBoundZLegacyLike(tw, {-1., 7., 4.}, 2.));
+  EXPECT_FALSE(nim::traceWorkspacePointInBoundZLegacyLike(tw, {-1., 2., -7.}, 2.));
+  nim::defaultTraceWorkspaceLegacyLike(tw);
+  EXPECT_FALSE(tw.seedRelative);
+}
+
 TEST(NeutubeSeedDiagnostics, AcceptsOnlyInitialRadiiInsideFitterBounds)
 {
   EXPECT_TRUE(nim::isValidSeedRadius(0.5));

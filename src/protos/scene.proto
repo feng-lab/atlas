@@ -985,6 +985,7 @@ message TraceSeedPreviewRequest
   optional double seed_radius = 6; // initial fit hint in XY voxels
   bool fit_only = 7; // score the local fits without growing branches or replacing pending proposals
   optional double fit_scale = 8; // native XY voxels per model unit, default 1, independent seeds only
+  bool seed_relative = 9; // independent fitting and growth in a local coordinate frame
 }
 
 message TraceSeedFit
@@ -1002,6 +1003,7 @@ message TraceSeedFit
   double z_to_xy_ratio = 11;
   uint64 native_nodes = 12; // branch nodes before GUI resampling
   double fit_scale = 13; // actual fitting scale, 0 for old servers
+  bool seed_relative = 14; // true when the local frame was used
 }
 
 message TraceSeedBatch
