@@ -1,4 +1,4 @@
-"""Find competing intensity peaks in a transverse image section."""
+"""Find competing intensity peaks on connected samples."""
 
 from dataclasses import dataclass
 
@@ -41,14 +41,29 @@ def find_section_peaks(section: ArrayLike) -> list[SectionPeak]:
     if np.isinf(image).any():
         raise ValueError("section must contain finite intensities or NaNs")
 
-    # The padding and every missing sample belong to the same exterior
-    # component, rooted at pixel 0. It wins every merge it participates in.
     stride = image.shape[1] + 2
     offsets = (-stride - 1, -stride, -stride + 1, -1, 1, stride - 1, stride, stride + 1)
-    values = np.pad(image, 1).ravel().tolist()
-    values[0] = np.inf
-    pixels = np.flatnonzero(np.pad(np.isfinite(image), 1)).tolist()
-    parent = [0] * len(values)
+    values = np.pad(image, 1).ravel()
+    pixels = np.flatnonzero(np.pad(np.isfinite(image), 1))
+
+    def neighbors(pixel):
+        return (pixel + offset for offset in offsets)
+
+    result = []
+    for i, level, size in _peak_spills(values, pixels, neighbors):
+        row, col = divmod(i, stride)
+        result.append(SectionPeak(row - 1, col - 1, values[i].item(), level, size))
+    return result
+
+
+def _peak_spills(samples, observed, neighbors):
+    """Flood a connected graph. Unobserved vertices share one exterior root."""
+    # Keep integer section values exact even above float64 precision.
+    values = samples.tolist()
+    exterior = len(values)
+    values.append(np.inf)
+    pixels = observed.tolist()
+    parent = [exterior] * len(values)
     for pixel in pixels:
         parent[pixel] = -1  # Below the current threshold.
     plateau = [1] * len(values)
@@ -62,18 +77,16 @@ def find_section_peaks(section: ArrayLike) -> list[SectionPeak]:
 
     def record(i, level):
         if values[i] > level and i not in peaks:
-            row, col = divmod(i, stride)
-            peaks[i] = SectionPeak(row - 1, col - 1, values[i], level, plateau[i])
+            peaks[i] = level
 
-    # Each component's root is its brightest pixel, with row-major tie
+    # Each component's root is its brightest pixel, with vertex-index tie
     # breaking. Process higher thresholds first so each spill is final.
     pixels.sort(key=values.__getitem__, reverse=True)
     for pixel in pixels:
         level = values[pixel]
         parent[pixel] = pixel
         a = pixel
-        for offset in offsets:
-            neighbor = pixel + offset
+        for neighbor in neighbors(pixel):
             if parent[neighbor] < 0:
                 continue
             b = root(neighbor)
@@ -90,4 +103,9 @@ def find_section_peaks(section: ArrayLike) -> list[SectionPeak]:
                     record(a, level)
             parent[b] = a
 
-    return sorted(peaks.values(), key=lambda p: (-p.prominence, p.row, p.column))
+    # On a complete, closed surface the last component cannot escape.
+    # Its summit spans the full range unless it already met an equal peak.
+    if pixels and len(pixels) == exterior:
+        record(pixels[0], values[pixels[-1]])
+    order = sorted(peaks, key=lambda i: (peaks[i] - values[i], i))
+    return [(i, peaks[i], plateau[i]) for i in order]

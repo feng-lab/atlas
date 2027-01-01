@@ -196,7 +196,10 @@ Entry Points
     path can pass through another fiber, so preserve competing attachments.
     [Section peaks](../python/atlas_agent/README.md#find-competing-peaks-in-a-section)
     are measurements on the sampled plane. Keep their indices paired with
-    the section's XYZ grid. A strong peak alone cannot assign a branch.
+    the section's XYZ grid. [Shell peaks](../python/atlas_agent/README.md#look-for-branches-around-a-point)
+    use the same prominence rule on a connected surface in physical space.
+    Preserve adjacency across seams and treat missing samples as escapes.
+    A strong peak alone cannot assign a branch.
     [Path comparisons](../python/atlas_agent/README.md#compare-independent-paths)
     use sampling to propose ordered matches. Check both paths at every original
     bend and radius change inside each match before reporting its bounds.

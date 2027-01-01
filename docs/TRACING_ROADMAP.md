@@ -524,12 +524,46 @@ cases, every point of the prediction was near a reference edge within two
 voxels but the nearest endpoint projections were in different components.
 Reference provenance and registration remain uncertain.
 
+### Finding a fork from one start
+
+An image-only pilot used three selected development regions. Each prompt
+gave a start, a rough direction, a shaft radius and the spacing ratio.
+Look for [bright exits around the start](../python/atlas_agent/README.md#look-for-branches-around-a-point)
+and grow independent full-image seed traces from the apparent outlets.
+Review them in depth before choosing the trunk, daughters and junction.
+Freeze the local trees and any alternatives before opening withheld image
+landmarks or reference SWCs.
+
+The three trees agreed with the withheld topology of two forks and one
+projected overlap. On one fork, all 18 trials near the start followed the
+same daughter. Another 24 trials from four locations on the other arm
+reached the trunk through that arm. Across all three regions 281 of 282
+trials returned paths. One trial was rejected. Selecting the outlets and
+placing the joins still involved agent review.
+
+The single-root references connected all five local routes. Two multi-root
+versions had distinct endpoint IDs at identical junction coordinates.
+Keep these graphs separate when evaluating connectivity. The narrow and
+broad junctions differed from the withheld image marks by 0.75 and 3.13 XY
+units and from the corresponding SWCs by 2.68 and 9.13. Distances account
+for Z spacing. The broad junction remains uncertain. These selected regions
+give no estimate of whole-neuron recall.
+
+Check radius separately from connectivity. Among 42 pairs reaching the
+same outlet with the same seed and initial radius setting, scale 2 gave a
+larger median shaft radius than scale 1 in 40 pairs. These trials reuse
+the same images and are correlated. No scale 1 trial met the local
+endpoint criteria on the dimmer arm of the broad fork. Compare radius
+estimates at native resolution along the reviewed route before deciding
+how to combine scales.
+
 ### Next evaluation
 
-Extend from local segments to a fork and its neighboring branches on the
-development stacks. Freeze the reconstructed trees and unresolved alternatives
-before opening references. Report uncertain joins, missing branches, local
-geometry, connectivity and whole-neuron coverage, including failed runs.
+Follow successive junctions from a shared start. Track unresolved exits,
+revisits to an existing branch and competing connections. Freeze the
+reconstructed trees and unresolved alternatives before opening references.
+Report uncertain joins, missing branches, local geometry, connectivity
+and whole-neuron coverage, including failed runs.
 
 ## 4. Test human-level performance
 

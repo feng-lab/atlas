@@ -47,14 +47,18 @@ def _trilinear(volume, local_xyz):
     x0, y0, z0 = low.T
     fx, fy, fz = (positions - low).T
 
+    def blend(a, b, t):
+        # Weighted sums can introduce false peaks on constant plateaus.
+        return np.where(a == b, a, (1 - t) * a + t * b)
+
     def line(z, y):
-        return (1 - fx) * volume[z, y, x0] + fx * volume[z, y, x1]
+        return blend(volume[z, y, x0], volume[z, y, x1], fx)
 
     def plane(z):
-        return (1 - fy) * line(z, y0) + fy * line(z, y1)
+        return blend(line(z, y0), line(z, y1), fy)
 
     result = np.full(inside.shape, np.nan)
-    result[inside] = (1 - fz) * plane(z0) + fz * plane(z1)
+    result[inside] = blend(plane(z0), plane(z1), fz)
     return result
 
 

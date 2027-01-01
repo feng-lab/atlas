@@ -144,6 +144,40 @@ with positive prominence, including noise. Inspect a flat top before using
 its first pixel as a seed. Check adjacent sections too. A single peak can hide two
 fibers when the depth sampling is coarse.
 
+#### Look for branches around a point
+
+A seed on the trunk may repeatedly trace the same daughter. With the
+`tracing` extra installed, look for bright exits in every direction on
+several concentric spheres. A peak gives an absolute XYZ position for
+an independent seed trial.
+
+```python
+from atlas_agent.trace_shells import find_shell_peaks
+
+volume = block.as_numpy()
+pitch = min(block.spacing)
+for distance in (12, 24, 36):
+    shell = find_shell_peaks(
+        volume, seed_xyz, origin_xyz=block.origin, spacing_xyz=block.spacing,
+        radius=distance * pitch, max_step=pitch,
+    )
+    print(shell.observed, shell.total)
+    for peak in shell.peaks:
+        print(peak.xyz, peak.intensity, peak.prominence, peak.plateau_size)
+```
+
+Use verified voxel spacing. Radius and maximum distance between adjacent
+samples use the same units as spacing. Halving the step roughly quadruples
+the number of samples. The counts show how many vertices had usable data.
+Missing samples can hide an exit near the block or image boundary. On a
+complete sphere, a unique highest peak uses the minimum signal as its
+spill level.
+
+Look for peaks that persist across radii. Trace back from the possible
+outlets and inspect the shared path in depth. A bright peak can also be
+the incoming shaft, a separate fiber or noise. The number of peaks alone
+does not tell you how many branches to add.
+
 ### Trace from a seed
 
 Use `client.trace_seed_preview(**source, seed=seed_xyz)` to preview a branch
