@@ -1729,15 +1729,22 @@ class SceneClient:
         time: int = 0,
         timeout_sec: float = DEFAULT_ENGINE_OP_RPC_TIMEOUT_SEC,
     ) -> Any:
-        """Preview a plain or smart extension at parent_index.
+        """Preview a plain, smart or smart_pinned extension at parent_index.
 
+        smart_pinned preserves the target XYZ through smoothing and resampling
+        on a successful native fit. The tracer still estimates radii.
         With evaluate_only, return the path without a proposal ID and leave
         pending proposals untouched.
         """
         if parent_index is None:
             raise ValueError("TracePreview requires a parent_index")
-        if method.upper() not in ("PLAIN", "SMART"):
-            raise ValueError("TracePreview method must be plain or smart")
+        method = method.upper()
+        if method not in ("PLAIN", "SMART", "SMART_PINNED"):
+            raise ValueError("TracePreview method must be plain, smart or smart_pinned")
+        if method == "SMART_PINNED" and not hasattr(
+            self._pb2.TracePreviewRequest, method
+        ):
+            raise RuntimeError("SMART_PINNED is not supported by this Atlas version")
         return self._trace_rpc(
             "TraceEvaluate" if evaluate_only else "TracePreview",
             timeout_sec,
@@ -1746,7 +1753,7 @@ class SceneClient:
             parent_index=parent_index,
             target=_trace_position(target),
             radius=radius,
-            method=method.upper(),
+            method=method,
             z_to_xy_ratio=z_to_xy_ratio,
         )
 

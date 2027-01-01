@@ -15,6 +15,12 @@ public:
     m_ignoringInterRedundant = on;
   }
 
+  // Preserve the terminal XYZ when downsampling an isolated extension chain.
+  void preserveLeafPositions(bool on)
+  {
+    m_preserveLeafPositions = on;
+  }
+
   int optimalDownsample(ZSwc& tree) const;
 
 private:
@@ -26,6 +32,7 @@ private:
   double m_radiusScale = 1.2;
   double m_distanceScale = 2.0;
   bool m_ignoringInterRedundant = false;
+  bool m_preserveLeafPositions = false;
 };
 
 } // namespace nim

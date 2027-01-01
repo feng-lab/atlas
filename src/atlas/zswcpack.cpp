@@ -376,7 +376,8 @@ void smoothChainZLegacyLike(const std::vector<ZSwc::SwcTreeNode>& chain)
                                                          const glm::dvec3& center,
                                                          double radius,
                                                          double zToXYRatio,
-                                                         const TraceConfig& cfg)
+                                                         const TraceConfig& cfg,
+                                                         ZSwcPack::ExtensionMethod method)
 {
   // The overlap test takes tree iterators. Keep its anchor local, independent of subsequent edits or undo.
   ZSwc anchorTree;
@@ -429,9 +430,14 @@ void smoothChainZLegacyLike(const std::vector<ZSwc::SwcTreeNode>& chain)
     return {};
   }
 
-  // neuTube: smoothRadius(true) (excluding branch points) then smoothZ().
+  const bool pinned = method == ZSwcPack::ExtensionMethod::SmartPinned;
   smoothChainRadiusLegacyLike(rootToLeafChain, /*excludingBranchPoint*/ true);
   smoothChainZLegacyLike(rootToLeafChain);
+  if (pinned) {
+    // Keep the fitted target in place before turn correction and resampling.
+    // Moving the final survivor afterwards could overwrite an interior bend.
+    rootToLeafChain.back()->z = center.z;
+  }
 
   ZSwc::SwcTreeNode branchBegin = branchBegin0;
   if (hasChild(branchBegin)) {
@@ -483,6 +489,7 @@ void smoothChainZLegacyLike(const std::vector<ZSwc::SwcTreeNode>& chain)
   {
     ZNeutubeSwcResampler resampler;
     resampler.ignoreInterRedundant(true);
+    resampler.preserveLeafPositions(pinned);
     resampler.optimalDownsample(newBranchSwc);
   }
 
@@ -499,7 +506,7 @@ void smoothChainZLegacyLike(const std::vector<ZSwc::SwcTreeNode>& chain)
   }
 
   // neuTube: if the resampled chain is only 2 nodes and they overlap, merge them.
-  if (count == 2) {
+  if (!pinned && count == 2) {
     if (swcNodesHasSignificantOverlapLegacyLike(ZSwc::ConstSwcTreeNode(leaf2), ZSwc::ConstSwcTreeNode(begin2))) {
       if (mergeLeafToParentAverageLegacyLike(newBranchSwc, leaf2)) {
         leaf2 = begin2;
@@ -518,6 +525,18 @@ void smoothChainZLegacyLike(const std::vector<ZSwc::SwcTreeNode>& chain)
         break;
       }
       cur = ZSwc::firstChild(cur);
+    }
+  }
+  if (pinned) {
+    CHECK_EQ(finalNodes.back().x, center.x);
+    CHECK_EQ(finalNodes.back().y, center.y);
+    CHECK_EQ(finalNodes.back().z, center.z);
+    const SwcNode* previous = &anchor;
+    for (const auto& node : finalNodes) {
+      if (previous->x == node.x && previous->y == node.y && previous->z == node.z) {
+        return {};
+      }
+      previous = &node;
     }
   }
   return finalNodes;
@@ -541,7 +560,11 @@ std::function<std::vector<SwcNode>()> ZSwcPack::prepareExtension(size_t anchorIn
     };
   }
 
-  if (!(center.x >= 0.0 && center.y >= 0.0 && center.z >= 0.0)) {
+  // RPC targets may lie between the outer face and the first voxel center.
+  const bool validOrigin = method == ExtensionMethod::SmartPinned
+                             ? glm::all(glm::greaterThan(center, glm::dvec3(-0.5)))
+                             : glm::all(glm::greaterThanEqual(center, glm::dvec3(0.)));
+  if (!validOrigin) {
     return {};
   }
 
@@ -591,8 +614,17 @@ std::function<std::vector<SwcNode>()> ZSwcPack::prepareExtension(size_t anchorIn
     }
     denseView = std::make_shared<ZImg>(imgPack->img().createView(static_cast<index_t>(sc), static_cast<index_t>(t)));
   }
-  return [imgPack, read, volume, denseView, anchor = *m_decomposedNodes[anchorIndex], center, radius, zToXYRatio, cfg] {
-    return computeSmartExtension(volume.get(), denseView.get(), anchor, center, radius, zToXYRatio, cfg);
+  return [imgPack,
+          read,
+          volume,
+          denseView,
+          anchor = *m_decomposedNodes[anchorIndex],
+          center,
+          radius,
+          zToXYRatio,
+          cfg,
+          method] {
+    return computeSmartExtension(volume.get(), denseView.get(), anchor, center, radius, zToXYRatio, cfg, method);
   };
 }
 

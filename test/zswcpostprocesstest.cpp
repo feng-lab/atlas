@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "zswcpostprocess.h"
+#include "zswcresampler.h"
 
 namespace nim {
 namespace {
@@ -26,6 +27,27 @@ void appendChain(ZSwc& swc, ZSwc::SwcTreeNode root, int edges, double dx, int64_
     const auto child =
       swc.appendChild(parent, makeNode(nextId++, root->x + static_cast<double>(i) * dx, root->y, root->z));
     parent = child;
+  }
+}
+
+TEST(ZSwcResamplerTest, PreserveDistinctLeafInsideParentOnRequest)
+{
+  for (const bool preserve : {false, true}) {
+    ZNeutubeSwcResampler resampler;
+    resampler.ignoreInterRedundant(true);
+    resampler.preserveLeafPositions(preserve);
+    for (const double x : {0., 1e-200, 0.25}) {
+      ZSwc swc;
+      const auto root = swc.appendRoot(makeNode(1, 0., 0., 0.));
+      root->radius = 4.;
+      static_cast<void>(swc.appendChild(root, makeNode(2, x, 0., 0.)));
+      const bool keep = preserve && x != 0.;
+      EXPECT_EQ(resampler.optimalDownsample(swc), keep ? 0 : 1);
+      ASSERT_EQ(swc.size(), keep ? 2u : 1u);
+      if (keep) {
+        EXPECT_EQ(ZSwc::firstChild(root)->x, x);
+      }
+    }
   }
 }
 

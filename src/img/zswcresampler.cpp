@@ -85,7 +85,10 @@ int ZNeutubeSwcResampler::suboptimalDownsample(ZSwc& tree) const
     SwcMergeOption option = SwcMergeOption::MergeWithParent;
 
     if (isWithin(tn, parent)) {
-      redundant = true;
+      // A reviewed endpoint can lie inside its parent's radius. Discard
+      // only an exact duplicate in that case. Other leaf merges keep the child.
+      redundant =
+        !m_preserveLeafPositions || !isLeaf(tn) || (tn->x == parent->x && tn->y == parent->y && tn->z == parent->z);
     } else if (isWithin(parent, tn)) {
       redundant = true;
       option = SwcMergeOption::MergeWithChild;

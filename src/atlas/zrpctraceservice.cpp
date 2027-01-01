@@ -1064,15 +1064,27 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
                         rpc::TraceProposal* reply)
 {
   CHECK(req);
-  if (!req->has_parent_index() || !req->has_target() ||
-      (req->method() != rpc::TracePreviewRequest::PLAIN && req->method() != rpc::TracePreviewRequest::SMART)) {
-    return {StatusCode::INVALID_ARGUMENT, "Specify parent index, target and PLAIN or SMART"};
+  if (!req->has_parent_index() || !req->has_target()) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify parent index and target"};
   }
-  if (req->has_z_to_xy_ratio() && (req->method() != rpc::TracePreviewRequest::SMART ||
-                                   !(req->z_to_xy_ratio() >= 1e-6 && req->z_to_xy_ratio() <= 1e6))) {
-    return {StatusCode::INVALID_ARGUMENT, "Use a valid Z to XY spacing ratio with SMART only"};
+  Method method;
+  switch (req->method()) {
+    case rpc::TracePreviewRequest::PLAIN:
+      method = Method::Plain;
+      break;
+    case rpc::TracePreviewRequest::SMART:
+      method = Method::Smart;
+      break;
+    case rpc::TracePreviewRequest::SMART_PINNED:
+      method = Method::SmartPinned;
+      break;
+    default:
+      return {StatusCode::INVALID_ARGUMENT, "Specify PLAIN, SMART or SMART_PINNED"};
   }
-  const auto method = req->method() == rpc::TracePreviewRequest::PLAIN ? Method::Plain : Method::Smart;
+  if (req->has_z_to_xy_ratio() &&
+      (method == Method::Plain || !(req->z_to_xy_ratio() >= 1e-6 && req->z_to_xy_ratio() <= 1e6))) {
+    return {StatusCode::INVALID_ARGUMENT, "Use a valid Z to XY spacing ratio with SMART or SMART_PINNED"};
+  }
   struct Job
   {
     std::weak_ptr<const ZImgPack::VoxelSource> image;
@@ -1100,8 +1112,8 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
       out.info = image->imgInfo();
       const auto& info = out.info;
       // The native path fitter builds a dense histogram indexed by integer intensity.
-      if (method == Method::Smart && info.voxelFormat != VoxelFormat::Unsigned) {
-        return {StatusCode::FAILED_PRECONDITION, "SMART requires unsigned 8- or 16-bit intensity"};
+      if (method != Method::Plain && info.voxelFormat != VoxelFormat::Unsigned) {
+        return {StatusCode::FAILED_PRECONDITION, "Smart tracing requires unsigned 8- or 16-bit intensity"};
       }
       const auto target = xyz(r.target());
       const glm::dvec3 start(anchor.x, anchor.y, anchor.z);
@@ -1133,6 +1145,9 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
     return {StatusCode::FAILED_PRECONDITION, e.what()};
   }
   if (chain.empty()) {
+    if (method == Method::SmartPinned) {
+      return {StatusCode::FAILED_PRECONDITION, "No distinct fitted path to the pinned target. Check the waypoints"};
+    }
     return {StatusCode::FAILED_PRECONDITION, "No path found. Try a closer waypoint"};
   }
   const auto& info = job.info;

@@ -413,6 +413,29 @@ class SceneTracingTest(unittest.TestCase):
             self.client.trace_preview(**args)
         self.rpc.TracePreview.assert_not_called()
 
+    def test_pinned_extension_requires_distinct_wire_method(self):
+        args = {
+            "version": self.version,
+            "image_id": 42,
+            "parent_index": 0,
+            "target": (1.125, 2.25, 3.375),
+            "radius": 2,
+            "method": "smart_pinned",
+            "z_to_xy_ratio": 5,
+        }
+        self.rpc.TracePreview.return_value = self.pb.TraceProposal()
+        self.client.trace_preview(**args)
+        req = self.rpc.TracePreview.call_args.args[0]
+        self.assertEqual(req.method, self.pb.TracePreviewRequest.SMART_PINNED)
+        self.assertEqual((req.target.x, req.target.y, req.target.z), args["target"])
+        self.assertEqual(req.z_to_xy_ratio, 5)
+        with (
+            patch.object(self.pb, "TracePreviewRequest", SimpleNamespace(SMART=2)),
+            self.assertRaisesRegex(RuntimeError, "SMART_PINNED is not supported"),
+        ):
+            self.client.trace_preview(**args, evaluate_only=True)
+        self.rpc.TraceEvaluate.assert_not_called()
+
     def test_seed_preview_requires_seeds_and_one_result_each(self):
         with self.assertRaisesRegex(ValueError, "at least one seed"):
             self.client.trace_seed_previews(image_id=42, seeds=[])

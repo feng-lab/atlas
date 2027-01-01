@@ -125,6 +125,7 @@ public:
   {
     Plain,
     Smart,
+    SmartPinned,
   };
 
   // On the document thread, snapshot a decomposedNodes() anchor and trace settings. The returned work can

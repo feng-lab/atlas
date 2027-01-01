@@ -66,7 +66,25 @@ target. Only the part of the proposed line inside each slab appears in orange.
 For a known 3D segment, use `client.trace_probe(**source, start=start, end=end,
 threshold=threshold)`. See [picking and slab coordinates](../../docs/SCENE_SERVER.md#interactive-neuron-tracing).
 
-Use `method="plain"` for a direct extension. For a smart fit, pass `z_to_xy_ratio`
+Choose the extension method based on what you know about the target.
+
+| `method` | When to use it |
+|---|---|
+| `"plain"` | You have reviewed the straight link and want one point at the supplied position and radius. |
+| `"smart"` | You have an approximate target and want the same path fitting and cleanup as the GUI. The endpoint can move. |
+| `"smart_pinned"` | You have checked the target in depth. Atlas fits the path and radii while keeping its final XYZ exact. |
+
+A pinned fit can retain more points. Its radius argument guides the fit.
+If no distinct fitted path survives, review the spacing and try a different
+waypoint. Older servers without this method raise an error. Use
+`evaluate_only=True` to compare trials before storing a proposal.
+Check the [signal along the edges](#compare-fitting-scales-and-inspect-weak-links)
+even when both ends agree. For a sharp bend or fork, inspect the junction
+and try tracing each side separately. Compare routes through landmarks
+located in the image. Evenly spaced points on a straight line can pull a
+trace onto a neighboring branch.
+
+For either smart fit, pass `z_to_xy_ratio`
 only when the Z spacing relative to XY is known and needs an override. This
 affects one proposal and leaves the image metadata and GUI settings unchanged.
 Each full preview request replaces the previous proposals for that tree.
@@ -213,8 +231,7 @@ accepting a join. A reproducible path can still cross a gap.
 Compare traces from different seed locations, including a path that arrives
 from the opposite direction. Use the same image coordinates, spacing and
 radius units. Follow a single path through the tree for each input. Include
-the parent point when comparing extensions from `trace_preview`. A smart
-extension can end short of the requested target.
+the parent point when comparing extensions from `trace_preview`.
 
 ```python
 from atlas_agent.trace_spans import match_trace_spans

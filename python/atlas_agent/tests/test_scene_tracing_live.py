@@ -825,6 +825,59 @@ class LiveTracingTest(unittest.TestCase):
             moved = client.trace_history(version=moved.version, action=action)
             self.assertEqual(client.trace_get(tree_id=tree_id).nodes, expected.nodes)
 
+    def test_pinned_extension_keeps_reviewed_endpoint_and_history(self):
+        client, image, owned, _ = self.load_fixture(write_crossing)
+        a, b = (4.25, 16.125, 8.375), (34.875, 16.25, 7.75)
+        for start, end in [(a, b), (b, a)]:
+            root = client.trace_create(image_id=image, soma=start, radius=1)
+            tree_id = root.version.tree_id
+            owned.append(tree_id)
+            before = client.trace_get(tree_id=tree_id)
+            args = {
+                "version": root.version,
+                "image_id": image,
+                "parent_index": 0,
+                "target": end,
+                "radius": 1,
+                "method": "smart_pinned",
+                "z_to_xy_ratio": 5,
+            }
+            proposal = client.trace_preview(**args)
+            trial = client.trace_preview(**args, evaluate_only=True)
+            self.assertFalse(trial.proposal_id)
+            self.assertEqual(trial.chain, proposal.chain)
+            self.assertGreater(len(trial.chain), 1)
+            prev = start
+            for p in trial.chain:
+                pos = (p.position.x, p.position.y, p.position.z)
+                self.assertNotEqual(prev, pos)
+                self.assertAlmostEqual(pos[2], 8, delta=1)
+                self.assertGreater(p.radius, 0)
+                prev = pos
+            self.assertEqual(prev, end)
+            # A failed fit must neither fabricate a link nor displace the pending proposal.
+            for change, status in [
+                ({"target": start}, grpc.StatusCode.INVALID_ARGUMENT),
+                (
+                    {"target": (round(start[0]), 16, 8)},
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                ),
+                ({"target": (-0.5, 16, 8)}, grpc.StatusCode.INVALID_ARGUMENT),
+                ({"target": (39.5, 16, 8)}, grpc.StatusCode.INVALID_ARGUMENT),
+                ({"z_to_xy_ratio": 0}, grpc.StatusCode.INVALID_ARGUMENT),
+            ]:
+                with self.assertRaises(grpc.RpcError) as error:
+                    client.trace_preview(**(args | change))
+                self.assertEqual(error.exception.code(), status)
+            self.assertEqual(client.trace_get(tree_id=tree_id), before)
+            added = client.trace_commit(proposal=proposal)
+            after = client.trace_get(tree_id=tree_id)
+            self.assertEqual([n.point for n in after.nodes[1:]], list(proposal.chain))
+            undone = client.trace_history(version=added.version, action="undo")
+            self.assertEqual(client.trace_get(tree_id=tree_id).nodes, before.nodes)
+            client.trace_history(version=undone.version, action="redo")
+            self.assertEqual(client.trace_get(tree_id=tree_id).nodes, after.nodes)
+
     def test_follow_dim_fiber(self):
         client, image, owned, work = self.load_fixture(write_crossing)
         self.check_tracing_views(client, image, work)

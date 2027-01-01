@@ -266,8 +266,12 @@ error. Reading a region leaves the camera and pending proposals intact.
    one point at the requested position and radius. `SMART` fits the path and
    radii with the GUI tracer. Depth smoothing, resampling and merging overlapping
    nodes can move the final point away from the target. Inspect the returned
-   endpoint and intermediate segments before accepting. An optional
-   `z_to_xy_ratio` overrides the spacing for this fit only.
+   endpoint and intermediate segments before accepting.
+   `SMART_PINNED` keeps an explicitly reviewed target XYZ fixed and fits the
+   radii. Both smart methods accept a per-request `z_to_xy_ratio` override.
+   A pinned fit without a distinct path returns `FAILED_PRECONDITION`.
+   Use `TraceEvaluate` with the same request to compare paths without replacing
+   a pending proposal. Even an exact endpoint can be reached across a gap.
 5. `TraceSeedPreview` fits a local tube at each seed in input order. Set `fit_only`
    to compare centers, axes, contrast and correlation before tracing. Local fits
    take neither a tree version nor `dense_output` and preserve pending proposals.

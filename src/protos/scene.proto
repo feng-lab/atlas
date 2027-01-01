@@ -969,9 +969,10 @@ message TracePreviewRequest
     UNSPECIFIED = 0;
     PLAIN = 1;
     SMART = 2;
+    SMART_PINNED = 3; // Retain the fitted path ending at target XYZ. Radius remains fitted.
   }
   Method method = 6;
-  optional double z_to_xy_ratio = 7; // SMART only, overrides spacing for this proposal
+  optional double z_to_xy_ratio = 7; // Both smart methods, overrides spacing for this proposal
 }
 
 // All seeds are independent trials against one immutable source and optional host.

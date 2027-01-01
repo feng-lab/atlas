@@ -185,6 +185,9 @@ Entry Points
     branch with its source and host revision so acceptance can apply the reviewed geometry without refitting.
     Read-only evaluations leave proposal batches alone. Duplicate SWCs share the image and have distinct
     packs and undo histories. Keep edits on the UI thread and validate both revisions for branch copies.
+    Pinned extensions share the smart tracer's smoothing and resampling.
+    Preserve the reviewed target through both steps and keep the existing parent
+    fixed. A valid fit can still follow a neighboring branch or cross a gap.
     For numerical inspection, acquire the source and its read guard on the UI thread. Keep both
     alive for the entire worker-side voxel stream, including when the image closes mid-read.
     [Connection inspection](../python/atlas_agent/README.md#check-whether-a-weak-join-follows-a-bend)

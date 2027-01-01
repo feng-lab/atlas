@@ -5208,6 +5208,20 @@ TEST(Z3DGeometryTest, SwcExtensionPreviewPreservesSelectionAndMatchesGui)
     pack.undoStack()->undo();
   }
 
+  // Ordinary GUI processing smooths the fractional Z of this reviewed endpoint.
+  const glm::dvec3 reviewed(34.75, 8.125, 2.375);
+  const auto pinned = pack.prepareExtension(1, reviewed, 1.5, Method::SmartPinned, imageId, 0, 0, 5.);
+  ASSERT_TRUE(pinned);
+  const auto fitted = pinned();
+  ASSERT_GT(fitted.size(), 1u);
+  EXPECT_EQ(fitted.back().x, reviewed.x);
+  EXPECT_EQ(fitted.back().y, reviewed.y);
+  EXPECT_EQ(fitted.back().z, reviewed.z);
+  const auto sameVoxel = pack.prepareExtension(1, {4.25, 8., 2.}, 1., Method::SmartPinned, imageId, 0, 0);
+  ASSERT_TRUE(sameVoxel);
+  EXPECT_TRUE(sameVoxel().empty());
+  ASSERT_EQ(nodes.size(), 2u);
+
   const auto work = pack.prepareExtension(1, target, 1.5, Method::Smart, imageId, 0, 0);
   ASSERT_TRUE(work);
   const auto copy = dir.filePath(QStringLiteral("copy.tif"));

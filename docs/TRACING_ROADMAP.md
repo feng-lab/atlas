@@ -476,6 +476,22 @@ both ends of an earlier fork, ten followed its landmarks. Each group of
 landmark matches came from only five seed locations. Changing the depth
 weighting reversed the ranking by count. Keep both alternatives for review.
 
+### Tracing through reviewed landmarks
+
+Use [pinned extensions](../python/atlas_agent/README.md#live-tracing-from-python)
+when the target depth is known. The native point-to-point search is local
+even on a full image. On a synthetic fork, the two tips were close enough
+that the search between them excluded the junction. Tracing to the junction
+first recovered both arms. Both smart modes also returned paths on all 34
+disconnected control requests. Review the intervening signal before joining.
+
+In a second experiment with overlapping daughters, pinning points one third
+and two thirds along the straight line from the junction to a tip reduced
+wrong-arm excursions from 10 to 5 in 24 straight trials. On curved daughters
+they increased from 21 to 30 in 48 trials. Both comparisons used the same
+reviewed junction and endpoints. Keep competing routes when
+branch identity is unclear.
+
 ### Next evaluation
 
 On the 12 development stacks, specify the start and target before each run.
