@@ -5,11 +5,35 @@
 
 #include "zlog.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace nim {
 
 namespace {
+
+// A constant voxel field can acquire a few ulps of variation from the
+// trilinear weights. Normalizing this roundoff by its own standard deviation
+// can make a saturated patch win the orientation search. Allow for rounding
+// on both interpolation paths, relative to the signal, with no intensity floor.
+[[nodiscard]] double signalCorrelation(std::span<const double> field, std::span<const double> signal)
+{
+  constexpr double interpolationRoundoff = 16 * std::numeric_limits<double>::epsilon();
+  double low = std::numeric_limits<double>::infinity();
+  double high = -low;
+  for (size_t i = 0; i < signal.size(); ++i) {
+    if (std::isnan(signal[i]) || std::isnan(field[i])) {
+      continue;
+    }
+    low = std::min(low, signal[i]);
+    high = std::max(high, signal[i]);
+    if (high - low > interpolationRoundoff * std::max(std::abs(low), std::abs(high))) {
+      return darrayCorrcoefNLegacyLike(field, signal);
+    }
+  }
+  return 0.;
+}
 
 [[nodiscard]] double meanSignalWhereFieldNonNegative(std::span<const double> fieldValues,
                                                      std::span<const double> signalValues)
@@ -169,7 +193,7 @@ double computeStackFitScoresLegacyLike(std::span<const double> fieldValues,
         fs->scores[static_cast<size_t>(j)] = darrayDotNLegacyLike(fieldValues, signalValues);
         break;
       case StackFitOption::Corrcoef:
-        fs->scores[static_cast<size_t>(j)] = darrayCorrcoefNLegacyLike(fieldValues, signalValues);
+        fs->scores[static_cast<size_t>(j)] = signalCorrelation(fieldValues, signalValues);
         break;
       case StackFitOption::Edot:
         fs->scores[static_cast<size_t>(j)] =
@@ -185,7 +209,7 @@ double computeStackFitScoresLegacyLike(std::span<const double> fieldValues,
         fs->scores[static_cast<size_t>(j)] = lowMeanSignalWhereFieldNonNegative(fieldValues, signalValues);
         break;
       case StackFitOption::CorrcoefSc: {
-        const double corr = darrayCorrcoefNLegacyLike(fieldValues, signalValues);
+        const double corr = signalCorrelation(fieldValues, signalValues);
         const double maxSignal = darrayMaxLegacyLike(signalValues, nullptr);
         fs->scores[static_cast<size_t>(j)] = corr * maxSignal;
         break;
@@ -233,7 +257,7 @@ double computeStackFitScoresMaskedLegacyLike(std::span<const double> fieldValues
         fs->scores[static_cast<size_t>(j)] = darrayDotNLegacyLike(fieldValues, signalValues);
         break;
       case StackFitOption::Corrcoef:
-        fs->scores[static_cast<size_t>(j)] = darrayCorrcoefNLegacyLike(fieldValues, signalValues);
+        fs->scores[static_cast<size_t>(j)] = signalCorrelation(fieldValues, signalValues);
         break;
       case StackFitOption::Edot:
         fs->scores[static_cast<size_t>(j)] =
@@ -251,7 +275,7 @@ double computeStackFitScoresMaskedLegacyLike(std::span<const double> fieldValues
         fs->scores[static_cast<size_t>(j)] = meanSignalWhereFieldPositive(fieldValues, signalValues);
         break;
       case StackFitOption::CorrcoefSc: {
-        const double corr = darrayCorrcoefNLegacyLike(fieldValues, signalValues);
+        const double corr = signalCorrelation(fieldValues, signalValues);
         const double maxSignal = darrayMaxLegacyLike(signalValues, nullptr);
         fs->scores[static_cast<size_t>(j)] = corr * maxSignal;
         break;

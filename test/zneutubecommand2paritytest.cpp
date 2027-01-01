@@ -1959,6 +1959,31 @@ TEST(NeutubeLegacyDarrayMath, DotSumMeanCorrcoefMatchLegacy)
   EXPECT_EQ(portedIdx, legacyIdx);
 }
 
+TEST(NeutubeStackFitScore, InterpolationRoundoffCannotCreateDirectionalContrast)
+{
+  using namespace nim;
+  const std::array<double, 4> field{-1., 1., -1., 1.};
+  for (auto score : {computeStackFitScoresLegacyLike, computeStackFitScoresMaskedLegacyLike}) {
+    for (double background : {255., 65535., 0.1, 1.e-12}) {
+      const double below = std::nextafter(background, 0.);
+      const double above = std::nextafter(background, 2 * background);
+      std::array<double, 4> signal{below, above, below, above};
+      StackFitScore fs{};
+      fs.n = 2;
+      fs.options[0] = static_cast<int>(StackFitOption::Corrcoef);
+      fs.options[1] = static_cast<int>(StackFitOption::CorrcoefSc);
+      EXPECT_EQ(score(field, signal, &fs), 0.);
+      EXPECT_EQ(fs.scores[1], 0.);
+      signal[2] = std::numeric_limits<double>::quiet_NaN();
+      EXPECT_EQ(score(field, signal, &fs), 0.);
+      // Real low contrast remains usable even at very small absolute intensities.
+      signal = {background, background * 1.000001, background, background * 1.000001};
+      EXPECT_GT(score(field, signal, &fs), .999);
+      EXPECT_GT(fs.scores[1], background * .999);
+    }
+  }
+}
+
 TEST(NeutubeLegacyStackFitScore, BasicOptionsMatchLegacy)
 {
   using namespace nim;
