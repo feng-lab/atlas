@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas · Trace review</title>
+<style>
+  * { box-sizing: border-box }
+  body { color-scheme: dark; margin: auto; max-width: 1600px; padding: 20px; background: #101419;
+    color: #e7edf4; font: 14px/1.5 system-ui, sans-serif; accent-color: #65dfd4; overflow-wrap: anywhere }
+  header, .row, figcaption { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+  header { margin-bottom: 18px; flex-wrap: wrap }
+  h1 { margin: 0; font-size: 21px; letter-spacing: -.02em }
+  h2 { margin: 0; font-size: 16px }
+  small, #source, figcaption { color: #afbecb; font-size: 13px }
+  input, button, select { margin: 0; font: inherit; min-width: 0; cursor: pointer }
+  button, select, input[type=number] { border: 1px solid #485361; background: #232c36;
+    border-radius: 6px; padding: 5px 9px; color: inherit }
+  button:hover, select:hover { border-color: #65dfd4 }
+  button { white-space: nowrap }
+  select { max-width: min(52vw, 36em) }
+  main, #views { display: grid; align-items: start; grid-template-columns: 1fr minmax(300px, 27%); gap: 18px }
+  #views { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0 }
+  figure, aside { margin: 0; background: #192029; border: 1px solid #303b48; border-radius: 8px; overflow: hidden }
+  figure { background: black; align-self: stretch }
+  figcaption { padding: 7px 12px; background: #192029; font-variant-numeric: tabular-nums }
+  canvas { display: block; margin: auto; cursor: crosshair }
+  section, article { padding: 14px 16px; border-bottom: 1px solid #303b48 }
+  .axis { display: grid; grid-template-columns: 1em 1fr auto; gap: 10px; margin: 8px 0; align-items: center }
+  output { font: 14px ui-monospace, monospace; color: #a6eee6 }
+  input[type=number] { width: 100%; cursor: text }
+  input[type=checkbox] { vertical-align: middle; margin-right: 6px }
+  article label { color: var(--color); accent-color: var(--color); font-weight: 650; cursor: pointer }
+  p { margin: 6px 0; white-space: pre-wrap }
+  a { color: #afd5ff; text-underline-offset: 3px }
+  @media (max-width: 840px) { main { grid-template-columns: 100% } }
+</style>
+<header>
+  <div><h1>Atlas · Trace review</h1><div id="source"></div></div>
+  <label>Review site <select id="site"></select></label>
+</header>
+<main>
+  <div id="views"></div>
+  <aside>
+    <section>
+      <div class="row"><h2 id="title"></h2><button id="reset">Reset focus</button></div>
+      <label class="axis">X<input type="range" id="x"><output></output></label>
+      <label class="axis">Y<input type="range" id="y"><output></output></label>
+      <label class="axis">Z<input type="range" id="z"><output></output></label>
+      <div class="row">Raw intensity <output id="intensity"></output></div>
+      <small>Click a view to move. The projection picks the brightest Z. Axes use source voxels.</small>
+    </section>
+    <section>
+      <div class="row"><h2>Display window</h2><button id="auto">Full range</button></div>
+      <div class="row">
+        <label>Black<input type="number" step="any" id="low"></label>
+        <label>White<input type="number" step="any" id="high"></label>
+      </div>
+      <small id="warning" role="alert"></small>
+    </section>
+    <section class="row"><h2>Overlays</h2><label><input type="checkbox" id="hide">Image only</label></section>
+    <div id="overlays"></div>
+  </aside>
+</main>
+<template id="trace">
+  <article><label><input type="checkbox"></label><p></p><a download>Download full SWC</a></article>
+</template>
+<script type="application/json" id="review">__ATLAS_REVIEW_JSON__</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const review = JSON.parse(byId("review").textContent);
+const sliders = ["x", "y", "z"].map(byId);
+const planes = [["max", 0, 1, 2], ["xy", 0, 1, 2], ["xz", 0, 2, 1], ["yz", 1, 2, 0]];
+let site, position, strides, sample, peak, minimum, maximum, traces, low, high;
+
+function loadSite() {
+  site = review.sites[byId("site").selectedIndex];
+  byId("title").textContent = site.title;
+  const [nx, ny, nz] = site.size;
+  strides = [1, nx, nx * ny];
+  const binary = atob(site.data), bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; ++i) bytes[i] = binary.charCodeAt(i);
+  const view = new DataView(bytes.buffer);
+  const [read, width] = {u1: ["getUint8", 1], "<u2": ["getUint16", 2],
+    "<f4": ["getFloat32", 4], "<f8": ["getFloat64", 8]}[site.dtype];
+  sample = i => view[read](i * width, true);
+
+  // Cache the winning voxel index, so a projection click and its displayed value always agree.
+  peak = new Float64Array(nx * ny).fill(-1);
+  minimum = Infinity;
+  maximum = -Infinity;
+  for (let i = 0; i < nx * ny * nz; ++i) {
+    const value = sample(i), pixel = i % (nx * ny);
+    if (!Number.isFinite(value)) continue;
+    if (peak[pixel] < 0 || value > sample(peak[pixel])) peak[pixel] = i;
+    minimum = Math.min(minimum, value);
+    maximum = Math.max(maximum, value);
+  }
+  sliders.forEach((input, axis) => {
+    input.min = site.origin[axis];
+    input.max = site.origin[axis] + site.size[axis] - 1;
+  });
+  byId("overlays").replaceChildren();
+  const choices = [{...site, title: "Recommended", file: review.recommended.file}, ...site.alternatives];
+  if (review.reference) choices.push({title: "Reference", file: review.reference.file,
+    reason: "Independent comparison after review.", links: site.reference_links, color: "#faa9f2"});
+  traces = choices.map((trace, i) => {
+    const card = byId("trace").content.firstElementChild.cloneNode(true);
+    const color = trace.color ?? (i ? `hsl(${38 - (i - 1) * 137.5} 97% 70%)` : "#55f1df");
+    card.style.setProperty("--color", color);
+    card.querySelector("label").append(i && i <= site.alternatives.length ? `Alternative ${i} · ${trace.title}` : trace.title);
+    card.querySelector("p").textContent = trace.reason;
+    card.querySelector("a").href = "./" + encodeURIComponent(trace.file);
+    const input = card.querySelector("input");
+    input.checked = i === 0;
+    input.onchange = () => { byId("hide").checked = false; draw(); };
+    byId("overlays").append(card);
+    return {input, color, links: trace.links};
+  });
+  byId("hide").checked = false;
+  position = site.focus.slice();
+  fullRange();
+}
+
+function fullRange() {
+  byId("low").value = minimum < maximum ? minimum : Math.min(0, minimum);
+  byId("high").value = minimum < maximum || maximum > 0 ? maximum : 1;
+  updateWindow();
+}
+
+function updateWindow() {
+  const black = byId("low").valueAsNumber, white = byId("high").valueAsNumber;
+  byId("warning").textContent = black < white ? "" : "White must be greater than black.";
+  if (!(black < white)) return;
+  low = black;
+  high = white;
+  draw();
+}
+
+// A voxel spans half a unit either side of its center. Clip the segment parameter
+// in all three dimensions before projecting, including links with both ends outside.
+function segment(ctx, a, b, lower, upper, u, v, x, y) {
+  let start = 0, end = 1;
+  for (let axis = 0; axis < 3; ++axis) {
+    const delta = b[axis] - a[axis];
+    if (!delta) {
+      if (a[axis] < lower[axis] || a[axis] > upper[axis]) return;
+      continue;
+    }
+    const t = (lower[axis] - a[axis]) / delta, s = (upper[axis] - a[axis]) / delta;
+    start = Math.max(start, Math.min(t, s));
+    end = Math.min(end, Math.max(t, s));
+    if (start > end) return;
+  }
+  const at = (axis, t) => a[axis] + t * (b[axis] - a[axis]);
+  const x0 = x(at(u, start)), y0 = y(at(v, start)), x1 = x(at(u, end)), y1 = y(at(v, end));
+  if (x0 === x1 && y0 === y1) {
+    // Canvas may discard a link perpendicular to the plane as a zero-length stroke.
+    const point = new Path2D();
+    point.arc(x0, y0, ctx.lineWidth / 2, 0, 2 * Math.PI);
+    ctx.fill(point);
+    return;
+  }
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(x1, y1);
+}
+
+function draw() {
+  const {size, origin} = site;
+  const offset = position.map((p, axis) => (p - origin[axis]) * strides[axis]);
+  const value = sample(offset[0] + offset[1] + offset[2]);
+  byId("intensity").textContent = Number.isFinite(value) ? value : "Unavailable (" + value + ")";
+  sliders.forEach((input, axis) => input.nextElementSibling.value = input.value = position[axis]);
+  for (const [id, u, v, d] of planes) {
+    const canvas = byId(id), projection = id === "max";
+    const w = size[u], h = size[v], scale = devicePixelRatio;
+    canvas.previousElementSibling.lastElementChild.textContent = projection
+      ? `Max Z · ${size[2]} slices` : `${"XYZ"[d]} = ${position[d]}`;
+    canvas.style.width = `min(100%, ${44 * w / h}vh)`;
+    canvas.style.aspectRatio = w / h;
+    canvas.width = Math.max(1, Math.round(canvas.getBoundingClientRect().width * scale));
+    canvas.height = Math.max(1, Math.round(canvas.width * h / w));
+    const ctx = canvas.getContext("2d"), raster = document.createElement("canvas");
+    raster.width = w;
+    raster.height = h;
+    const pixels = raster.getContext("2d").createImageData(w, h);
+    for (let j = 0; j < h; ++j) for (let i = 0; i < w; ++i) {
+      const k = j * w + i, index = projection ? peak[k] : offset[d] + i * strides[u] + j * strides[v];
+      const signal = index < 0 ? NaN : sample(index);
+      const gray = Number.isFinite(signal) ? 255 * ((signal - low) / (high - low)) : 0;
+      pixels.data.fill(gray, 4 * k, 4 * k + 3);
+      pixels.data[4 * k + 3] = 255;
+    }
+    raster.getContext("2d").putImageData(pixels, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(raster, 0, 0, canvas.width, canvas.height);
+    if (byId("hide").checked) continue;
+    const lower = origin.map(p => p - .5), upper = lower.map((p, a) => p + size[a]);
+    if (!projection) { lower[d] = position[d] - .5; upper[d] = position[d] + .5; }
+    const x = p => (p - lower[u]) * canvas.width / w;
+    const y = p => (p - lower[v]) * canvas.height / h;
+    ctx.lineCap = "round";
+    traces.forEach(({input, color, links}, i) => {
+      if (!input.checked) return;
+      ctx.beginPath();
+      ctx.fillStyle = ctx.strokeStyle = color;
+      ctx.lineWidth = (i ? 1.7 : 3) * scale;
+      for (const [a, b] of links) segment(ctx, a, b, lower, upper, u, v, x, y);
+      ctx.save();
+      ctx.lineWidth += 2 * scale;
+      ctx.strokeStyle = "#07101c99";
+      ctx.stroke();
+      ctx.restore();
+      ctx.stroke();
+    });
+    ctx.beginPath();
+    ctx.arc(x(position[u]), y(position[v]), 7 * scale, 0, 2 * Math.PI);
+    ctx.strokeStyle = "#0009";
+    ctx.lineWidth = 3 * scale;
+    ctx.stroke();
+    ctx.strokeStyle = "white";
+    ctx.lineWidth = scale;
+    ctx.stroke();
+  }
+}
+
+for (const [id, u, v] of planes) {
+  const figure = document.createElement("figure"), caption = document.createElement("figcaption");
+  caption.append(`${"XYZ"[u]} →  ${"XYZ"[v]} ↓`, document.createElement("span"));
+  const canvas = document.createElement("canvas");
+  canvas.id = id;
+  canvas.onclick = event => {
+    const rect = canvas.getBoundingClientRect();
+    const index = (p, axis) => Math.max(0, Math.min(site.size[axis] - 1, Math.floor(p * site.size[axis])));
+    const i = index((event.clientX - rect.left) / rect.width, u);
+    const j = index((event.clientY - rect.top) / rect.height, v);
+    position[u] = site.origin[u] + i;
+    position[v] = site.origin[v] + j;
+    if (id === "max" && peak[j * site.size[0] + i] >= 0)
+      position[2] = site.origin[2] + Math.floor(peak[j * site.size[0] + i] / strides[2]);
+    draw();
+  };
+  figure.append(caption, canvas);
+  byId("views").append(figure);
+}
+byId("source").textContent = review.source;
+review.sites.forEach((s, i) => byId("site").add(new Option(`${i + 1} · ${s.title}`, i)));
+byId("site").onchange = loadSite;
+byId("auto").onclick = fullRange;
+byId("reset").onclick = () => { position = site.focus.slice(); draw(); };
+sliders.forEach((input, axis) => input.oninput = () => { position[axis] = input.valueAsNumber; draw(); });
+byId("low").oninput = byId("high").oninput = updateWindow;
+byId("hide").onchange = window.onresize = draw;
+loadSite();
+</script>
+</html>

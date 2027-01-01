@@ -393,6 +393,21 @@ stem. Record this uncertainty even if the centerline scores look equivalent.
 Use [a batch edit](../python/atlas_agent/README.md#attach-points-from-several-reviewed-traces)
 on each working copy to keep the alternatives independently reviewable.
 
+### Review ambiguous connections against the image
+
+Four more daughter proposals were fixed before reference comparison.
+[The review page](../python/atlas_agent/README.md#review-alternative-connections)
+preserved three independent choices for inspection. One changed the attachment
+of a long arm. Two included short projections with uncertain connections.
+The main paths stayed the same outside each reviewed region.
+
+At the disputed attachment, the stronger route stayed connected through a
+six-pixel corridor up to intensity 142, compared with 87 on the lateral route
+after identical smoothing. At five XY units with estimated depth weighting,
+the two trees differed by less than 0.001 in centerline F1 but by one shared
+branch grouping. At a tolerance of ten even that difference disappeared.
+Inspect individual joins across tolerances and keep weak alternatives separate.
+
 ### Next evaluation
 
 On the 12 development stacks, specify the start and target before each run.

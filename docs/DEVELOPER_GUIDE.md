@@ -189,6 +189,10 @@ Entry Points
     alive for the entire worker-side voxel stream, including when the image closes mid-read.
     For reviewed additions, resolve existing parents against the pinned revision and new parents
     against earlier entries in the same batch. Validate all links before creating an undo step.
+    [Offline reviews](../python/atlas_agent/README.md#review-alternative-connections) compare each
+    alternative with the same frozen recommendation. Node indices can change on reimport. Check
+    directed links by endpoint coordinates, radii and types, including multiplicity. Keep human
+    comparisons separate from the candidate choices.
   - `zToXYRatio = voxelSizeZ / voxelSizeXY` is explicit at the tracing API boundary. Entry points decide it once; the
     tracing stack then passes that value through consistently instead of recomputing anisotropy from signal metadata in
     inner loops.

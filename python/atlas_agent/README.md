@@ -230,6 +230,42 @@ revision. Batch indices are zero-based and can only refer to earlier points.
 Atlas checks the entire batch before editing and preserves the supplied
 geometry. Review the connecting segments first. Undo reverts the whole batch.
 
+### Review alternative connections
+
+Keep one recommended tree. For each disputed site, change only that site on a
+separate copy. Describe the evidence for both choices and what remains uncertain.
+Use complete `trace_get` snapshots for `tree` and `other_tree` below.
+
+```python
+from atlas_agent.trace_review import TraceAlternative, TraceReviewSite, export_trace_review
+
+site = TraceReviewSite(
+    title="Which attachment?",
+    reason="The diagonal stays bright across successive depth sections.",
+    block=client.trace_voxels(**source, origin=origin_xyz, size=size_xyz),
+    focus=voxel_xyz,
+    alternatives=(TraceAlternative(
+        "Lateral connection",
+        "A reverse seed followed a weaker bridge. Its ownership is uncertain.",
+        other_tree,
+    ),),
+)
+export_trace_review("review", source=image_label, recommended=tree, sites=[site])
+```
+
+Choose a local block containing the absolute integer XYZ focus and both ends
+of every changed link. Use the same source, channel and time for every site.
+A site may have no alternative. When benchmarking, freeze all choices before
+passing an optional comparison tree as `reference=`.
+
+Open `review/index.html` offline. Click a slice to move the focus or click the
+projection to select its brightest depth. Toggle **Image only** to check the
+source. The viewer shows centerlines in voxel coordinates. Each linked SWC
+contains a complete reconstruction with radii. The export creates a new
+directory with the original voxel crops embedded in the page and a
+`review.json` manifest with measurements of the regions and file checksums.
+Keep it private when the source data are sensitive.
+
 ## Configuration
 
 The agent requires an OpenAI-compatible API key:

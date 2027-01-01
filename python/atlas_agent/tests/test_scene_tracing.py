@@ -57,6 +57,7 @@ class SceneTracingTest(unittest.TestCase):
                     size={"x": 3, "y": 1, "z": 2},
                 )
                 self.rpc.TraceVoxels.assert_called_with(request, timeout=90)
+                self.assertEqual(result.source, (42, 2, 3))
                 self.assertEqual(result.origin, (5, 6, 0))
                 self.assertEqual(result.size, (3, 1, 2))
                 self.assertEqual(result.volume_size, (18, 11, 7))

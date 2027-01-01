@@ -49,6 +49,7 @@ include = [
 [tool.setuptools.package-data]
 "atlas_agent" = [
   "codegen_allowlist.txt",
+  "trace_review.html",
   # gRPC stubs are compiled at runtime against the running Atlas app's proto.
 ]
 

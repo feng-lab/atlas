@@ -353,6 +353,8 @@ class TraceVoxelBlock:
     spacing: tuple[float, float, float]
     dtype: str
     data: bytes = field(repr=False)
+    # Session-local image ID, channel and time for crops read through TraceVoxels.
+    source: tuple[int, int, int] | None = None
 
     def as_numpy(self):
         """Return a read-only ZYX view of the voxel data."""
@@ -1516,6 +1518,7 @@ class SceneClient:
             spacing=(spacing.x, spacing.y, spacing.z),
             dtype=dtype,
             data=b"".join(parts),
+            source=(req.source.image_id, req.source.channel, req.source.time),
         )
 
     def trace_probe(
