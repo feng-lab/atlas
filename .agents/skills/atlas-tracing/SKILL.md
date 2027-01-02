@@ -49,10 +49,17 @@ on the new branch. Keep the original tree and its trials for comparison.
 
 ## Native visual review
 
-Start with the complete neuron in Atlas. Use `render` for matched source
-and SWC views, `views` for orthogonal slices, and `depth` for numerical
-evidence. Change the viewing direction before deciding whether two
-fibers meet. See [camera and slice controls](references/live.md#inspect-in-3d).
+Start with the complete neuron in Atlas. Choose the view that best tests
+your hypothesis. Change direction before deciding whether two fibers meet.
+
+- For exploration use the bundled [live SceneClient](references/live.md#explore-the-live-scene).
+  You can load data before creating a project, discover all controls exposed
+  by each object, vary the camera, contrast, cuts, oblique slices and SWC
+  appearance, then pick candidate depths from a captured frame. Live changes
+  affect the desktop. Coordinate with anyone sharing the view.
+- For repeatable [private captures](references/live.md#inspect-in-3d) use
+  `render` for matched source and SWC views. Its presets are optional.
+  Use `views` for orthogonal projections and `depth` for numerical evidence.
 
 ```sh
 python3 scripts/atlas_trace.py render PROJECT VIEWS --branch NAME --expect-snapshot ID

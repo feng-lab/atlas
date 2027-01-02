@@ -1010,6 +1010,9 @@ message TracePreviewRequest
   }
   Method method = 6;
   optional double z_to_xy_ratio = 7; // Both smart methods, overrides spacing for this proposal
+  // SMART_PINNED only. For two or more landmarks supply all of them in order,
+  // including the destination, and omit target so older servers reject the request.
+  repeated Vec3 landmarks = 8;
 }
 
 // All seeds are independent trials against one immutable source and optional host.

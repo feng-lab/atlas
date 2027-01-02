@@ -63,22 +63,20 @@ through export. The trial added source overlays, batched depth checks,
 checkpoint recovery and independent seed replay to the package. A second
 reader found a missed branch. Several connections still need adjudication.
 
+An agent can now [guide one trial through several landmarks](TRACING_STUDIES.md#guiding-a-path-through-a-crossing)
+and review or reject the complete route before changing the host. The
+packaged [live scene client](../.agents/skills/atlas-tracing/references/live.md#explore-the-live-scene)
+also supports exploration outside the private capture presets.
+
 ## Implementation priorities
 
-1. **Guide a path through multiple landmarks.** A single distant target can
-   divert the fit onto a brighter neighbor. Repeated short edits require
-   the tracer to identify a new parent after each change. Preserve native
-   fitting and make the sequence reviewable before changing the host.
-   **Check** that a path through a crossing retains the selected landmarks,
-   that the preview matches the accepted geometry and that rejection or
-   an intervening edit leaves the saved host intact.
-2. **Review independent trees.** The geometric comparison finds the known
+1. **Review independent trees.** The geometric comparison finds the known
    attachment disputes in saved trees without supplied sites or annotations.
    Use those findings to inspect the source, check for duplicate shafts and
    preserve alternative placements when ownership remains uncertain.
    **Check** that a reviewer can locate, evaluate and record a disputed
    attachment with the packaged tools.
-3. **Simplify handoff and review.** Let someone start with a target in Atlas
+2. **Simplify handoff and review.** Let someone start with a target in Atlas
    and resume with a fresh agent. Keep human review and correction available
    in Atlas.
    **Check** that a fresh agent can start from an image and a target marker,

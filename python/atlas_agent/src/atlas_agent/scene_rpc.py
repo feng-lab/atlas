@@ -1855,6 +1855,7 @@ class SceneClient:
         target: tuple[float, float, float],
         radius: float,
         method: str,
+        via: Sequence[tuple[float, float, float]] = (),
         z_to_xy_ratio: float | None = None,
         evaluate_only: bool = False,
         channel: int = 0,
@@ -1863,8 +1864,8 @@ class SceneClient:
     ) -> Any:
         """Preview a plain, smart or smart_pinned extension at parent_index.
 
-        smart_pinned preserves the target XYZ through smoothing and resampling
-        on a successful native fit. The tracer still estimates radii.
+        smart_pinned preserves ordered via points and the final target XYZ
+        through smoothing and resampling. The tracer still estimates radii.
         With evaluate_only, return the path without a proposal ID and leave
         pending proposals untouched.
         """
@@ -1877,13 +1878,26 @@ class SceneClient:
             self._pb2.TracePreviewRequest, method
         ):
             raise RuntimeError("SMART_PINNED is not supported by this Atlas version")
+        destination = _trace_position(target)
+        if len(via):
+            if method != "SMART_PINNED":
+                raise ValueError("Intermediate landmarks require smart_pinned")
+            if (
+                "landmarks"
+                not in self._pb2.TracePreviewRequest.DESCRIPTOR.fields_by_name
+            ):
+                raise RuntimeError("Multiple landmarks require a newer Atlas version")
+            # Omit the legacy target so an old server cannot silently skip the route.
+            route = {"landmarks": [*map(_trace_position, via), destination]}
+        else:
+            route = {"target": destination}
         return self._trace_rpc(
             "TraceEvaluate" if evaluate_only else "TracePreview",
             timeout_sec,
             version=version,
             source={"image_id": image_id, "channel": channel, "time": time},
             parent_index=parent_index,
-            target=_trace_position(target),
+            **route,
             radius=radius,
             method=method,
             z_to_xy_ratio=z_to_xy_ratio,
@@ -2704,11 +2718,12 @@ class SceneClient:
         self._log_rpc("SetKey(camera)", req, resp)
         return resp.ok
 
-    def list_params(self, *, id: int):
+    def list_params(self, *, id: int, refresh: bool = False):
+        """Get this object's parameter schemas. Refresh after a change to its controls."""
         # Ensure engine is ready (and open a 3D window if necessary)
         self.ensure_view()
         bound_id = int(id)
-        if self._param_list_cache is not None:
+        if self._param_list_cache is not None and not refresh:
             cached = self._param_list_cache.get(bound_id)
             if cached is not None:
                 return cached

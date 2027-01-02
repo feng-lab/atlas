@@ -190,7 +190,8 @@ Entry Points
     Treat live object IDs, revisions and proposal tokens as local to the running server.
     Recover earlier checkpoints on a separate branch. Use native Atlas captures for
     source images and geometry. The client compares depths from verified voxel blocks
-    and assembles reports from the captures.
+    and assembles reports from the captures. Keep private capture presets optional.
+    Package the scene client so agents can discover and use live controls directly.
     Pin trial comparisons and edits to the originating snapshot. Preserve native samples and
     the reviewer's chosen interval and direction when attaching part of an independent fit.
     Keep image evidence separate from geometric correspondence. See the

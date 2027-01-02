@@ -1049,8 +1049,8 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
                         rpc::TraceProposal* reply)
 {
   CHECK(req);
-  if (!req->has_parent_index() || !req->has_target()) {
-    return {StatusCode::INVALID_ARGUMENT, "Specify parent index and target"};
+  if (!req->has_parent_index() || (req->has_target() ? req->landmarks_size() != 0 : req->landmarks_size() < 2)) {
+    return {StatusCode::INVALID_ARGUMENT, "Specify a parent and either one target or an ordered list of landmarks"};
   }
   Method method;
   switch (req->method()) {
@@ -1066,6 +1066,9 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
     default:
       return {StatusCode::INVALID_ARGUMENT, "Specify PLAIN, SMART or SMART_PINNED"};
   }
+  if (req->landmarks_size() && method != Method::SmartPinned) {
+    return {StatusCode::INVALID_ARGUMENT, "Multiple landmarks require SMART_PINNED"};
+  }
   if (req->has_z_to_xy_ratio() &&
       (method == Method::Plain || !(req->z_to_xy_ratio() >= 1e-6 && req->z_to_xy_ratio() <= 1e6))) {
     return {StatusCode::INVALID_ARGUMENT, "Use a valid Z to XY spacing ratio with SMART or SMART_PINNED"};
@@ -1073,7 +1076,7 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
   struct Job
   {
     std::weak_ptr<const ZImgPack::VoxelSource> image;
-    std::function<std::vector<SwcNode>()> compute;
+    ZSwcPack::ExtensionWork compute;
   };
   Job job;
   auto status = onUi(dispatcher, context, &job, [r = *req, method](ZMainWindow& w, Job& out) {
@@ -1096,14 +1099,23 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
       if (method != Method::Plain && info.voxelFormat != VoxelFormat::Unsigned) {
         return {StatusCode::FAILED_PRECONDITION, "Smart tracing requires unsigned 8- or 16-bit intensity"};
       }
-      const auto target = xyz(r.target());
-      const glm::dvec3 start(anchor.x, anchor.y, anchor.z);
-      if (!validPoint(info, target, r.radius()) || start == target ||
-          (method != Method::Plain && !validPoint(info, start, anchor.radius))) {
-        return {StatusCode::INVALID_ARGUMENT, "Invalid parent or target geometry"};
+      glm::dvec3 previous(anchor.x, anchor.y, anchor.z);
+      if (method != Method::Plain && !validPoint(info, previous, anchor.radius)) {
+        return {StatusCode::INVALID_ARGUMENT, "Invalid parent geometry"};
+      }
+      std::vector<glm::dvec3> targets;
+      const int count = r.has_target() ? 1 : r.landmarks_size();
+      targets.reserve(count);
+      for (int i = 0; i < count; ++i) {
+        const auto target = xyz(r.has_target() ? r.target() : r.landmarks(i));
+        if (!validPoint(info, target, r.radius()) || target == previous) {
+          return {StatusCode::INVALID_ARGUMENT, "Invalid target geometry at index " + std::to_string(i)};
+        }
+        targets.push_back(target);
+        previous = target;
       }
       out.compute = tree.prepareExtension(r.parent_index(),
-                                          target,
+                                          std::move(targets),
                                           r.radius(),
                                           method,
                                           r.source().image_id(),
@@ -1121,19 +1133,21 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
   }
   std::vector<SwcNode> chain;
   try {
-    chain = job.compute();
+    chain = job.compute([context] {
+      return context->IsCancelled();
+    });
   }
   catch (const std::exception& e) {
     return {StatusCode::FAILED_PRECONDITION, e.what()};
+  }
+  if (context->IsCancelled()) {
+    return {StatusCode::CANCELLED, "Preview cancelled"};
   }
   if (chain.empty()) {
     if (method == Method::SmartPinned) {
       return {StatusCode::FAILED_PRECONDITION, "No distinct fitted path to the pinned target. Check the waypoints"};
     }
     return {StatusCode::FAILED_PRECONDITION, "No path found. Try a closer waypoint"};
-  }
-  if (context->IsCancelled()) {
-    return {StatusCode::CANCELLED, "Preview cancelled"};
   }
   Proposal proposal{
     {},
@@ -1161,6 +1175,11 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
         if (mode == PreviewMode::Store) {
           proposal.id = uniqueId();
           out.set_proposal_id(proposal.id);
+        }
+        if (out.ByteSizeLong() > GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH) {
+          return {StatusCode::RESOURCE_EXHAUSTED, "Trace preview exceeds the reply limit. Request a shorter path"};
+        }
+        if (mode == PreviewMode::Store) {
           session.pending.clear();
           session.pending.push_back(std::move(proposal));
         }

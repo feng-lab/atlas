@@ -132,15 +132,16 @@ public:
 
   // On the document thread, snapshot a decomposedNodes() anchor and trace settings. The returned work can
   // run on a worker without the tree. An unavailable smart source returns no work. No path yields an empty chain.
-  [[nodiscard]] std::function<std::vector<SwcNode>()>
-  prepareExtension(size_t anchorIndex,
-                   const glm::dvec3& center,
-                   double radius,
-                   ExtensionMethod method,
-                   std::optional<size_t> imageId,
-                   size_t channel,
-                   size_t t,
-                   std::optional<double> zRatio = std::nullopt) const;
+  // Multiple targets require SmartPinned. Cancellation between fits discards the whole path.
+  using ExtensionWork = std::function<std::vector<SwcNode>(const std::function<bool()>& shouldCancel)>;
+  [[nodiscard]] ExtensionWork prepareExtension(size_t anchorIndex,
+                                               std::vector<glm::dvec3> targets,
+                                               double radius,
+                                               ExtensionMethod method,
+                                               std::optional<size_t> imageId,
+                                               size_t channel,
+                                               size_t t,
+                                               std::optional<double> zRatio = std::nullopt) const;
 
   // Apply the nonempty preview on the document thread, after verifying the same pack and nodeRevision().
   void applyExtension(size_t anchorIndex, const std::vector<SwcNode>& chain, ExtensionMethod method);

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
@@ -51,7 +52,15 @@ class TracingSkillTest(unittest.TestCase):
         with ZipFile(archive) as bundle:
             names = set(bundle.namelist())
             self.assertIn("atlas-tracing/SKILL.md", names)
+            header = bundle.read(script.as_posix()).decode().split("# ///", 2)[1]
+            metadata = tomllib.loads(
+                "\n".join(line.removeprefix("# ") for line in header.splitlines()[1:])
+            )
+            self.assertTrue(
+                any(dep.startswith("jsonschema") for dep in metadata["dependencies"])
+            )
             for name in (
+                "scene_rpc",
                 "tracing",
                 "trace_cli",
                 "trace_topology",

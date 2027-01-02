@@ -1089,3 +1089,36 @@ silhouette stayed centered in front, side and oblique views. The oblique
 intensity maximum was 1.5 output pixels from center at the default ray
 sampling rate and 0.5 at rate 16. Verify a seed in voxel space before
 using it. A rendered maximum depends on the viewing angle and ray steps.
+
+## Guiding a path through a crossing
+
+The portable skill used the live scene client on the synthetic fork. The
+center pixel of a view aimed at XY (68, 140) returned both the target at
+Z14 (215) and a brighter fiber at Z33 (255). After varying the camera,
+sampling rate, channel range, slices and SWC style, restoring the settings
+reproduced the original screenshot byte for byte.
+
+The direct fit from (120, 20, 14) to (20, 140, 14) rounded the corner.
+Pinning (120, 140, 14) and (68, 140, 14) preserved both positions and stayed
+on Z14. The rejected trial left the tree untouched. Accepting the guided
+trial reproduced all 21 preview points including the parent and their radii.
+
+On a private copy of the Slice15 working tree, withholding 79 distal nodes
+left 12,990 nodes in the full volume. Three trials extended the same parent
+near (1136, 4151, 35) to (1208, 4268, 44). Four previously marked shaft
+positions were withheld from every fit. The NIM reports unit spacing.
+Fitting and point-to-polyline distances below use the earlier review's
+provisional Z weight of 5.0472 relative to XY.
+
+| Intermediate pins | New nodes | Mean distance | Largest distance |
+| ---: | ---: | ---: | ---: |
+| 0 | 17 | 2.26 | 4.57 |
+| 2 | 16 | 1.88 | 3.46 |
+| 5 | 18 | 1.43 | 2.91 |
+
+Remeasuring the same paths with unit spacing gave a smaller mean distance
+with five pins than with the direct fit (0.90 versus 1.37 voxels), but a
+larger maximum (2.17 versus 1.59). The checkpoints and pins came from the
+same earlier image review. These distances measure local agreement. They
+cannot settle ownership where the
+two shafts merge in the image. All three trials remain deferred.

@@ -255,6 +255,14 @@ def _parser():
     guide.add_argument(
         "--target", type=float, required=True, nargs=3, metavar=("X", "Y", "Z")
     )
+    guide.add_argument(
+        "--via",
+        type=float,
+        action="append",
+        nargs=3,
+        metavar=("X", "Y", "Z"),
+        help="Intermediate landmark before the target, repeat in order with --method smart_pinned",
+    )
     guide.add_argument("--radius", type=float, required=True)
     guide.add_argument(
         "--method", choices=("smart", "smart_pinned", "plain"), default="smart"
@@ -390,6 +398,7 @@ def _work(args, session, client):
                 trial = host.trace_to(
                     parent_index=args.parent,
                     target=args.target,
+                    via=args.via or (),
                     radius=args.radius,
                     method=args.method,
                 )
@@ -570,6 +579,8 @@ def _run(args):
         )
     if args.action in {"guide", "attach", "bridge"} and args.expect_snapshot is None:
         raise ValueError("Pin the parent with --expect-snapshot")
+    if args.action == "guide" and args.via and args.method != "smart_pinned":
+        raise ValueError("--via requires --method smart_pinned")
     if args.action in {"compare", "compare-trials"}:
         return _compare(args, session)
     if args.action in {"render", "report"}:

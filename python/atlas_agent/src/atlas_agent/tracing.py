@@ -706,9 +706,16 @@ class TracingSession:
                 )
 
     def trace_to(
-        self, *, parent_index, target, radius, method="smart", z_to_xy_ratio=None
+        self,
+        *,
+        parent_index,
+        target,
+        radius,
+        method="smart",
+        z_to_xy_ratio=None,
+        via=(),
     ):
-        """Evaluate a guided extension from a chosen parent, including a weak link."""
+        """Save one native fit from a parent through any reviewed landmarks."""
         if z_to_xy_ratio is None and method.lower() != "plain":
             z_to_xy_ratio = self._config["z_to_xy_ratio"]
         params = {
@@ -718,6 +725,8 @@ class TracingSession:
             "method": method,
             "z_to_xy_ratio": z_to_xy_ratio,
         }
+        if len(via):
+            params["via"] = [list(map(float, point)) for point in via]
         proposal = self.client.trace_preview(
             **self.source, version=self.version, evaluate_only=True, **params
         )

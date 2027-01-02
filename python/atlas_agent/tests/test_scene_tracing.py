@@ -1,3 +1,4 @@
+import logging
 import runpy
 import struct
 import unittest
@@ -24,8 +25,20 @@ class SceneTracingTest(unittest.TestCase):
         self.rpc = Mock()
         with patch.object(SceneClient, "__post_init__", return_value=None):
             self.client = SceneClient(_pb2=self.pb, _stub=self.rpc)
-        self.client._logger = Mock()
+        self.client._logger = Mock(level=logging.INFO)
         self.version = self.pb.TraceVersion(tree_id=2**63 + 1, revision="r1")
+
+    def test_refresh_replaces_only_the_changed_objects_parameter_schemas(self):
+        self.client._param_list_cache = {}
+        self.client.ensure_view = Mock()
+        original, other, refreshed = (self.pb.ParamList() for _ in range(3))
+        self.rpc.ListParams.side_effect = [original, other, refreshed]
+        self.assertIs(self.client.list_params(id=100), original)
+        self.assertIs(self.client.list_params(id=101), other)
+        self.assertIs(self.client.list_params(id=100, refresh=True), refreshed)
+        self.assertIs(self.client.list_params(id=100), refreshed)
+        self.assertIs(self.client.list_params(id=101), other)
+        self.assertEqual(self.rpc.ListParams.call_count, 3)
 
     def test_voxel_stream_preserves_source_and_layout(self):
         chunk = self.pb.TraceVoxelChunk
@@ -575,12 +588,69 @@ class SceneTracingTest(unittest.TestCase):
         req = self.rpc.TracePreview.call_args.args[0]
         self.assertEqual(req.method, self.pb.TracePreviewRequest.SMART_PINNED)
         self.assertEqual((req.target.x, req.target.y, req.target.z), args["target"])
+        self.assertFalse(req.landmarks)
         self.assertEqual(req.z_to_xy_ratio, 5)
         with (
             patch.object(self.pb, "TracePreviewRequest", SimpleNamespace(SMART=2)),
             self.assertRaisesRegex(RuntimeError, "SMART_PINNED is not supported"),
         ):
             self.client.trace_preview(**args, evaluate_only=True)
+        self.rpc.TraceEvaluate.assert_not_called()
+
+    def test_pinned_landmarks_send_one_ordered_path_without_a_legacy_target(self):
+        via = [(0, 8.25, 9), (5.5, 4, 3)]
+        target = (12, 0, 2.375)
+        args = {
+            "version": self.version,
+            "image_id": 42,
+            "channel": 1,
+            "time": 2,
+            "parent_index": 7,
+            "via": via,
+            "target": target,
+            "radius": 2,
+            "method": "smart_pinned",
+            "z_to_xy_ratio": 5,
+        }
+        expected = self.pb.TracePreviewRequest(
+            version=self.version,
+            source={"image_id": 42, "channel": 1, "time": 2},
+            parent_index=7,
+            landmarks=[self.pb.Vec3(x=x, y=y, z=z) for x, y, z in (*via, target)],
+            radius=2,
+            method="SMART_PINNED",
+            z_to_xy_ratio=5,
+        )
+        for evaluate, rpc in [
+            (True, self.rpc.TraceEvaluate),
+            (False, self.rpc.TracePreview),
+        ]:
+            self.client.trace_preview(**args, evaluate_only=evaluate, timeout_sec=15)
+            rpc.assert_called_once_with(expected, timeout=15)
+            self.assertFalse(rpc.call_args.args[0].HasField("target"))
+        self.rpc.TraceCommit.assert_not_called()
+
+    def test_landmarks_cannot_silently_fall_back_to_one_target(self):
+        args = {
+            "version": self.version,
+            "image_id": 42,
+            "parent_index": 0,
+            "via": [(2, 3, 4)],
+            "target": (8, 5, 6),
+            "radius": 1,
+        }
+        for method in ("plain", "smart"):
+            with self.subTest(method=method), self.assertRaises(ValueError):
+                self.client.trace_preview(**args, method=method)
+        old = SimpleNamespace(
+            SMART_PINNED=3, DESCRIPTOR=SimpleNamespace(fields_by_name={"target": None})
+        )
+        with (
+            patch.object(self.pb, "TracePreviewRequest", old),
+            self.assertRaises(RuntimeError),
+        ):
+            self.client.trace_preview(**args, method="smart_pinned", evaluate_only=True)
+        self.rpc.TracePreview.assert_not_called()
         self.rpc.TraceEvaluate.assert_not_called()
 
     def test_seed_preview_requires_seeds_and_one_result_each(self):

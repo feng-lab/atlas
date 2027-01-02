@@ -85,6 +85,41 @@ def undirected_edges(tree):
     os.getenv("ATLAS_TEST_LIVE_TRACING") == "1", "needs disposable Atlas"
 )
 class LiveTracingTest(unittest.TestCase):
+    def test_discover_and_apply_live_slice_controls(self):
+        client, image, _, work = self.load_fixture(write_tubes)
+        params = client.list_params(id=image, refresh=True).params
+        settings = {
+            "Z Slice Position Int": 16,
+            "Show Z Slice Bool": True,
+            "Oblique Slice Normal Vec3": [1.0, 0.0, 1.0],
+            "Sampling Rate Float": 4.0,
+        }
+        self.assertTrue(settings.keys() <= {p.json_key for p in params})
+
+        def read():
+            return client.get_param_values(id=image, json_keys=list(settings))
+
+        def apply(values):
+            edits = [
+                {"id": image, "json_key": key, "value": value}
+                for key, value in values.items()
+            ]
+            check = client.validate_apply(edits)
+            self.assertTrue(check["ok"], check)
+            self.assertTrue(client.apply_params(edits))
+
+        before = read()
+        try:
+            apply(settings)
+            self.assertEqual(read(), settings)
+            capture = client.screenshot_3d(
+                width=401, height=301, path=work / "slice.png"
+            )
+            self.assertTrue(capture["ok"], capture)
+        finally:
+            apply(before)
+        self.assertEqual(read(), before)
+
     def check_tracing_views(self, client, image, work):
         def apply(camera):
             self.assertTrue(
@@ -965,6 +1000,76 @@ class LiveTracingTest(unittest.TestCase):
             self.assertEqual(client.trace_get(tree_id=tree_id).nodes, before.nodes)
             client.trace_history(version=undone.version, action="redo")
             self.assertEqual(client.trace_get(tree_id=tree_id).nodes, after.nodes)
+
+    def test_pinned_landmarks_match_sequential_fits_in_one_edit(self):
+        client, image, owned, _ = self.load_fixture(write_fork)
+        root = client.trace_create(image_id=image, soma=(120, 20, 14), radius=6)
+        tree_id = root.version.tree_id
+        owned.append(tree_id)
+        stem = client.trace_preview(
+            version=root.version,
+            image_id=image,
+            parent_index=0,
+            target=(120, 60, 14),
+            radius=3,
+            method="plain",
+        )
+        base = client.trace_commit(proposal=stem)
+        before = client.trace_get(tree_id=tree_id)
+        self.assertEqual(base.selected_index, 1)
+
+        # Turn at the fork and stay on the dim cable under the bright Z33 fiber.
+        junction = (120, 140, 14)
+        crossing = (68.25, 140.125, 14.375)
+        tip = (20, 140, 14)
+        options = {"image_id": image, "method": "smart_pinned", "radius": 3}
+        control = client.trace_duplicate(version=base.version)
+        owned.append(control.version.tree_id)
+        parent = base.selected_index
+        expected = []
+        for point in (junction, crossing, tip):
+            leg = client.trace_preview(
+                **options, version=control.version, parent_index=parent, target=point
+            )
+            end = leg.chain[-1].position
+            self.assertEqual((end.x, end.y, end.z), point)
+            expected.extend(leg.chain)
+            control = client.trace_commit(proposal=leg)
+            parent = control.selected_index
+
+        args = {
+            **options,
+            "version": base.version,
+            "parent_index": base.selected_index,
+            "via": [junction, crossing],
+            "target": tip,
+        }
+        pending = client.trace_preview(**args)
+        evaluated = client.trace_preview(**args, evaluate_only=True)
+        self.assertFalse(evaluated.proposal_id)
+        for path in (pending, evaluated):
+            self.assertEqual(path.parent_index, base.selected_index)
+            self.assertEqual(list(path.chain), expected)
+            self.assertTrue(
+                all(p.radius > 0 and abs(p.position.z - 14) < 2 for p in path.chain)
+            )
+
+        # The final leg has distinct coordinates in the same voxel. Its failure
+        # must not publish the earlier legs or replace the pending whole path.
+        with self.assertRaises(grpc.RpcError) as failure:
+            client.trace_preview(**(args | {"target": (68, 140, 14)}))
+        self.assertEqual(failure.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(client.trace_get(tree_id=tree_id), before)
+        added = client.trace_commit(proposal=pending)
+        actual = client.trace_get(tree_id=tree_id)
+        self.assertEqual(
+            actual.nodes, client.trace_get(tree_id=control.version.tree_id).nodes
+        )
+        self.assertEqual([n.point for n in actual.nodes[base.node_count :]], expected)
+        undone = client.trace_history(version=added.version, action="undo")
+        self.assertEqual(client.trace_get(tree_id=tree_id).nodes, before.nodes)
+        client.trace_history(version=undone.version, action="redo")
+        self.assertEqual(client.trace_get(tree_id=tree_id).nodes, actual.nodes)
 
     def test_follow_dim_fiber(self):
         client, image, owned, work = self.load_fixture(write_crossing)

@@ -277,8 +277,12 @@ error. Reading a region leaves the camera and pending proposals intact.
    radii with the GUI tracer. Depth smoothing, resampling and merging overlapping
    nodes can move the final point away from the target. Inspect the returned
    endpoint and intermediate segments before accepting.
-   `SMART_PINNED` keeps an explicitly reviewed target XYZ fixed and fits the
-   radii. Both smart methods accept a per-request `z_to_xy_ratio` override.
+   `SMART_PINNED` keeps reviewed positions fixed and fits the radii. Specify
+   either a single `target` or at least two ordered `landmarks` including
+   the destination. Only the pinned method accepts landmarks. Each fit
+   starts from the previous fitted endpoint. The proposal covers the whole
+   route and a failed leg leaves the previous pending proposal intact.
+   Both smart methods accept a per-request `z_to_xy_ratio` override.
    A pinned fit without a distinct path returns `FAILED_PRECONDITION`.
    Use `TraceEvaluate` with the same request to compare paths without replacing
    a pending proposal. Even an exact endpoint can be reached across a gap.

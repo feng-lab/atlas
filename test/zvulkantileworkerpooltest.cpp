@@ -5277,9 +5277,9 @@ TEST(Z3DGeometryTest, SwcExtensionPreviewPreservesSelectionAndMatchesGui)
     doc.traceSettings().setSourceSelection(std::nullopt, 0);
     pack.setSelectedNodes({nodes[0]});
     const auto revision = pack.nodeRevision();
-    const auto compute = pack.prepareExtension(1, target, 1.5, method, imageId, 0, 0);
+    const auto compute = pack.prepareExtension(1, {target}, 1.5, method, imageId, 0, 0);
     ASSERT_TRUE(compute);
-    const auto chain = std::async(std::launch::async, compute).get();
+    const auto chain = std::async(std::launch::async, compute, std::function<bool()>{}).get();
     ASSERT_FALSE(chain.empty());
     if (method == Method::Plain) {
       ASSERT_EQ(chain.size(), 1u);
@@ -5329,25 +5329,54 @@ TEST(Z3DGeometryTest, SwcExtensionPreviewPreservesSelectionAndMatchesGui)
 
   // Ordinary GUI processing smooths the fractional Z of this reviewed endpoint.
   const glm::dvec3 reviewed(34.75, 8.125, 2.375);
-  const auto pinned = pack.prepareExtension(1, reviewed, 1.5, Method::SmartPinned, imageId, 0, 0, 5.);
+  const auto pinned = pack.prepareExtension(1, {reviewed}, 1.5, Method::SmartPinned, imageId, 0, 0, 5.);
   ASSERT_TRUE(pinned);
-  const auto fitted = pinned();
+  const auto fitted = pinned({});
   ASSERT_GT(fitted.size(), 1u);
   EXPECT_EQ(fitted.back().x, reviewed.x);
   EXPECT_EQ(fitted.back().y, reviewed.y);
   EXPECT_EQ(fitted.back().z, reviewed.z);
-  const auto sameVoxel = pack.prepareExtension(1, {4.25, 8., 2.}, 1., Method::SmartPinned, imageId, 0, 0);
+  const glm::dvec3 nearParent(4.25, 8., 2.);
+  const auto sameVoxel = pack.prepareExtension(1, {nearParent}, 1., Method::SmartPinned, imageId, 0, 0);
   ASSERT_TRUE(sameVoxel);
-  EXPECT_TRUE(sameVoxel().empty());
+  EXPECT_TRUE(sameVoxel({}).empty());
   ASSERT_EQ(nodes.size(), 2u);
 
-  const auto work = pack.prepareExtension(1, target, 1.5, Method::Smart, imageId, 0, 0);
+  // A cancelled or failed second leg must never expose a partial proposal.
+  const glm::dvec3 via(18.125, 8., 2.25);
+  const auto route = pack.prepareExtension(1, {via, reviewed}, 1.5, Method::SmartPinned, imageId, 0, 0, 5.);
+  ASSERT_TRUE(route);
+  int checks = 0;
+  EXPECT_TRUE(route([&] {
+                return ++checks == 2;
+              }).empty());
+  EXPECT_EQ(checks, 2);
+  const glm::dvec3 nearVia(18.25, 8., 2.);
+  const auto failed = pack.prepareExtension(1, {via, nearVia}, 1.5, Method::SmartPinned, imageId, 0, 0);
+  ASSERT_TRUE(failed);
+  EXPECT_TRUE(failed({}).empty());
+  const auto chain = route({});
+  ASSERT_GT(chain.size(), 1u);
+  EXPECT_EQ(std::count_if(chain.begin(),
+                          chain.end(),
+                          [&](const SwcNode& n) {
+                            return glm::dvec3(n.x, n.y, n.z) == via;
+                          }),
+            1);
+  EXPECT_EQ(glm::dvec3(chain.back().x, chain.back().y, chain.back().z), reviewed);
+  ASSERT_EQ(nodes.size(), 2u);
+  pack.applyExtension(1, chain, Method::SmartPinned);
+  EXPECT_EQ(nodes.size(), chain.size() + 2);
+  pack.undoStack()->undo();
+  ASSERT_EQ(nodes.size(), 2u);
+
+  const auto work = pack.prepareExtension(1, {target}, 1.5, Method::Smart, imageId, 0, 0);
   ASSERT_TRUE(work);
   const auto copy = dir.filePath(QStringLiteral("copy.tif"));
   EXPECT_THROW(doc.imgDoc().imgPackShared(imageId)->save(copy, FileFormat::Tiff, ZImgWriteParameters()), ZException);
   EXPECT_FALSE(QFileInfo::exists(copy));
   doc.removeObjsNoPrompt({id, imageId});
-  EXPECT_FALSE(work().empty());
+  EXPECT_FALSE(work({}).empty());
 }
 
 TEST(Z3DGeometryTest, SwcCanvasActionsTargetThePickedUnsavedNode)

@@ -543,28 +543,32 @@ void smoothChainZLegacyLike(const std::vector<ZSwc::SwcTreeNode>& chain)
 
 } // namespace
 
-std::function<std::vector<SwcNode>()> ZSwcPack::prepareExtension(size_t anchorIndex,
-                                                                 const glm::dvec3& center,
-                                                                 double radius,
-                                                                 ExtensionMethod method,
-                                                                 std::optional<size_t> imageId,
-                                                                 size_t sc,
-                                                                 size_t t,
-                                                                 std::optional<double> zRatio) const
+ZSwcPack::ExtensionWork ZSwcPack::prepareExtension(size_t anchorIndex,
+                                                   std::vector<glm::dvec3> targets,
+                                                   double radius,
+                                                   ExtensionMethod method,
+                                                   std::optional<size_t> imageId,
+                                                   size_t sc,
+                                                   size_t t,
+                                                   std::optional<double> zRatio) const
 {
   CHECK_LT(anchorIndex, m_decomposedNodes.size());
+  CHECK(!targets.empty());
+  CHECK(targets.size() == 1 || method == ExtensionMethod::SmartPinned);
   if (method == ExtensionMethod::Plain) {
-    return [center, radius] {
+    return [center = targets.front(), radius](const std::function<bool()>&) {
       return std::vector<SwcNode>{SwcNode(0, 0, center.x, center.y, center.z, radius)};
     };
   }
 
-  // RPC targets may lie between the outer face and the first voxel center.
-  const bool validOrigin = method == ExtensionMethod::SmartPinned
-                             ? glm::all(glm::greaterThan(center, glm::dvec3(-0.5)))
-                             : glm::all(glm::greaterThanEqual(center, glm::dvec3(0.)));
-  if (!validOrigin) {
-    return {};
+  // Pinned targets may lie between the outer face and the first voxel center.
+  for (const auto& center : targets) {
+    const bool validOrigin = method == ExtensionMethod::SmartPinned
+                               ? glm::all(glm::greaterThan(center, glm::dvec3(-0.5)))
+                               : glm::all(glm::greaterThanEqual(center, glm::dvec3(0.)));
+    if (!validOrigin) {
+      return {};
+    }
   }
 
   ZDoc& doc = m_doc.doc();
@@ -602,19 +606,37 @@ std::function<std::vector<SwcNode>()> ZSwcPack::prepareExtension(size_t anchorIn
   }
   return [signal = ZTraceSignal(imgPack, sc, t),
           anchor = *m_decomposedNodes[anchorIndex],
-          center,
+          targets = std::move(targets),
           radius,
           zToXYRatio,
           cfg,
-          method] {
-    return computeSmartExtension(signal.tiled.get(),
-                                 signal.dense.get(),
-                                 anchor,
-                                 center,
-                                 radius,
-                                 zToXYRatio,
-                                 cfg,
-                                 method);
+          method](const std::function<bool()>& shouldCancel) -> std::vector<SwcNode> {
+    // Each leg starts at the fitted leaf of the preceding leg, including its
+    // estimated radius. Fitting excludes that anchor. Keep the pinned joins
+    // intact by resampling each leg only within computeSmartExtension.
+    std::vector<SwcNode> chain;
+    for (const auto& target : targets) {
+      if (shouldCancel && shouldCancel()) {
+        return {};
+      }
+      auto leg = computeSmartExtension(signal.tiled.get(),
+                                       signal.dense.get(),
+                                       chain.empty() ? anchor : chain.back(),
+                                       target,
+                                       radius,
+                                       zToXYRatio,
+                                       cfg,
+                                       method);
+      if (leg.empty()) {
+        return {};
+      }
+      if (chain.empty()) {
+        chain = std::move(leg);
+      } else {
+        chain.insert(chain.end(), leg.begin(), leg.end());
+      }
+    }
+    return chain;
   };
 }
 
@@ -661,9 +683,9 @@ void ZSwcPack::extendSelectedNode(const glm::dvec3& center, double radius, Exten
   const auto anchorIndex = static_cast<size_t>(index);
   const ZTraceSettings& settings = m_doc.doc().traceSettings();
   const auto compute =
-    prepareExtension(anchorIndex, center, radius, method, settings.sourceImageId(), settings.sourceChannel(), t);
+    prepareExtension(anchorIndex, {center}, radius, method, settings.sourceImageId(), settings.sourceChannel(), t);
   if (compute) {
-    const auto chain = compute();
+    const auto chain = compute({});
     if (!chain.empty()) {
       applyExtension(anchorIndex, chain, method);
     }

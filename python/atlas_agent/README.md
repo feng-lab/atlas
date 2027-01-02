@@ -68,6 +68,9 @@ atlas-trace compare PROJECT Alternative --branch Reviewed --tolerance DISTANCE -
 Both visual commands require the saved source and an Atlas installation.
 See [3D view options](../../.agents/skills/atlas-tracing/references/live.md#inspect-in-3d)
 to adjust the camera, display range, rendering mode and occlusion.
+For open-ended exploration use the [live scene client](../../.agents/skills/atlas-tracing/references/live.md#explore-the-live-scene)
+directly. Discover controls on each loaded object and capture the current
+view for depth picking. These operations work without a tracing project.
 The self-contained report shows matched Atlas captures. Use `inspect` for
 topology and `export` for an editable SWC without loading the image.
 Use [source overlays and depth checks](../../.agents/skills/atlas-tracing/references/live.md#locate-shafts-and-check-crossings)
@@ -130,6 +133,9 @@ working copy of the entire reconstruction, independent of anatomical branches.
 Inspect the full tree and the original signal before accepting a path.
 For a faint connection, `worker.trace_to(parent_index=i, target=xyz,
 radius=r, method="smart_pinned")` records a guided trial for the same review.
+Add `via=[xyz1, xyz2]` to pass through reviewed landmarks in order. The
+command equivalent is `guide ... --method smart_pinned --via X1 Y1 Z1
+--via X2 Y2 Z2 --target X Y Z`. Acceptance applies the complete path once.
 To grow paths without a host, pass `independent=True` to `trace_seeds`.
 Accept such a path with `as_branch="candidate"` to get a new independent
 session. To retain just a reviewed interval on the host, use

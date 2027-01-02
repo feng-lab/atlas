@@ -322,6 +322,33 @@ class LiveTracingSessionTest(unittest.TestCase):
             self.assertEqual(error.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
         self.assertEqual(main.tree(), before)
 
+    def test_landmarks_replay_as_one_reviewed_edit(self):
+        import numpy as np
+
+        client, _, project, main, owned = self.start_session(soma=(32, 18, 16))
+        via = np.array([[32, 39, 16], [32, 64, 16]], dtype=float)
+        original = main.snapshot()
+        trial = main.trace_to(
+            parent_index=0,
+            via=via,
+            target=(32, 90, 16),
+            radius=2,
+            method="smart_pinned",
+        )
+        trial_id = trial["id"]
+        stale = TracingSession.open(project).connect(client)
+        owned.append(stale.version.tree_id)
+        self.assertEqual(stale.snapshot(), original)
+        self.assertEqual(stale.trial(trial_id)["params"]["via"], via.tolist())
+        path = stale.trial_path(trial_id)
+        self.assertEqual([p[1] for p in path if p[1] in (39, 64)], [39, 64])
+        main.accept(trial_id, reason="Checked each pin on the same shaft")
+        self.assertEqual(TracingSession.open(project).snapshot().xyzr, tuple(path))
+        self.assertEqual(len(main.history()), 2)
+        with self.assertRaises(RuntimeError):
+            stale.accept(trial_id, reason="Stale route")
+        self.assertEqual(len(stale.tree().nodes), 1)
+
     def test_guided_trials_and_competing_writers(self):
         client, _, project, main, owned = self.start_session()
         competing = TracingSession.open(project).connect(client)

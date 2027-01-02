@@ -2,7 +2,7 @@
 
 Open a tracing-enabled Atlas on the same machine first. The skill's start
 command connects to the running application and reads its scene protocol. Select a stable local image file. Live work uses Python 3.12+ with
-`grpcio-tools` and its dependencies. The numerical tools also use NumPy and
+`grpcio-tools` and `jsonschema`. The numerical tools also use NumPy and
 SciPy. Use a suitable local Python environment or let uv supply these
 dependencies. The first uv run can require network access.
 
@@ -13,6 +13,81 @@ known calibration. Channel and time are zero-based.
 ```sh
 uv run --script scripts/atlas_trace.py start PROJECT --image IMAGE --soma X Y Z --radius R
 ```
+
+## Explore the live scene
+
+The bundled Python client gives access to the full Scene RPC independently
+of the project commands. For example, follow a shaft with an oblique slice,
+hide one overlay, or vary the display range of a single channel. A private
+tracing tree still shares the live camera and scene settings with the user.
+Use an agent-controlled scene for experiments. For isolated comparisons
+see [Inspect in 3D](#inspect-in-3d).
+
+From the skill's `scripts` directory start Python with
+`uv run --no-project --python 3.12 --with grpcio-tools --with 'jsonschema>=4.18' --with numpy --with scipy python`.
+You can explore before choosing a soma or creating a project.
+
+```python
+import atlas_trace
+from atlas_agent.scene_rpc import SceneClient
+
+client = SceneClient(launch_if_missing=False)
+# If needed, load local inputs or a saved scene and check the returned status.
+# result = client.load_sources([absolute_image_path, absolute_swc_path])
+objects = client.list_objects().objects
+for obj in objects:
+    print(obj.id, obj.type)
+for i in [0, 1, 2, 3, *(o.id for o in objects)]:
+    params = client.list_params(id=i, refresh=True).params
+    current = client.get_param_values(id=i)
+    for p in params:
+        print(i, p.json_key, current.get(p.json_key), p.description, p.value_schema)
+```
+
+IDs 0 through 3 control the camera, background, axes and global settings
+including cuts. Inspect each image and SWC by its own ID. Rediscover keys
+and constraints after changing the available controls. Camera helpers such
+as `camera_reset_view` and `camera_orbit` return suggestions to apply.
+
+For example, set `image_id` to the selected image and check the keys above.
+Adapt the assignments to the question. Use a fresh output path.
+
+```python
+from pathlib import Path
+
+def apply(edits):
+    check = client.validate_apply(edits)
+    if not check["ok"] or not client.apply_params(edits):
+        raise RuntimeError(check)
+
+edits = [
+    dict(id=0, json_key="Camera 3DCamera",
+         value=client.camera_reset_view(mode="XY", ids=[image_id])),
+    dict(id=image_id, json_key="Sampling Rate Float", value=4.0),
+]
+restore = []
+for edit in edits:
+    key = edit["json_key"]
+    before = client.get_param_values(id=edit["id"], json_keys=[key])
+    restore.append(dict(edit, value=before[key]))
+apply(edits)
+try:
+    for edit in edits:
+        print(client.get_param_values(id=edit["id"], json_keys=[edit["json_key"]]))
+    shot = client.screenshot_3d(width=1024, height=768,
+                                path=Path("shaft.png").resolve(), overwrite=False)
+    if not shot["ok"]:
+        raise RuntimeError(shot)
+finally:
+    apply(restore)
+```
+
+For a pick, use `frame = client.trace_capture(image_id=image_id, channel=channel,
+time=time, width=w, height=h)` while the desired view is active. Pass a pixel
+from **that frame** to `client.trace_pick(frame=frame, x=x, y=y)`. Compare
+all candidate depths with the original signal. A private PNG or a resized
+screenshot has no live picking context. Use the 3D scene's slice settings
+or the orthogonal projections below for checks across planes.
 
 ## Inspect in 3D
 
@@ -89,7 +164,7 @@ the file belongs to this neuron.
 
 ```sh
 uv run --script scripts/atlas_trace.py seeds PROJECT --seed X Y Z --seed X2 Y2 Z2 --independent --seed-relative --dense --fit-scales 1 1.5 --expect-snapshot ID
-uv run --script scripts/atlas_trace.py guide PROJECT --parent P --target X Y Z --radius R --method smart_pinned --expect-snapshot ID
+uv run --script scripts/atlas_trace.py guide PROJECT --parent P --via X1 Y1 Z1 --via X2 Y2 Z2 --target X Y Z --radius R --method smart_pinned --expect-snapshot ID
 uv run --script scripts/atlas_trace.py trials PROJECT --id TRIAL
 uv run --script scripts/atlas_trace.py bridge PROJECT TRIAL --parent P --node FIRST --radius DISTANCE --expect-snapshot ID
 ```
@@ -100,6 +175,11 @@ uv run --script scripts/atlas_trace.py bridge PROJECT TRIAL --parent P --node FI
   fit per RPC keeps dense paths separate. Increase `--batch-size` to group
   seeds per request. Completed batches remain accessible via `trials`
   if a later RPC fails.
+- For a direct fit omit `--via`. To guide a route through a crossing, choose
+  well-supported landmarks on each side and repeat `--via` in traversal
+  order with `smart_pinned`. Atlas fits the radii and keeps the landmarks
+  and target fixed. Review the entire trial, especially the signal between
+  pins. Compare a direct fit or another route before accepting one edit.
 - For missing branches use the [candidate scan](#compare-possible-branches-at-several-signal-levels).
   For weak links run `weak PROJECT --threshold SIGNAL` with the same
   script. It examines all saved edges and reports groups of dips below
@@ -150,8 +230,7 @@ For iterative work keep a connected Python process for a batch of trials.
 Open the shell in this skill's scripts folder. In a portable installation
 the local Python modules are beside `atlas_trace.py`. In a source checkout
 the bootstrap import below locates them. A suitable interpreter can run
-the example directly. With uv the equivalent environment is
-`uv run --no-project --python 3.12 --with grpcio-tools --with numpy --with scipy python`.
+the example directly. For uv use the [live scene environment](#explore-the-live-scene).
 Use absolute paths for projects and images.
 
 ```python
