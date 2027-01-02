@@ -68,6 +68,8 @@ ATLAS_STATE_MUTATION_TOOLS: set[str] = {
     "scene_camera_apply",
     "scene_load_sources",
     "scene_start_load_task",
+    "scene_cancel_task",
+    "scene_delete_task",
     "scene_smart_load",
     "scene_set_visibility",
     "scene_remove_objects",
@@ -78,6 +80,7 @@ ATLAS_STATE_MUTATION_TOOLS: set[str] = {
     "animation_set_param_by_name",
     "animation_ensure_animation",
     "animation_set_duration",
+    "animation_save_keyframe",
     "animation_set_key_param",
     "animation_replace_key_param",
     "animation_remove_key_param_at_time",
@@ -122,6 +125,13 @@ SESSION_MUTATION_TOOLS: set[str] = {
 CODEGEN_TOOLS: set[str] = {
     "python_write_and_run",
 }
+
+EXECUTOR_ONLY_TOOLS = (
+    ATLAS_STATE_MUTATION_TOOLS
+    | ATLAS_OUTPUT_TOOLS
+    | ARTIFACT_WRITE_TOOLS
+    | CODEGEN_TOOLS
+)
 
 ATLAS_SHARED_SYSTEM_RULES = (
     "You are Atlas Agent, a tool-using assistant.\n"
@@ -1497,40 +1507,18 @@ class ChatTeam:
             # within_frame/frame_coverage and avoid “it said ok” confusion.
             | {"animation_camera_validate"}
         )
-        current_phase = "executor"
+        current_phase = ""
 
         def _dispatch_logged(name: str, args_json: str) -> str:
-            # Phase safety: nested dispatches must not bypass the phase tool allowlist.
-            ph = str(current_phase or "")
-            if ph in {"Planner", "PlanRefiner"}:
-                if name in ATLAS_STATE_MUTATION_TOOLS:
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "error": f"tool '{name}' is not allowed in phase={ph}",
-                        }
-                    )
-                if name in CODEGEN_TOOLS:
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "error": f"tool '{name}' is not allowed in phase={ph}",
-                        }
-                    )
-                if name in ATLAS_OUTPUT_TOOLS:
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "error": f"tool '{name}' is not allowed in phase={ph}",
-                        }
-                    )
-                if name in ARTIFACT_WRITE_TOOLS:
-                    return json.dumps(
-                        {
-                            "ok": False,
-                            "error": f"tool '{name}' is not allowed in phase={ph}",
-                        }
-                    )
+            # Match ToolRegistry's name normalization before checking nested calls too.
+            name = str(name or "").strip()
+            if current_phase != "Executor" and name in EXECUTOR_ONLY_TOOLS:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"tool '{name}' is not allowed in phase={current_phase}",
+                    }
+                )
 
             result_json = dispatch(name, args_json or "{}")
             try:
@@ -1900,18 +1888,16 @@ class ChatTeam:
             fn = tool_spec.get("function")
             if not isinstance(fn, dict):
                 return ""
-            return str(fn.get("name") or "")
+            return str(fn.get("name") or "").strip()
 
-        all_tool_names = {n for n in (_tool_name(t) for t in tools) if n}
-        read_only_tool_names = (
-            all_tool_names
-            - set(ATLAS_STATE_MUTATION_TOOLS)
-            - set(ATLAS_OUTPUT_TOOLS)
-            - set(CODEGEN_TOOLS)
-        )
-
-        def _filter_tools(allowed_names: set[str]) -> list[dict[str, Any]]:
-            return [t for t in tools if _tool_name(t) in allowed_names]
+        # Both planning phases can update the session plan and verification records.
+        planning_tools = [
+            t
+            for t in tools
+            if (tool_name := _tool_name(t)) and tool_name not in EXECUTOR_ONLY_TOOLS
+        ]
+        if web_search_tool is not None:
+            planning_tools.append(web_search_tool)
 
         def _should_run_planner() -> bool:
             # Adaptive planner: run when there is no plan yet, or the request looks multi-step/ambiguous.
@@ -3950,15 +3936,10 @@ class ChatTeam:
                 return False
 
         if _should_run_planner():
-            planner_tools = _filter_tools(
-                read_only_tool_names | set(SESSION_MUTATION_TOOLS)
-            )
-            if web_search_tool is not None:
-                planner_tools = list(planner_tools) + [web_search_tool]
             planner_res = _run_phase(
                 phase="Planner",
                 instructions=ATLAS_PLANNER_SYSTEM_PROMPT,
-                phase_tools=planner_tools,
+                phase_tools=planning_tools,
                 phase_input_items=phase_input,
                 max_rounds=int(self.max_rounds_planner),
             )
@@ -4001,15 +3982,10 @@ class ChatTeam:
             and plan_steps_sig != last_plan_refiner_sig
         )
         if should_run_plan_refiner:
-            repair_tools = _filter_tools(
-                read_only_tool_names | set(SESSION_MUTATION_TOOLS)
-            )
-            if web_search_tool is not None:
-                repair_tools = list(repair_tools) + [web_search_tool]
             repair_res = _run_phase(
                 phase="PlanRefiner",
                 instructions=ATLAS_PLAN_REFINER_SYSTEM_PROMPT,
-                phase_tools=repair_tools,
+                phase_tools=planning_tools,
                 phase_input_items=phase_input,
                 max_rounds=max(
                     3,
