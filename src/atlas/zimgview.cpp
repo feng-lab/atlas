@@ -1980,7 +1980,7 @@ void ZImgView::appendContextMenuActions(QMenu& menu,
                                  size_t t,
                                  std::array<double, 3> seed,
                                  const QString& traceConfigPath,
-                                 std::optional<std::pair<size_t, ZSwc>> hostSwcOpt,
+                                 std::optional<SeedTraceTarget> targetSwc,
                                  bool promoteNewSwcToExistingTarget,
                                  std::function<void(size_t newSwcId)> onNewSwcCreated) {
           startSeedTraceInteractive(m_doc.doc(),
@@ -1991,7 +1991,7 @@ void ZImgView::appendContextMenuActions(QMenu& menu,
                                     t,
                                     seed,
                                     traceConfigPath,
-                                    std::move(hostSwcOpt),
+                                    targetSwc,
                                     promoteNewSwcToExistingTarget,
                                     std::move(onNewSwcCreated));
         };
@@ -2020,7 +2020,7 @@ void ZImgView::appendContextMenuActions(QMenu& menu,
               if (sc >= info.numChannels) {
                 traceStoredAct->setToolTip(QStringLiteral("Trace Settings channel is out of range for this image."));
               } else {
-                std::optional<std::pair<size_t, ZSwc>> hostSwcOpt;
+                std::optional<SeedTraceTarget> targetSwc;
                 QString actionName = QStringLiteral("Trace");
 
                 if (settings.swcTargetMode() == ZTraceSettings::SwcTargetMode::ExistingSwc) {
@@ -2034,14 +2034,13 @@ void ZImgView::appendContextMenuActions(QMenu& menu,
                       traceStoredAct->setToolTip(
                         QStringLiteral("The SWC selected in Trace Settings no longer exists."));
                     } else {
-                      hostSwcOpt =
-                        std::make_optional<std::pair<size_t, ZSwc>>(*storedSwcId, swcDoc.swcPack(*storedSwcId).swc());
+                      targetSwc = SeedTraceTarget{*storedSwcId, &swcDoc.swcPack(*storedSwcId)};
                       actionName = QStringLiteral("Trace (attach)");
                     }
                   }
                 }
 
-                if (settings.swcTargetMode() == ZTraceSettings::SwcTargetMode::NewSwc || hostSwcOpt.has_value()) {
+                if (settings.swcTargetMode() == ZTraceSettings::SwcTargetMode::NewSwc || targetSwc.has_value()) {
                   traceStoredAct->setEnabled(true);
                   traceStoredAct->setToolTip(QStringLiteral("Trace using Trace Settings."));
                   const std::shared_ptr<ZImgPack> imgPack = it->imgPack;
@@ -2062,7 +2061,7 @@ void ZImgView::appendContextMenuActions(QMenu& menu,
                            seed,
                            traceCfgPath,
                            promoteNewSwcToExistingTarget,
-                           hostSwcOpt = std::move(hostSwcOpt),
+                           targetSwc,
                            viewPtr = QPointer<ZView>(&m_view),
                            swcDocTypeName = m_doc.doc().swcDoc().typeName()]() mutable {
                             std::function<void(size_t)> onNewSwcCreated =
@@ -2099,7 +2098,7 @@ void ZImgView::appendContextMenuActions(QMenu& menu,
                                        t,
                                        seed,
                                        traceCfgPath,
-                                       std::move(hostSwcOpt),
+                                       targetSwc,
                                        promoteNewSwcToExistingTarget,
                                        std::move(onNewSwcCreated));
                           });

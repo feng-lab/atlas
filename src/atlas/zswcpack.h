@@ -17,6 +17,8 @@
 
 namespace nim {
 
+struct TraceBranch;
+
 class ZSwcDoc;
 
 class ZSwcPack : public ZObjPack
@@ -142,7 +144,7 @@ public:
 
   // Apply the nonempty preview on the document thread, after verifying the same pack and nodeRevision().
   void applyExtension(size_t anchorIndex, const std::vector<SwcNode>& chain, ExtensionMethod method);
-  void applySeedBranch(std::optional<size_t> anchorIndex, const std::vector<SwcNode>& chain);
+  void applySeedBranch(const TraceBranch& branch);
 
   // neuTube context menu (2D/3D): extend from the single selected node by adding a new child at `center`.
   // Selection behavior matches neuTube: the newly created node becomes the only selected node.

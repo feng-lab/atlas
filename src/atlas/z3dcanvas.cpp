@@ -478,7 +478,7 @@ void Z3DCanvas::showSeedTraceContextMenu(QPoint globalPos, size_t imgObjId, size
     return;
   }
 
-  std::optional<std::pair<size_t, ZSwc>> hostSwcOpt;
+  std::optional<SeedTraceTarget> targetSwc;
   QString actionName = QStringLiteral("Trace");
 
   if (settings.swcTargetMode() == ZTraceSettings::SwcTargetMode::ExistingSwc) {
@@ -492,11 +492,11 @@ void Z3DCanvas::showSeedTraceContextMenu(QPoint globalPos, size_t imgObjId, size
       return;
     }
 
-    hostSwcOpt = std::make_optional<std::pair<size_t, ZSwc>>(*storedSwcId, swcDoc.swcPack(*storedSwcId).swc());
+    targetSwc = SeedTraceTarget{*storedSwcId, &swcDoc.swcPack(*storedSwcId)};
     actionName = QStringLiteral("Trace (attach)");
   }
 
-  if (settings.swcTargetMode() != ZTraceSettings::SwcTargetMode::NewSwc && !hostSwcOpt.has_value()) {
+  if (settings.swcTargetMode() != ZTraceSettings::SwcTargetMode::NewSwc && !targetSwc.has_value()) {
     return;
   }
 
@@ -517,7 +517,7 @@ void Z3DCanvas::showSeedTraceContextMenu(QPoint globalPos, size_t imgObjId, size
            seed,
            traceCfgPath,
            promoteNewSwcToExistingTarget,
-           hostSwcOpt = std::move(hostSwcOpt),
+           targetSwc,
            enginePtr = QPointer<Z3DRenderingEngine>(m_engine),
            swcDocTypeName = (m_doc != nullptr) ? m_doc->swcDoc().typeName() : QString()]() mutable {
             if (docPtr == nullptr) {
@@ -536,7 +536,7 @@ void Z3DCanvas::showSeedTraceContextMenu(QPoint globalPos, size_t imgObjId, size
                                       /*t=*/0,
                                       seed,
                                       traceCfgPath,
-                                      std::move(hostSwcOpt),
+                                      targetSwc,
                                       promoteNewSwcToExistingTarget,
                                       std::move(onNewSwcCreated));
           });

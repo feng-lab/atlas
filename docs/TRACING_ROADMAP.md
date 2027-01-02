@@ -574,21 +574,41 @@ resolved thin shafts. On the real 0515 spans the out-of-plane width often
 exceeded the lateral width. Retain directional evidence for review. No
 automatic change to stored radii follows from these tests.
 
-A separate replay of 336 native trials on those volumes returned 263
-paths. All 73 rejections had exterior terminal centers, with valid
-radii and interior nodes. Of the returned paths, 219 covered the central
-evaluation sites. Offline removal of just the exterior endpoints would
-have recovered 66 additional paths meeting that test. Investigate how to
-report partial results explicitly for independent trials while preserving
-strict bounds on all edits. Count rejected trials in comparisons.
+On those 56 volumes an RPC bounds check discarded 73 of 336 native
+paths because a terminal center lay beyond the image. After removing
+the check, all 336 dense results matched the native coordinates and radii.
+All 73 recovered branches also matched after commit and readback.
+Paths covering the central evaluation sites rose from 219 to 285. This
+measures the availability of candidate paths. Their connectivity still
+needs independent review.
 
-### Next evaluation
+### Successive junctions and shared review
 
-Follow successive junctions from a shared start. Track unresolved exits,
-revisits to an existing branch and competing connections. Freeze the
-reconstructed trees and unresolved alternatives before opening references.
-Report uncertain joins, missing branches, local geometry, connectivity
-and whole-neuron coverage, including failed runs.
+In a selected 0515 region two image reviewers followed one start through
+two successive forks. The side branches overlapped in XY but were nine
+Z planes apart. Of 126 trials on the native shaft, three followed the
+higher branch to the evaluation plane and 38 followed the lower one.
+Only explicit starting radii recovered the full higher branch here.
+The trials reused seeds and include failures.
+
+We froze the assembled tree, another attachment and a possible short tip
+before opening the human SWC. The reference had the same two forks and
+three continuing paths as the preferred tree. Fork positions differed
+by 5.52 and 2.43 XY voxel units after accounting for Z spacing. The other
+first attachment was closer to the reference junction but agreed less
+well along the arm. The short tip remains uncertain.
+
+Keep coordination in the reviewing client. A human or agent can inspect
+the same image, work on a separate SWC and offer a branch with its source,
+base revision, supporting evidence and unresolved alternatives. Recheck
+the destination and attachment after each edit. Node indices belong to a
+particular revision. In this trial copying the branches in either order
+preserved both geometry and connectivity. Stale copies were rejected.
+Keep fitting and edits in Atlas and transport in Scene RPC.
+
+Next, follow every open exit across a longer region. Record revisits,
+missed branches and ambiguous stops. Freeze the result before comparison
+and measure how much of the connected arbor was recovered.
 
 ## 4. Test human-level performance
 

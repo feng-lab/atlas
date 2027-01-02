@@ -7,7 +7,6 @@
 #include "zseedtrace.h"
 #include "ztracesettings.h"
 #include "zneutubetraceinteractive.h"
-#include "zneutubetracezscale.h"
 #include "zcancellation.h"
 #include <folly/CancellationToken.h>
 #include <algorithm>
@@ -48,9 +47,8 @@ struct Proposal
   std::string id;
   rpc::TraceSource source;
   std::weak_ptr<const ZImgPack::VoxelSource> image;
-  std::optional<size_t> anchor; // absent for a root
   std::optional<Method> method; // present for a point-to-point extension
-  std::vector<SwcNode> chain;
+  TraceBranch branch;
 };
 
 // A document can reuse object IDs. Scope revision tokens and the pending
@@ -154,23 +152,35 @@ void writeXYZ(rpc::Vec3& dest, const glm::dvec3& point)
   dest.set_z(point.z);
 }
 
-bool validPoint(const ZImgInfo& info, const glm::dvec3& p, double radius, bool allowZeroRadius = false)
+bool insideImage(const ZImgInfo& info, const glm::dvec3& p)
 {
   // Base-image coordinates refer to voxel centers. Keep subvoxel points
   // within the outer faces and ensure rounding always yields a valid voxel.
   const glm::dvec3 dims(info.width, info.height, info.depth);
-  return glm::all(glm::greaterThan(p, glm::dvec3(-0.5))) && glm::all(glm::lessThan(p, dims - 0.5)) &&
-         std::isfinite(radius) && (radius > 0 || (allowZeroRadius && radius == 0)) &&
-         std::max(dims.x, dims.y) + 2 * radius + 3 <= std::numeric_limits<int>::max();
+  return glm::all(glm::greaterThan(p, glm::dvec3(-0.5))) && glm::all(glm::lessThan(p, dims - 0.5));
 }
 
-bool validEditGeometry(const glm::dvec3& pos, double radius, const std::shared_ptr<const ZImgPack>& image)
+bool validRadius(const ZImgInfo& info, double radius)
+{
+  return std::isfinite(radius) && radius >= 0 &&
+         std::max(info.width, info.height) + 2 * radius + 3 <= std::numeric_limits<int>::max();
+}
+
+bool validPoint(const ZImgInfo& info, const glm::dvec3& pos, double radius)
+{
+  return insideImage(info, pos) && radius > 0 && validRadius(info, radius);
+}
+
+bool validEditGeometry(const glm::dvec3& pos,
+                       double radius,
+                       const std::optional<ZImgInfo>& info,
+                       bool positionSupplied = true)
 {
   // The editor permits zero radius. Keep the SWC bounding box representable
   // in integer coordinates even for standalone trees without an image.
   const double extent = std::numeric_limits<int>::max() - std::max(0.5, radius);
   return radius >= 0 && glm::all(glm::lessThanEqual(glm::abs(pos), glm::dvec3(extent))) &&
-         (!image || validPoint(image->imgInfo(), pos, radius, true));
+         (!info || (validRadius(*info, radius) && (!positionSupplied || insideImage(*info, pos))));
 }
 
 void writePoint(rpc::TracePoint& dest, const SwcNode& n)
@@ -354,38 +364,13 @@ bool indexTriple(const rpc::Vec3& v)
          glm::all(glm::lessThanEqual(p, glm::dvec3(std::numeric_limits<int>::max()))) && p == glm::floor(p);
 }
 
-// A preview outside the requested slab must not look attached to an
-// in-slab fiber. Clip each edge in 3D before projecting its centerline.
-void drawBranch(QImage& image,
-                const std::vector<glm::dvec3>& path,
-                glm::dvec3 origin,
-                int u,
-                int v,
-                double center,
-                double halfThickness)
+void drawBranch(QImage& image, const std::vector<glm::dvec3>& path, const ZTraceInspection& views, int u, int v)
 {
-  const int depth = 3 - u - v;
   QPainter painter;
-  const auto project = [&](glm::dvec3 p) {
-    return QPointF(p[u] - origin[u] + .5, p[v] - origin[v] + .5);
-  };
   for (size_t i = 1; i < path.size(); ++i) {
-    auto a = path[i - 1];
-    auto b = path[i];
-    if (a[depth] > b[depth]) {
-      std::swap(a, b);
-    }
-    const double lo = center - halfThickness;
-    const double hi = center + halfThickness;
-    if (a[depth] >= hi || b[depth] < lo) {
+    const auto line = views.projectEdge(path[i - 1], path[i], u, v);
+    if (!line) {
       continue;
-    }
-    const auto delta = b - a;
-    if (a[depth] < lo) {
-      a += delta * ((lo - a[depth]) / delta[depth]);
-    }
-    if (b[depth] > hi) {
-      b += delta * ((hi - b[depth]) / delta[depth]);
     }
     if (!painter.isActive()) {
       // Preserve the raw grayscale projection when the entire path is outside the slab.
@@ -394,7 +379,7 @@ void drawBranch(QImage& image,
       painter.setRenderHint(QPainter::Antialiasing);
       painter.setPen(QPen(QColor(255, 80, 12), 1., Qt::SolidLine, Qt::RoundCap));
     }
-    painter.drawLine(project(a), project(b));
+    painter.drawLine(QPointF(line->first.x, line->first.y), QPointF(line->second.x, line->second.y));
   }
 }
 
@@ -402,7 +387,6 @@ bool encodePlane(const std::vector<uint8_t>& pixels,
                  const ZTraceInspection& views,
                  int u,
                  int v,
-                 const rpc::TraceInspectRequest& req,
                  const std::vector<glm::dvec3>& path,
                  std::string& bytes)
 {
@@ -410,14 +394,7 @@ bool encodePlane(const std::vector<uint8_t>& pixels,
   CHECK_EQ(pixels.size(), size_t(width) * height);
   QImage image(pixels.data(), width, height, width, QImage::Format_Grayscale8);
   if (!path.empty()) {
-    const int depth = 3 - u - v;
-    drawBranch(image,
-               path,
-               glm::dvec3(views.origin),
-               u,
-               v,
-               xyz(req.center())[depth],
-               xyz(req.slab_radius())[depth] + .5);
+    drawBranch(image, path, views, u, v);
   }
   QBuffer buffer;
   if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
@@ -538,12 +515,12 @@ Status ZRpcTraceService::TraceInspect(grpc::ServerContext* context,
                          if (!sameSource(r.source(), proposal.source)) {
                            return {StatusCode::FAILED_PRECONDITION, "Overlay and inspection sources differ"};
                          }
-                         if (proposal.anchor) {
+                         if (proposal.branch.anchor) {
                            CHECK(tree);
-                           const auto& parent = *tree->decomposedNodes()[*proposal.anchor];
+                           const auto& parent = *tree->decomposedNodes()[*proposal.branch.anchor];
                            out.path.emplace_back(parent.x, parent.y, parent.z);
                          }
-                         for (const auto& point : proposal.chain) {
+                         for (const auto& point : proposal.branch.chain) {
                            out.path.emplace_back(point.x, point.y, point.z);
                          }
                          return Status::OK;
@@ -574,9 +551,9 @@ Status ZRpcTraceService::TraceInspect(grpc::ServerContext* context,
     writeXYZ(*reply->mutable_spacing(), {volume.voxelSizeX(), volume.voxelSizeY(), volume.voxelSizeZ()});
     reply->mutable_window()->set_low(views.window.x);
     reply->mutable_window()->set_high(views.window.y);
-    if (!encodePlane(views.xy, views, 0, 1, *req, job.path, *reply->mutable_xy_png()) ||
-        !encodePlane(views.xz, views, 0, 2, *req, job.path, *reply->mutable_xz_png()) ||
-        !encodePlane(views.yz, views, 1, 2, *req, job.path, *reply->mutable_yz_png())) {
+    if (!encodePlane(views.xy, views, 0, 1, job.path, *reply->mutable_xy_png()) ||
+        !encodePlane(views.xz, views, 0, 2, job.path, *reply->mutable_xz_png()) ||
+        !encodePlane(views.yz, views, 1, 2, job.path, *reply->mutable_yz_png())) {
       return {StatusCode::INTERNAL, "Could not encode inspection planes"};
     }
     // Include PNG overhead, color overlays and protobuf framing in the
@@ -755,48 +732,38 @@ namespace {
 // survives review. Each native trial works on a private copy of the host.
 struct SeedJob
 {
-  std::shared_ptr<const ZImgPack> image;
-  std::shared_ptr<const ZImgPack::VoxelSource> read;
-  ZImgInfo info;
-  std::optional<ZImg> dense;
-  std::unique_ptr<ZImgPackVoxelVolume> tiled;
+  std::optional<ZTraceSignal> signal;
   std::optional<ZSwc> host;
   TraceConfig config;
   double ratio = 1.;
-  double fitScale = 1.;
+  SeedTraceOptions options;
 };
 
 Status prepareSeeds(ZDoc& doc, const rpc::TraceSeedPreviewRequest& req, SeedJob& job)
 {
   const auto& src = req.source();
-  auto status = sourceImage(doc, src, job.image);
+  std::shared_ptr<const ZImgPack> image;
+  auto status = sourceImage(doc, src, image);
   if (!status.ok()) {
     return status;
   }
-  job.info = job.image->imgInfo();
+  const auto info = image->imgInfo();
   for (const auto& seed : req.seeds()) {
-    if (!validPoint(job.info, xyz(seed), 1.)) {
+    if (!insideImage(info, xyz(seed))) {
       return {StatusCode::INVALID_ARGUMENT, "Seed outside source image"};
     }
   }
   const auto& settings = doc.traceSettings();
   job.config = interactiveTraceConfig(settings);
   job.ratio = req.has_z_to_xy_ratio() ? req.z_to_xy_ratio()
-                                      : settings.zToXYRatioOverrideForSelection(src.image_id(), src.channel())
-                                          .value_or(preferredZToXYRatioFromImgInfoLegacyLike(job.info));
+                                      : interactiveTraceZToXYRatio(settings, src.image_id(), src.channel(), info);
   if (!(job.ratio >= 1e-6 && job.ratio <= 1e6)) {
     return {StatusCode::INVALID_ARGUMENT, "Invalid Z to XY spacing ratio"};
   }
-  job.read = job.image->acquireVoxelRead();
-  if (job.image->isDiskCached()) {
-    job.tiled = std::make_unique<ZImgPackVoxelVolume>(job.image, src.channel(), src.time());
-  } else {
-    job.dense.emplace(
-      job.image->img().createView(static_cast<index_t>(src.channel()), static_cast<index_t>(src.time())));
-  }
+  job.signal.emplace(image, src.channel(), src.time());
   if (req.has_version()) {
     return editTree(doc, req.version(), [&](ZSwcPack& tree, TraceSession& session) -> Status {
-      if (session.source && (!sameSource(*session.source, src) || session.image.lock() != job.image)) {
+      if (session.source && (!sameSource(*session.source, src) || session.image.lock() != image)) {
         return {StatusCode::FAILED_PRECONDITION, "Wrong tracing source for this tree"};
       }
       job.host.emplace(tree.swc());
@@ -830,37 +797,6 @@ void writeSeedFit(rpc::TraceSeedFit& out, const SeedTraceDiagnostics& fit, bool 
   out.set_forward_status(std::string(enumToString(fit.forwardStatus)));
 }
 
-// The native connector may reverse or trim a chain. Read its final parent
-// after these changes. Ignoring the selected additions preserves the host's
-// traversal order, even for unsaved trees with repeated SWC node IDs.
-void extractSeedBranch(ZSwc& result, bool attaching, Proposal& proposal)
-{
-  ZSwc::SwcTreeNode parent, previous;
-  for (auto it = result.begin(); it != result.end(); ++it) {
-    if (attaching && !it->selected) {
-      continue;
-    }
-    if (proposal.chain.empty()) {
-      parent = ZSwc::parent(it);
-    } else {
-      CHECK(ZSwc::parent(it) == previous);
-    }
-    proposal.chain.push_back(*it);
-    previous = it;
-  }
-  if (!proposal.chain.empty() && !ZSwc::isNull(parent)) {
-    CHECK(attaching);
-    size_t index = 0;
-    for (auto it = result.begin(); it != parent; ++it) {
-      CHECK(it != result.end());
-      if (!it->selected) {
-        ++index;
-      }
-    }
-    proposal.anchor = index;
-  }
-}
-
 void seedCandidate(const SeedJob& job,
                    const rpc::TraceSeedPreviewRequest& req,
                    const rpc::Vec3& position,
@@ -873,39 +809,12 @@ void seedCandidate(const SeedJob& job,
     *out.mutable_version() = req.version();
   }
   const std::array<double, 3> seed{position.x(), position.y(), position.z()};
-  std::optional<double> radius;
-  if (req.has_seed_radius()) {
-    radius = req.seed_radius();
-  }
-  const auto mode = req.fit_only() ? SeedTraceMode::FitOnly : SeedTraceMode::TraceWithDiagnostics;
-  const auto run = [&](const auto& signal, auto... channelTime) {
-    if (job.host) {
-      return traceSeedIntoHostSwcLegacyLike(signal,
-                                            *job.host,
-                                            seed,
-                                            job.config,
-                                            job.ratio,
-                                            channelTime...,
-                                            token,
-                                            mode,
-                                            radius);
-    }
-    return traceSeedNewSwcLegacyLike(signal,
-                                     seed,
-                                     job.config,
-                                     job.ratio,
-                                     channelTime...,
-                                     token,
-                                     mode,
-                                     radius,
-                                     job.fitScale,
-                                     req.seed_relative() ? SeedTraceFrame::SeedRelative : SeedTraceFrame::Image);
-  };
-  auto trace = job.tiled ? run(*job.tiled) : run(*job.dense, 0u, 0u);
+  auto [trace, nativeNodes] =
+    traceInteractiveSeed(*job.signal, job.host ? &*job.host : nullptr, seed, job.config, job.ratio, token, job.options);
   auto& fit = *out.mutable_seed_fit();
   *fit.mutable_seed() = position;
   fit.set_z_to_xy_ratio(job.ratio);
-  fit.set_fit_scale(job.fitScale);
+  fit.set_fit_scale(job.options.fitScale);
   fit.set_seed_relative(req.seed_relative());
   if (trace.diagnostics) {
     writeSeedFit(fit, *trace.diagnostics, req.fit_only());
@@ -917,29 +826,21 @@ void seedCandidate(const SeedJob& job,
     out.set_rejection("No branch survived tracing and trimming");
     return;
   }
-  // Attaching may remove overlapping endpoint nodes after the native count.
-  CHECK_GE(trace.swc->size(), job.host ? job.host->size() : 0u);
-  fit.set_native_nodes(trace.swc->size() - (job.host ? job.host->size() : 0u));
-  if (!req.dense_output()) {
-    resampleSeedTrace(trace, job.host.has_value());
-  }
-  Proposal proposal{{}, req.source(), job.read, std::nullopt, std::nullopt, {}};
-  extractSeedBranch(*trace.swc, job.host.has_value(), proposal);
-  if (proposal.chain.empty()) {
+  fit.set_native_nodes(nativeNodes);
+  Proposal proposal{{},
+                    req.source(),
+                    job.signal->read,
+                    std::nullopt,
+                    seedTraceBranch(*trace.swc, job.host.has_value())};
+  if (proposal.branch.chain.empty()) {
     out.set_rejection("No new seed points");
     return;
   }
-  if (proposal.anchor) {
-    CHECK_LT(*proposal.anchor, job.host->size());
-    out.set_parent_index(*proposal.anchor);
+  if (proposal.branch.anchor) {
+    CHECK_LT(*proposal.branch.anchor, job.host->size());
+    out.set_parent_index(*proposal.branch.anchor);
   }
-  for (const auto& node : proposal.chain) {
-    if (!validPoint(job.info, {node.x, node.y, node.z}, node.radius)) {
-      out.set_rejection("Branch outside the source volume or invalid radius");
-      return;
-    }
-  }
-  for (const auto& node : proposal.chain) {
+  for (const auto& node : proposal.branch.chain) {
     writePoint(*out.add_chain(), node);
   }
   if (pending) {
@@ -985,7 +886,13 @@ Status previewSeeds(ZRpcUiDispatcher* dispatcher,
   if (!status.ok()) {
     return status;
   }
-  job.fitScale = fitScale;
+  job.options.mode = req->fit_only() ? SeedTraceMode::FitOnly : SeedTraceMode::TraceWithDiagnostics;
+  job.options.fitScale = fitScale;
+  job.options.frame = req->seed_relative() ? SeedTraceFrame::SeedRelative : SeedTraceFrame::Image;
+  job.options.denseOutput = req->dense_output();
+  if (req->has_seed_radius()) {
+    job.options.radius = req->seed_radius();
+  }
   std::vector<Proposal> pending;
   rpc::TraceSeedBatch results;
   try {
@@ -1031,7 +938,7 @@ Status previewSeeds(ZRpcUiDispatcher* dispatcher,
               reply,
               [src = req->source(),
                results = std::move(results),
-               image = std::weak_ptr(job.read),
+               image = std::weak_ptr(job.signal->read),
                store = mode == PreviewMode::Store && !req->fit_only(),
                host = req->has_version() ? std::optional(req->version()) : std::nullopt,
                batch = std::move(pending)](ZMainWindow& w, rpc::TraceSeedBatch& out) mutable -> Status {
@@ -1088,7 +995,6 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
   struct Job
   {
     std::weak_ptr<const ZImgPack::VoxelSource> image;
-    ZImgInfo info;
     std::function<std::vector<SwcNode>()> compute;
   };
   Job job;
@@ -1100,24 +1006,22 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
         return valid;
       }
       out.image = image->acquireVoxelRead();
-      if (session.source &&
-          (session.source->image_id() != r.source().image_id() || session.source->channel() != r.source().channel() ||
-           session.source->time() != r.source().time() || session.image.lock() != image)) {
+      if (session.source && (!sameSource(*session.source, r.source()) || session.image.lock() != image)) {
         return {StatusCode::FAILED_PRECONDITION, "Wrong tracing source for this tree"};
       }
       if (r.parent_index() >= tree.decomposedNodes().size()) {
         return {StatusCode::OUT_OF_RANGE, "Invalid parent index"};
       }
       const auto& anchor = *tree.decomposedNodes()[r.parent_index()];
-      out.info = image->imgInfo();
-      const auto& info = out.info;
+      const auto info = image->imgInfo();
       // The native path fitter builds a dense histogram indexed by integer intensity.
       if (method != Method::Plain && info.voxelFormat != VoxelFormat::Unsigned) {
         return {StatusCode::FAILED_PRECONDITION, "Smart tracing requires unsigned 8- or 16-bit intensity"};
       }
       const auto target = xyz(r.target());
       const glm::dvec3 start(anchor.x, anchor.y, anchor.z);
-      if (!validPoint(info, target, r.radius()) || !validPoint(info, start, anchor.radius) || start == target) {
+      if (!validPoint(info, target, r.radius()) || start == target ||
+          (method != Method::Plain && !validPoint(info, start, anchor.radius))) {
         return {StatusCode::INVALID_ARGUMENT, "Invalid parent or target geometry"};
       }
       out.compute = tree.prepareExtension(r.parent_index(),
@@ -1150,16 +1054,16 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
     }
     return {StatusCode::FAILED_PRECONDITION, "No path found. Try a closer waypoint"};
   }
-  const auto& info = job.info;
-  for (const auto& node : chain) {
-    if (!validPoint(info, {node.x, node.y, node.z}, node.radius)) {
-      return {StatusCode::FAILED_PRECONDITION, "Fitted branch outside the image or invalid radius"};
-    }
-  }
   if (context->IsCancelled()) {
     return {StatusCode::CANCELLED, "Preview cancelled"};
   }
-  Proposal proposal{{}, req->source(), job.image, req->parent_index(), method, std::move(chain)};
+  Proposal proposal{
+    {},
+    req->source(),
+    job.image,
+    method,
+    {req->parent_index(), std::move(chain)}
+  };
   return onUi(
     dispatcher,
     context,
@@ -1172,8 +1076,8 @@ Status previewExtension(ZRpcUiDispatcher* dispatcher,
           return {StatusCode::ABORTED, "Image changed during preview"};
         }
         *out.mutable_version() = version;
-        out.set_parent_index(*proposal.anchor);
-        for (const auto& node : proposal.chain) {
+        out.set_parent_index(*proposal.branch.anchor);
+        for (const auto& node : proposal.branch.chain) {
           writePoint(*out.add_chain(), node);
         }
         if (mode == PreviewMode::Store) {
@@ -1230,7 +1134,7 @@ ZRpcTraceService::TraceCommit(grpc::ServerContext* context, const rpc::TraceComm
                        r.new_tree_source(),
                        r.proposal_id(),
                        [&](/*nullable*/ ZSwcPack* tree, Proposal& pending) -> Status {
-                         if (tree && !pending.anchor && !r.allow_disconnected()) {
+                         if (tree && !pending.branch.anchor && !r.allow_disconnected()) {
                            return {StatusCode::FAILED_PRECONDITION,
                                    "Seed did not attach. Review it before accepting a separate root"};
                          }
@@ -1240,17 +1144,13 @@ ZRpcTraceService::TraceCommit(grpc::ServerContext* context, const rpc::TraceComm
                            const auto imageId = proposal.source.image_id();
                            TraceImageSession::get(*w.doc()->imgDoc().imgPackShared(imageId), imageId).pending.clear();
                            ZSwc swc;
-                           auto parent = swc.end();
-                           for (const auto& node : proposal.chain) {
-                             parent = parent == swc.end() ? swc.appendRoot(node) : swc.appendChild(parent, node);
-                             parent->selected = false;
-                           }
+                           proposal.branch.appendTo(swc, swc.end(), false);
                            addTrace(w, proposal.source, std::move(swc), out);
                          } else {
                            if (proposal.method) {
-                             tree->applyExtension(*proposal.anchor, proposal.chain, *proposal.method);
+                             tree->applyExtension(*proposal.branch.anchor, proposal.branch.chain, *proposal.method);
                            } else {
-                             tree->applySeedBranch(proposal.anchor, proposal.chain);
+                             tree->applySeedBranch(proposal.branch);
                            }
                            writeState(out, *tree, r.version().tree_id());
                          }
@@ -1354,10 +1254,10 @@ Status ZRpcTraceService::TraceCopyBranch(grpc::ServerContext* context,
           return {StatusCode::OUT_OF_RANGE, "Invalid parent or subtree index"};
         }
         const auto root = donor.decomposedNodes()[r.root_index()];
-        if (auto image = target.image.lock()) {
+        if (auto image = target.image.lock(); image && !from.source) {
           const auto info = image->imgInfo();
           for (auto it = donor.swc().begin(root); it != donor.swc().end(root); ++it) {
-            if (!validPoint(info, {it->x, it->y, it->z}, it->radius, true)) {
+            if (!insideImage(info, {it->x, it->y, it->z}) || !validRadius(info, it->radius)) {
               return {StatusCode::INVALID_ARGUMENT, "Branch outside the destination image or invalid radius"};
             }
           }
@@ -1385,6 +1285,7 @@ Status ZRpcTraceService::TraceAppendNodes(grpc::ServerContext* context,
         return {StatusCode::FAILED_PRECONDITION, "Tracing image is no longer available"};
       }
       const size_t count = tree.decomposedNodes().size();
+      const auto info = image ? std::optional(image->imgInfo()) : std::nullopt;
       std::vector<std::pair<size_t, SwcNode>> additions;
       additions.reserve(r.nodes_size());
       for (const auto& n : r.nodes()) {
@@ -1397,7 +1298,7 @@ Status ZRpcTraceService::TraceAppendNodes(grpc::ServerContext* context,
           return {StatusCode::OUT_OF_RANGE, "Parent must be an existing node or an earlier batch node"};
         }
         const auto pos = xyz(n.position());
-        if (!n.has_position() || !n.has_radius() || !validEditGeometry(pos, n.radius(), image)) {
+        if (!n.has_position() || !n.has_radius() || !validEditGeometry(pos, n.radius(), info)) {
           return {StatusCode::INVALID_ARGUMENT, "Invalid SWC position or radius"};
         }
         if (n.type() < 0 || n.type() > std::numeric_limits<int>::max()) {
@@ -1427,6 +1328,7 @@ Status ZRpcTraceService::TraceUpdateNodes(grpc::ServerContext* context,
       std::unordered_set<size_t> seen;
       std::vector<std::pair<ZSwc::SwcTreeNode, SwcNode>> changes;
       const auto image = session.image.lock();
+      const auto info = image ? std::optional(image->imgInfo()) : std::nullopt;
       // Resolve and validate every field before changing any live node.
       for (const auto& u : r.updates()) {
         if (!u.has_index() || !(u.has_type() || u.has_position() || u.has_radius())) {
@@ -1455,7 +1357,7 @@ Status ZRpcTraceService::TraceUpdateNodes(grpc::ServerContext* context,
           value.radius = u.radius();
         }
         if ((u.has_position() || u.has_radius()) &&
-            !validEditGeometry({value.x, value.y, value.z}, value.radius, image)) {
+            !validEditGeometry({value.x, value.y, value.z}, value.radius, info, u.has_position())) {
           return {StatusCode::INVALID_ARGUMENT, "Invalid SWC position or radius"};
         }
       }

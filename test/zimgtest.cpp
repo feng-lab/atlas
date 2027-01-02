@@ -798,6 +798,13 @@ TEST(ZTraceInspection, ProjectsEachSlabOnItsOwnAxisInBaseVoxelOrder)
   const auto edge = traceInspection(volume, {3, 0, 1}, {1, large, large}, {1, 0, large}, glm::dvec2(0, 255));
   EXPECT_EQ(edge.origin, glm::ivec3(2, 0, 0));
   EXPECT_EQ(edge.size, glm::ivec3(2, 3, 3));
+  EXPECT_EQ(edge.slabFirst, glm::ivec3(2, 0, 0));
+  EXPECT_EQ(edge.slabLast, glm::ivec3(3, 0, 2));
+  EXPECT_FALSE(edge.projectEdge({2, 0, 3}, {3, 0, 4}, 0, 1));
+  const auto crossing = edge.projectEdge({3, 0, 3}, {2, 0, 2}, 0, 1);
+  ASSERT_TRUE(crossing);
+  EXPECT_EQ(crossing->first, glm::dvec2(.5, .5));
+  EXPECT_EQ(crossing->second, glm::dvec2(1., .5));
   EXPECT_EQ(edge.xy, (std::vector<uint8_t>{202, 203, 212, 213, 222, 223}));
   EXPECT_EQ(edge.xz, (std::vector<uint8_t>{2, 3, 102, 103, 202, 203}));
   EXPECT_EQ(edge.yz, (std::vector<uint8_t>{3, 13, 23, 103, 113, 123, 203, 213, 223}));

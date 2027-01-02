@@ -290,7 +290,9 @@ error. Reading a region leaves the camera and pending proposals intact.
    both directions. Include the host version to test attachment, or omit it to
    propose a new tree. Check the stop reasons, the returned path and any
    `parent_index`. Rejected candidates include a reason and have no proposal ID.
-   Use `dense_output` to keep samples before GUI resampling.
+   Use `dense_output` to keep samples before GUI resampling. A fitted tip can
+   extend beyond the image. Atlas preserves it in the SWC. Inspection shows
+   the part of the branch inside the sampled slab.
 7. Send the proposal ID and its version, if present, to `TraceInspect` on the same
    source to review the proposed line in each slab. `TraceCommit` uses the stored
    geometry. Supply its host version or, for a new tree, its `new_tree_source`.

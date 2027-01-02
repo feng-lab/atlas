@@ -10,6 +10,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace nim {
@@ -18,9 +19,39 @@ struct ZTraceInspection
 {
   glm::ivec3 origin;
   glm::ivec3 size;
+  // Inclusive source voxel indices contributing to each projection.
+  glm::ivec3 slabFirst;
+  glm::ivec3 slabLast;
   glm::dvec2 window;
   // Tightly packed grayscale pixels, with dimensions (x,y), (x,z) and (y,z).
   std::vector<uint8_t> xy, xz, yz;
+
+  // Clip an edge to the sampled slab before projection. A fiber outside
+  // the slab can otherwise appear to join one inside it.
+  [[nodiscard]] std::optional<std::pair<glm::dvec2, glm::dvec2>>
+  projectEdge(glm::dvec3 a, glm::dvec3 b, int u, int v) const
+  {
+    const int depth = 3 - u - v;
+    const double lo = slabFirst[depth] - .5;
+    const double hi = slabLast[depth] + .5;
+    if (a[depth] > b[depth]) {
+      std::swap(a, b);
+    }
+    if (a[depth] >= hi || b[depth] < lo) {
+      return std::nullopt;
+    }
+    const auto delta = b - a;
+    if (a[depth] < lo) {
+      a += delta * ((lo - a[depth]) / delta[depth]);
+    }
+    if (b[depth] > hi) {
+      b += delta * ((hi - b[depth]) / delta[depth]);
+    }
+    const auto project = [&](glm::dvec3 p) {
+      return glm::dvec2(p[u] - origin[u] + .5, p[v] - origin[v] + .5);
+    };
+    return std::pair{project(a), project(b)};
+  }
 };
 
 // Project raw voxel slabs in source order, with the first named axis running
@@ -63,6 +94,8 @@ struct ZTraceInspection
   std::vector<double> xy(w * h, missing), xz(w * d, missing), yz(h * d, missing);
   const auto first = lower - glm::min(lower, slabRadius);
   const auto last = lower + glm::min(upper, slabRadius);
+  result.slabFirst = result.origin + first;
+  result.slabLast = result.origin + last;
   int untilCheck = 0;
   for (int z = 0; z < d; ++z) {
     const bool inXY = first.z <= z && z <= last.z;

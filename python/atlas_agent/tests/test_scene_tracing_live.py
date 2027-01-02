@@ -247,6 +247,99 @@ class LiveTracingTest(unittest.TestCase):
         for p in shaft:
             self.assertAlmostEqual(p.z, 24 + (p.y - 80) / 10, delta=0.3)
 
+    def test_seed_preserves_native_tips_at_image_faces(self):
+        def write_tube(path):
+            # The tube crosses both Y faces. The fitted SWC can extend past them.
+            header = b"raw_image_stack_by_hpengL" + struct.pack(
+                "<H4I", 1, 48, 81, 48, 1
+            )
+            voxels = bytes(
+                round(
+                    240
+                    * math.exp(-((x - 24 - (y - 40) * 0.35) ** 2 + (z - 24) ** 2) / 49)
+                )
+                for z in range(48)
+                for y in range(81)
+                for x in range(48)
+            )
+            path.write_bytes(header + voxels)
+
+        client, image, owned, _ = self.load_fixture(write_tube)
+        args = {
+            "image_id": image,
+            "seed": (24, 40, 24),
+            "z_to_xy_ratio": 1,
+            "fit_scale": 2,
+            "seed_relative": True,
+            "dense_output": True,
+        }
+        trial = client.trace_seed_preview(**args, evaluate_only=True)
+        self.assertFalse(trial.rejection, trial.rejection)
+        self.assertEqual(len(trial.chain), trial.seed_fit.native_nodes)
+        tips = [i for i, p in enumerate(trial.chain) if not -0.5 < p.position.y < 80.5]
+        self.assertTrue(tips, "The fixture must exercise an exterior tip")
+        tip = tips[0]
+        preview = client.trace_seed_preview(**args)
+        self.assertEqual(preview.chain, trial.chain)
+
+        # Both requests project exactly the same voxels, including at the two faces.
+        def overlay(span):
+            return client.trace_inspect(
+                image_id=image,
+                center=args["seed"],
+                radius=(24, span, 24),
+                slab_radius=(0, span, 0),
+                proposal=preview,
+            ).xz_png
+
+        self.assertEqual(overlay(40), overlay(50))
+        state = client.trace_commit(proposal=preview)
+        owned.append(state.version.tree_id)
+        tree = client.trace_get(tree_id=state.version.tree_id)
+        self.assertEqual([n.point for n in tree.nodes], list(trial.chain))
+
+        recipient = client.trace_create(image_id=image, soma=(12, 10, 24), radius=3)
+        owned.append(recipient.version.tree_id)
+        copied = client.trace_copy_branch(
+            version=recipient.version,
+            donor_version=state.version,
+            root_index=0,
+            parent_index=0,
+        )
+        nodes = client.trace_get(tree_id=copied.version.tree_id).nodes
+        self.assertEqual([n.point for n in nodes[1:]], list(trial.chain))
+
+        # Plain extensions need only the existing SWC node. SMART reads its voxel.
+        extension = {
+            "version": state.version,
+            "image_id": image,
+            "parent_index": tip,
+            "target": (24, 40, 23),
+            "radius": 2,
+            "evaluate_only": True,
+        }
+        self.assertTrue(client.trace_preview(**extension, method="plain").chain)
+        with self.assertRaises(grpc.RpcError) as invalid:
+            client.trace_preview(**extension, method="smart")
+        self.assertEqual(invalid.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+        # Keep validating submitted coordinates, even when the old tip was outside.
+        with self.assertRaises(grpc.RpcError) as invalid:
+            client.trace_seed_preview(**(args | {"seed": (24, 81, 24)}))
+        self.assertEqual(invalid.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        for change in ({"position": (24, 81, 24)}, {"radius": 2**30}):
+            with self.assertRaises(grpc.RpcError) as invalid:
+                client.trace_update_nodes(
+                    version=state.version, updates=[{"index": tip, **change}]
+                )
+            self.assertEqual(invalid.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        client.trace_update_nodes(
+            version=state.version, updates=[{"index": tip, "radius": 2}]
+        )
+        edited = client.trace_get(tree_id=state.version.tree_id).nodes[tip].point
+        self.assertEqual(edited.position, trial.chain[tip].position)
+        self.assertEqual(edited.radius, 2)
+
     def test_seed_candidates(self):
         client, image, owned, _ = self.load_fixture(write_tubes)
         source = {"image_id": image}

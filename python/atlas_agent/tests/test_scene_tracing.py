@@ -22,7 +22,7 @@ class SceneTracingTest(unittest.TestCase):
         self.rpc = Mock()
         with patch.object(SceneClient, "__post_init__", return_value=None):
             self.client = SceneClient(_pb2=self.pb, _stub=self.rpc)
-        self.client._log_rpc = Mock()
+        self.client._logger = Mock()
         self.version = self.pb.TraceVersion(tree_id=2**63 + 1, revision="r1")
 
     def test_voxel_stream_preserves_source_and_layout(self):
@@ -64,8 +64,8 @@ class SceneTracingTest(unittest.TestCase):
                 self.assertEqual(result.spacing, (0.25, 0.25, 2))
                 self.assertEqual(result.dtype, dtype)
                 self.assertEqual(result.data, data)
-                self.client._log_rpc.assert_called_with(
-                    "TraceVoxels", request, {"bytes": len(data), "dtype": dtype}
+                self.client._logger.debug.assert_called_with(
+                    "TraceVoxels ok (%d bytes, %s)", len(data), dtype
                 )
 
     def test_incomplete_or_inconsistent_voxel_stream(self):
@@ -144,9 +144,7 @@ class SceneTracingTest(unittest.TestCase):
         self.assertEqual(
             (planes.xy_png, planes.xz_png, planes.yz_png), (b"xy", b"xz", b"yz")
         )
-        self.client._log_rpc.assert_called_once_with(
-            "TraceInspect", request, {"size": size}
-        )
+        self.client._logger.debug.assert_called_once_with("%s ok", "TraceInspect")
         self.client.trace_inspect(**args, slab_radius=(0, 1, 3), window=(0, 4095))
         request = self.rpc.TraceInspect.call_args.args[0]
         self.assertEqual(request.slab_radius, self.pb.Vec3(y=1, z=3))
@@ -196,9 +194,7 @@ class SceneTracingTest(unittest.TestCase):
             source=source, seeds=[self.pb.Vec3(x=12.5, y=4, z=3)], seed_radius=8.5
         )
         self.rpc.TraceSeedPreview.assert_called_once_with(req, timeout=70)
-        self.client._log_rpc.assert_called_once_with(
-            "TraceSeedPreview", req, {"candidates": 1}
-        )
+        self.client._logger.debug.assert_called_once_with("%s ok", "TraceSeedPreview")
         self.assertEqual(proposal, candidate)
         self.rpc.TraceCreate.assert_not_called()
         self.rpc.TraceCommit.assert_not_called()
@@ -368,9 +364,7 @@ class SceneTracingTest(unittest.TestCase):
             dense_output=True,
         )
         self.rpc.TraceEvaluateSeeds.assert_called_once_with(req, timeout=20)
-        self.client._log_rpc.assert_called_once_with(
-            "TraceEvaluateSeeds", req, {"candidates": 1}
-        )
+        self.client._logger.debug.assert_called_once_with("%s ok", "TraceEvaluateSeeds")
         self.assertEqual(branch, candidate)
         with self.assertRaisesRegex(ValueError, "proposal ID"):
             self.client.trace_commit(proposal=branch)
@@ -405,9 +399,7 @@ class SceneTracingTest(unittest.TestCase):
             method="SMART",
         )
         self.rpc.TraceEvaluate.assert_called_once_with(req, timeout=15)
-        self.client._log_rpc.assert_called_once_with(
-            "TraceEvaluate", req, {"points": 1}
-        )
+        self.client._logger.debug.assert_called_once_with("%s ok", "TraceEvaluate")
         self.rpc.TraceEvaluate = None
         with self.assertRaisesRegex(RuntimeError, "not supported"):
             self.client.trace_preview(**args)
@@ -466,7 +458,7 @@ class SceneTracingTest(unittest.TestCase):
         self.assertEqual(req.version, self.version)
         self.assertEqual(req.method, self.pb.TracePreviewRequest.SMART)
         self.assertEqual(req.source, self.pb.TraceSource(image_id=42))
-        self.client._log_rpc.assert_called_once_with("TracePreview", req, {"points": 0})
+        self.client._logger.debug.assert_called_once_with("%s ok", "TracePreview")
 
         # The older generated TraceCommitRequest rejects even default-valued
         # keywords for fields that were added with seed tracing.
@@ -613,9 +605,7 @@ class SceneTracingTest(unittest.TestCase):
             ),
             timeout=12,
         )
-        self.client._log_rpc.assert_called_once_with(
-            "TraceAppendNodes", {"nodes": 2}, state
-        )
+        self.client._logger.debug.assert_called_once_with("%s ok", "TraceAppendNodes")
         for nodes in (
             [],
             [first | second],
@@ -652,9 +642,7 @@ class SceneTracingTest(unittest.TestCase):
             ),
             timeout=14,
         )
-        self.client._log_rpc.assert_called_once_with(
-            "TraceUpdateNodes", {"updates": 2}, state
-        )
+        self.client._logger.debug.assert_called_once_with("%s ok", "TraceUpdateNodes")
 
     def test_detach_and_delete_preserve_indices_and_use_one_revision(self):
         req = self.pb.TraceNodeIndicesRequest(version=self.version, indices=[7, 2])
@@ -709,9 +697,7 @@ class SceneTracingTest(unittest.TestCase):
         self.client.trace_get(tree_id=tree_id)
         first = self.rpc.TraceGet.call_args.args[0]
         self.assertEqual(first, self.pb.TraceGetRequest(tree_id=tree_id))
-        self.client._log_rpc.assert_called_once_with(
-            "TraceGet", first, {"node_count": 3}
-        )
+        self.client._logger.debug.assert_called_once_with("%s ok", "TraceGet")
         with self.assertRaisesRegex(ValueError, "expected_revision"):
             self.client.trace_get(tree_id=tree_id, offset=1)
         self.client.trace_get(

@@ -17,7 +17,6 @@
 #include "zswcresampler.h"
 #include "zneutubetracep2p.h"
 #include "zneutubetraceconfig.h"
-#include "zneutubetracezscale.h"
 #include <QFileInfo>
 #include <QInputDialog>
 #include <QApplication>
@@ -596,35 +595,26 @@ std::function<std::vector<SwcNode>()> ZSwcPack::prepareExtension(size_t anchorIn
 
   const auto cfg = interactiveTraceConfig(settings);
 
-  const double derivedZToXYRatio = preferredZToXYRatioFromImgInfoLegacyLike(info);
-  const double zToXYRatio =
-    zRatio.value_or(settings.zToXYRatioOverrideForSelection(*imageId, sc).value_or(derivedZToXYRatio));
-
-  // Snapshot metadata on the document thread. The dense view shares the
-  // underlying voxels, so retain both the owner and a read handle.
-  auto read = imgPack->acquireVoxelRead();
-  std::shared_ptr<ZImgPackVoxelVolume> volume;
-  std::shared_ptr<const ZImg> denseView;
-  if (imgPack->isDiskCached()) {
-    volume = std::make_shared<ZImgPackVoxelVolume>(imgPack, sc, t);
-  } else {
-    if (imgPack->img().isEmpty()) {
-      LOG(WARNING) << "SWC smart-extend: the source image is empty.";
-      return {};
-    }
-    denseView = std::make_shared<ZImg>(imgPack->img().createView(static_cast<index_t>(sc), static_cast<index_t>(t)));
+  const double zToXYRatio = zRatio.value_or(interactiveTraceZToXYRatio(settings, *imageId, sc, info));
+  if (!imgPack->isDiskCached() && imgPack->img().isEmpty()) {
+    LOG(WARNING) << "SWC smart-extend: the source image is empty.";
+    return {};
   }
-  return [imgPack,
-          read,
-          volume,
-          denseView,
+  return [signal = ZTraceSignal(imgPack, sc, t),
           anchor = *m_decomposedNodes[anchorIndex],
           center,
           radius,
           zToXYRatio,
           cfg,
           method] {
-    return computeSmartExtension(volume.get(), denseView.get(), anchor, center, radius, zToXYRatio, cfg, method);
+    return computeSmartExtension(signal.tiled.get(),
+                                 signal.dense.get(),
+                                 anchor,
+                                 center,
+                                 radius,
+                                 zToXYRatio,
+                                 cfg,
+                                 method);
   };
 }
 
@@ -649,19 +639,14 @@ void ZSwcPack::applyExtension(size_t anchorIndex, const std::vector<SwcNode>& ch
   m_undoStack.push(new ZSwcEditCommand(undoText, *this, swcBeforeChange));
 }
 
-void ZSwcPack::applySeedBranch(std::optional<size_t> anchorIndex, const std::vector<SwcNode>& chain)
+void ZSwcPack::applySeedBranch(const TraceBranch& branch)
 {
-  CHECK(!chain.empty());
-  CHECK(!anchorIndex || *anchorIndex < m_decomposedNodes.size());
+  CHECK(!branch.anchor || *branch.anchor < m_decomposedNodes.size());
   ZSwc before = m_swc;
   for (auto& node : m_swc) {
     node.selected = false;
   }
-  auto parent = anchorIndex ? m_decomposedNodes[*anchorIndex] : m_swc.end();
-  for (const auto& node : chain) {
-    parent = parent == m_swc.end() ? m_swc.appendRoot(node) : m_swc.appendChild(parent, node);
-    parent->selected = true;
-  }
+  branch.appendTo(m_swc, branch.anchor ? m_decomposedNodes[*branch.anchor] : m_swc.end(), true);
   m_undoStack.push(new ZSwcEditCommand(QStringLiteral("Trace (attach)"), *this, before));
 }
 

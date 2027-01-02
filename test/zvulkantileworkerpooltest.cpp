@@ -49,6 +49,8 @@
 #include "zswcdoc.h"
 #include "zswcpack.h"
 #include "ztracesettings.h"
+#include "zseedtrace.h"
+#include "zbackgroundtaskmanager.h"
 #include "zview.h"
 #include "zvulkanppllstorage.h"
 #include "zvulkanbindlessdescriptorset.h"
@@ -77,6 +79,7 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QMessageBox>
 #include <QDoubleSpinBox>
 #include <QContextMenuEvent>
 #include <QDialog>
@@ -5123,6 +5126,122 @@ TEST(Z3DGeometryTest, SwcAppendKeepsIdsAndSelectionAcrossForkUndo)
   ASSERT_EQ(pack.decomposedNodes().size(), 2u);
   pack.undoStack()->redo();
   verify();
+}
+
+TEST(Z3DGeometryTest, SwcSeedTracePreservesConcurrentEdits)
+{
+  auto app = makeSmokeTestApplicationIfNeeded();
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  const auto path = dir.filePath(QStringLiteral("tube.tif"));
+  ZImg signal(ZImgInfo(64, 128, 32));
+  signal.fill(0);
+  for (int z = 0; z < 32; ++z) {
+    for (int y = 16; y < 112; ++y) {
+      for (int x = 0; x < 64; ++x) {
+        const int d2 = (x - 32) * (x - 32) + (z - 16) * (z - 16);
+        signal.setValue(std::round(240 * std::exp(-d2 / 12.)), x, y, z);
+      }
+    }
+  }
+  signal.save(path, FileFormat::Tiff);
+  ZDoc doc;
+  QString error;
+  const auto imageId =
+    doc.imgDoc().loadFile(json::value_from(ZImgSource(path, ZImgRegion(), 0, FileFormat::Tiff)), error);
+  ASSERT_NE(imageId, 0u) << error.toStdString();
+  doc.traceSettings().setZToXYRatioOverrideForSelection(imageId, 0, 1.);
+  ZSwc tree;
+  auto root = tree.appendRoot(SwcNode(1, 1, 32, 4, 16, 2));
+  tree.appendChild(root, SwcNode(2, 0, 32, 19, 16, 2));
+  const auto id = doc.swcDoc().addUnsavedTrace(std::move(tree));
+  auto& pack = doc.swcDoc().swcPack(id);
+  pack.setLocked(false);
+  QTimer dismiss;
+  QObject::connect(&dismiss, &QTimer::timeout, [&] {
+    if (auto* message = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+      ADD_FAILURE() << message->text().toStdString();
+      message->reject();
+    }
+  });
+  dismiss.start(100);
+  using State = ZBackgroundTask::State;
+  const SeedTraceTarget target{id, &pack};
+  const auto start = [&] {
+    startSeedTraceInteractive(doc,
+                              QStringLiteral("Trace"),
+                              imageId,
+                              doc.imgDoc().imgPackShared(imageId),
+                              0,
+                              0,
+                              {32, 64, 16},
+                              {},
+                              target,
+                              false);
+    EXPECT_TRUE(doc.traceSettings().traceInProgress());
+  };
+  const auto completed = [&](State expected) {
+    return QTest::qWaitFor(
+             [&] {
+               return !doc.traceSettings().traceInProgress();
+             },
+             10000) &&
+           !doc.backgroundTaskManager().tasks().empty() &&
+           doc.backgroundTaskManager().tasks().back()->state() == expected;
+  };
+  // The worker always queues completion to this thread. Apply the competing
+  // edit before processing events, regardless of how fast the tracer runs.
+  start();
+  pack.appendNodes({
+    {0, SwcNode(3, 0, 26, 6, 16, 2)}
+  });
+  const auto revision = pack.nodeRevision();
+  EXPECT_TRUE(completed(State::Cancelled));
+  EXPECT_EQ(pack.nodeRevision(), revision);
+  EXPECT_EQ(pack.undoStack()->index(), 1);
+  ASSERT_EQ(pack.swc().size(), 3u);
+  EXPECT_EQ(pack.decomposedNodes().back()->x, 26.);
+  start();
+  pack.undoStack()->undo();
+  ASSERT_TRUE(completed(State::Cancelled));
+  EXPECT_TRUE(pack.undoStack()->canRedo());
+
+  start();
+  pack.setLocked(true);
+  ASSERT_TRUE(completed(State::Cancelled));
+  EXPECT_EQ(pack.swc().size(), 2u);
+  pack.setLocked(false);
+
+  // Cancel after the worker finishes, before its queued result is installed.
+  start();
+  const auto cancel = QObject::connect(&doc.traceSettings(), &ZTraceSettings::changed, &doc, [&] {
+    if (!doc.traceSettings().traceInProgress()) {
+      doc.backgroundTaskManager().tasks().back()->requestCancel();
+    }
+  });
+  ASSERT_TRUE(completed(State::Cancelled));
+  QObject::disconnect(cancel);
+  EXPECT_TRUE(pack.undoStack()->canRedo());
+  EXPECT_EQ(pack.swc().size(), 2u);
+
+  // The menu predates this edit. Activation must take the current tree.
+  auto first = pack.decomposedNodes().front();
+  auto changed = *first;
+  changed.type = 4;
+  pack.updateNodes(
+    {
+      {first, changed}
+  },
+    QStringLiteral("Edit type"));
+  start();
+  ASSERT_TRUE(completed(State::Succeeded));
+  EXPECT_GT(pack.swc().size(), 2u);
+  EXPECT_EQ(pack.decomposedNodes().front()->type, 4);
+  pack.undoStack()->undo();
+  EXPECT_EQ(pack.swc().size(), 2u);
+  EXPECT_EQ(pack.decomposedNodes().front()->type, 4);
+  pack.undoStack()->undo();
+  EXPECT_EQ(pack.decomposedNodes().front()->type, 1);
 }
 
 TEST(Z3DGeometryTest, SwcExtensionPreviewPreservesSelectionAndMatchesGui)

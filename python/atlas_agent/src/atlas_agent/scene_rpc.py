@@ -1346,21 +1346,8 @@ class SceneClient:
                 if not version.tree_id or not version.revision:
                     raise ValueError(f"{name} requires a tree ID and revision")
         resp = rpc(req, timeout=timeout_sec)
-        # Keep microscopy images and branch geometry out of logs, even at DEBUG.
-        summary = resp
-        if name == "TraceInspect":
-            summary = {"size": resp.size}
-        elif name in ("TraceSeedPreview", "TraceEvaluateSeeds"):
-            summary = {"candidates": len(resp.candidates)}
-        elif name in ("TracePreview", "TraceEvaluate"):
-            summary = {"points": len(resp.chain)}
-        elif name == "TraceGet":
-            summary = {"node_count": resp.state.node_count}
-        if name == "TraceAppendNodes":
-            req = {"nodes": len(req.nodes)}
-        if name == "TraceUpdateNodes":
-            req = {"updates": len(req.updates)}
-        self._log_rpc(name, req, summary)
+        # Both requests and replies can contain image coordinates and branch geometry.
+        self._logger.debug("%s ok", name)
         return resp
 
     def trace_capture(
@@ -1510,7 +1497,7 @@ class SceneClient:
             raise ValueError("Incomplete TraceVoxels response")
         volume = first.volume_size
         spacing = first.spacing
-        self._log_rpc("TraceVoxels", req, {"bytes": received, "dtype": dtype})
+        self._logger.debug("TraceVoxels ok (%d bytes, %s)", received, dtype)
         return TraceVoxelBlock(
             origin=(int(req.origin.x), int(req.origin.y), int(req.origin.z)),
             size=(int(req.size.x), int(req.size.y), int(req.size.z)),

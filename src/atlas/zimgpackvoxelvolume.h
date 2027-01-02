@@ -185,4 +185,26 @@ private:
   mutable std::shared_ptr<ZImg> m_active;
 };
 
+// Capture on the document thread. One worker can reuse the selected channel
+// across trials. The view shares storage with the pack until the read ends.
+struct ZTraceSignal
+{
+  ZTraceSignal(std::shared_ptr<const ZImgPack> pack, size_t channel, size_t time)
+    : image(std::move(pack))
+    , read(image->acquireVoxelRead())
+  {
+    if (image->isDiskCached()) {
+      tiled = std::make_shared<ZImgPackVoxelVolume>(image, channel, time);
+    } else {
+      dense =
+        std::make_shared<ZImg>(image->img().createView(static_cast<index_t>(channel), static_cast<index_t>(time)));
+    }
+  }
+
+  std::shared_ptr<const ZImgPack> image;
+  std::shared_ptr<const ZImgPack::VoxelSource> read;
+  std::shared_ptr<const ZImgPackVoxelVolume> tiled;
+  std::shared_ptr<const ZImg> dense;
+};
+
 } // namespace nim

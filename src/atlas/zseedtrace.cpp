@@ -168,70 +168,37 @@ resolveTraceConfig(const QString& traceConfigPath, bool haveAlgoConfig, const ZT
   return cfg;
 }
 
-[[nodiscard]] SeededTraceAsyncResult runSeedTraceLegacyLike(const std::shared_ptr<ZImgPack>& imgPack,
-                                                            size_t sc,
-                                                            size_t t,
+void resampleSeedTrace(SeedTraceResult& trace, bool attaching)
+{
+  CHECK(trace.swc);
+  if (attaching) {
+    size_t count = 0;
+    if (resampleSelectedBranchInPlace(*trace.swc, &count)) {
+      trace.newNodes = count;
+    }
+  } else {
+    ZNeutubeSwcResampler resampler;
+    resampler.optimalDownsample(*trace.swc);
+    trace.newNodes = trace.swc->size();
+  }
+}
+
+[[nodiscard]] SeededTraceAsyncResult runSeedTraceLegacyLike(const ZTraceSignal& signal,
                                                             const std::array<double, 3>& seed,
                                                             const QString& traceConfigPath,
                                                             bool haveAlgoConfig,
                                                             const ZTraceSettings::AlgoConfig& algoCfg,
                                                             double zToXYRatio,
-                                                            std::optional<std::pair<size_t, ZSwc>> hostSwcOpt,
+                                                            const std::optional<ZSwc>& host,
                                                             folly::CancellationToken cancellationToken)
 {
   SeededTraceAsyncResult res;
-
   try {
-    CHECK(std::isfinite(zToXYRatio));
-    CHECK(zToXYRatio > 0.0);
     maybeCancel(cancellationToken);
-
-    const ZImgInfo info = imgPack->imgInfo();
-    if (sc >= info.numChannels || t >= info.numTimes) {
-      res.error = QStringLiteral("Trace failed: invalid channel/time selection (c=%1, t=%2).").arg(sc).arg(t);
-      return res;
-    }
-
     const auto cfg = resolveTraceConfig(traceConfigPath, haveAlgoConfig, algoCfg);
-    maybeCancel(cancellationToken);
-    if (hostSwcOpt.has_value()) {
-      SeedTraceResult tr;
-      if (imgPack->isDiskCached()) {
-        const ZImgPackVoxelVolume signalVol(imgPack, sc, t);
-        tr = traceSeedIntoHostSwcLegacyLike(signalVol, hostSwcOpt->second, seed, cfg, zToXYRatio, cancellationToken);
-      } else {
-        const ZImg& signal = imgPack->img();
-        if (signal.isEmpty()) {
-          res.error = QStringLiteral("Trace failed: the image is empty.");
-          return res;
-        }
-        tr =
-          traceSeedIntoHostSwcLegacyLike(signal, hostSwcOpt->second, seed, cfg, zToXYRatio, sc, t, cancellationToken);
-      }
-      if (tr.swc) {
-        resampleSeedTrace(tr, true);
-        res.swc = std::move(tr.swc);
-        res.newNodes = tr.newNodes;
-      }
-    } else {
-      SeedTraceResult tr;
-      if (imgPack->isDiskCached()) {
-        const ZImgPackVoxelVolume signalVol(imgPack, sc, t);
-        tr = traceSeedNewSwcLegacyLike(signalVol, seed, cfg, zToXYRatio, cancellationToken);
-      } else {
-        const ZImg& signal = imgPack->img();
-        if (signal.isEmpty()) {
-          res.error = QStringLiteral("Trace failed: the image is empty.");
-          return res;
-        }
-        tr = traceSeedNewSwcLegacyLike(signal, seed, cfg, zToXYRatio, sc, t, cancellationToken);
-      }
-      if (tr.swc) {
-        resampleSeedTrace(tr, false);
-        res.swc = std::move(tr.swc);
-        res.newNodes = tr.newNodes;
-      }
-    }
+    auto result = traceInteractiveSeed(signal, host ? &*host : nullptr, seed, cfg, zToXYRatio, cancellationToken);
+    res.swc = std::move(result.trace.swc);
+    res.newNodes = result.trace.newNodes;
   }
   catch (const ZCancellationException&) {
     res.cancelled = true;
@@ -251,18 +218,100 @@ TraceConfig interactiveTraceConfig(const ZTraceSettings& settings)
   return resolveTraceConfig(path, settings.algoConfigInitialized(), settings.algoConfig());
 }
 
-void resampleSeedTrace(SeedTraceResult& trace, bool attaching)
+double interactiveTraceZToXYRatio(const ZTraceSettings& settings, size_t imageId, size_t channel, const ZImgInfo& info)
 {
-  CHECK(trace.swc);
-  if (attaching) {
-    size_t count = 0;
-    if (resampleSelectedBranchInPlace(*trace.swc, &count)) {
-      trace.newNodes = count;
+  return settings.zToXYRatioOverrideForSelection(imageId, channel)
+    .value_or(preferredZToXYRatioFromImgInfoLegacyLike(info));
+}
+
+InteractiveSeedResult traceInteractiveSeed(const ZTraceSignal& signal,
+                                           const ZSwc* /*nullable*/ host,
+                                           const std::array<double, 3>& seed,
+                                           const TraceConfig& config,
+                                           double zToXYRatio,
+                                           const folly::CancellationToken& token,
+                                           const SeedTraceOptions& options)
+{
+  CHECK(std::isfinite(zToXYRatio) && zToXYRatio > 0.);
+  maybeCancel(token);
+  const auto run = [&](const auto& source, auto... channelTime) {
+    if (host) {
+      CHECK(options.fitScale == 1. && options.frame == SeedTraceFrame::Image);
+      return traceSeedIntoHostSwcLegacyLike(source,
+                                            *host,
+                                            seed,
+                                            config,
+                                            zToXYRatio,
+                                            channelTime...,
+                                            token,
+                                            options.mode,
+                                            options.radius);
     }
-  } else {
-    ZNeutubeSwcResampler resampler;
-    resampler.optimalDownsample(*trace.swc);
-    trace.newNodes = trace.swc->size();
+    return traceSeedNewSwcLegacyLike(source,
+                                     seed,
+                                     config,
+                                     zToXYRatio,
+                                     channelTime...,
+                                     token,
+                                     options.mode,
+                                     options.radius,
+                                     options.fitScale,
+                                     options.frame);
+  };
+  InteractiveSeedResult result;
+  auto& trace = result.trace;
+  trace = signal.tiled ? run(*signal.tiled) : run(*signal.dense, 0u, 0u);
+  if (trace.swc && trace.newNodes) {
+    // The native connector may remove overlapping nodes during attachment.
+    const size_t original = host ? host->size() : 0;
+    CHECK_GE(trace.swc->size(), original);
+    result.nativeNodes = trace.swc->size() - original;
+    if (!options.denseOutput) {
+      resampleSeedTrace(trace, host != nullptr);
+    }
+  }
+  return result;
+}
+
+// The native connector may reverse or trim a chain. Read its final parent
+// after these changes. Ignoring the selected additions preserves the host's
+// traversal order, even for unsaved trees with repeated SWC node IDs.
+TraceBranch seedTraceBranch(ZSwc& result, bool attaching)
+{
+  TraceBranch proposal;
+  ZSwc::SwcTreeNode parent, previous;
+  for (auto it = result.begin(); it != result.end(); ++it) {
+    if (attaching && !it->selected) {
+      continue;
+    }
+    if (proposal.chain.empty()) {
+      parent = ZSwc::parent(it);
+    } else {
+      CHECK(ZSwc::parent(it) == previous);
+    }
+    proposal.chain.push_back(*it);
+    previous = it;
+  }
+  if (!proposal.chain.empty() && !ZSwc::isNull(parent)) {
+    CHECK(attaching);
+    size_t index = 0;
+    for (auto it = result.begin(); it != parent; ++it) {
+      CHECK(it != result.end());
+      if (!it->selected) {
+        ++index;
+      }
+    }
+    proposal.anchor = index;
+  }
+  return proposal;
+}
+
+void TraceBranch::appendTo(ZSwc& swc, ZSwc::SwcTreeNode parent, bool select) const
+{
+  CHECK(!chain.empty());
+  for (const auto& node : chain) {
+    parent = parent == swc.end() ? swc.appendRoot(node) : swc.appendChild(parent, node);
+    parent->selected = select;
   }
 }
 
@@ -286,6 +335,11 @@ void initializeTracedSwcView(Z3DRenderingEngine& engine, size_t imageId, size_t 
     Qt::QueuedConnection);
 }
 
+bool SeedTraceTarget::writableIn(ZSwcDoc& doc) const
+{
+  return pack && doc.hasObjWithID(id) && &doc.swcPack(id) == pack.data() && !pack->isLocked();
+}
+
 void startSeedTraceInteractive(ZDoc& doc,
                                const QString& actionName,
                                size_t sourceImgObjId,
@@ -294,7 +348,7 @@ void startSeedTraceInteractive(ZDoc& doc,
                                size_t t,
                                std::array<double, 3> seed,
                                const QString& traceConfigPath,
-                               std::optional<std::pair<size_t, ZSwc>> hostSwcOpt,
+                               std::optional<SeedTraceTarget> target,
                                bool promoteNewSwcToExistingTarget,
                                std::function<void(size_t newSwcId)> onNewSwcCreated)
 {
@@ -307,21 +361,34 @@ void startSeedTraceInteractive(ZDoc& doc,
                              QStringLiteral("A trace is already running. Please wait for it to finish."));
     return;
   }
-  traceSettings.setTraceInProgress(true);
+  if (target && !target->writableIn(doc.swcDoc())) {
+    QMessageBox::information(QApplication::activeWindow(),
+                             QApplication::applicationName(),
+                             QStringLiteral("The selected SWC is locked or no longer available."));
+    return;
+  }
 
   const bool haveAlgoConfig = traceSettings.algoConfigInitialized();
   const ZTraceSettings::AlgoConfig algoCfg = traceSettings.algoConfig();
 
   const ZImgInfo info = imgPack->imgInfo();
-  const double derivedZToXYRatio = preferredZToXYRatioFromImgInfoLegacyLike(info);
-  const double zToXYRatio =
-    traceSettings.zToXYRatioOverrideForSelection(sourceImgObjId, sc).value_or(derivedZToXYRatio);
+  if (!doc.imgDoc().hasObjWithID(sourceImgObjId) || doc.imgDoc().imgPackShared(sourceImgObjId) != imgPack ||
+      sc >= info.numChannels || t >= info.numTimes || (!imgPack->isDiskCached() && imgPack->img().isEmpty())) {
+    QMessageBox::information(QApplication::activeWindow(),
+                             QApplication::applicationName(),
+                             QStringLiteral("The selected image, channel or time is no longer available."));
+    return;
+  }
+  // Snapshot the tree and its revision together at activation, before any UI callbacks.
+  const auto revision = target ? target->pack->nodeRevision() : 0;
+  auto host = target ? std::optional(target->pack->swc()) : std::nullopt;
+  ZTraceSignal signal(imgPack, sc, t);
+  const double zToXYRatio = interactiveTraceZToXYRatio(traceSettings, sourceImgObjId, sc, info);
   const QString channelLabel =
     (sc < info.channelNames.size()) ? info.displayChannelName(sc) : QStringLiteral("Ch%1").arg(sc + 1);
   const QString timeLabel = QStringLiteral("T%1").arg(t + 1);
 
-  const QString swcTargetLabel =
-    hostSwcOpt.has_value() ? doc.objNameWithModifiedMarkerAndID(hostSwcOpt->first) : QStringLiteral("new SWC");
+  const QString swcTargetLabel = target ? doc.objNameWithModifiedMarkerAndID(target->id) : QStringLiteral("new SWC");
 
   const QString seedLabel = QStringLiteral("(%1, %2, %3)")
                               .arg(QString::number(seed[0], 'f', 1))
@@ -344,12 +411,10 @@ void startSeedTraceInteractive(ZDoc& doc,
                               .arg(seedLabel)
                               .arg(swcTargetLabel);
 
+  traceSettings.setTraceInProgress(true);
   auto* task = tm.createTask(taskTitle, std::move(taskOptions));
   tm.startTask(task, QStringLiteral("running"));
   doc.showBackgroundTasksPanel();
-
-  const std::optional<size_t> hostSwcId =
-    hostSwcOpt.has_value() ? std::optional<size_t>(hostSwcOpt->first) : std::optional<size_t>();
 
   QPointer<ZDoc> docPtr(&doc);
   QPointer<ZBackgroundTask> taskPtr(task);
@@ -358,30 +423,28 @@ void startSeedTraceInteractive(ZDoc& doc,
     getAtlasBackgroundExecutor(),
     folly::coro::co_invoke([docPtr,
                             taskPtr,
-                            imgPack,
+                            signal = std::move(signal),
                             actionName,
                             sourceImgObjId,
                             sc,
-                            t,
                             seed,
                             traceConfigPath,
                             haveAlgoConfig,
                             algoCfg,
                             zToXYRatio,
-                            hostSwcOpt = std::move(hostSwcOpt),
+                            host = std::move(host),
                             promoteNewSwcToExistingTarget,
-                            hostSwcId,
+                            target,
+                            revision,
                             onNewSwcCreated = std::move(onNewSwcCreated),
                             cancellationToken]() mutable -> folly::coro::Task<void> {
-      const SeededTraceAsyncResult res = runSeedTraceLegacyLike(imgPack,
-                                                                sc,
-                                                                t,
+      const SeededTraceAsyncResult res = runSeedTraceLegacyLike(signal,
                                                                 seed,
                                                                 traceConfigPath,
                                                                 haveAlgoConfig,
                                                                 algoCfg,
                                                                 zToXYRatio,
-                                                                std::move(hostSwcOpt),
+                                                                host,
                                                                 cancellationToken);
 
       if (docPtr == nullptr) {
@@ -396,7 +459,9 @@ void startSeedTraceInteractive(ZDoc& doc,
          sourceImgObjId,
          sc,
          promoteNewSwcToExistingTarget,
-         hostSwcId,
+         target,
+         revision,
+         source = std::weak_ptr(signal.read),
          res,
          onNewSwcCreated = std::move(onNewSwcCreated)]() mutable {
           if (docPtr == nullptr) {
@@ -413,7 +478,7 @@ void startSeedTraceInteractive(ZDoc& doc,
 
           ZBackgroundTaskManager& tm = doc.backgroundTaskManager();
 
-          if (res.cancelled) {
+          if (res.cancelled || taskPtr->cancelRequested()) {
             tm.cancelTask(taskPtr, QStringLiteral("cancelled"));
             return;
           }
@@ -424,6 +489,11 @@ void startSeedTraceInteractive(ZDoc& doc,
             return;
           }
 
+          if (!doc.imgDoc().hasObjWithID(sourceImgObjId) ||
+              doc.imgDoc().imgPack(sourceImgObjId).acquireVoxelRead() != source.lock()) {
+            tm.cancelTask(taskPtr, QStringLiteral("source image changed"));
+            return;
+          }
           if (!res.swc) {
             tm.succeedTask(taskPtr, QStringLiteral("no trace result"));
             QMessageBox::information(QApplication::activeWindow(),
@@ -432,11 +502,9 @@ void startSeedTraceInteractive(ZDoc& doc,
             return;
           }
 
-          if (hostSwcId.has_value()) {
-            const size_t swcId = *hostSwcId;
-            ZSwcDoc& swcDoc = doc.swcDoc();
-            if (!swcDoc.hasObjWithID(swcId)) {
-              tm.cancelTask(taskPtr, QStringLiteral("target SWC no longer exists"));
+          if (target) {
+            if (!target->writableIn(doc.swcDoc()) || target->pack->nodeRevision() != revision) {
+              tm.cancelTask(taskPtr, QStringLiteral("target SWC changed or is no longer editable"));
               return;
             }
             if (res.newNodes == 0) {
@@ -446,9 +514,8 @@ void startSeedTraceInteractive(ZDoc& doc,
                                        QStringLiteral("No branch was traced at this seed location."));
               return;
             }
-            ZSwcPack& pack = swcDoc.swcPack(swcId);
-            pack.replaceSwcWithUndo(actionName, std::move(*res.swc));
-            tm.succeedTask(taskPtr, QStringLiteral("updated SWC #%1").arg(swcId));
+            target->pack->replaceSwcWithUndo(actionName, std::move(*res.swc));
+            tm.succeedTask(taskPtr, QStringLiteral("updated SWC #%1").arg(target->id));
             return;
           }
 

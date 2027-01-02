@@ -180,7 +180,12 @@ Entry Points
 - Seeded trace (interactive-like, single seed):
   - Core API (in-memory, file-free): `nim::traceSeedNewSwcLegacyLike(...)` and `nim::traceSeedIntoHostSwcLegacyLike(...)`
     (`src/img/zneutubetraceinteractive.*`).
-  - [Scene RPC](SCENE_SERVER.md#interactive-neuron-tracing) shares the GUI seed fitter and branch resampler.
+  - Take the GUI host snapshot when tracing starts. Apply the result only while the source and writable
+    host revision still match and the task has not been cancelled.
+  - Keep [Scene RPC](SCENE_SERVER.md#interactive-neuron-tracing) a wrapper. Validate requests and safe voxel access,
+    bind work to the source and document revision, then return the shared implementation's result.
+    Keep fitting, attachment, resampling and edits in the ordinary tracer and editor. Keep choices between
+    competing hypotheses in the reviewing client. A fitted SWC tip can extend past the last voxel center.
     A fit-only request stops before growth. Full previews run against a snapshot and store the resulting
     branch with its source and host revision so acceptance can apply the reviewed geometry without refitting.
     Read-only evaluations leave proposal batches alone. Duplicate SWCs share the image and have distinct
