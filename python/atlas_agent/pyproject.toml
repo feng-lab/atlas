@@ -30,7 +30,7 @@ dependencies = [
 version = "0.0.0"
 
 [project.optional-dependencies]
-tracing = ["numpy", "scipy", "pillow"]
+tracing = ["numpy", "scipy"]
 
 [project.urls]
 Homepage = "https://github.com/feng-lab/atlas"
@@ -53,9 +53,6 @@ include = [
 [tool.setuptools.package-data]
 "atlas_agent" = [
   "codegen_allowlist.txt",
-  "trace_review.html",
-  "trace_map.html",
-  "trace_views.html",
   # gRPC stubs are compiled at runtime against the running Atlas app's proto.
 ]
 

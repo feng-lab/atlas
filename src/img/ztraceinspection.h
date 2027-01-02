@@ -10,6 +10,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -26,31 +27,51 @@ struct ZTraceInspection
   // Tightly packed grayscale pixels, with dimensions (x,y), (x,z) and (y,z).
   std::vector<uint8_t> xy, xz, yz;
 
-  // Clip an edge to the sampled slab before projection. A fiber outside
-  // the slab can otherwise appear to join one inside it.
-  [[nodiscard]] std::optional<std::pair<glm::dvec2, glm::dvec2>>
-  projectEdge(glm::dvec3 a, glm::dvec3 b, int u, int v) const
+  struct ProjectedEdge
+  {
+    glm::dvec2 first, second;
+    bool firstOpen, secondOpen;
+
+    bool operator==(const ProjectedEdge&) const = default;
+  };
+
+  // Clip to both the sampled slab and the displayed voxel box before
+  // rasterization. Each voxel owns [i - .5, i + .5) on each axis.
+  [[nodiscard]] std::optional<ProjectedEdge> projectEdge(glm::dvec3 a, glm::dvec3 b, int u, int v) const
   {
     const int depth = 3 - u - v;
-    const double lo = slabFirst[depth] - .5;
-    const double hi = slabLast[depth] + .5;
-    if (a[depth] > b[depth]) {
+    auto lo = glm::dvec3(origin) - .5;
+    auto hi = glm::dvec3(origin + size) - .5;
+    lo[depth] = slabFirst[depth] - .5;
+    hi[depth] = slabLast[depth] + .5;
+    // A reversed edge must take the same rounding and rasterization ties.
+    if (std::tie(a[depth], a[u], a[v]) > std::tie(b[depth], b[u], b[v])) {
       std::swap(a, b);
     }
-    if (a[depth] >= hi || b[depth] < lo) {
-      return std::nullopt;
-    }
     const auto delta = b - a;
-    if (a[depth] < lo) {
-      a += delta * ((lo - a[depth]) / delta[depth]);
+    double enter = 0, leave = 1;
+    glm::dvec3 upperFace(std::numeric_limits<double>::infinity());
+    for (int i = 0; i < 3; ++i) {
+      if (std::min(a[i], b[i]) >= hi[i] || std::max(a[i], b[i]) < lo[i]) {
+        return std::nullopt;
+      }
+      if (delta[i] != 0) {
+        const double t0 = (lo[i] - a[i]) / delta[i];
+        upperFace[i] = (hi[i] - a[i]) / delta[i];
+        enter = std::max(enter, std::min(t0, upperFace[i]));
+        leave = std::min(leave, std::max(t0, upperFace[i]));
+      }
     }
-    if (b[depth] > hi) {
-      b += delta * ((hi - b[depth]) / delta[depth]);
+    // Compare the crossing parameters directly, including ties at corners.
+    const bool firstOpen = glm::any(glm::equal(upperFace, glm::dvec3(enter)));
+    const bool secondOpen = glm::any(glm::equal(upperFace, glm::dvec3(leave)));
+    if (enter > leave || (enter == leave && firstOpen)) {
+      return std::nullopt;
     }
     const auto project = [&](glm::dvec3 p) {
       return glm::dvec2(p[u] - origin[u] + .5, p[v] - origin[v] + .5);
     };
-    return std::pair{project(a), project(b)};
+    return ProjectedEdge{project(a + enter * delta), project(a + leave * delta), firstOpen, secondOpen};
   }
 };
 
@@ -62,7 +83,8 @@ struct ZTraceInspection
                                                       glm::ivec3 radius,
                                                       glm::ivec3 slabRadius,
                                                       std::optional<glm::dvec2> window,
-                                                      const std::function<bool()>& cancelled = {})
+                                                      const std::function<bool()>& cancelled = {},
+                                                      std::optional<uint64_t> pixelLimit = std::nullopt)
 {
   if (volume.isEmpty() ||
       std::max({volume.width(), volume.height(), volume.depth()}) > std::numeric_limits<int>::max()) {
@@ -83,15 +105,17 @@ struct ZTraceInspection
   result.origin = center - lower;
   result.size = lower + upper + 1;
   const int w = result.size.x, h = result.size.y, d = result.size.z;
-  // Bound temporary storage before allocating the three double-precision
-  // accumulators. The RPC checks encoded message size separately.
-  constexpr uint64_t maxProjectionPixels = 4 * 1024 * 1024;
-  if (uint64_t(w) * h + uint64_t(w) * d + uint64_t(h) * d > maxProjectionPixels) {
-    throw ZException("Combined inspection views exceed 4 MiB of pixels. Request a smaller region.");
+  // Only transports that require one bounded reply impose a pixel limit.
+  const uint64_t areaXY = uint64_t(w) * h, areaXZ = uint64_t(w) * d, areaYZ = uint64_t(h) * d;
+  if (pixelLimit && areaXY + areaXZ + areaYZ > *pixelLimit) {
+    throw ZException("Combined inspection views exceed the pixel limit. Request a smaller region.");
+  }
+  if (std::max({areaXY, areaXZ, areaYZ}) > std::vector<double>().max_size()) {
+    throw ZException("Inspection planes exceed addressable storage.");
   }
 
   constexpr double missing = -std::numeric_limits<double>::infinity();
-  std::vector<double> xy(w * h, missing), xz(w * d, missing), yz(h * d, missing);
+  std::vector<double> xy(areaXY, missing), xz(areaXZ, missing), yz(areaYZ, missing);
   const auto first = lower - glm::min(lower, slabRadius);
   const auto last = lower + glm::min(upper, slabRadius);
   result.slabFirst = result.origin + first;
@@ -117,13 +141,16 @@ struct ZTraceInspection
           continue;
         }
         if (inXY) {
-          xy[y * w + x] = std::max(xy[y * w + x], v);
+          auto& pixel = xy[size_t(y) * w + x];
+          pixel = std::max(pixel, v);
         }
         if (inXZ) {
-          xz[z * w + x] = std::max(xz[z * w + x], v);
+          auto& pixel = xz[size_t(z) * w + x];
+          pixel = std::max(pixel, v);
         }
         if (first.x <= x && x <= last.x) {
-          yz[z * h + y] = std::max(yz[z * h + y], v);
+          auto& pixel = yz[size_t(z) * h + y];
+          pixel = std::max(pixel, v);
         }
       }
     }

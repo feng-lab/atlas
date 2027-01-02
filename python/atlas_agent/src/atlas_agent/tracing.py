@@ -373,10 +373,36 @@ class TracingSession:
             raise RuntimeError("Image changed while reading the volume")
         return block
 
-    def inspect_source(self, client: SceneClient, *, image=None, **options):
-        """Request native orthogonal views for the verified project source."""
+    def inspect_source(
+        self,
+        client: SceneClient,
+        *,
+        image=None,
+        save_layer=None,
+        trial_id=None,
+        **options,
+    ):
+        """Request verified orthogonal views, optionally staging native saved-tree overlays."""
+        trial = ()
+        if trial_id is not None:
+            if save_layer is None:
+                raise ValueError("A saved trial requires a layer output")
+            self._current_trial(trial_id)
+            trial = self.trial_path(trial_id)
         path, source, stamp, block = self._locate(client, image)
-        views = client.trace_inspect(**source, **options)
+        if save_layer is None:
+            views = client.trace_inspect(**source, **options)
+        else:
+            graph = self.snapshot()
+            views = client.trace_inspect_layers(
+                **source,
+                **options,
+                nodes=zip(
+                    (point[:3] for point in graph.xyzr), graph.parents, strict=True
+                ),
+                trial=(point[:3] for point in trial),
+                save_layer=save_layer,
+            )
         if (
             _file_stamp(path) != stamp
             or any(getattr(views.source, k) != value for k, value in source.items())

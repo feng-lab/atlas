@@ -47,6 +47,12 @@ public:
 
   [[nodiscard]] QString lastOpenedObjPath(const QString& typeName) const;
 
+  // Set once at startup, before a headless exporter loads any objects.
+  void disableFileHistory()
+  {
+    m_recordFileHistory = false;
+  }
+
   void setLastOpenedObjPath(const QString& typeName, const QString& path) const;
 
   [[nodiscard]] int maxNumRecentFiles() const
@@ -75,6 +81,8 @@ private:
   void detectOS();
 
   static QDir createLogDir();
+
+  bool m_recordFileHistory = true;
 
 protected:
   QString m_osString;

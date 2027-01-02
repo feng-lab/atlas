@@ -248,6 +248,7 @@ service Scene {
   rpc TraceCapture(TraceCaptureRequest) returns (TraceFrame);
   rpc TracePick(TracePickRequest) returns (TracePeaks);
   rpc TraceInspect(TraceInspectRequest) returns (TraceInspection);
+  rpc TraceInspectLayers(stream TraceLayerRequest) returns (stream TraceLayerChunk);
   rpc TraceVoxels(TraceVoxelsRequest) returns (stream TraceVoxelChunk);
   rpc TraceProbe(TraceProbeRequest) returns (TracePeaks);
   rpc TraceCreate(TraceCreateRequest) returns (TraceState);
@@ -855,6 +856,42 @@ message TraceInspection
   bytes xy_png = 8;
   bytes xz_png = 9;
   bytes yz_png = 10;
+}
+
+message TraceLayerNode
+{
+  Vec3 position = 1; // Absolute base-level voxel coordinates.
+  optional uint64 parent_index = 2; // Zero-based earlier node across all chunks. Absent for roots.
+}
+
+// Send only the inspection header first (without a proposal), then nonempty
+// chunks. Append each field in order. Neither list needs to fit one message.
+message TraceLayerRequest
+{
+  TraceInspectRequest header = 1;
+  repeated TraceLayerNode nodes = 2;
+  repeated Vec3 trial = 3; // One ordered path, including the attachment point if applicable.
+}
+
+// The first reply contains only metadata (no PNG fields). The six PNGs
+// follow in enum order. Discard all partial results on stream failure.
+message TraceLayerChunk
+{
+  enum Plane
+  {
+    UNKNOWN = 0;
+    XY = 1;
+    XY_OVERLAY = 2;
+    XZ = 3;
+    XZ_OVERLAY = 4;
+    YZ = 5;
+    YZ_OVERLAY = 6;
+  }
+  TraceInspection header = 1;
+  Plane plane = 2;
+  uint64 offset = 3; // Byte offset in this PNG.
+  uint64 total_size = 4; // Byte length of this PNG.
+  bytes data = 5;
 }
 
 // Exact base-level region, independent of display range, current view or paging.

@@ -133,6 +133,7 @@ add_gtest_executable(ztupleliketest)
 add_atlas_gtest_executable(zcurlruntimetest)
 add_atlas_gtest_executable(z3drenderglobalstatetest)
 add_atlas_gtest_executable(z3dtiledescriptortest)
+add_atlas_gtest_executable(ztraceinspectionplanetest)
 find_package(Qt6 ${QT_VERSION} REQUIRED COMPONENTS Test
              PATHS ${QT_HOST_PATH} NO_DEFAULT_PATH)
 

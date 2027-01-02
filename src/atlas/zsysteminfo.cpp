@@ -237,7 +237,7 @@ QString ZSystemInfo::lastOpenedObjPath(const QString& typeName) const
 
 void ZSystemInfo::setLastOpenedObjPath(const QString& typeName, const QString& path) const
 {
-  if (path.isEmpty()) {
+  if (!m_recordFileHistory || path.isEmpty()) {
     return;
   }
   auto fi = QFileInfo(path);
@@ -247,6 +247,9 @@ void ZSystemInfo::setLastOpenedObjPath(const QString& typeName, const QString& p
 
 void ZSystemInfo::addFileToRecentFileList(const QString& fileName) const
 {
+  if (!m_recordFileHistory) {
+    return;
+  }
   QSettings settings;
   QStringList files = settings.value("recentFileList").toStringList();
   QString fn = QFileInfo(fileName).canonicalFilePath();

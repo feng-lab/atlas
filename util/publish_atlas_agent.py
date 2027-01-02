@@ -72,7 +72,10 @@ def main() -> int:
         shutil.copytree(
             py_project_src,
             tmp_project,
-            ignore=shutil.ignore_patterns("dist", "__pycache__", "*.pyc", "*.pyo"),
+            # Setuptools can otherwise repackage files deleted from the sources.
+            ignore=shutil.ignore_patterns(
+                "build", "dist", "*.egg-info", "__pycache__", "*.pyc", "*.pyo"
+            ),
         )
         atlas_pypi.update_pyproject_version(tmp_project / "pyproject.toml", version)
         subprocess.run(cmd, cwd=str(tmp_project), check=True)

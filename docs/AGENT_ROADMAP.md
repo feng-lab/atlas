@@ -26,7 +26,7 @@ a human. Keep the work usable when the model or host changes.
 ## Delivery and acceptance
 
 1. **Portable tracing.** The [tracing skill](../.agents/skills/atlas-tracing/SKILL.md)
-   supports native trials, resumable projects, offline inspection, maps
+   supports native trials, resumable projects, offline inspection, Atlas captures
    and SWC export. Build it with the [packaging instructions](../python/atlas_agent/README.md#trace-neurons-with-an-existing-agent).
    Check the packaged copy outside the checkout. Scripted tool calls through
    OpenCode tested host integration only.

@@ -4,7 +4,6 @@ import argparse
 import json
 import sqlite3
 import sys
-from importlib.resources import files
 from pathlib import Path
 
 from .trace_topology import inspect_topology
@@ -86,6 +85,69 @@ def _parser():
     views.add_argument("--window", type=float, nargs=2, metavar=("LOW", "HIGH"))
     views.add_argument(
         "--trial", type=int, help="Overlay one current trial and any parent bridge"
+    )
+    render = saved("render", "Render paired 3D views in a private Atlas process")
+    render.add_argument(
+        "output", type=Path, help="New directory for views and native animation"
+    )
+    report = saved(
+        "report", "Create a self-contained HTML comparison from Atlas 3D captures"
+    )
+    report.add_argument("output", type=Path, help="New HTML file")
+    report.add_argument("--reason", default="", help="Evidence for the selected tree")
+    report.add_argument(
+        "--alternative",
+        nargs=2,
+        metavar=("BRANCH", "REASON"),
+        action="append",
+        help="Compare another saved branch at these same cameras",
+    )
+    for view in (render, report):
+        view.add_argument(
+            "--atlas", type=Path, help="Atlas executable, app or installation directory"
+        )
+        view.add_argument("--image", type=Path, help="Relocated project image")
+        view.add_argument(
+            "--center",
+            type=float,
+            nargs=3,
+            metavar=("X", "Y", "Z"),
+            help="Target voxel, default image center",
+        )
+        view.add_argument(
+            "--span",
+            type=float,
+            help="Vertical field at the target in project spacing units",
+        )
+        view.add_argument(
+            "--direction",
+            type=float,
+            nargs=3,
+            action="append",
+            metavar=("DX", "DY", "DZ"),
+            help="Eye to target in physical axes, repeat for more views",
+        )
+        view.add_argument("--up", type=float, nargs=3, metavar=("X", "Y", "Z"))
+        view.add_argument(
+            "--size",
+            type=int,
+            nargs=2,
+            default=(1024, 1024),
+            metavar=("WIDTH", "HEIGHT"),
+        )
+        view.add_argument("--window", type=float, nargs=2, metavar=("LOW", "HIGH"))
+        view.add_argument("--mode", choices=("mip", "dvr"), default="mip")
+        view.add_argument(
+            "--sampling-rate", type=float, help="Override the Atlas ray sampling rate"
+        )
+        view.add_argument("--style", choices=("line", "tube", "sphere"), default="line")
+        view.add_argument(
+            "--depth-tested",
+            action="store_true",
+            help="Allow volume occlusion of geometry",
+        )
+    render.add_argument(
+        "--trial", type=int, help="Include a saved fit on this snapshot"
     )
     support = saved(
         "support", "Review the whole saved tree against the full source in Atlas"
@@ -245,9 +307,6 @@ def _parser():
         type=int,
         help="Start from an earlier checkpoint in this branch's history",
     )
-    saved(
-        "report", "Create an offline interactive map of the complete tree"
-    ).add_argument("output", type=Path)
     saved("export", "Write the saved SWC to a new file").add_argument(
         "output", type=Path
     )
@@ -382,10 +441,8 @@ def _live(args, session=None):
     try:
         client = SceneClient(launch_if_missing=False)
         if args.action == "views":
-            try:
-                from .trace_views import export_trace_views
-            except ImportError as exc:
-                raise RuntimeError("Projection overlays require Pillow") from exc
+            from .trace_views import export_trace_views
+
             return export_trace_views(
                 args.output,
                 session,
@@ -491,26 +548,6 @@ def _identity(session):
     return {"branch": session.branch, "snapshot_id": session.snapshot_id}
 
 
-def _report(session, path):
-    graph = session.snapshot()
-    topology = inspect_topology(graph, spacing_xyz=session.config["spacing"])
-    data = _identity(session) | {
-        "summary": topology["summary"],
-        "xyzr": graph.xyzr,
-        "parents": graph.parents,
-        "roots": [component["root"] for component in topology["components"]],
-        "forks": [node["index"] for node in topology["forks"]],
-        "tips": [node["index"] for node in topology["tips"]],
-    }
-    template = files(__package__).joinpath("trace_map.html").read_text(encoding="utf-8")
-    # A branch name can contain arbitrary text, including an HTML closing tag.
-    payload = json.dumps(data, allow_nan=False, separators=(",", ":")).replace(
-        "<", r"\u003c"
-    )
-    with path.open("x", encoding="utf-8") as out:
-        out.write(template.replace("/*ATLAS_TRACE*/", payload))
-
-
 def _trial_summary(t):
     return {
         "id": t["id"],
@@ -535,6 +572,10 @@ def _run(args):
         raise ValueError("Pin the parent with --expect-snapshot")
     if args.action in {"compare", "compare-trials"}:
         return _compare(args, session)
+    if args.action in {"render", "report"}:
+        from .trace_render import render_views
+
+        return render_views(session, args)
     if args.action == "review":
         session.review(args.id, decision=args.decision, **_decision(args))
         return _identity(session) | {"trial_id": args.id, "decision": args.decision}
@@ -558,9 +599,6 @@ def _run(args):
         return info | {"branches": session.branches(), "history": session.history()}
     if args.action == "fork":
         return _identity(session.fork(args.name, from_snapshot=args.from_snapshot))
-    if args.action == "report":
-        _report(session, args.output)
-        return info | {"file": str(args.output)}
     if args.action == "export":
         session.export(args.output)
         return info | {"file": str(args.output)}

@@ -355,6 +355,9 @@ int main(int argc, char* argv[])
     });
 
     if (!isGUIMode) {
+      // Offline jobs can load temporary volumes and SWCs. Keep the desktop's
+      // recent files and file dialog locations independent of these inputs.
+      ZSystemInfo::instance().disableFileHistory();
       // start non-GUI version...
       LOG(INFO) << "console mode";
       if (absl::GetFlag(FLAGS_run_export_3d_animation)) {

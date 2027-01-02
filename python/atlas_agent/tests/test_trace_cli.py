@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
@@ -128,18 +129,130 @@ class TraceCommandTest(unittest.TestCase):
         self.assertEqual(selected["trial"], second)
         self.assertEqual([d["trial_id"] for d in selected["decisions"]], [second["id"]])
 
-    def test_report_is_self_contained_and_treats_names_as_data(self):
+    @staticmethod
+    def mock_capture(binary, root, count, size):
+        for i in range(count):
+            (root / f"view_{i:04}.png").write_bytes(bytes([i]))
+
+    @patch("atlas_agent.trace_render._capture", side_effect=mock_capture)
+    def test_report_uses_native_source_and_alternatives(self, capture):
         name = "</script><script>bad()</script>"
         self.fixture.session.fork(name)
-        path = self.project / "map.html"
-        args = ["report", self.project, path, "--branch", name]
+        path = self.project / "review.html"
+        args = [
+            "report",
+            self.project,
+            path,
+            "--branch",
+            name,
+            "--atlas",
+            sys.executable,
+            "--alternative",
+            "main",
+            "Another <route>",
+        ]
         self.command(*args)
         text = path.read_text(encoding="utf-8")
+        self.assertEqual(capture.call_args.args[2], 3)
+        self.assertIn("Another &lt;route&gt;", text)
         self.assertNotIn(name, text)
         self.assertNotIn(str(self.fixture.image), text)
-        self.assertNotIn("<script src=", text)
+        self.assertNotIn("<script", text)
+        self.assertEqual(text.count("data:image/png;base64,"), 3)
         self.command(*args, fail=True)
+        capture.assert_called_once()
         self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    @patch("atlas_agent.trace_render._capture", side_effect=mock_capture)
+    def test_private_views_use_one_batch_and_preserve_trial_parent(self, capture):
+        trial = self.fixture.trial()
+        out = self.project / "angles"
+        args = [
+            "render",
+            self.project,
+            out,
+            "--atlas",
+            sys.executable,
+            "--trial",
+            trial["id"],
+            "--direction",
+            0,
+            0,
+            1,
+            "--direction",
+            1,
+            0,
+            0,
+            "--center",
+            1,
+            2,
+            3,
+            "--span",
+            24,
+            "--window",
+            2,
+            120,
+            "--mode",
+            "dvr",
+            "--sampling-rate",
+            16,
+            "--depth-tested",
+        ]
+        result = self.command(*args)
+        self.assertEqual(result, json.loads((out / "render.json").read_text()))
+        self.assertEqual(capture.call_args.args[2], 4)
+        self.assertEqual((out / "trace.swc").read_text(), self.fixture.session._swc())
+        self.assertEqual(
+            [
+                line.split()[2:5]
+                for line in (out / "trial.swc").read_text().splitlines()
+            ],
+            [["1.0", "2.0", "3.0"], ["1.0", "7.0", "3.0"]],
+        )
+        native = json.loads((out / "views.animation3d").read_text())["Animation3D"]
+
+        def values(obj, key):
+            return [v["value"] for v in obj[key]["keys"]]
+
+        cameras = values(native, "Camera 3DCamera")
+        self.assertEqual(cameras[::2], cameras[1::2])
+        self.assertEqual(cameras[0]["Center Position Vec3"], [1, 2, 9])
+        self.assertNotEqual(cameras[0], cameras[2])
+        for layer in ("101", "102"):
+            self.assertEqual(values(native[layer], "Visible Bool"), [False, True] * 2)
+            self.assertEqual(values(native[layer], "Stay On Top Bool"), [False])
+        transform = values(native["100"], "Coord Transform 3DTransform")[0]
+        self.assertEqual(transform["Translation Vec3"], [-0.5, -0.5, -1.5])
+        self.assertEqual(
+            values(native["100"], "Channel 1 Display Range DoubleSpan"), [[2, 120]]
+        )
+        self.assertEqual(values(native["100"], "Sampling Rate Float"), [16])
+        self.command(*args, fail=True)
+        capture.assert_called_once()
+
+    @patch("atlas_agent.trace_render._capture")
+    def test_private_views_reject_bad_requests_without_publishing(self, capture):
+        out = self.project / "angles"
+        args = ["render", self.project, out, "--atlas", sys.executable]
+        for option in (
+            ["--direction", 0, 0, 0],
+            ["--up", 0, 0, 1],
+            ["--center", 1, 2, 40],
+            ["--span", "nan"],
+            ["--size", 0, 50],
+            ["--window", 4, 4],
+            ["--sampling-rate", "nan"],
+            ["--sampling-rate", 0],
+        ):
+            with self.subTest(option=option):
+                self.command(*args, *option, fail=True)
+        capture.assert_not_called()
+        capture.side_effect = RuntimeError("Atlas failed")
+        self.command(*args, fail=True)
+        self.fixture.image.write_bytes(b"changed")
+        self.command(*args, fail=True)
+        capture.assert_called_once()
+        self.assertFalse(out.exists())
 
     def test_depth_reads_one_box_and_returns_absolute_voxels(self):
         try:
@@ -183,17 +296,7 @@ class TraceCommandTest(unittest.TestCase):
             [[[6, 7, 39], [6, 7, 0]], [[8, 7, 5]]],
         )
 
-    def test_views_clip_trial_to_slab_and_preserve_source(self):
-        try:
-            from PIL import Image
-        except ModuleNotFoundError:
-            self.skipTest("Overlay inspection requires Pillow")
-
-        def png(w, h):
-            data = io.BytesIO()
-            Image.new("L", (w, h), 4).save(data, format="PNG")
-            return data.getvalue()
-
+    def test_views_stage_native_layers_and_send_pinned_geometry(self):
         trial = self.fixture.trial()["id"]
         client = self.fixture.client
         client.reset_mock()
@@ -204,11 +307,15 @@ class TraceCommandTest(unittest.TestCase):
             size={"x": 3, "y": 7, "z": 5},
             spacing={"x": 1, "y": 1, "z": 3},
             window={"low": 0, "high": 20},
-            xy_png=png(3, 7),
-            xz_png=png(3, 5),
-            yz_png=png(7, 5),
         )
-        client.trace_inspect.return_value = views
+
+        def inspect(*, save_layer, **kwargs):
+            for name in ("xy", "xz", "yz"):
+                for key in (name, name + "_overlay"):
+                    save_layer(key, key.encode())
+            return views
+
+        client.trace_inspect_layers.side_effect = inspect
         out = self.project / "views"
         args = [
             "views",
@@ -232,67 +339,51 @@ class TraceCommandTest(unittest.TestCase):
         with patch("atlas_agent.scene_rpc.SceneClient", return_value=client):
             result = self.command(*args)
             self.command(*args, fail=True)
-            client.trace_inspect.assert_called_once_with(
-                image_id=4,
-                channel=0,
-                time=0,
-                center=[2, 5, 3],
-                radius=[1, 3, 2],
-                slab_radius=[0, 0, 0],
-                window=None,
-            )
+            client.trace_inspect_layers.assert_called_once()
+            request = client.trace_inspect_layers.call_args.kwargs
+            self.assertEqual(list(request["nodes"]), [((1, 2, 3), None)])
+            # Include the attachment point even though the slab excludes both endpoints.
+            self.assertEqual(list(request["trial"]), [(1, 2, 3), (1, 7, 3)])
+            self.assertEqual(request["image_id"], 4)
+            self.assertEqual(request["center"], [2, 5, 3])
+            self.assertEqual(request["radius"], [1, 3, 2])
+            self.assertEqual(request["slab_radius"], [0, 0, 0])
             self.assertEqual(json.loads((out / "views.json").read_text()), result)
             self.assertEqual(result["snapshot_id"], self.head)
             self.assertEqual(result["source"], self.fixture.session.config["source"])
-            self.assertEqual((out / "xy.png").read_bytes(), views.xy_png)
+            for name in ("xy", "xz", "yz"):
+                self.assertEqual((out / f"{name}.png").read_bytes(), name.encode())
+                self.assertEqual(
+                    (out / f"{name}-overlay.png").read_bytes(),
+                    f"{name}_overlay".encode(),
+                )
             self.assertEqual(result["planes"]["xz"]["depth_range"], [5, 5])
-            # Host and trial tip are outside the XZ slab, the parent bridge crosses it.
-            with Image.open(out / "xz-overlay.png") as plane:
-                self.assertEqual(plane.getpixel((0, 2)), (255, 145, 74))
-            with Image.open(out / "yz-overlay.png") as plane:
-                self.assertEqual(plane.getpixel((3, 2)), (4, 4, 4))
+
+            views.center.CopyFrom(self.fixture.pb.Vec3(x=10, y=15, z=20))
+            views.slab_radius.CopyFrom(views.center)
+            views.origin.Clear()
+            views.size.CopyFrom(self.fixture.pb.Vec3(x=20, y=30, z=40))
             other = self.project / "second"
-            name = "</script><script>unexpected()</script>"
-            self.command("fork", self.project, name)
-            self.command("views", self.project, other, "--branch", name)
-            html = (other / "index.html").read_text()
-            self.assertNotIn(name, html)
-            self.assertNotIn("/*ATLAS_VIEWS*/", html)
-            self.assertNotIn(str(self.fixture.image), html)
-            with Image.open(other / "xy-overlay.png") as plane:
-                self.assertEqual(plane.getpixel((0, 0)), (0, 229, 199))
+            self.command("views", self.project, other)
+            self.assertEqual(len(list(other.iterdir())), 7)
+            self.assertEqual(
+                list(client.trace_inspect_layers.call_args.kwargs["trial"]), []
+            )
+            client.trace_inspect.assert_not_called()
             client.trace_create.assert_not_called()
             client.trace_duplicate.assert_not_called()
+
             third = self.project / "third"
             views.source.channel = 1
             self.command("views", self.project, third, fail=True)
             views.source.channel = 0
-            views.yz_png = png(1, 1)
+            views.size.z -= 1
             self.command("views", self.project, third, fail=True)
             self.assertFalse(third.exists())
             self.fixture.checkpoint_edit()
-            client.trace_inspect.reset_mock()
+            client.trace_inspect_layers.reset_mock()
             self.command("views", self.project, third, "--trial", trial, fail=True)
-            client.trace_inspect.assert_not_called()
-
-    def test_overlay_intersects_voxel_extent_in_both_directions(self):
-        try:
-            from atlas_agent.trace_views import _project
-        except ModuleNotFoundError as exc:
-            if exc.name == "PIL":
-                self.skipTest("Overlay inspection requires Pillow")
-            raise
-
-        def project(a, b):
-            return _project(a, b, 0, 1, (2, 4, 0), (7, 7, 9), (3, 3))
-
-        a, b = (1, 5, 2), (9, 5, 4)
-        self.assertEqual(project(a, b), [(1, 1), (5, 1)])
-        self.assertEqual(project(b, a), [(5, 1), (1, 1)])
-        self.assertIsNone(project((3, 6, 3.5), (4, 6, 3.5)))
-        self.assertEqual(project((3, 6, 2.5), (4, 6, 2.5)), [(1, 2), (2, 2)])
-        self.assertIsNone(project((8, 4, 4), (9, 4, 3)))
-        self.assertEqual(project((1, 4, 3), (9, 4, 3)), [(0, 0), (6, 0)])
+            client.trace_inspect_layers.assert_not_called()
 
     def test_support_checks_saved_volume_and_does_not_restore_a_tree(self):
         try:

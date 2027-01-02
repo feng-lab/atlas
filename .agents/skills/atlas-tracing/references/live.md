@@ -3,7 +3,7 @@
 Open a tracing-enabled Atlas on the same machine first. The skill's start
 command connects to the running application and reads its scene protocol. Select a stable local image file. Live work uses Python 3.12+ with
 `grpcio-tools` and its dependencies. The numerical tools also use NumPy and
-SciPy. Source overlays use Pillow. Use a suitable local Python environment or let uv supply these
+SciPy. Use a suitable local Python environment or let uv supply these
 dependencies. The first uv run can require network access.
 
 With known native soma coordinates and a radius in XY voxels, create a
@@ -13,6 +13,38 @@ known calibration. Channel and time are zero-based.
 ```sh
 uv run --script scripts/atlas_trace.py start PROJECT --image IMAGE --soma X Y Z --radius R
 ```
+
+## Inspect in 3D
+
+`render` and `report` start Atlas privately and need only Python 3.12+
+and access to the saved source. Use `--atlas PATH` for an application
+bundle, installation directory or executable outside the standard locations.
+Use `--image FILE` for a moved copy with the same checksum.
+
+```sh
+python3 scripts/atlas_trace.py render PROJECT WHOLE --expect-snapshot ID
+python3 scripts/atlas_trace.py render PROJECT DETAIL --center X Y Z --span HEIGHT --direction 0 0 1 --direction 1 0 1 --window LOW HIGH --trial TRIAL --expect-snapshot ID
+python3 scripts/atlas_trace.py report PROJECT REVIEW.html --branch NAME --expect-snapshot ID --direction 0 0 1 --direction 1 0 1 --reason "Why this attachment" --alternative OTHER "Why the other route remains plausible"
+```
+
+- The default perspective fits the full volume. Aim at a voxel center in
+  absolute XYZ. Span sets the vertical field at that point in the project's
+  spacing units. Directions point from eye to target along calibrated axes.
+  Repeat them in one command to reuse the loaded image. Use `--up X Y Z`
+  to control roll and `--size W H` for output pixels.
+- Use `render.json` to pair source and overlay PNGs. The mint SWC and
+  optional orange fit appear on top by default. Try `--depth-tested` to
+  check occlusion, `--style tube` to show radii and `--mode dvr` to
+  complement maximum intensity projection. At high magnification, try
+  `--sampling-rate 16` to check sensitivity to ray stepping. Confirm
+  seed coordinates with `views` and `depth`. Check the clean image for
+  evidence hidden by the overlay. Line mode draws edges and may omit
+  isolated points. Keep the SWCs beside `views.animation3d` to reopen
+  the views in Atlas. The animation records the local source path.
+- `report` accepts the same camera and display options. Repeat
+  `--alternative BRANCH REASON` to show complete competing trees. Review
+  the snapshot labels before sharing. The HTML embeds the captures and
+  can be opened offline. Export full SWCs separately for editing.
 
 ## Locate shafts and check crossings
 
@@ -26,17 +58,16 @@ uv run --script scripts/atlas_trace.py depth PROJECT --point X Y --point X2 Y2 -
 uv run --script scripts/atlas_trace.py views PROJECT DETAIL --center X Y Z --radius RX RY RZ --slab-radius SX SY SZ --window LOW HIGH --trial TRIAL --expect-snapshot ID
 ```
 
-Open `index.html` in the output folder to zoom, toggle centerlines and
-read absolute voxel coordinates. Compare the original PNGs with the
-overlays. Mint marks the saved tree and orange the optional current trial,
-including any parent bridge. `views.json` records source identity, origin,
-window and inclusive depth ranges. Keep the folder together and private.
+Compare each Atlas source PNG with its `-overlay.png` partner. Mint
+marks the saved tree and orange the current trial, including any parent
+bridge. Use `views.json` for the voxel origin, window and inclusive
+depth ranges. Keep these files private.
 
 - Each display axis follows the plane name, right then down. Use integer
   voxel centers and half widths. By default each plane projects the
   entire box. The third slab radius controls XY, the second XZ and the
-  first YZ. Zero gives a single slice. If Atlas reports a projection size
-  limit, reduce the view radii and inspect overlapping regions.
+  first YZ. Zero gives a single slice. Add the origin to
+  each pixel coordinate to recover the corresponding voxel indices.
 - For `depth`, choose absolute XY points along **both** sides of a contact.
   Use radius zero for an exact column or a small radius to allow for
   placement error. Each batch reads one bounding box across all depths.
@@ -120,7 +151,7 @@ Open the shell in this skill's scripts folder. In a portable installation
 the local Python modules are beside `atlas_trace.py`. In a source checkout
 the bootstrap import below locates them. A suitable interpreter can run
 the example directly. With uv the equivalent environment is
-`uv run --no-project --python 3.12 --with grpcio-tools --with numpy --with scipy --with pillow python`.
+`uv run --no-project --python 3.12 --with grpcio-tools --with numpy --with scipy python`.
 Use absolute paths for projects and images.
 
 ```python
@@ -189,11 +220,11 @@ for edits made with native client methods. Keep an independent working
 copy for competing reconstructions, using `session.fork(new_name)` or
 `session.import_swc(path, name=new_name)`.
 
-For image-backed review use `export_trace_review` from
-`atlas_agent.trace_review` with the complete recommended tree, a source
-description, and `TraceReviewSite` records containing raw voxel blocks and
-absolute focus coordinates. The viewer embeds those voxels, so keep it local
-by default. For geometry alone use the offline `report` command.
+For a multi-site review use `export_trace_review` from
+`atlas_agent.trace_review` with the live client, source image ID, complete
+recommended SWC and site records with absolute focus and half-widths.
+Atlas captures each plane with matching alternatives. Keep the report,
+manifest and linked SWCs together.
 
 ## Check the complete arbor against the source
 

@@ -17,12 +17,9 @@
 #include "zrpcuidispatcher.h"
 #include "zswcdoc.h"
 #include "ztraceprobe.h"
-#include "ztraceinspection.h"
+#include "ztraceinspectionplane.h"
 #include "z3dtraceview.h"
-#include <QBuffer>
 #include <QtEndian>
-#include <QImage>
-#include <QPainter>
 #include <QUuid>
 #include <cmath>
 #include <unordered_map>
@@ -364,46 +361,6 @@ bool indexTriple(const rpc::Vec3& v)
          glm::all(glm::lessThanEqual(p, glm::dvec3(std::numeric_limits<int>::max()))) && p == glm::floor(p);
 }
 
-void drawBranch(QImage& image, const std::vector<glm::dvec3>& path, const ZTraceInspection& views, int u, int v)
-{
-  QPainter painter;
-  for (size_t i = 1; i < path.size(); ++i) {
-    const auto line = views.projectEdge(path[i - 1], path[i], u, v);
-    if (!line) {
-      continue;
-    }
-    if (!painter.isActive()) {
-      // Preserve the raw grayscale projection when the entire path is outside the slab.
-      image = image.convertToFormat(QImage::Format_RGB32);
-      CHECK(painter.begin(&image));
-      painter.setRenderHint(QPainter::Antialiasing);
-      painter.setPen(QPen(QColor(255, 80, 12), 1., Qt::SolidLine, Qt::RoundCap));
-    }
-    painter.drawLine(QPointF(line->first.x, line->first.y), QPointF(line->second.x, line->second.y));
-  }
-}
-
-bool encodePlane(const std::vector<uint8_t>& pixels,
-                 const ZTraceInspection& views,
-                 int u,
-                 int v,
-                 const std::vector<glm::dvec3>& path,
-                 std::string& bytes)
-{
-  const int width = views.size[u], height = views.size[v];
-  CHECK_EQ(pixels.size(), size_t(width) * height);
-  QImage image(pixels.data(), width, height, width, QImage::Format_Grayscale8);
-  if (!path.empty()) {
-    drawBranch(image, path, views, u, v);
-  }
-  QBuffer buffer;
-  if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
-    return false;
-  }
-  bytes.assign(buffer.data().constData(), buffer.size());
-  return true;
-}
-
 } // namespace
 
 Status ZRpcTraceService::TraceCapture(grpc::ServerContext* context,
@@ -483,26 +440,27 @@ ZRpcTraceService::TracePick(grpc::ServerContext* context, const rpc::TracePickRe
   return status.ok() ? probe(job, req->threshold(), *reply) : status;
 }
 
-Status ZRpcTraceService::TraceInspect(grpc::ServerContext* context,
-                                      const rpc::TraceInspectRequest* req,
-                                      rpc::TraceInspection* reply)
+namespace {
+
+struct Inspection : VoxelRead
 {
-  CHECK(req);
-  CHECK(reply);
-  if (!req->has_center() || !req->has_radius() || !indexTriple(req->center()) || !indexTriple(req->radius()) ||
-      !indexTriple(req->slab_radius())) {
+  std::vector<glm::dvec3> path;
+};
+
+Status prepareInspection(ZRpcUiDispatcher* dispatcher,
+                         grpc::ServerContext* context,
+                         const rpc::TraceInspectRequest& req,
+                         Inspection& job)
+{
+  if (!req.has_center() || !req.has_radius() || !indexTriple(req.center()) || !indexTriple(req.radius()) ||
+      !indexTriple(req.slab_radius())) {
     return {StatusCode::INVALID_ARGUMENT, "Expected nonnegative integer voxel indices and radii"};
   }
-  const bool hasProposal = !req->proposal_id().empty();
-  if (req->has_preview_version() && !hasProposal) {
+  const bool hasProposal = !req.proposal_id().empty();
+  if (req.has_preview_version() && !hasProposal) {
     return {StatusCode::INVALID_ARGUMENT, "A branch overlay requires a proposal ID"};
   }
-  struct Inspection : VoxelRead
-  {
-    std::vector<glm::dvec3> path;
-  };
-  Inspection job;
-  auto status = onUi(uiDispatcher(), context, &job, [r = *req](ZMainWindow& w, Inspection& out) {
+  return onUi(dispatcher, context, &job, [r = req](ZMainWindow& w, Inspection& out) {
     auto valid = prepareRead(*w.doc(), r.source(), out);
     if (!valid.ok() || r.proposal_id().empty()) {
       return valid;
@@ -526,47 +484,167 @@ Status ZRpcTraceService::TraceInspect(grpc::ServerContext* context,
                          return Status::OK;
                        });
   });
-  if (!status.ok()) {
-    return status;
-  }
+}
+
+ZTraceInspection projectInspection(grpc::ServerContext& context,
+                                   const rpc::TraceInspectRequest& req,
+                                   const ZVoxelVolume& volume,
+                                   rpc::TraceInspection& reply,
+                                   std::optional<uint64_t> pixelLimit = std::nullopt)
+{
   std::optional<glm::dvec2> window;
-  if (req->has_window()) {
-    window.emplace(req->window().low(), req->window().high());
+  if (req.has_window()) {
+    window.emplace(req.window().low(), req.window().high());
   }
+  auto views = traceInspection(
+    volume,
+    glm::ivec3(xyz(req.center())),
+    glm::ivec3(xyz(req.radius())),
+    glm::ivec3(xyz(req.slab_radius())),
+    window,
+    [&context] {
+      return context.IsCancelled();
+    },
+    pixelLimit);
+  *reply.mutable_source() = req.source();
+  *reply.mutable_center() = req.center();
+  *reply.mutable_slab_radius() = req.slab_radius();
+  writeXYZ(*reply.mutable_origin(), glm::dvec3(views.origin));
+  writeXYZ(*reply.mutable_size(), glm::dvec3(views.size));
+  writeXYZ(*reply.mutable_spacing(), {volume.voxelSizeX(), volume.voxelSizeY(), volume.voxelSizeZ()});
+  reply.mutable_window()->set_low(views.window.x);
+  reply.mutable_window()->set_high(views.window.y);
+  return views;
+}
+
+Status inspectionStatus(grpc::ServerContext& context, auto work)
+{
   try {
-    const auto& volume = *job.volume;
-    const auto views = traceInspection(volume,
-                                       glm::ivec3(xyz(req->center())),
-                                       glm::ivec3(xyz(req->radius())),
-                                       glm::ivec3(xyz(req->slab_radius())),
-                                       window,
-                                       [context] {
-                                         return context->IsCancelled();
-                                       });
-    *reply->mutable_source() = req->source();
-    *reply->mutable_center() = req->center();
-    *reply->mutable_slab_radius() = req->slab_radius();
-    writeXYZ(*reply->mutable_origin(), glm::dvec3(views.origin));
-    writeXYZ(*reply->mutable_size(), glm::dvec3(views.size));
-    writeXYZ(*reply->mutable_spacing(), {volume.voxelSizeX(), volume.voxelSizeY(), volume.voxelSizeZ()});
-    reply->mutable_window()->set_low(views.window.x);
-    reply->mutable_window()->set_high(views.window.y);
-    if (!encodePlane(views.xy, views, 0, 1, job.path, *reply->mutable_xy_png()) ||
-        !encodePlane(views.xz, views, 0, 2, job.path, *reply->mutable_xz_png()) ||
-        !encodePlane(views.yz, views, 1, 2, job.path, *reply->mutable_yz_png())) {
-      return {StatusCode::INTERNAL, "Could not encode inspection planes"};
+    return work();
+  }
+  catch (const ZException& e) {
+    return {context.IsCancelled() ? StatusCode::CANCELLED : StatusCode::INVALID_ARGUMENT, e.what()};
+  }
+  catch (const std::bad_alloc&) {
+    return {StatusCode::RESOURCE_EXHAUSTED, "Insufficient memory for inspection. Request a smaller region."};
+  }
+  catch (const std::exception& e) {
+    return {StatusCode::INTERNAL, e.what()};
+  }
+}
+
+using LayerStream = grpc::ServerReaderWriter<rpc::TraceLayerChunk, rpc::TraceLayerRequest>;
+
+bool writeLayer(LayerStream& stream, rpc::TraceLayerChunk::Plane plane, const QByteArray& png)
+{
+  // Leave room for the per-chunk offsets, plane ID and gRPC framing.
+  constexpr qsizetype chunkBytes = GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH / 2;
+  rpc::TraceLayerChunk chunk;
+  chunk.set_plane(plane);
+  chunk.set_total_size(png.size());
+  for (qsizetype offset = 0; offset < png.size();) {
+    const auto length = std::min(chunkBytes, png.size() - offset);
+    chunk.set_offset(offset);
+    chunk.set_data(png.constData() + offset, length);
+    if (!stream.Write(chunk)) {
+      return false;
     }
-    // Include PNG overhead, color overlays and protobuf framing in the
-    // default gRPC receive limit used by the scene client.
+    offset += length;
+  }
+  return true;
+}
+
+} // namespace
+
+Status ZRpcTraceService::TraceInspect(grpc::ServerContext* context,
+                                      const rpc::TraceInspectRequest* req,
+                                      rpc::TraceInspection* reply)
+{
+  CHECK(context);
+  CHECK(req);
+  CHECK(reply);
+  return inspectionStatus(*context, [&]() -> Status {
+    Inspection job;
+    auto status = prepareInspection(uiDispatcher(), context, *req, job);
+    if (!status.ok()) {
+      return status;
+    }
+    // Bound the unary request's temporary storage before projection, then
+    // check the actual message including color, compression and metadata.
+    const auto views = projectInspection(*context, *req, *job.volume, *reply, GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH);
+    const auto [xy, xz, yz] = ZTraceInspectionPlane::planes(views);
+    reply->set_xy_png(xy.png(job.path).toStdString());
+    reply->set_xz_png(xz.png(job.path).toStdString());
+    reply->set_yz_png(yz.png(job.path).toStdString());
     if (reply->ByteSizeLong() > GRPC_DEFAULT_MAX_RECV_MESSAGE_LENGTH) {
       return {StatusCode::RESOURCE_EXHAUSTED,
               "Encoded inspection exceeds the gRPC receive limit. Request a smaller region."};
     }
-  }
-  catch (const ZException& e) {
-    return {context->IsCancelled() ? StatusCode::CANCELLED : StatusCode::INVALID_ARGUMENT, e.what()};
-  }
-  return Status::OK;
+    return Status::OK;
+  });
+}
+
+Status ZRpcTraceService::TraceInspectLayers(grpc::ServerContext* context, LayerStream* stream)
+{
+  CHECK(context);
+  CHECK(stream);
+  return inspectionStatus(*context, [&]() -> Status {
+    rpc::TraceLayerRequest part;
+    if (!stream->Read(&part) || !part.has_header() || part.nodes_size() || part.trial_size() ||
+        !part.header().has_source() || part.header().has_preview_version() || !part.header().proposal_id().empty()) {
+      return {StatusCode::INVALID_ARGUMENT, "Expected only an inspection header without a live proposal"};
+    }
+    const auto req = std::move(*part.mutable_header());
+    // Saved fits may extend outside the volume. Enforce the editor's
+    // representable coordinate range, leaving clipping to the projection.
+    std::vector<ZTraceInspectionPlane::Node> nodes;
+    std::vector<glm::dvec3> trial;
+    while (stream->Read(&part)) {
+      if (part.has_header() || (!part.nodes_size() && !part.trial_size())) {
+        return {StatusCode::INVALID_ARGUMENT, "Expected a nonempty inspection geometry chunk"};
+      }
+      for (const auto& node : part.nodes()) {
+        if (!node.has_position() || !validEditGeometry(xyz(node.position()), 0, std::nullopt) ||
+            (node.has_parent_index() && node.parent_index() >= nodes.size())) {
+          return {StatusCode::INVALID_ARGUMENT, "Expected a valid position and an optional earlier parent index"};
+        }
+        nodes.push_back({xyz(node.position()), node.has_parent_index() ? size_t(node.parent_index()) : nodes.size()});
+      }
+      for (const auto& point : part.trial()) {
+        if (!validEditGeometry(xyz(point), 0, std::nullopt)) {
+          return {StatusCode::INVALID_ARGUMENT, "Invalid inspection trial point"};
+        }
+        trial.push_back(xyz(point));
+      }
+    }
+    if (context->IsCancelled()) {
+      return Status::CANCELLED;
+    }
+    using Chunk = rpc::TraceLayerChunk;
+    Chunk header;
+    // A voxel read prevents saving the image. Hold it only for projection,
+    // never while waiting for a client to send geometry or receive PNGs.
+    Inspection job;
+    auto status = prepareInspection(uiDispatcher(), context, req, job);
+    if (!status.ok()) {
+      return status;
+    }
+    const auto views = projectInspection(*context, req, *job.volume, *header.mutable_header());
+    job.volume.reset();
+    job.read.reset();
+    if (!stream->Write(header)) {
+      return Status::CANCELLED;
+    }
+    const auto [xy, xz, yz] = ZTraceInspectionPlane::planes(views);
+    const auto send = [&](const ZTraceInspectionPlane& plane, Chunk::Plane raw, Chunk::Plane marked) {
+      return !context->IsCancelled() && writeLayer(*stream, raw, plane.png()) && !context->IsCancelled() &&
+             writeLayer(*stream, marked, plane.overlayPng(nodes, trial));
+    };
+    return send(xy, Chunk::XY, Chunk::XY_OVERLAY) && send(xz, Chunk::XZ, Chunk::XZ_OVERLAY) &&
+               send(yz, Chunk::YZ, Chunk::YZ_OVERLAY)
+             ? Status::OK
+             : Status::CANCELLED;
+  });
 }
 
 Status ZRpcTraceService::TraceVoxels(grpc::ServerContext* context,

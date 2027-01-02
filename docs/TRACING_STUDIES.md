@@ -1072,3 +1072,20 @@ remain unknown.
 The exercise took about 19 minutes including tool updates. There was no
 blinded human correction pass, separate model billing measurement or
 independent radius standard. This single case cannot establish human parity.
+
+### Native capture checks on the frozen trees
+
+The [packaged workflow](../.agents/skills/atlas-tracing/references/live.md#inspect-in-3d)
+captured the full arbor from two directions and the two contacts above
+from three directions each. All 24 embedded 3D PNGs matched separate
+Atlas captures of the source, reviewed SWC and sorted annotation. Four
+depth checks at Z14, Z19, Z16 and Z20 reproduced all 36 orthogonal PNGs.
+The saved projects were unchanged. These comparisons verify capture
+consistency. The eastern attachment remains open.
+
+A two-channel test placed one bright voxel on the target and a different
+voxel in the other channel. At high magnification the projected soma
+silhouette stayed centered in front, side and oblique views. The oblique
+intensity maximum was 1.5 output pixels from center at the default ray
+sampling rate and 0.5 at rate 16. Verify a seed in voxel space before
+using it. A rendered maximum depends on the viewing angle and ray steps.

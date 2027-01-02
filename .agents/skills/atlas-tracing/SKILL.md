@@ -40,7 +40,6 @@ state. Export only to a new file. Pin the snapshot you inspected.
 ```sh
 python3 scripts/atlas_trace.py fork PROJECT NEW_NAME --branch NAME --expect-snapshot ID
 python3 scripts/atlas_trace.py fork PROJECT REPAIR --branch NAME --from-snapshot EARLIER_ID --expect-snapshot ID
-python3 scripts/atlas_trace.py report PROJECT MAP.html --branch NAME --expect-snapshot ID
 python3 scripts/atlas_trace.py export PROJECT OUTPUT.swc --branch NAME --expect-snapshot ID
 ```
 
@@ -48,9 +47,21 @@ To recover from a mistaken edit, choose an earlier checkpoint in the
 branch history from `status`. Fork there and recheck the parent indices
 on the new branch. Keep the original tree and its trials for comparison.
 
-For visual review, give the user the standalone HTML map. It contains the
-saved centerlines, topology and radii. Source voxels and file paths stay
-out of the map. Projection overlap alone does not establish a connection.
+## Native visual review
+
+Start with the complete neuron in Atlas. Use `render` for matched source
+and SWC views, `views` for orthogonal slices, and `depth` for numerical
+evidence. Change the viewing direction before deciding whether two
+fibers meet. See [camera and slice controls](references/live.md#inspect-in-3d).
+
+```sh
+python3 scripts/atlas_trace.py render PROJECT VIEWS --branch NAME --expect-snapshot ID
+python3 scripts/atlas_trace.py report PROJECT REVIEW.html --branch NAME --expect-snapshot ID --reason "Evidence" --alternative OTHER "Remaining uncertainty"
+```
+
+Both commands need the source file and an installed Atlas. They open a
+private renderer. The optional HTML report embeds actual image captures.
+Keep it private. For a geometry-only handoff use `inspect` and `export`.
 
 ## Compare trees and trials offline
 
@@ -92,7 +103,7 @@ corresponding entries in `shared` at the listed zero-based indices.
 Read [the live workflow](references/live.md) for seed searches, guided
 trials, connection checks and applying reviewed edits through Atlas.
 Use one editable copy per writer. Inspect the complete arbor against the
-full volume to establish ownership. Use `views` to toggle the saved tree
+full volume to establish ownership. Use `views` to compare the saved tree
 and a trial against the source. Check nearby XY points with `depth`
 before selecting a seed or joining a crossing. Compare independent native seed fits and guided edits.
 A single fit can legitimately traverse a bifurcation. Use the live

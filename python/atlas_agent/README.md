@@ -13,7 +13,7 @@ skills and project files. The agent can send tool results and images to its
 model provider. Check your data sharing requirements before using real images.
 
 For example, ask your agent to **open the saved project, compare the two full
-trees, show the unresolved attachments and export a map of the reviewed tree**.
+trees, show the unresolved attachments and export a report with Atlas captures**.
 For live work, start Atlas and identify the image and target neuron.
 
 A repository checkout includes the skill. To distribute it separately, run
@@ -41,11 +41,12 @@ example before relying on a new model.
 
 If using this Python package, `atlas-trace` exposes the same commands as
 the skill's `scripts/atlas_trace.py`. Each command returns JSON. Install
-the `tracing` extra for numerical analysis and source overlays.
+the `tracing` extra for numerical analysis.
 
 | Work | Commands | Needs a running Atlas |
 |---|---|---|
-| Inspect and share saved work | `status`, `inspect`, `trials`, `report`, `export` | No |
+| Inspect and share saved work | `status`, `inspect`, `trials`, `export` | No |
+| Capture 3D views or compare saved trees visually | `render`, `report` | No. Starts Atlas privately |
 | Create a working copy or record a decision | `fork`, `review` | No |
 | Compare two working copies or selected fits | `compare`, `compare-trials` | No |
 | Create a project or load another SWC | `start`, `import` | Yes |
@@ -59,12 +60,16 @@ the project's calibrated spacing units.
 ```sh
 atlas-trace status PROJECT
 atlas-trace inspect PROJECT --branch Reviewed --summary
-atlas-trace report PROJECT trace.html --branch Reviewed
+atlas-trace render PROJECT angles --branch Reviewed --direction 0 0 1 --direction 1 0 1
+atlas-trace report PROJECT trace.html --branch Reviewed --alternative Alternative "Possible crossing"
 atlas-trace compare PROJECT Alternative --branch Reviewed --tolerance DISTANCE --step PITCH --max-angle DEGREES
 ```
 
-The local HTML map includes centerlines and radii. Select a node to see its
-route to the root. Use the source image to judge biological connectivity.
+Both visual commands require the saved source and an Atlas installation.
+See [3D view options](../../.agents/skills/atlas-tracing/references/live.md#inspect-in-3d)
+to adjust the camera, display range, rendering mode and occlusion.
+The self-contained report shows matched Atlas captures. Use `inspect` for
+topology and `export` for an editable SWC without loading the image.
 Use [source overlays and depth checks](../../.agents/skills/atlas-tracing/references/live.md#locate-shafts-and-check-crossings)
 to distinguish branches that cross in projection. To retry a mistaken edit,
 use `fork PROJECT NEW_NAME --from-snapshot ID` with an ancestor listed by
@@ -764,7 +769,7 @@ from atlas_agent.trace_review import TraceAlternative, TraceReviewSite, export_t
 site = TraceReviewSite(
     title="Which attachment?",
     reason="The diagonal stays bright across successive depth sections.",
-    block=client.trace_voxels(**source, origin=origin_xyz, size=size_xyz),
+    radius=half_widths_xyz,
     focus=voxel_xyz,
     alternatives=(TraceAlternative(
         "Lateral connection",
@@ -772,21 +777,21 @@ site = TraceReviewSite(
         other_tree,
     ),),
 )
-export_trace_review("review", source=image_label, recommended=tree, sites=[site])
+export_trace_review(
+    "review", client=client, **source, source=image_label, recommended=tree, sites=[site]
+)
 ```
 
-Choose a local block containing the absolute integer XYZ focus and both ends
-of every changed link. Use the same source, channel and time for every site.
-A site may have no alternative. When benchmarking, freeze all choices before
-passing an optional comparison tree as `reference=`.
+Supply `image_id`, `channel` and `time` in the `source` dictionary. Set
+the integer XYZ half-widths around the focus to include both ends of every
+changed edge. Use `slab_radius=(0, 0, 0)` for single slices. A site may
+have no alternative. Freeze choices before supplying a separate
+`reference=` tree in a benchmark.
 
-Open `review/index.html` offline. Click a slice to move the focus or click the
-projection to select its brightest depth. Toggle **Image only** to check the
-source. The viewer shows centerlines in voxel coordinates. Each linked SWC
-contains a complete reconstruction with radii. The export creates a new
-directory with the original voxel crops embedded in the page and a
-`review.json` manifest with measurements of the regions and file checksums.
-Keep it private when the source data are sensitive.
+Open `review/index.html` offline to compare the source and overlays on
+each plane. Atlas captures the images and the client checks for identical
+source PNGs across choices. Keep the page with its linked SWCs and
+`review.json` manifest. The page contains source imagery.
 
 ## Configuration
 

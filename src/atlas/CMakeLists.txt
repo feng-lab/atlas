@@ -871,6 +871,7 @@ set(SOURCES
     zservicemanager.cpp zservicemanager.h
     zrpcservice.cpp zrpcservice.h
     zrpctraceservice.cpp zrpctraceservice.h
+    ztraceinspectionplane.h
     zrpcuidispatcher.cpp zrpcuidispatcher.h
     zrpctaskmanager.cpp zrpctaskmanager.h
     zscenejsonio.cpp zscenejsonio.h

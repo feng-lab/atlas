@@ -245,6 +245,16 @@ share an intensity window. Set it explicitly to compare different regions. Reque
 smaller regions if the three planes exceed 4,194,304 pixels combined or the encoded
 reply exceeds the gRPC receive limit.
 
+Use `TraceInspectLayers` for saved SWCs or larger projections. Send a
+`TraceInspectRequest` header without a live proposal, then chunks of
+absolute XYZ positions. Nodes use optional zero-based parent indices
+across all chunks. Parents precede children. Trial points form a separate
+polyline and may include the parent as the first point. Finish writing
+before reading. Atlas returns projection metadata followed by source and
+overlay PNGs in XY, XZ and YZ order. Check each plane's offsets and encoded
+size, then wait for a successful stream status before publishing. No SWC
+is added to the document. Large views still need projection memory.
+
 Use `TraceVoxels` for numerical inspection. Supply a source, a nonnegative
 integer XYZ origin and positive integer XYZ size. The entire box must fit
 in the base image. The server streams one channel and time point in source

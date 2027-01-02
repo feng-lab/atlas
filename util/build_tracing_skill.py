@@ -21,7 +21,6 @@ def build(destination: Path) -> None:
         for name in ("__init__.py", "discovery.py", "scene_rpc.py", "tracing.py")
     ]
     modules.extend(LIB.glob("trace_*.py"))
-    modules.extend(LIB.glob("trace_*.html"))
     resources.update({f"scripts/atlas_agent/{path.name}": path for path in modules})
     with ZipFile(destination, "x") as package:
         for name, path in sorted(resources.items()):

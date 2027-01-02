@@ -1,5 +1,7 @@
 import runpy
+import struct
 import unittest
+import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -157,6 +159,159 @@ class SceneTracingTest(unittest.TestCase):
         self.assertEqual(request.proposal_id, "pending")
         with self.assertRaisesRegex(ValueError, "proposal ID"):
             self.client.trace_inspect(**args, proposal=self.pb.TraceProposal())
+
+    def layer_response(self):
+        def png_chunk(kind, data):
+            return (
+                struct.pack(">I", len(data))
+                + kind
+                + data
+                + struct.pack(">I", zlib.crc32(kind + data))
+            )
+
+        chunk = self.pb.TraceLayerChunk
+        header = self.pb.TraceInspection(
+            source={"image_id": 42, "channel": 1, "time": 2},
+            center={"z": 1},
+            origin={},
+            size={"x": 1, "y": 2, "z": 3},
+            slab_radius={"y": 1},
+            spacing={"x": 1, "y": 1, "z": 3},
+            window={"high": 200},
+        )
+        args = {
+            "image_id": 42,
+            "channel": 1,
+            "time": 2,
+            "center": (0, 0, 1),
+            "radius": (0, 1, 1),
+            "slab_radius": (0, 1, 0),
+            "window": (0, 200),
+        }
+        parts = [chunk(header=header)]
+        expected = {}
+        for plane in range(chunk.XY, chunk.YZ_OVERLAY + 1):
+            name = chunk.Plane.Name(plane).lower()
+            w, h = (int(getattr(header.size, axis)) for axis in name[:2])
+            pixels = (b"\0" + bytes([plane]) * w) * h
+            png = (
+                b"\x89PNG\r\n\x1a\n"
+                + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+                + png_chunk(b"IDAT", zlib.compress(pixels))
+                + png_chunk(b"IEND", b"")
+            )
+            expected[name] = png
+            for offset, data in ((0, png[:5]), (5, png[5:])):
+                parts.append(
+                    chunk(plane=plane, offset=offset, total_size=len(png), data=data)
+                )
+        return args, parts, expected
+
+    def test_layer_stream_preserves_geometry_and_pngs(self):
+        args, parts, expected = self.layer_response()
+        self.rpc.TraceInspectLayers.return_value = iter(parts)
+        staged = {}
+        count = 20_000
+        nodes = (((i, 0, 1.5), i - 1 if i else None) for i in range(count))
+        trial = ((0, i, 2) for i in range(count))
+        views = self.client.trace_inspect_layers(
+            **args,
+            nodes=nodes,
+            trial=trial,
+            save_layer=staged.__setitem__,
+            timeout_sec=90,
+        )
+        self.assertEqual(views, parts[0].header)
+        self.assertEqual(staged, expected)
+        self.client._logger.debug.assert_called_once_with("%s ok", "TraceInspectLayers")
+        call = self.rpc.TraceInspectLayers.call_args
+        self.assertEqual(call.kwargs, {"timeout": 90})
+        header, *batches = call.args[0]
+        self.assertEqual(
+            header,
+            self.pb.TraceLayerRequest(
+                header=self.pb.TraceInspectRequest(
+                    source=views.source,
+                    center=views.center,
+                    radius={"y": 1, "z": 1},
+                    slab_radius=views.slab_radius,
+                    window=views.window,
+                )
+            ),
+        )
+        self.assertTrue(
+            all(not b.HasField("header") and (b.nodes or b.trial) for b in batches)
+        )
+        self.assertGreater(sum(bool(b.nodes) for b in batches), 1)
+        self.assertGreater(sum(bool(b.trial) for b in batches), 1)
+        saved = [p for b in batches for p in b.nodes]
+        self.assertEqual(len(saved), count)
+        self.assertFalse(saved[0].HasField("parent_index"))
+        self.assertTrue(saved[1].HasField("parent_index"))
+        self.assertEqual(saved[1].parent_index, 0)
+        self.assertEqual(saved[-1].parent_index, count - 2)
+        self.assertEqual(saved[-1].position, self.pb.Vec3(x=count - 1, z=1.5))
+        self.assertEqual([p.y for b in batches for p in b.trial], list(range(count)))
+
+    def test_layer_stream_rejects_bad_framing_and_corrupt_pngs(self):
+        args, parts, _ = self.layer_response()
+        for invalid in (
+            [],
+            parts[1:],
+            parts[:-1],
+            parts + [parts[-1]],
+            [parts[0], *parts[3:]],
+        ):
+            self.rpc.TraceInspectLayers.return_value = invalid
+            with self.assertRaises(ValueError):
+                self.client.trace_inspect_layers(**args, save_layer=Mock())
+        for index, field, value in (
+            (0, "plane", 1),
+            (1, "offset", 1),
+            (1, "data", b""),
+            (2, "total_size", 99),
+            (2, "offset", 4),
+            (-1, "data", parts[-1].data[:-1] + b"!"),
+        ):
+            with self.subTest(field=field):
+                args, broken, _ = self.layer_response()
+                setattr(broken[index], field, value)
+                self.rpc.TraceInspectLayers.return_value = broken
+                with self.assertRaises(ValueError):
+                    self.client.trace_inspect_layers(**args, save_layer=Mock())
+        for field in ("source", "center", "slab_radius", "window", "size"):
+            args, broken, _ = self.layer_response()
+            broken[0].header.ClearField(field)
+            self.rpc.TraceInspectLayers.return_value = broken
+            with self.assertRaises(ValueError):
+                self.client.trace_inspect_layers(**args, save_layer=Mock())
+        parts[0].header.size.z = 4
+        self.rpc.TraceInspectLayers.return_value = parts
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            self.client.trace_inspect_layers(**args, save_layer=Mock())
+
+    def test_layer_stream_requires_successful_completion_and_new_server(self):
+        args, parts, _ = self.layer_response()
+        error = grpc.RpcError()
+        error.code = Mock(return_value=grpc.StatusCode.CANCELLED)
+
+        def interrupted():
+            yield from parts
+            raise error
+
+        self.rpc.TraceInspectLayers.return_value = interrupted()
+        with self.assertRaises(grpc.RpcError):
+            self.client.trace_inspect_layers(**args, save_layer=Mock())
+        self.client._logger.debug.assert_not_called()
+        self.assertEqual(len(list(self.rpc.TraceInspectLayers.call_args.args[0])), 1)
+        error.code.return_value = grpc.StatusCode.UNIMPLEMENTED
+        self.rpc.TraceInspectLayers.side_effect = error
+        with self.assertRaisesRegex(RuntimeError, "newer Atlas"):
+            self.client.trace_inspect_layers(**args, save_layer=Mock())
+        del self.rpc.TraceInspectLayers
+        with self.assertRaisesRegex(RuntimeError, "newer Atlas"):
+            self.client.trace_inspect_layers(**args, save_layer=Mock())
+        self.rpc.TraceInspect.assert_not_called()
 
     def test_probe_and_create(self):
         source = {"image_id": 42, "channel": 1, "time": 2}

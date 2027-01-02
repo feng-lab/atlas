@@ -810,6 +810,31 @@ TEST(ZTraceInspection, ProjectsEachSlabOnItsOwnAxisInBaseVoxelOrder)
   EXPECT_EQ(edge.yz, (std::vector<uint8_t>{3, 13, 23, 103, 113, 123, 203, 213, 223}));
 }
 
+TEST(ZTraceInspection, ClipsCrossingsToHalfOpenVoxelFaces)
+{
+  nim::ZTraceInspection views;
+  views.origin = {2, 4, 0};
+  views.size = {7, 7, 9};
+  views.slabFirst = views.slabLast = {5, 7, 3};
+  const auto project = [&](glm::dvec3 a, glm::dvec3 b) {
+    return views.projectEdge(a, b, 0, 1);
+  };
+  // Neither endpoint is inside. Both orders yield the same depth-sorted edge.
+  const glm::dvec3 a(1, 5, 2), b(9, 5, 4);
+  const auto line = project(a, b);
+  ASSERT_TRUE(line);
+  EXPECT_EQ(line->first, glm::dvec2(1.5, 1.5));
+  EXPECT_EQ(line->second, glm::dvec2(5.5, 1.5));
+  EXPECT_EQ(project(b, a), line);
+  EXPECT_FALSE(project({3, 6, 3.5}, {4, 6, 3.5}));
+  EXPECT_TRUE(project({3, 6, 2.5}, {4, 6, 2.5}));
+  EXPECT_FALSE(project({8, 4, 4}, {9, 4, 3})); // Touches the excluded upper corner.
+  const auto across = project({1, 4, 3}, {9, 4, 3});
+  ASSERT_TRUE(across);
+  EXPECT_EQ(across->first, glm::dvec2(0, .5));
+  EXPECT_EQ(across->second, glm::dvec2(7, .5));
+}
+
 TEST(ZTraceInspection, UsesOneWindowOverProjectedFiniteValues)
 {
   using namespace nim;
@@ -858,5 +883,11 @@ TEST(ZTraceInspection, RejectsInvalidRequestsBeforeProjection)
   EXPECT_THROW((void)traceInspection(volume, zero, one, -one, std::nullopt), ZException);
   EXPECT_THROW((void)traceInspection(volume, zero, zero, one, std::nullopt), ZException);
   EXPECT_THROW((void)traceInspection(volume, zero, one, zero, glm::dvec2(2, 2)), ZException);
-  EXPECT_THROW((void)traceInspection(volume, zero, glm::ivec3(2048), zero, std::nullopt), ZException);
+  constexpr uint64_t unaryLimit = 4 * 1024 * 1024;
+  EXPECT_THROW((void)traceInspection(volume, zero, glm::ivec3(2048), zero, std::nullopt, {}, unaryLimit), ZException);
+  img.fill(42);
+  const auto views = traceInspection(volume, zero, glm::ivec3(2048), zero, glm::dvec2(0, 255));
+  ASSERT_EQ(views.xy.size(), unaryLimit);
+  EXPECT_EQ(views.xy.back(), 42);
+  EXPECT_EQ(views.xz.size() + views.yz.size(), 4096u);
 }

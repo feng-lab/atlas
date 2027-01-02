@@ -30,6 +30,9 @@ private:
   grpc::Status TracePick(grpc::ServerContext*, const atlas::rpc::TracePickRequest*, atlas::rpc::TracePeaks*) override;
   grpc::Status
   TraceInspect(grpc::ServerContext*, const atlas::rpc::TraceInspectRequest*, atlas::rpc::TraceInspection*) override;
+  grpc::Status
+  TraceInspectLayers(grpc::ServerContext*,
+                     grpc::ServerReaderWriter<atlas::rpc::TraceLayerChunk, atlas::rpc::TraceLayerRequest>*) override;
   grpc::Status TraceVoxels(grpc::ServerContext*,
                            const atlas::rpc::TraceVoxelsRequest*,
                            grpc::ServerWriter<atlas::rpc::TraceVoxelChunk>*) override;

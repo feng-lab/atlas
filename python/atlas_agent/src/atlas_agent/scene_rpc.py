@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -8,11 +9,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from importlib.resources import as_file, files
-from itertools import chain
+from itertools import batched, chain
 from pathlib import Path
 from typing import Any, Optional
 
@@ -33,6 +34,7 @@ from .discovery import (
     compute_protos_dir_from_atlas_dir,
     default_install_dirs,
 )
+from .trace_png import check_capture_png
 
 DEFAULT_RPC_LOG_LEVEL = logging.WARNING
 DEFAULT_RPC_BOOTSTRAP_TIMEOUT_SEC = 1.0
@@ -366,6 +368,97 @@ class TraceVoxelBlock:
 def _trace_position(xyz: tuple[float, float, float]) -> dict[str, float]:
     x, y, z = xyz
     return {"x": float(x), "y": float(y), "z": float(z)}
+
+
+def _inspection_fields(image_id, channel, time, center, radius, slab_radius, window):
+    if window is not None:
+        low, high = window
+        window = {"low": low, "high": high}
+    return {
+        "source": {"image_id": image_id, "channel": channel, "time": time},
+        "center": _trace_position(center),
+        "radius": _trace_position(radius),
+        "slab_radius": _trace_position(slab_radius),
+        "window": window,
+    }
+
+
+def _layer_requests(pb, header, nodes, trial):
+    yield pb.TraceLayerRequest(header=header)
+    # Even a fully populated node takes at most 42 bytes on the wire.
+    # Keep each message below 1 MiB without limiting the complete graph.
+    batch_size = 16_384
+    for batch in batched(nodes, batch_size):
+        yield pb.TraceLayerRequest(
+            nodes=[
+                {"position": _trace_position(xyz), "parent_index": parent}
+                for xyz, parent in batch
+            ]
+        )
+    for batch in batched(trial, batch_size):
+        yield pb.TraceLayerRequest(trial=[_trace_position(xyz) for xyz in batch])
+
+
+def _read_layers(chunk, request, stream, save_layer):
+    first = next(stream, None)
+    if (
+        first is None
+        or not first.HasField("header")
+        or first != chunk(header=first.header)
+    ):
+        raise ValueError("Expected TraceInspectLayers header")
+    views = first.header
+    fields = ("source", "center", "slab_radius", "origin", "size", "spacing", "window")
+    if (
+        not all(views.HasField(k) for k in fields)
+        or views.xy_png
+        or views.xz_png
+        or views.yz_png
+        or views.source != request.source
+        or views.center != request.center
+        or views.slab_radius != request.slab_radius
+        or not -math.inf < views.window.low < views.window.high < math.inf
+        or (request.HasField("window") and views.window != request.window)
+    ):
+        raise ValueError("Invalid TraceInspectLayers metadata")
+
+    for plane in (
+        chunk.XY,
+        chunk.XY_OVERLAY,
+        chunk.XZ,
+        chunk.XZ_OVERLAY,
+        chunk.YZ,
+        chunk.YZ_OVERLAY,
+    ):
+        png = bytearray()
+        total = None
+        for part in stream:
+            if total is None:
+                total = part.total_size
+            data = part.data
+            if (
+                part.HasField("header")
+                or part.plane != plane
+                or part.offset != len(png)
+                or part.total_size != total
+                or not data
+                or len(png) + len(data) > total
+            ):
+                raise ValueError("Invalid TraceInspectLayers chunk")
+            png.extend(data)
+            if len(png) == total:
+                break
+        else:
+            raise ValueError("Incomplete TraceInspectLayers response")
+        name = chunk.Plane.Name(plane).lower()
+        check_capture_png(
+            png, getattr(views.size, name[0]), getattr(views.size, name[1])
+        )
+        save_layer(name, png)
+    # Force gRPC to report a late failure even after the sixth completed PNG.
+    if next(stream, None) is not None:
+        raise ValueError("Unexpected trailing TraceInspectLayers chunk")
+    return views
 
 
 def _trace_indices(indices: Iterable[int]) -> list[int]:
@@ -1443,20 +1536,55 @@ class SceneClient:
             overlay["proposal_id"] = proposal.proposal_id
             if proposal.HasField("version"):
                 overlay["preview_version"] = proposal.version
-        intensity_window = None
-        if window is not None:
-            low, high = window
-            intensity_window = {"low": low, "high": high}
         return self._trace_rpc(
             "TraceInspect",
             timeout_sec,
-            source={"image_id": image_id, "channel": channel, "time": time},
-            center=_trace_position(center),
-            radius=_trace_position(radius),
-            slab_radius=_trace_position(slab_radius),
-            window=intensity_window,
+            **_inspection_fields(
+                image_id, channel, time, center, radius, slab_radius, window
+            ),
             **overlay,
         )
+
+    def trace_inspect_layers(
+        self,
+        *,
+        image_id: int,
+        center: tuple[int, int, int],
+        radius: tuple[int, int, int],
+        save_layer: Callable[[str, bytearray], Any],
+        nodes: Iterable[tuple[tuple[float, float, float], int | None]] = (),
+        trial: Iterable[tuple[float, float, float]] = (),
+        slab_radius: tuple[int, int, int] = (0, 0, 0),
+        window: tuple[float, float] | None = None,
+        channel: int = 0,
+        time: int = 0,
+        timeout_sec: float | None = None,
+    ) -> Any:
+        """Project base-voxel geometry and return the native inspection metadata.
+
+        Each node pairs XYZ with its earlier parent index or None. Stage the
+        PNGs (xy, xy_overlay, xz, xz_overlay, yz, yz_overlay) in save_layer.
+        Discard all staged data if the call fails, even after the last PNG.
+        """
+        rpc = getattr(self._stub, "TraceInspectLayers", None)
+        unsupported = "TraceInspectLayers requires a newer Atlas scene server"
+        if rpc is None:
+            raise RuntimeError(unsupported)
+        header = self._pb2.TraceInspectRequest(
+            **_inspection_fields(
+                image_id, channel, time, center, radius, slab_radius, window
+            )
+        )
+        requests = _layer_requests(self._pb2, header, nodes, trial)
+        try:
+            stream = iter(rpc(requests, timeout=timeout_sec))
+            views = _read_layers(self._pb2.TraceLayerChunk, header, stream, save_layer)
+        except grpc.RpcError as exc:
+            if exc.code() == grpc.StatusCode.UNIMPLEMENTED:
+                raise RuntimeError(unsupported) from exc
+            raise
+        self._logger.debug("%s ok", "TraceInspectLayers")
+        return views
 
     def trace_voxels(
         self,

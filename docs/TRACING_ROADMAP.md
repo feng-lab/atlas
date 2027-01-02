@@ -46,7 +46,7 @@ The original whole-cell reconstructions still required study-specific scripts.
 The [portable tracing skill](../.agents/skills/atlas-tracing/SKILL.md)
 gives a local agent the same Python workflow without requiring an Atlas chat
 account or an Atlas-specific model provider. Saved projects support whole-tree
-topology inspection and an interactive centerline map. The [whole-tree review trial](TRACING_STUDIES.md#blind-synthetic-trial-and-full-volume-review)
+topology inspection and [private 3D captures](../.agents/skills/atlas-tracing/references/live.md#inspect-in-3d). The [whole-tree review trial](TRACING_STUDIES.md#blind-synthetic-trial-and-full-volume-review)
 checked missing branches and terminal signal. A fresh agent recovered the
 synthetic fork while avoiding a brighter crossing at another depth. It still
 wrote image-specific analysis code.
@@ -84,6 +84,19 @@ reader found a missed branch. Several connections still need adjudication.
    **Check** that a fresh agent can start from an image and a target marker,
    hand off a project and deliver a reviewed SWC with the remaining questions
    using only the documented workflow.
+
+## Later work
+
+**Persistent, independent rendering sessions in one Atlas process.** Revisit
+this when repeated private exports or concurrent reviewers spend significant
+time and memory reopening the same image. Share loaded image resources
+while each agent keeps its own camera, rendering settings and SWC overlays.
+Keep the desktop view and unsaved edits independent of every session.
+
+Compare repeated captures with the current private renderer. Check that two
+agents can alternate views of the same volume, change overlays and close
+either session without affecting the other's images or the desktop. Measure
+memory use, time to the next capture and resource release on disconnect.
 
 ## Evaluation
 
