@@ -195,6 +195,33 @@ class TracingSessionTest(unittest.TestCase):
             self.session.accept(trial["id"], reason="Based on the previous parent")
         self.client.trace_commit.assert_not_called()
 
+    def test_repeat_independent_seed_keeps_options_and_reports_changed_results(self):
+        proposal = self.pb.TraceProposal()
+        proposal.chain.add(position={"x": 1, "y": 7, "z": 3}, radius=1)
+        self.client.trace_seed_previews.return_value = [proposal]
+        (old,) = self.session.trace_seeds(
+            [(1, 7, 3)],
+            independent=True,
+            dense_output=True,
+            seed_radius=2,
+            fit_scale=1.5,
+            seed_relative=True,
+        )
+        self.checkpoint_edit()
+        again, same = self.session.repeat_seed(old["id"])
+        self.assertTrue(same)
+        self.assertEqual(again["params"], old["params"])
+        self.assertNotEqual(again["snapshot_id"], old["snapshot_id"])
+        proposal.chain[0].radius = 3
+        changed, same = self.session.repeat_seed(old["id"])
+        self.assertFalse(same)
+        self.assertNotEqual(changed["result"], old["result"])
+        self.assertEqual(self.session.trial(old["id"]), old)
+        self.assertEqual(self.session.decisions(), [])
+        with self.assertRaisesRegex(ValueError, "independent"):
+            self.session.repeat_seed(self.trial()["id"])
+        self.client.trace_commit.assert_not_called()
+
     def test_rejected_seed_is_recorded_with_its_diagnostics(self):
         proposal = self.pb.TraceProposal(rejection="No candidate")
         self.client.trace_seed_previews.return_value = [proposal]

@@ -3,7 +3,7 @@
 Open a tracing-enabled Atlas on the same machine first. The skill's start
 command connects to the running application and reads its scene protocol. Select a stable local image file. Live work uses Python 3.12+ with
 `grpcio-tools` and its dependencies. The numerical tools also use NumPy and
-SciPy. Use a suitable local Python environment or let uv supply these
+SciPy. Source overlays use Pillow. Use a suitable local Python environment or let uv supply these
 dependencies. The first uv run can require network access.
 
 With known native soma coordinates and a radius in XY voxels, create a
@@ -13,6 +13,39 @@ known calibration. Channel and time are zero-based.
 ```sh
 uv run --script scripts/atlas_trace.py start PROJECT --image IMAGE --soma X Y Z --radius R
 ```
+
+## Locate shafts and check crossings
+
+Start with the whole image. Make fresh view folders after edits. For a
+closer check, narrow the displayed region and the depth of each projection.
+These controls affect inspection only. Keep the project on the full image.
+
+```sh
+uv run --script scripts/atlas_trace.py views PROJECT WHOLE --expect-snapshot ID
+uv run --script scripts/atlas_trace.py depth PROJECT --point X Y --point X2 Y2 --radius R --threshold RAW
+uv run --script scripts/atlas_trace.py views PROJECT DETAIL --center X Y Z --radius RX RY RZ --slab-radius SX SY SZ --window LOW HIGH --trial TRIAL --expect-snapshot ID
+```
+
+Open `index.html` in the output folder to zoom, toggle centerlines and
+read absolute voxel coordinates. Compare the original PNGs with the
+overlays. Mint marks the saved tree and orange the optional current trial,
+including any parent bridge. `views.json` records source identity, origin,
+window and inclusive depth ranges. Keep the folder together and private.
+
+- Each display axis follows the plane name, right then down. Use integer
+  voxel centers and half widths. By default each plane projects the
+  entire box. The third slab radius controls XY, the second XZ and the
+  first YZ. Zero gives a single slice. If Atlas reports a projection size
+  limit, reduce the view radii and inspect overlapping regions.
+- For `depth`, choose absolute XY points along **both** sides of a contact.
+  Use radius zero for an exact column or a small radius to allow for
+  placement error. Each batch reads one bounding box across all depths.
+  Group nearby clicks so the block fits in memory.
+- Compare the measured XYZ positions of **all** local maxima above the
+  raw cutoff, including dimmer ones. Equal connected maxima form a single
+  peak. Its `z_range` is the plateau extent. Peaks at the edge of the
+  search disc may continue outside it. Check the centerline through
+  successive slices before inferring a fork or choosing a seed.
 
 ## Trace and review through the commands
 
@@ -49,6 +82,13 @@ uv run --script scripts/atlas_trace.py bridge PROJECT TRIAL --parent P --node FI
   check the returned XYZ route, and consider other parents. A bright
   detour may belong to another neuron. Store the JSON with the decision.
 
+After a host edit, `repeat PROJECT OLD_ID --expect-snapshot ID` refits
+an independent seed with the original settings and returns a fresh trial.
+Use `--from-branch OLD_NAME` to repeat one from another working copy in
+the same project. Check `identical` before reusing any chain indices.
+Review the new parent and connection even when the native fit matches.
+For hosted fits and guides, inspect the new tree and choose a fresh trial.
+
 Choose **one** appropriate action for the reviewed state. Keep unresolved
 choices in the project. Supply an optional local JSON file with
 `--evidence` to any decision. The project stores a copy of its contents.
@@ -80,7 +120,7 @@ Open the shell in this skill's scripts folder. In a portable installation
 the local Python modules are beside `atlas_trace.py`. In a source checkout
 the bootstrap import below locates them. A suitable interpreter can run
 the example directly. With uv the equivalent environment is
-`uv run --no-project --python 3.12 --with grpcio-tools --with numpy --with scipy python`.
+`uv run --no-project --python 3.12 --with grpcio-tools --with numpy --with scipy --with pillow python`.
 Use absolute paths for projects and images.
 
 ```python

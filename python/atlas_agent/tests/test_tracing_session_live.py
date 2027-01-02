@@ -78,6 +78,17 @@ class LiveTracingSessionTest(unittest.TestCase):
         self.assertNotEqual(worker.snapshot_id, stem_id)
         self.assertEqual(main.snapshot_id, stem_id)
         self.assertEqual(main.tree(), base)
+        repair = worker.fork("repair", from_snapshot=stem_id)
+        owned.append(repair.version.tree_id)
+        self.assertEqual(repair.snapshot_id, stem_id)
+        self.assertEqual(repair.tree().nodes, base.nodes)
+        self.assertEqual(worker.tree(), accepted)
+        (original,) = worker.trace_seeds([seed], independent=True, dense_output=True)
+        repeated, same = repair.repeat_seed(original["id"], from_branch="worker")
+        self.assertTrue(same)
+        self.assertEqual(repeated["snapshot_id"], stem_id)
+        self.assertEqual(repeated["branch"], "repair")
+        self.assertEqual(repair.tree().nodes, base.nodes)
 
         # A live edit made outside the session must not leak into the checkpoint.
         client.trace_update_nodes(

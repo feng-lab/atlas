@@ -373,6 +373,19 @@ class TracingSession:
             raise RuntimeError("Image changed while reading the volume")
         return block
 
+    def inspect_source(self, client: SceneClient, *, image=None, **options):
+        """Request native orthogonal views for the verified project source."""
+        path, source, stamp, block = self._locate(client, image)
+        views = client.trace_inspect(**source, **options)
+        if (
+            _file_stamp(path) != stamp
+            or any(getattr(views.source, k) != value for k, value in source.items())
+            or tuple(getattr(views.spacing, k) for k in "xyz") != tuple(block.spacing)
+            or not _matches(client, source["image_id"], "Image", path)
+        ):
+            raise RuntimeError("Image changed while inspecting the source")
+        return views
+
     def connect(self, client: SceneClient, *, image=None):
         """Restore a private tree. An optional relocated image must match exactly."""
         if self._client:
@@ -492,14 +505,25 @@ class TracingSession:
             child._bind(self.client, self._source, self._stamp, version)
         return child
 
-    def fork(self, name):
-        """Branch at the saved snapshot, duplicating a live tree if connected."""
+    def fork(self, name, *, from_snapshot=None):
+        """Branch at this checkpoint or one of its ancestors, keeping both histories."""
+        head = self.snapshot_id if from_snapshot is None else from_snapshot
+        if type(head) is not int or (
+            head != self.snapshot_id
+            and not any(row["id"] == head for row in self.history())
+        ):
+            raise ValueError("Choose a snapshot from this branch's history")
         with self._db(write=True) as db:
-            self._add_branch(db, name, self.snapshot_id)
+            self._add_branch(db, name, head)
             version = None
             if self._client is not None:
-                version = self.client.trace_duplicate(version=self.version).version
-        return self._child(name, self.snapshot_id, version)
+                if head == self.snapshot_id:
+                    version = self.client.trace_duplicate(version=self.version).version
+                else:
+                    version = _working_copy(
+                        self.client, self._swc(head).encode("ascii"), verify=True
+                    )
+        return self._child(name, head, version)
 
     def import_swc(self, path, *, name):
         """Read an external SWC in native image coordinates as a separate branch."""
@@ -582,6 +606,27 @@ class TracingSession:
             [dict(seed=seed, independent=independent, **options) for seed in seeds],
             proposals,
         )
+
+    def repeat_seed(self, trial_id, *, from_branch=None):
+        """Refit an independent seed here. Return the new trial and exact agreement.
+
+        The old fit may belong to an earlier checkpoint or another branch
+        of this project. No placement, interval or decision carries over.
+        """
+        previous = (
+            self
+            if from_branch is None
+            else type(self).open(self._path.parent, branch=from_branch)
+        )
+        trial = previous.trial(trial_id)
+        params = trial["params"]
+        if not params.get("independent"):
+            raise ValueError(
+                "Only independent seed trials can be repeated on a new host"
+            )
+        seed = params.pop("seed")
+        (current,) = self.trace_seeds([seed], **params)
+        return current, current["result"] == trial["result"]
 
     def explore_seeds(
         self,

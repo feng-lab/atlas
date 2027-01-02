@@ -59,8 +59,11 @@ class TracingSkillTest(unittest.TestCase):
                 "trace_candidates",
                 "trace_compare",
                 "trace_trials",
+                "trace_views",
+                "trace_depth",
             ):
                 self.assertIn(f"atlas-tracing/scripts/atlas_agent/{name}.py", names)
+            self.assertIn("atlas-tracing/scripts/atlas_agent/trace_views.html", names)
             self.assertFalse(any(Path(n).name.startswith("chat_") for n in names))
             bundle.extractall(project)
         portable = project / script

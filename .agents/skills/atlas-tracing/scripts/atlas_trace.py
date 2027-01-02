@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["grpcio-tools>=1.56", "numpy", "scipy"]
+# dependencies = ["grpcio-tools>=1.56", "numpy", "scipy", "pillow"]
 # ///
 """Run saved-project commands with Python or use uv for live tracing."""
 

@@ -41,7 +41,7 @@ example before relying on a new model.
 
 If using this Python package, `atlas-trace` exposes the same commands as
 the skill's `scripts/atlas_trace.py`. Each command returns JSON. Install
-the `tracing` extra for numerical analysis.
+the `tracing` extra for numerical analysis and source overlays.
 
 | Work | Commands | Needs a running Atlas |
 |---|---|---|
@@ -49,8 +49,8 @@ the `tracing` extra for numerical analysis.
 | Create a working copy or record a decision | `fork`, `review` | No |
 | Compare two working copies or selected fits | `compare`, `compare-trials` | No |
 | Create a project or load another SWC | `start`, `import` | Yes |
-| Check the source image | `support`, `candidates`, `weak`, `bridge` | Yes |
-| Evaluate or apply a reviewed fit | `seeds`, `guide`, `accept`, `attach` | Yes |
+| Check the source image | `views`, `depth`, `support`, `candidates`, `weak`, `bridge` | Yes |
+| Evaluate or apply a reviewed fit | `seeds`, `repeat`, `guide`, `accept`, `attach` | Yes |
 
 For example, inspect a saved working copy and compare it with a second
 one in the same image frame. Choose the tolerance and sampling pitch in
@@ -65,6 +65,11 @@ atlas-trace compare PROJECT Alternative --branch Reviewed --tolerance DISTANCE -
 
 The local HTML map includes centerlines and radii. Select a node to see its
 route to the root. Use the source image to judge biological connectivity.
+Use [source overlays and depth checks](../../.agents/skills/atlas-tracing/references/live.md#locate-shafts-and-check-crossings)
+to distinguish branches that cross in projection. To retry a mistaken edit,
+use `fork PROJECT NEW_NAME --from-snapshot ID` with an ancestor listed by
+`status`. The existing working copy keeps its full history.
+
 Use [whole-tree image review](../../.agents/skills/atlas-tracing/references/live.md#check-the-complete-arbor-against-the-source)
 to inspect possible missing branches and terminal profiles. Compare
 [connected signal at several thresholds](../../.agents/skills/atlas-tracing/references/live.md#compare-possible-branches-at-several-signal-levels)

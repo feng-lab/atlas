@@ -50,6 +50,43 @@ def _parser():
     inspect.add_argument(
         "--summary", action="store_true", help="Return counts, bounds and lengths only"
     )
+    depth = saved("depth", "Find competing source peaks near XY projection points")
+    depth.add_argument(
+        "--point",
+        type=float,
+        nargs=2,
+        action="append",
+        required=True,
+        metavar=("X", "Y"),
+        help="Absolute voxel coordinates, repeat for more points",
+    )
+    depth.add_argument(
+        "--radius", type=float, required=True, help="Search radius in XY voxels"
+    )
+    depth.add_argument(
+        "--threshold", type=float, required=True, help="Exclusive raw intensity cutoff"
+    )
+    views = saved("views", "Export source and saved trace overlay PNGs on three planes")
+    views.add_argument("output", type=Path, help="New directory for PNG views")
+    views.add_argument("--center", type=int, nargs=3, metavar=("X", "Y", "Z"))
+    views.add_argument(
+        "--radius",
+        type=int,
+        nargs=3,
+        metavar=("RX", "RY", "RZ"),
+        help="View half widths in voxels",
+    )
+    views.add_argument(
+        "--slab-radius",
+        type=int,
+        nargs=3,
+        metavar=("SX", "SY", "SZ"),
+        help="Half thickness along each omitted axis",
+    )
+    views.add_argument("--window", type=float, nargs=2, metavar=("LOW", "HIGH"))
+    views.add_argument(
+        "--trial", type=int, help="Overlay one current trial and any parent bridge"
+    )
     support = saved(
         "support", "Review the whole saved tree against the full source in Atlas"
     )
@@ -149,6 +186,9 @@ def _parser():
         default=1,
         help="Seeds per RPC and saved batch (default 1)",
     )
+    repeat = saved("repeat", "Refit a previous independent seed on this checkpoint")
+    repeat.add_argument("id", type=int, help="Original trial ID")
+    repeat.add_argument("--from-branch", help="Branch containing the original trial")
     guide = saved("guide", "Save a guided extension trial from a chosen parent")
     guide.add_argument(
         "--target", type=float, required=True, nargs=3, metavar=("X", "Y", "Z")
@@ -196,9 +236,15 @@ def _parser():
     )
     load.add_argument("swc", type=Path)
     load.add_argument("--as-branch", required=True)
-    for cmd in (seeds, guide, accept, attach, load, weak, bridge):
+    for cmd in (seeds, repeat, guide, accept, attach, load, weak, bridge, views, depth):
         cmd.add_argument("--image", type=Path, help="Relocated copy of the same image")
-    saved("fork", "Create an independent working copy").add_argument("name")
+    fork = saved("fork", "Create an independent working copy")
+    fork.add_argument("name")
+    fork.add_argument(
+        "--from-snapshot",
+        type=int,
+        help="Start from an earlier checkpoint in this branch's history",
+    )
     saved(
         "report", "Create an offline interactive map of the complete tree"
     ).add_argument("output", type=Path)
@@ -270,8 +316,17 @@ def _decision(args):
 
 
 def _work(args, session, client):
-    if args.action in ("seeds", "guide"):
+    if args.action in ("seeds", "guide", "repeat"):
         with session._preview_session(client, image=args.image) as host:
+            if args.action == "repeat":
+                trial, identical = host.repeat_seed(
+                    args.id, from_branch=args.from_branch
+                )
+                return _identity(host) | {
+                    "original_id": args.id,
+                    "identical": identical,
+                    "trial": _trial_summary(trial),
+                }
             if args.action == "guide":
                 trial = host.trace_to(
                     parent_index=args.parent,
@@ -326,6 +381,36 @@ def _live(args, session=None):
         ) from exc
     try:
         client = SceneClient(launch_if_missing=False)
+        if args.action == "views":
+            try:
+                from .trace_views import export_trace_views
+            except ImportError as exc:
+                raise RuntimeError("Projection overlays require Pillow") from exc
+            return export_trace_views(
+                args.output,
+                session,
+                client,
+                image=args.image,
+                center=args.center,
+                radius=args.radius,
+                slab_radius=args.slab_radius,
+                window=args.window,
+                trial_id=args.trial,
+            )
+        if args.action == "depth":
+            try:
+                from .trace_depth import inspect_project_depth
+            except ImportError as exc:
+                raise RuntimeError("Depth inspection requires NumPy") from exc
+            report = inspect_project_depth(
+                session,
+                client,
+                args.point,
+                radius=args.radius,
+                threshold=args.threshold,
+                image=args.image,
+            )
+            return _identity(session) | {"source": session.config["source"]} | report
         if session is not None and args.action not in (
             "support",
             "candidates",
@@ -458,7 +543,10 @@ def _run(args):
         "candidates",
         "weak",
         "bridge",
+        "views",
+        "depth",
         "seeds",
+        "repeat",
         "guide",
         "accept",
         "attach",
@@ -469,7 +557,7 @@ def _run(args):
     if args.action == "status":
         return info | {"branches": session.branches(), "history": session.history()}
     if args.action == "fork":
-        return _identity(session.fork(args.name))
+        return _identity(session.fork(args.name, from_snapshot=args.from_snapshot))
     if args.action == "report":
         _report(session, args.output)
         return info | {"file": str(args.output)}

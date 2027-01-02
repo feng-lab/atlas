@@ -57,15 +57,21 @@ attachments and comparison. The [framework checks](TRACING_STUDIES.md#portable-f
 cover the synthetic fork and known disagreements in two whole neurons.
 Finding a seed or a matching segment does not establish ownership.
 
+The [first complete development reconstruction with the skill](TRACING_STUDIES.md#whole-neuron-trial-with-the-portable-skill)
+started with an image and a soma landmark. It exercised the whole workflow
+through export. The trial added source overlays, batched depth checks,
+checkpoint recovery and independent seed replay to the package. A second
+reader found a missed branch. Several connections still need adjudication.
+
 ## Implementation priorities
 
-1. **Trace the whole neuron.** Start from the target soma or a confirmed
-   shaft. Inspect the full volume, follow candidate exits, compare native
-   seed fits and review connections. Keep faint or uncertain continuations
-   available for guided tracing. Local views provide detail while the full
-   arbor helps distinguish neighboring cells.
-   **Check** that an agent can reconstruct and export a complete development
-   neuron without writing specimen-specific tracing code.
+1. **Guide a path through multiple landmarks.** A single distant target can
+   divert the fit onto a brighter neighbor. Repeated short edits require
+   the tracer to identify a new parent after each change. Preserve native
+   fitting and make the sequence reviewable before changing the host.
+   **Check** that a path through a crossing retains the selected landmarks,
+   that the preview matches the accepted geometry and that rejection or
+   an intervening edit leaves the saved host intact.
 2. **Review independent trees.** The geometric comparison finds the known
    attachment disputes in saved trees without supplied sites or annotations.
    Use those findings to inspect the source, check for duplicate shafts and

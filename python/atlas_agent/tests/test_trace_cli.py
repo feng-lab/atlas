@@ -81,6 +81,22 @@ class TraceCommandTest(unittest.TestCase):
             self.assertIn(key, saved)
             self.assertNotIn(key, summary)
 
+    def test_recover_an_ancestor_without_moving_either_branch(self):
+        self.command("fork", self.project, "other")
+        self.fixture.checkpoint_edit()
+        now = self.fixture.session.snapshot_id
+        self.fixture.image.unlink()
+        args = ["fork", self.project, "repair", "--from-snapshot"]
+        self.command(*args, now, "--branch", "other", fail=True)
+        self.command(*args, self.head, "--expect-snapshot", self.head, fail=True)
+        branch = self.command(*args, self.head, "--expect-snapshot", now)
+        self.assertEqual(branch, {"branch": "repair", "snapshot_id": self.head})
+        self.assertEqual(
+            self.command("status", self.project)["branches"],
+            {"repair": self.head, "main": now, "other": self.head},
+        )
+        self.fixture.client.trace_duplicate.assert_not_called()
+
     def test_export_requires_matching_snapshot_and_fresh_file(self):
         self.fixture.image.unlink()
         path = self.project / "trace.swc"
@@ -124,6 +140,159 @@ class TraceCommandTest(unittest.TestCase):
         self.assertNotIn("<script src=", text)
         self.command(*args, fail=True)
         self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_depth_reads_one_box_and_returns_absolute_voxels(self):
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            self.skipTest("Depth inspection requires NumPy")
+        from atlas_agent.scene_rpc import TraceVoxelBlock
+
+        client = self.fixture.client
+        client.reset_mock()
+        data = np.zeros((40, 3, 5), dtype="u1")
+        data[0, 1, 1], data[39, 1, 1], data[5, 1, 3] = 64, 120, 90
+        client.trace_voxels.return_value = TraceVoxelBlock(
+            (5, 6, 0), (5, 3, 40), (20, 30, 40), (1, 1, 3), "u1", data.tobytes()
+        )
+        args = [
+            "depth",
+            self.project,
+            "--point",
+            6,
+            7,
+            "--point",
+            8,
+            7,
+            "--radius",
+            1,
+            "--threshold",
+            32,
+            "--expect-snapshot",
+        ]
+        with patch("atlas_agent.scene_rpc.SceneClient", return_value=client):
+            self.command(*args, self.head + 1, fail=True)
+            result = self.command(*args, self.head)
+        client.trace_voxels.assert_called_once_with(
+            image_id=4, channel=0, time=0, origin=(5, 6, 0), size=(5, 3, 40)
+        )
+        client.trace_create.assert_not_called()
+        self.assertEqual(result["source"], self.fixture.session.config["source"])
+        self.assertEqual(
+            [[p["xyz"] for p in q["peaks"]] for q in result["queries"]],
+            [[[6, 7, 39], [6, 7, 0]], [[8, 7, 5]]],
+        )
+
+    def test_views_clip_trial_to_slab_and_preserve_source(self):
+        try:
+            from PIL import Image
+        except ModuleNotFoundError:
+            self.skipTest("Overlay inspection requires Pillow")
+
+        def png(w, h):
+            data = io.BytesIO()
+            Image.new("L", (w, h), 4).save(data, format="PNG")
+            return data.getvalue()
+
+        trial = self.fixture.trial()["id"]
+        client = self.fixture.client
+        client.reset_mock()
+        views = self.fixture.pb.TraceInspection(
+            source={"image_id": 4},
+            center={"x": 2, "y": 5, "z": 3},
+            origin={"x": 1, "y": 2, "z": 1},
+            size={"x": 3, "y": 7, "z": 5},
+            spacing={"x": 1, "y": 1, "z": 3},
+            window={"low": 0, "high": 20},
+            xy_png=png(3, 7),
+            xz_png=png(3, 5),
+            yz_png=png(7, 5),
+        )
+        client.trace_inspect.return_value = views
+        out = self.project / "views"
+        args = [
+            "views",
+            self.project,
+            out,
+            "--trial",
+            trial,
+            "--center",
+            2,
+            5,
+            3,
+            "--radius",
+            1,
+            3,
+            2,
+            "--slab-radius",
+            0,
+            0,
+            0,
+        ]
+        with patch("atlas_agent.scene_rpc.SceneClient", return_value=client):
+            result = self.command(*args)
+            self.command(*args, fail=True)
+            client.trace_inspect.assert_called_once_with(
+                image_id=4,
+                channel=0,
+                time=0,
+                center=[2, 5, 3],
+                radius=[1, 3, 2],
+                slab_radius=[0, 0, 0],
+                window=None,
+            )
+            self.assertEqual(json.loads((out / "views.json").read_text()), result)
+            self.assertEqual(result["snapshot_id"], self.head)
+            self.assertEqual(result["source"], self.fixture.session.config["source"])
+            self.assertEqual((out / "xy.png").read_bytes(), views.xy_png)
+            self.assertEqual(result["planes"]["xz"]["depth_range"], [5, 5])
+            # Host and trial tip are outside the XZ slab, the parent bridge crosses it.
+            with Image.open(out / "xz-overlay.png") as plane:
+                self.assertEqual(plane.getpixel((0, 2)), (255, 145, 74))
+            with Image.open(out / "yz-overlay.png") as plane:
+                self.assertEqual(plane.getpixel((3, 2)), (4, 4, 4))
+            other = self.project / "second"
+            name = "</script><script>unexpected()</script>"
+            self.command("fork", self.project, name)
+            self.command("views", self.project, other, "--branch", name)
+            html = (other / "index.html").read_text()
+            self.assertNotIn(name, html)
+            self.assertNotIn("/*ATLAS_VIEWS*/", html)
+            self.assertNotIn(str(self.fixture.image), html)
+            with Image.open(other / "xy-overlay.png") as plane:
+                self.assertEqual(plane.getpixel((0, 0)), (0, 229, 199))
+            client.trace_create.assert_not_called()
+            client.trace_duplicate.assert_not_called()
+            third = self.project / "third"
+            views.source.channel = 1
+            self.command("views", self.project, third, fail=True)
+            views.source.channel = 0
+            views.yz_png = png(1, 1)
+            self.command("views", self.project, third, fail=True)
+            self.assertFalse(third.exists())
+            self.fixture.checkpoint_edit()
+            client.trace_inspect.reset_mock()
+            self.command("views", self.project, third, "--trial", trial, fail=True)
+            client.trace_inspect.assert_not_called()
+
+    def test_overlay_intersects_voxel_extent_in_both_directions(self):
+        try:
+            from atlas_agent.trace_views import _project
+        except ModuleNotFoundError as exc:
+            if exc.name == "PIL":
+                self.skipTest("Overlay inspection requires Pillow")
+            raise
+
+        def project(a, b):
+            return _project(a, b, 0, 1, (2, 4, 0), (7, 7, 9), (3, 3))
+
+        a, b = (1, 5, 2), (9, 5, 4)
+        self.assertEqual(project(a, b), [(1, 1), (5, 1)])
+        self.assertEqual(project(b, a), [(5, 1), (1, 1)])
+        self.assertIsNone(project((3, 6, 3.5), (4, 6, 3.5)))
+        self.assertEqual(project((3, 6, 2.5), (4, 6, 2.5)), [(1, 2), (2, 2)])
+        self.assertIsNone(project((8, 4, 4), (9, 4, 3)))
+        self.assertEqual(project((1, 4, 3), (9, 4, 3)), [(0, 0), (6, 0)])
 
     def test_support_checks_saved_volume_and_does_not_restore_a_tree(self):
         try:

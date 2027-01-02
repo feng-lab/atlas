@@ -11,6 +11,7 @@ for the reusable workflow and its acceptance criteria.
 - [Independent whole-neuron reconstructions on Gold166](#whole-neuron-study-on-gold166)
 - [Blind synthetic trial and full-volume review](#blind-synthetic-trial-and-full-volume-review)
 - [Withheld branches in a complete arbor](#withheld-branches-in-a-complete-arbor)
+- [Whole-neuron trial with the portable skill](#whole-neuron-trial-with-the-portable-skill)
 
 ## Starting point
 
@@ -998,3 +999,76 @@ landmarks, disputed node IDs or a human annotation.
   offset 2 and width 5. The exported tree had one root, one fork and two
   tips on the target plane. The brighter crossing in a different plane
   stayed separate. This checks the editing workflow on a known fixture.
+
+## Whole-neuron trial with the portable skill
+
+**Protocol.** From unused Gold166 development volumes with a direct
+spacing file, take the smallest complete stack. The mouse retinal image
+`140918c8` has 800 × 800 × 31 voxels. Use the sidecar calibration of
+0.35 × 0.35 × 1 µm and keep the original XYZ coordinates. The evaluator
+identified the target from the image at (371, 483, 22), radius 19 lateral
+voxels. A fresh tracer received that landmark, the image and the extracted
+skill. A second reader examined the source independently. The reserved
+evaluation set was untouched.
+
+The tracer called the portable CLI and Python API, using short Python
+helpers to batch calls, print results and check repeated fits. The agent
+chose seeds, parents, intervals and guides. Native Atlas generated the
+paths and radii. The skill was updated during the run. This checks an
+assisted development workflow. A fixed-version replication is still needed.
+
+### What the image review changed
+
+- At (296, 405), a two-voxel search found maxima at z12 and z17 even
+  after moving the click by one voxel on each axis. The two processes
+  stayed separate.
+- An outdated parent index put a junction too early. Forking from the
+  previous checkpoint and repeating the independent fit preserved all
+  41 chain samples. Changing the parent shortened the bridge from 7.89
+  to 1.85 µm and raised its minimum raw signal from 9.63 to 130.69.
+  Repeating the repair on a copy gave the same SWC bytes.
+- After a whole-tree scan the tracer continued a shaft to the stack
+  boundary near (521, 167) and adjusted two tips. The first frozen
+  reconstruction had 35 tips. The second reader identified another
+  faint line near (468, 382, 13). Comparing three guides and six seed
+  trials led to a five-edge addition. All earlier edges stayed intact.
+  The reviewed tree had one component, 1,132 nodes, 30 forks including
+  the soma, 36 tips and 2,174.95 µm of centerline.
+
+### Comparison after freezing both trees
+
+The sorted annotation has one component and 39 tips. The stamped file
+contains 80 components. They share 881 exact XYZ positions and score
+98.50% against one another at two voxels. Treat them as related. Compare
+each separately using the [pair protocol](#scoring-a-pair).
+
+| Tolerance | Sorted precision | Sorted recall | Sorted F1 | Unique tip pairs with sorted | Stamped F1 |
+|---|---:|---:|---:|---:|---:|
+| 2 voxels, primary | 87.60% | 89.25% | 88.42% | 10 | 90.08% |
+| 1 voxel | 54.68% | 56.18% | 55.42% | 3 | 57.34% |
+| 4 voxels | 97.73% | 98.66% | 98.19% | 23 | 98.44% |
+| 0.7 µm | 72.19% | 71.65% | 71.92% | 9 | 73.22% |
+| 1.4 µm | 94.77% | 94.26% | 94.52% | 13 | 95.35% |
+
+The first tree scored 88.26% against the sorted annotation at two voxels.
+The added branch improved coverage slightly. Its parent is close to the
+annotation's fork, though the exact endpoint differs. Among the ten paired
+tips, five splits agreed and one appeared only in the annotation.
+Shared stretches covered 64 of 72 sampled annotation branches and 61 of
+65 proposed branches. Their connectivity yielded 20 shared partitions,
+11 only in the annotation and nine only in the proposal. These partitions
+are conditional on the matched stretches. Several can change together
+when one attachment moves.
+
+At (660, 411), peaks near z14 and z19 and a dim interval leave the
+eastern tip's parent uncertain. Near (429, 352) a short reversed match
+involves a crossing. Two tracks approach there in both trees. Check the
+neighboring slices and both routes before treating a reversed match as
+a wiring error. Near (537, 607) the annotation connects the z20 and z30
+peaks, while the proposal ends near z20. A longer proposed extension
+at z30 elsewhere follows the last visible plane. The biological endpoints
+remain unknown.
+
+The exercise took about 19 minutes including tool updates. There was no
+blinded human correction pass, separate model billing measurement or
+independent radius standard. This single case cannot establish human parity.
