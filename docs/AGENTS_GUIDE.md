@@ -5,6 +5,27 @@ This guide includes:
 - Tooling stability contract
 - Tooling reference (strict inputs)
 
+## Preview timeline changes from Python
+
+Use the same range planner as the chat client to check key changes without
+opening Atlas or calling a model. The following example selects the camera.
+
+```python
+from pathlib import Path
+from atlas_agent.animation_timeline import KeyRange
+from atlas_agent.describe import load_animation
+
+animation = load_animation(Path("example.animation3d"))
+track = KeyRange(target_id=0, t0=1, t1=3, include_times=True)
+plan = track.plan_shift(animation, delta=0.5)
+print(plan.result)
+```
+
+Use `plan_scale` or `plan_duplicate` on the same track to compare alternatives.
+Conflicts stop the plan by default. Saved object IDs can differ from the IDs
+in a running scene. Recompute the plan from the live track before applying
+edits and check the resulting keys.
+
 Atlas Agents System (Scene + Animation)
 
 Overview

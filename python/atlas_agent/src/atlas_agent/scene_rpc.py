@@ -2782,15 +2782,21 @@ class SceneClient:
             if target_id == 0:
                 cam_key = self._camera_json_key()
                 val = self._validate_param_value(id=0, json_key=cam_key, value=val)
-                pb_set.append(
-                    self._pb2.BatchSetKey(
-                        target_id=target_id,
-                        time=float(s["time"]),
-                        easing=str(s.get("easing", "Linear")),
-                        value=_to_proto_value(val),
-                    )
+                key = self._pb2.BatchSetKey(
+                    target_id=target_id,
+                    time=float(s["time"]),
+                    easing=str(s.get("easing", "Linear")),
+                    value=_to_proto_value(val),
                 )
+                if "camera_tcb" in s:
+                    tcb = self._pb2.CameraKeyTcb(**s["camera_tcb"])
+                    if any(not -1 <= value <= 1 for _, value in tcb.ListFields()):
+                        raise ValueError("Camera TCB values must be in [-1, 1]")
+                    key.camera_tcb.CopyFrom(tcb)
+                pb_set.append(key)
             else:
+                if "camera_tcb" in s:
+                    raise ValueError("Only camera keys accept camera_tcb")
                 jk = str(s.get("json_key") or "")
                 if not jk:
                     raise ValueError(

@@ -3,7 +3,6 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from .agent_team.base import LLMClient
 
 
 def _safe_get(d: dict, *keys, default=None):
@@ -52,9 +51,11 @@ def _friendly_param_name(json_key: str, caps: dict, target_type: Optional[str]) 
                 return f"{nm} ({tp})"
         return json_key
 
-    if target_type in {"Background", "Axis", "Global"}:
+    if target_type in {"Background", "Axis", "Lighting", "Global"}:
         g = caps.get("globals", {})
         entry = g.get(target_type)
+        if entry is None and target_type == "Lighting":
+            entry = g.get("Global")
         if entry and isinstance(entry, dict):
             return find_in(entry.get("parameters", []))
     elif target_type:
@@ -102,7 +103,7 @@ def _analyze_param_animation(pmap: dict) -> List[str]:
             )
         else:
             lines.append(
-                f"boolean sequence ({sum(1 for i in range(1,len(vals)) if vals[i]!=vals[i-1])} toggles)"
+                f"boolean sequence ({sum(1 for i in range(1, len(vals)) if vals[i] != vals[i - 1])} toggles)"
             )
         return lines
     if all(isinstance(v, (int, float)) for v in vals):
@@ -126,7 +127,12 @@ def _camera_angle_sweep(keys: List[dict]) -> Optional[float]:
             val = k.get("value", {})
             eye = val.get("Eye Position") or val.get("Eye")
             center = val.get("Center Position") or val.get("Center")
-            if not (isinstance(eye, list) and isinstance(center, list) and len(eye) >= 3 and len(center) >= 3):
+            if not (
+                isinstance(eye, list)
+                and isinstance(center, list)
+                and len(eye) >= 3
+                and len(center) >= 3
+            ):
                 continue
             v = [eye[0] - center[0], eye[1] - center[1], eye[2] - center[2]]
             norm = math.sqrt(sum(x * x for x in v)) or 1.0
@@ -168,7 +174,7 @@ def summarize_animation(anim: dict, caps: dict, style: str = "short") -> str:
             lines.append(f"Camera: {len(ck)} key(s)")
 
     # Groups
-    for grp in ("Background", "Axis", "Global"):
+    for grp in ("Background", "Axis", "Lighting" if "Lighting" in anim else "Global"):
         pmap = anim.get(grp)
         if not isinstance(pmap, dict) or not pmap:
             continue
@@ -208,7 +214,14 @@ def summarize_animation(anim: dict, caps: dict, style: str = "short") -> str:
     return "\n".join(lines)
 
 
-def summarize_with_llm(facts_text: str, *, api_key: Optional[str], model: str, max_tokens: int, temperature: float) -> str:
+def summarize_with_llm(
+    facts_text: str,
+    *,
+    api_key: Optional[str],
+    model: str,
+    max_tokens: int,
+    temperature: float,
+) -> str:
     if not api_key:
         return facts_text
     sys_prompt = (
@@ -217,8 +230,15 @@ def summarize_with_llm(facts_text: str, *, api_key: Optional[str], model: str, m
         "object fades/toggles, and a rough order of visual beats. Avoid jargon and code fences."
     )
     try:
+        from .agent_team.base import LLMClient
+
         llm = LLMClient(api_key=api_key, model=model)
-        text = llm.complete_text(system_prompt=sys_prompt, user_text=facts_text, temperature=temperature, max_tokens=max_tokens)
+        text = llm.complete_text(
+            system_prompt=sys_prompt,
+            user_text=facts_text,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
         return text or facts_text
     except Exception:
         return facts_text
