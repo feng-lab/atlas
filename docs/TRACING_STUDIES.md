@@ -10,6 +10,7 @@ for the reusable workflow and its acceptance criteria.
 - [Whole-neuron reconstructions on slice15](#whole-neuron-study-on-slice15)
 - [Independent whole-neuron reconstructions on Gold166](#whole-neuron-study-on-gold166)
 - [Blind synthetic trial and full-volume review](#blind-synthetic-trial-and-full-volume-review)
+- [Withheld branches in a complete arbor](#withheld-branches-in-a-complete-arbor)
 
 ## Starting point
 
@@ -913,3 +914,58 @@ through 2.4 µm. One inward profile reached a junction before the full
 distance. Keep those missing samples distinct from measured background.
 These runs evaluated image support for an existing trace. They did not
 reconstruct this cell anew.
+
+## Withheld branches in a complete arbor
+
+For a positive control on 091202c2, select terminal paths from the Reviewed
+reconstruction using geometry alone. Require at least 20 µm of cable,
+8 µm clearance from the image faces and 24 µm from the soma center. At
+the fork require two remaining segments at least 8 µm long, diverging by
+at least 140° using the nodes nearest 3 µm along each segment. Six paths
+qualified. Take the two most isolated and two most crowded using minimum
+node separation from nonincident paths over the first 6 µm. Withhold all
+four together, keeping their forks. The remaining tree has 9,638 nodes.
+
+Search the entire volume with the [candidate workflow](../.agents/skills/atlas-tracing/references/live.md#compare-possible-branches-at-several-signal-levels).
+Require face-connected signal from the tree, across an offset of 0.3 µm,
+to a band 1.5–2.1 µm beyond the modeled surface. Group connections using
+shared faces throughout. This differs from the earlier exit study, which
+also grouped diagonally adjacent hits for display.
+
+| Raw level | Groups reaching band, intact | Groups reaching band, withheld | Distal peaks, withheld | Withheld arms with nearby peak |
+|---:|---:|---:|---:|---:|
+| 100 | 1 | 1 | 14 | 0 |
+| 40 | 7 | 8 | 83 | 1 |
+| 20 | 14 | 18 | 392 | 3 |
+| 15 | 37 | 41 | 741 | 4 |
+| 10 | 104 | 99 | 2,003 | 3 |
+
+Count a peak within 0.5 µm of the first 6 µm of the omitted centerline.
+No intact scan placed a peak there. Levels 15 and 10 were follow-ups after
+level 20 missed one arm. Lowering the threshold can merge patches, changing
+which voxel is brightest. At level 15 one connected region supplied 655
+peaks. Visiting one patch per group first distributed the initial trials
+across all 41 groups. The remaining peaks were retained and tested.
+
+Grow a native independent fit at every level-15 peak for each scale with
+seed-relative coordinates, calibrated depth and dense output. Sample each
+omitted path every 0.1 µm, including its tip. For each fit measure the
+longest consecutive stretch of samples within 0.5 µm of its polyline.
+The table shows the best span in µm **after** comparison with the omitted
+geometry. It measures available alternatives. Selection by an agent
+without the hidden paths remains an open test.
+
+| Path index | Omitted length | Scale 1 | Scale 1.5 | Scale 2 |
+|---:|---:|---:|---:|---:|
+| 53 | 46.7 | 2.2 | 3.7 | 4.0 |
+| 74 | 41.0 | 10.9 | 37.2 | 25.5 |
+| 17 | 52.2 | 8.4 | 8.5 | 8.7 |
+| 88 | 22.7 | 18.2 | 11.4 | 5.9 |
+
+At a farther 3.0–3.6 µm band the same level gave 193 peaks. Scale 1
+missed path 53 and changed the other best spans by at most 0.1 µm.
+Longer native traces can continue onto a different shaft. Even a 130.4 µm
+fit overlapped path 53 continuously for only 4.0 µm. Check local image
+support and where a path connects before accepting an edit. These are
+development controls on a previous reconstruction. Neither biological
+ownership nor human performance can be inferred from this comparison.

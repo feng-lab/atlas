@@ -40,8 +40,8 @@ example before relying on a new model.
 ### Local commands
 
 If using this Python package, `atlas-trace` exposes the same commands as
-the skill's `scripts/atlas_trace.py`. Both `start` and `support` contact a
-running Atlas. Other commands work offline.
+the skill's `scripts/atlas_trace.py`. `start`, `support` and `candidates`
+contact a running Atlas. Other commands work offline.
 Each command returns JSON. The following example selects a saved working copy.
 
 ```sh
@@ -53,7 +53,9 @@ atlas-trace report PROJECT trace.html --branch Reviewed
 The local HTML map includes centerlines and radii. Select a node to see its
 route to the root. Use the source image to judge biological connectivity.
 Use [whole-tree image review](../../.agents/skills/atlas-tracing/references/live.md#check-the-complete-arbor-against-the-source)
-to inspect possible missing branches and terminal profiles. Install the
+to inspect possible missing branches and terminal profiles. Compare
+[connected signal at several thresholds](../../.agents/skills/atlas-tracing/references/live.md#compare-possible-branches-at-several-signal-levels)
+to select native seed trials across the arbor. Install the
 `tracing` extra for numerical analysis. See [persistent tracing sessions](#persistent-tracing-sessions)
 for iterative work and the [agent roadmap](../../docs/AGENT_ROADMAP.md) for migration plans.
 

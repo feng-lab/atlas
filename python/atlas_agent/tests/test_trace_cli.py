@@ -171,6 +171,31 @@ class TraceCommandTest(unittest.TestCase):
         self.assertEqual(short["summary"], result["summary"])
         self.assertNotIn("endpoints", short)
         self.assertNotIn("exits", short)
+        args = [
+            "candidates",
+            self.project,
+            "--thresholds",
+            1,
+            2,
+            "--offset",
+            1,
+            "--reach",
+            5,
+            "--width",
+            2,
+            "--expect-snapshot",
+            self.head,
+        ]
+        with patch("atlas_agent.scene_rpc.SceneClient", return_value=client):
+            full = self.command(*args)
+            short = self.command(*args, "--summary")
+        self.assertEqual(full["snapshot_id"], self.head)
+        self.assertEqual(full["source"], self.fixture.session.config["source"])
+        self.assertEqual([level["threshold"] for level in full["levels"]], [1, 2])
+        for level in full["levels"]:
+            self.assertEqual(level.pop("groups"), [])
+        self.assertEqual(full, short)
+        client.trace_duplicate.assert_not_called()
 
     def test_missing_project_is_not_created(self):
         missing = self.project / "missing"

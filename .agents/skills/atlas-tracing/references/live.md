@@ -128,3 +128,55 @@ for several passes in Python, call
   bends and a fading tip before extending or trimming. A missing sample
   has an explicit reason. It supplies no evidence of darkness.
 - Recheck after edits. Zero exits alone cannot establish completeness.
+
+## Compare possible branches at several signal levels
+
+Use `candidates` when the first review finds many exits. It reads the same
+verified full channel and needs several full-size masks and a label array.
+Keep the report in a local file for analysis. Add `--summary` to omit all
+individual groups.
+
+```sh
+uv run --script scripts/atlas_trace.py candidates PROJECT --branch NAME --expect-snapshot ID \
+  --thresholds LOW HIGH --offset OFFSET --reach REACH --width WIDTH > candidates.json
+```
+
+Choose increasing raw thresholds. Measure all distances from the modeled
+tube surface in calibrated spacing units. A connected group leaves the
+offset surface, then stays outside it. The first layer of contacts must be
+within reach. Distal patches are strictly beyond reach and at most
+`reach + width` away. Each step must pass through a shared voxel face.
+A thin band can miss a step in Z. Look at the clipping and spacing flags.
+
+- Check which groups reach the distal band. Shallow signal may be a halo,
+  a dim or bending process, or another unresolved feature. Keep it for review.
+- Follow `stricter_ids` into the next higher threshold to see where signal
+  separates or disappears. IDs are local to a level and this scan. Compare
+  different geometries by image location. A connected group may contain
+  several fibers and many plausible contacts.
+- Inspect the distal peaks in context and compare several native fits.
+  Use the complete tree to evaluate the attachments separately. Check
+  the image across any proposed bridge. Never infer a join from a group ID.
+
+From the skill's scripts folder, after connecting as above, use the
+saved JSON to visit one peak per group per round. Larger patches come
+first within each group. The iterator includes every distal patch.
+
+```python
+import json
+from pathlib import Path
+from atlas_agent.trace_candidates import iter_candidate_seeds
+
+report = json.loads(Path(report_path).read_text())
+assert (report["branch"], report["snapshot_id"]) == (session.branch, session.snapshot_id)
+assert report["source"] == session.config["source"]
+assert report["summary"]["spacing_xyz"] == session.config["spacing"]
+level = report["levels"][level_index]
+for peak in iter_candidate_seeds(level):
+    trials = session.trace_seeds([peak["xyz"]], independent=True,
+                                 seed_relative=True, dense_output=True)
+```
+
+Use the report only with its original project. After edits regenerate it
+for the new snapshot. Try other thresholds and reaches, especially if a
+shaft fades near the fork. A more distant peak can miss a weak neck.

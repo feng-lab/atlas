@@ -53,17 +53,36 @@ def _parser():
     support = saved(
         "support", "Review the whole saved tree against the full source in Atlas"
     )
-    support.add_argument(
-        "--summary", action="store_true", help="Omit individual patches and profiles"
+    candidates = saved(
+        "candidates", "Check for connected signal extending away from the whole tree"
     )
-    support.add_argument("--image", type=Path, help="Relocated copy of the same image")
+    for review in (support, candidates):
+        review.add_argument(
+            "--summary", action="store_true", help="Return aggregate evidence only"
+        )
+        review.add_argument(
+            "--image", type=Path, help="Relocated copy of the same image"
+        )
+        review.add_argument(
+            "--offset", type=float, required=True, help="Distance beyond radii"
+        )
+        review.add_argument("--width", type=float, required=True, help="Band width")
+    candidates.add_argument(
+        "--thresholds",
+        type=float,
+        nargs="+",
+        required=True,
+        help="Increasing raw signal levels",
+    )
+    candidates.add_argument(
+        "--reach",
+        type=float,
+        required=True,
+        help="Distance beyond radii where the distal band starts",
+    )
     support.add_argument(
         "--threshold", type=float, required=True, help="Raw signal level"
     )
-    support.add_argument(
-        "--offset", type=float, required=True, help="Distance beyond radii"
-    )
-    support.add_argument("--width", type=float, required=True, help="Exit band width")
     support.add_argument(
         "--distances",
         type=float,
@@ -96,23 +115,41 @@ def _live(args, session=None):
         ) from exc
     try:
         client = SceneClient(launch_if_missing=False)
-        if args.action == "support":
+        if session is not None:
             try:
+                from .trace_candidates import inspect_trace_candidates
                 from .trace_support import inspect_trace_support
             except ImportError as exc:
                 raise RuntimeError("Image review requires NumPy and SciPy") from exc
-            block = session.read_volume(client, image=args.image)
-            report = inspect_trace_support(
-                block.as_numpy(),
-                session.snapshot(),
-                spacing_xyz=session.config["spacing"],
-                threshold=args.threshold,
-                offset=args.offset,
-                width=args.width,
-                distances=args.distances,
-            )
-            if args.summary:
-                del report["exits"], report["endpoints"]
+            volume = session.read_volume(client, image=args.image).as_numpy()
+            graph = session.snapshot()
+            options = {
+                "spacing_xyz": session.config["spacing"],
+                "offset": args.offset,
+                "width": args.width,
+            }
+            if args.action == "candidates":
+                report = inspect_trace_candidates(
+                    volume,
+                    graph,
+                    **options,
+                    thresholds=args.thresholds,
+                    reach=args.reach,
+                )
+                report["source"] = session.config["source"]
+                if args.summary:
+                    for level in report["levels"]:
+                        del level["groups"]
+            else:
+                report = inspect_trace_support(
+                    volume,
+                    graph,
+                    **options,
+                    threshold=args.threshold,
+                    distances=args.distances,
+                )
+                if args.summary:
+                    del report["exits"], report["endpoints"]
             return _identity(session) | report
         return _identity(
             TracingSession.create(
@@ -164,7 +201,7 @@ def _run(args):
         raise ValueError(
             f"Expected snapshot {args.expect_snapshot}, found {session.snapshot_id}"
         )
-    if args.action == "support":
+    if args.action in {"support", "candidates"}:
         return _live(args, session)
     info = _identity(session)
     if args.action == "status":

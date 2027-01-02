@@ -8,7 +8,8 @@
 
 - User Guide: [Atlas User Guide](docs/USER_GUIDE.md)
 - Developer Guide: [Atlas Developer Guide](docs/DEVELOPER_GUIDE.md)
-- Agents Guide: [Atlas Agents](docs/AGENTS_GUIDE.md)
+- [Atlas Agents](docs/AGENTS_GUIDE.md)
+- [Neuron tracing skill](.agents/skills/atlas-tracing/SKILL.md) and [setup instructions](python/atlas_agent/README.md#trace-neurons-with-an-existing-agent)
 
 ## Installation
 ### All: Python >=3.12 (required for build scripts)

@@ -49,8 +49,9 @@ def _swept_mask(points, start, end, extra, spacing=1.0):
     return np.hypot.reduce(residual, axis=1) <= radius + error
 
 
-def _path_masks(foreground, paths, origin, spacing, offset, reach):
-    masks = [np.zeros_like(foreground) for _ in range(3)]
+def _path_masks(foreground, paths, origin, spacing, extras):
+    reach = max(extras)
+    masks = [np.zeros_like(foreground) for _ in extras]
     for path in paths:
         path = np.array(path, dtype=float, copy=True)
         if (
@@ -75,7 +76,7 @@ def _path_masks(foreground, paths, origin, spacing, offset, reach):
             if not indices[0].size:
                 continue
             xyz = np.column_stack(indices[::-1]) + low
-            for mask, extra in zip(masks, (0.0, offset, reach)):
+            for mask, extra in zip(masks, extras):
                 mask[box][indices] |= _swept_mask(xyz, a, b, extra, spacing)
     return masks
 
@@ -139,11 +140,13 @@ def _scan_trace_exits(
     if offset < 0 or width <= 0 or not np.isfinite(reach):
         raise ValueError("Require offset >= 0, width > 0 and finite reach")
 
-    foreground = volume >= threshold
+    # Preserve a fractional cutoff when NumPy compares float32 voxels.
+    cutoff = np.float64(threshold) if volume.dtype.kind == "f" else threshold
+    foreground = volume >= cutoff
     if volume.dtype.kind == "f":
         foreground &= np.isfinite(volume)
     core, inner, outer = _path_masks(
-        foreground, paths_xyzr, origin, spacing, float(offset), reach
+        foreground, paths_xyzr, origin, spacing, (0.0, float(offset), reach)
     )
     # Release full-volume masks before allocating the integer labels.
     del foreground

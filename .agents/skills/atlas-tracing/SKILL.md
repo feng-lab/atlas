@@ -63,7 +63,9 @@ full volume to establish ownership. Use depth profiles and local sections
 to resolve contacts. Compare independent native seed fits and guided edits.
 A single fit can legitimately traverse a bifurcation. Use the live
 `support` command to check possible missing branches and endpoint signal
-across a saved tree when the full channel fits in memory.
+across a saved tree when the full channel fits in memory. Use `candidates`
+to compare connected signal at several thresholds and spread native
+seed trials across the arbor.
 
 Prioritize correct connectivity, missing branches and false joins. Review
 radii separately. Keep the recommended reconstruction, competing placements

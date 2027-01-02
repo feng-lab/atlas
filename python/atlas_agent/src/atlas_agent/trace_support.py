@@ -49,6 +49,30 @@ def _profile(volume, path, spacing, distances):
     return samples
 
 
+def _arbor_inputs(volume_zyx, snapshot, spacing_xyz, outer_radius):
+    topology = inspect_topology(snapshot, spacing_xyz=spacing_xyz)
+    spacing = np.array(topology["summary"]["spacing_xyz"])
+    if spacing[0] != spacing[1]:
+        raise ValueError("Atlas radii need equal X and Y spacing")
+    volume = np.asarray(volume_zyx)
+    if volume.ndim != 3 or not volume.size or volume.dtype.kind not in "iuf":
+        raise ValueError("Expected a nonempty real numeric 3D array")
+    nodes = np.array(snapshot.xyzr, dtype=float)
+    nodes[:, 3] *= spacing[0]
+
+    def paths():
+        for path in snapshot.paths():
+            # The sweep from a node to itself is its ball, including a lone soma.
+            yield nodes[list(path if len(path) > 1 else path * 2)]
+
+    # Each axis bound of the expanded balls is linear along an edge.
+    pad = (nodes[:, 3:] + outer_radius) / spacing
+    clipped = (nodes[:, :3] - pad < 0) | (
+        nodes[:, :3] + pad > np.array(volume.shape[::-1]) - 1
+    )
+    return volume, topology, spacing, nodes, paths(), bool(clipped.any())
+
+
 def inspect_trace_support(
     volume_zyx,
     snapshot: TraceSnapshot,
@@ -68,10 +92,9 @@ def inspect_trace_support(
     root. A positive sample extends the last edge straight outward. Curved
     continuations and other fibers require separate inspection.
     """
-    topology = inspect_topology(snapshot, spacing_xyz=spacing_xyz)
-    spacing = np.array(topology["summary"]["spacing_xyz"])
-    if spacing[0] != spacing[1]:
-        raise ValueError("Atlas radii need equal X and Y spacing")
+    volume, topology, spacing, nodes, paths, clipped = _arbor_inputs(
+        volume_zyx, snapshot, spacing_xyz, float(offset) + float(width)
+    )
     steps = np.asarray(distances, dtype=float)
     if (
         steps.ndim != 1
@@ -82,28 +105,14 @@ def inspect_trace_support(
     ):
         raise ValueError("Expected increasing finite positive sample distances")
     signed = np.r_[-steps[::-1], 0.0, steps]
-    volume = np.asarray(volume_zyx)
-    nodes = np.array(snapshot.xyzr, dtype=float)
-    nodes[:, 3] *= spacing[0]
-
-    def paths():
-        for path in snapshot.paths():
-            # The sweep from a node to itself is its ball, including a lone soma.
-            yield nodes[list(path if len(path) > 1 else path * 2)]
-
     exits, supported = _scan_trace_exits(
         volume,
-        paths(),
+        paths,
         origin_xyz=(0, 0, 0),
         spacing_xyz=spacing,
         threshold=threshold,
         offset=offset,
         width=width,
-    )
-    # Each axis bound of the expanded balls is linear along an edge.
-    pad = (nodes[:, 3:] + float(offset) + float(width)) / spacing
-    clipped = (nodes[:, :3] - pad < 0) | (
-        nodes[:, :3] + pad > np.array(volume.shape[::-1]) - 1
     )
     forks = {node["index"] for node in topology["forks"]}
     ends = []
@@ -145,7 +154,7 @@ def inspect_trace_support(
             if volume.dtype.kind == "f"
             else 0,
             "supported_voxels_in_tree": supported,
-            "band_clipped": bool(clipped.any()),
+            "band_clipped": clipped,
             "exit_count": len(exits),
             "boundary_exit_count": sum(hit.touches_boundary for hit in exits),
             "endpoints_with_unavailable_samples": unavailable,

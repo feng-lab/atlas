@@ -51,7 +51,13 @@ class TracingSkillTest(unittest.TestCase):
         with ZipFile(archive) as bundle:
             names = set(bundle.namelist())
             self.assertIn("atlas-tracing/SKILL.md", names)
-            for name in ("tracing", "trace_cli", "trace_topology", "trace_support"):
+            for name in (
+                "tracing",
+                "trace_cli",
+                "trace_topology",
+                "trace_support",
+                "trace_candidates",
+            ):
                 self.assertIn(f"atlas-tracing/scripts/atlas_agent/{name}.py", names)
             self.assertFalse(any(Path(n).name.startswith("chat_") for n in names))
             bundle.extractall(project)

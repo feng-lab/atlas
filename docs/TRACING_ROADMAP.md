@@ -37,6 +37,12 @@ checked missing branches and terminal signal. A fresh agent recovered the
 synthetic fork while avoiding a brighter crossing at another depth. It still
 wrote image-specific analysis code.
 
+The [withheld-branch study](TRACING_STUDIES.md#withheld-branches-in-a-complete-arbor)
+found seed candidates for all four missing arms. The next check is to
+select and connect native alternatives using the raw signal and retained
+tree before comparing with any omitted path. Check for ambiguous contacts
+and a premature stop even when a candidate is long.
+
 ## Implementation priorities
 
 1. **Trace the whole neuron.** Start from the target soma or a confirmed
