@@ -20,27 +20,23 @@ native fitting and SWC editing. RPC validates requests and guards live
 edits. Keep project history, numerical comparisons and reviewer decisions
 in the Python client. Keep reference scoring separate from tracing.
 
-The [development studies](TRACING_STUDIES.md) used additional scripts
-to coordinate agents and assemble whole trees. The next milestone is a
-project another agent can resume after Atlas restarts.
+[Persistent tracing sessions](../python/atlas_agent/README.md#persistent-tracing-sessions)
+now support independent SWCs, native trials, review decisions and offline
+inspection. After an Atlas restart, the two [Gold166 development trees](TRACING_STUDIES.md#whole-neuron-study-on-gold166)
+reopened with identical geometry and topology. Both an independent trial
+and a trial with a host were replayed and accepted on private trees.
+The original whole-cell reconstructions still required study-specific scripts.
 
 ## Implementation priorities
 
-1. **Persistent tracing sessions.**
-   Record the image identity, channel, spacing,
-   target marker, SWC snapshots and seed trials with their parameters and
-   review decisions. Give each writer an independent working tree.
-   **Check** that a fresh client can reopen a project, verify the source,
-   recover the trees and evidence, and continue editing after an Atlas restart.
-   Reject stale edits and protect unrelated work.
-2. **Trace the whole neuron.** Start from the target soma or a confirmed
+1. **Trace the whole neuron.** Start from the target soma or a confirmed
    shaft. Inspect the full volume, follow candidate exits, compare native
    seed fits and review connections. Keep faint or uncertain continuations
    available for guided tracing. Local views provide detail while the full
    arbor helps distinguish neighboring cells.
    **Check** that an agent can reconstruct and export a complete development
    neuron without writing specimen-specific tracing code.
-3. **Compare independent trees.** Locate missing branches, differing
+2. **Compare independent trees.** Locate missing branches, differing
    attachments and duplicated shafts. Check unmatched tips on both sides
    and compare routes from shared interior points to the soma. Preserve
    alternative placements and their evidence when ownership is uncertain.
@@ -48,7 +44,7 @@ project another agent can resume after Atlas restarts.
    [slice15](TRACING_STUDIES.md#whole-neuron-study-on-slice15) and the
    [reversed Gold166 attachment](TRACING_STUDIES.md#whole-neuron-study-on-gold166)
    without supplying disputed coordinates, node IDs or a human reference.
-4. **Make the workflow available to a new agent.** Document the Python
+3. **Make the workflow available to a new agent.** Document the Python
    operations and expose them through agent tools and the CLI. Keep human
    review and correction available in Atlas.
    **Check** that a fresh agent can start from an image and a target marker,

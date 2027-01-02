@@ -379,6 +379,18 @@ def _trace_indices(indices: Iterable[int]) -> list[int]:
 
 def export_trace_swc(tree: Any, path: Path | str) -> None:
     """Write a complete TraceGet snapshot to a new file, preserving voxel coordinates."""
+    _validate_trace_snapshot(tree)
+    with Path(path).open("x", encoding="ascii") as out:
+        out.writelines(_trace_swc_lines(tree.nodes))
+
+
+def trace_swc_text(tree: Any) -> str:
+    """Serialize a complete trace in Atlas preorder with one-based SWC IDs."""
+    _validate_trace_snapshot(tree)
+    return "".join(_trace_swc_lines(tree.nodes))
+
+
+def _validate_trace_snapshot(tree: Any) -> None:
     nodes = tree.nodes
     if not tree.state.version.revision or len(nodes) != tree.state.node_count:
         raise ValueError("SWC export requires a complete TraceGet snapshot")
@@ -390,16 +402,17 @@ def export_trace_swc(tree: Any, path: Path | str) -> None:
         if node.HasField("parent_index") and node.parent_index >= index:
             raise ValueError(f"Invalid parent at trace node {index}")
 
-    with Path(path).open("x", encoding="ascii") as out:
-        out.write("#id type x y z radius parentID\n")
-        for node in nodes:
-            parent_id = node.parent_index + 1 if node.HasField("parent_index") else -1
-            point = node.point
-            pos = point.position
-            out.write(
-                f"{node.index + 1} {point.type} {pos.x} {pos.y} {pos.z} "
-                f"{point.radius} {parent_id}\n"
-            )
+
+def _trace_swc_lines(nodes: Any) -> Iterable[str]:
+    yield "#id type x y z radius parentID\n"
+    for node in nodes:
+        parent_id = node.parent_index + 1 if node.HasField("parent_index") else -1
+        point = node.point
+        pos = point.position
+        yield (
+            f"{node.index + 1} {point.type} {pos.x} {pos.y} {pos.z} "
+            f"{point.radius} {parent_id}\n"
+        )
 
 
 @dataclass

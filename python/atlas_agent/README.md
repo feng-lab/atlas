@@ -15,6 +15,80 @@
 pip install atlas-agent
 ```
 
+## Persistent tracing sessions
+
+Use `TracingSession` for a reconstruction that spans agents or Atlas restarts.
+Start with a single local image file and a target soma. An agent can use the
+whole volume and a private SWC while sharing the same running Atlas.
+
+```python
+from atlas_agent.scene_rpc import SceneClient
+from atlas_agent.tracing import TracingSession
+
+client = SceneClient()
+main = TracingSession.create(
+    project, client=client, image=image_path, soma=soma_xyz, radius=radius_xy,
+)
+worker = main.fork("second-pass")
+trials = worker.trace_seeds(seed_positions, dense_output=True)
+for t in trials:
+    print(t["id"], t["result"].get("rejection"), t["result"].get("seed_fit"))
+```
+
+Use native XYZ voxels and lateral voxel radii. Channel and time default to
+zero. Pass `spacing=(dx, dy, dz)` at creation for a known calibration.
+With equal lateral spacing this sets the default Z to XY ratio on session
+fits. Otherwise the native tracer chooses its ratio. A trial can override it.
+
+Keep the original image unchanged. The local project stores its path,
+checksum and metadata alongside complete SWCs, trial inputs, native results
+and decisions. Give each writer a separate branch. The name identifies a
+working copy of the entire reconstruction, independent of anatomical branches.
+
+### Review and continue
+
+Inspect the full tree and the original signal before accepting a path.
+For a faint connection, `worker.trace_to(parent_index=i, target=xyz,
+radius=r, method="smart_pinned")` records a guided trial for the same review.
+To grow paths without a host, pass `independent=True` to `trace_seeds`.
+Accept such a path with `as_branch="candidate"` to get a new independent
+session. It can be compared with the target before joining by hand.
+
+```python
+worker.review(other_id, decision="deferred", reason="Check the crossing in depth")
+worker.accept(chosen_id, reason=reason, evidence=measurements)
+```
+
+Supply JSON-compatible evidence. Trials leave the tree unchanged. Acceptance
+asks Atlas for a fresh proposal and compares the result, including the
+attachment and fit diagnostics, with the saved trial. If the result or
+tree changed, evaluate again. Separate roots on an existing tree require
+`allow_disconnected=True`. Native edits made directly through the client can
+be saved with `worker.checkpoint(state, note=reason)` using the returned state.
+Import an existing native-coordinate SWC with
+`main.import_swc(path, name="alternate")` to start a separate working copy.
+
+```python
+saved = TracingSession.open(project, branch="second-pass")
+print(saved.branches(), saved.history(), saved.decisions())
+graph = saved.snapshot()
+paths = [[graph.xyzr[i] for i in indices] for indices in graph.paths()]
+saved.export(new_swc_path)
+saved.connect(SceneClient())
+```
+
+Only the last line requires Atlas. `saved.trials()` retains rejected and
+unresolved fits. `saved.trial_path(trial_id)` returns native XYZR rows
+including the parent at the original revision. `snapshot(snapshot_id)` and
+`export(path, snapshot_id=...)` also work on earlier revisions. Each path in
+the saved tree ends at a fork or tip. An isolated root yields one point.
+
+Reconnect with the same source file on the Atlas machine. Atlas creates
+a new private tree with fresh live IDs and an empty undo history. The project
+keeps saved checkpoints. If a connection or disk write fails during an edit,
+inspect the live tree and the last checkpoint before retrying.
+
+
 ## Live tracing from Python
 
 With a local image open in a tracing-enabled Atlas build, use its ID from

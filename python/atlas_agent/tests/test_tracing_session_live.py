@@ -1,0 +1,166 @@
+"""Set ATLAS_TEST_LIVE_TRACING=1 only with a disposable, empty local Atlas."""
+
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import grpc
+from atlas_agent.scene_rpc import SceneClient, export_trace_swc
+from atlas_agent.tracing import TracingSession
+
+if __package__:
+    from .test_scene_tracing_live import undirected_edges, write_tubes
+else:
+    from test_scene_tracing_live import undirected_edges, write_tubes
+
+
+@unittest.skipUnless(
+    os.getenv("ATLAS_TEST_LIVE_TRACING") == "1", "needs disposable Atlas"
+)
+class LiveTracingSessionTest(unittest.TestCase):
+    def start_session(self):
+        # Never launch the user's regular Atlas on connection failure.
+        with patch(
+            "atlas_agent.scene_rpc._resolve_install_dir_for_launch", return_value=None
+        ):
+            client = SceneClient(address="127.0.0.1:50051")
+        self.addCleanup(client._tmpdir.cleanup)
+        self.addCleanup(client._channel.close)
+        self.assertFalse(
+            client.list_objects().objects, "Refusing to modify an occupied Atlas"
+        )
+        work = Path(self.enterContext(TemporaryDirectory()))
+        image, project = work / "fibers.v3draw", work / "project"
+        write_tubes(image)
+        main = TracingSession.create(
+            project, client=client, image=image, soma=(32, 4, 16), radius=2
+        )
+        owned = [main.source["image_id"], main.version.tree_id]
+        self.addCleanup(
+            lambda: self.assertTrue(client.remove_objects(owned, allow_unsaved=True))
+        )
+        return client, work, project, main, owned
+
+    def test_fork_accept_and_resume(self):
+        client, work, project, main, owned = self.start_session()
+        stem = client.trace_preview(
+            **main.source,
+            version=main.version,
+            parent_index=0,
+            target=(32, 19, 16),
+            method="plain",
+            radius=2,
+        )
+        state = client.trace_commit(proposal=stem)
+        main.checkpoint(state, note="stem")
+        base = client.trace_get(tree_id=state.version.tree_id)
+        self.assertEqual(main.tree(), base)
+        stem_id = main.snapshot_id
+
+        worker = main.fork("worker")
+        owned.append(worker.version.tree_id)
+        self.assertNotEqual(worker.version.tree_id, main.version.tree_id)
+        before = worker.tree()
+        self.assertEqual(before.nodes, base.nodes)
+        seed = (32, 64, 16)
+        (trial,) = worker.trace_seeds([seed])
+        self.assertTrue(trial["result"]["chain"])
+        self.assertEqual(worker.tree(), before)
+        worker.accept(trial["id"], reason="Continues the tube at Z 16")
+        accepted = client.trace_get(tree_id=worker.version.tree_id)
+        self.assertEqual(worker.tree(), accepted)
+        self.assertEqual(accepted.nodes[:2], base.nodes[:])
+        self.assertEqual(accepted.nodes[2].parent_index, 1)
+        self.assertEqual(len(accepted.nodes), 2 + len(trial["result"]["chain"]))
+        native = client.trace_seed_preview(
+            **main.source, version=main.version, seed=seed, evaluate_only=True
+        )
+        self.assertEqual(
+            [node.point for node in accepted.nodes[2:]], list(native.chain)
+        )
+        self.assertNotEqual(worker.snapshot_id, stem_id)
+        self.assertEqual(main.snapshot_id, stem_id)
+        self.assertEqual(main.tree(), base)
+
+        # A live edit made outside the session must not leak into the checkpoint.
+        client.trace_update_nodes(
+            version=worker.version, updates=[{"index": 0, "radius": 3}]
+        )
+        with self.assertRaises(grpc.RpcError) as stale:
+            worker.tree()
+        self.assertEqual(stale.exception.code(), grpc.StatusCode.ABORTED)
+
+        resumed = TracingSession.open(project, branch="worker")
+        self.assertEqual(resumed.snapshot_id, worker.snapshot_id)
+        self.assertEqual(resumed.trial(trial["id"]), trial)
+        expected, output = work / "expected.swc", work / "resumed.swc"
+        export_trace_swc(accepted, expected)
+        resumed.export(output)
+        self.assertEqual(output.read_bytes(), expected.read_bytes())
+
+        resumed.connect(client)
+        owned.append(resumed.version.tree_id)
+        self.assertEqual(resumed.source, main.source)
+        self.assertNotEqual(resumed.version.tree_id, worker.version.tree_id)
+        visible = {obj.id: obj.visible for obj in client.list_objects().objects}
+        self.assertFalse(visible[resumed.version.tree_id])
+        restored = client.trace_get(tree_id=resumed.version.tree_id)
+        self.assertEqual(resumed.tree(), restored)
+        self.assertEqual(restored.nodes, accepted.nodes)
+        self.assertEqual(main.tree(), base)
+
+    def test_independent_review_accept_and_import(self):
+        client, work, _, main, owned = self.start_session()
+        original = main.tree()
+        (trial,) = main.trace_seeds(
+            [(32, 64, 16)], independent=True, seed_relative=True, dense_output=True
+        )
+        chain = trial["result"]["chain"]
+        self.assertGreater(len(chain), 1)
+        evidence = {"chain_nodes": len(chain)}
+        main.review(
+            trial["id"], decision="deferred", reason="Check depth", evidence=evidence
+        )
+        candidate = main.accept(
+            trial["id"], reason="Follows the fiber at Z 16", as_branch="candidate"
+        )
+        self.assertIsInstance(candidate, TracingSession)
+        owned.append(candidate.version.tree_id)
+        self.assertEqual(main.tree(), original)
+        deferred, accepted = main.decisions()
+        self.assertEqual(deferred["decision"], "deferred")
+        self.assertEqual(deferred["evidence"], evidence)
+        self.assertEqual(accepted["decision"], "accepted")
+
+        path = work / "candidate.swc"
+        candidate.export(path)
+        imported = main.import_swc(path, name="imported")
+        owned.append(imported.version.tree_id)
+        expected, restored = candidate.tree(), imported.tree()
+        self.assertEqual(len(expected.nodes), len(chain))
+        self.assertEqual(len(restored.nodes), len(expected.nodes))
+        self.assertEqual(undirected_edges(restored), undirected_edges(expected))
+        self.assertEqual(client.trace_get(tree_id=main.version.tree_id), original)
+
+    def test_guided_trials_and_competing_writers(self):
+        client, _, project, main, owned = self.start_session()
+        competing = TracingSession.open(project).connect(client)
+        owned.append(competing.version.tree_id)
+        proposal = main.trace_to(
+            parent_index=0, target=(32, 19, 16), radius=2, method="plain"
+        )
+        path = main.trial_path(proposal["id"])
+        self.assertEqual(path, [(32, 4, 16, 2), (32, 19, 16, 2)])
+        other = competing.trace_to(
+            parent_index=0, target=(32, 21, 16), radius=2, method="plain"
+        )
+        self.assertEqual(len(main.tree().nodes), 1)
+        main.accept(proposal["id"], reason="Confirmed the first segment")
+        self.assertEqual(main.snapshot().xyzr, tuple(path))
+        with self.assertRaises(RuntimeError):
+            competing.accept(other["id"], reason="Competing placement")
+        self.assertEqual(len(competing.tree().nodes), 1)
+        self.assertEqual(TracingSession.open(project).snapshot(), main.snapshot())
+        self.assertEqual(len(main.decisions()), 1)
