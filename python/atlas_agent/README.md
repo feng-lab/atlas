@@ -178,6 +178,37 @@ outlets and inspect the shared path in depth. A bright peak can also be
 the incoming shaft, a separate fiber or noise. The number of peaks alone
 does not tell you how many branches to add.
 
+#### Look for exits along a reviewed path
+
+Use `find_trace_exits` to suggest seeds between known junctions. Supply
+each reviewed path separately, including daughters already traced. Use
+absolute XYZ voxel coordinates with radii in the same units as spacing.
+For native radii in XY voxels, use `spacing_xyz=(1, 1, ratio)`.
+
+```python
+from atlas_agent.trace_exits import find_trace_exits
+
+for offset in offsets:
+    peaks = find_trace_exits(
+        block.as_numpy(), reviewed_paths_xyzr, origin_xyz=block.origin,
+        spacing_xyz=(1, 1, ratio), threshold=signal_cutoff,
+        offset=offset, width=band_width,
+    )
+    for peak in peaks:
+        print(peak.xyz, peak.intensity, peak.voxel_count, peak.touches_boundary)
+```
+
+The band starts at the requested distance outside the traced radii.
+Foreground must connect through voxel faces from the traced volume to
+the band. A narrow band can miss a step along Z. Try several offsets
+and signal cutoffs. Close branches can merge at low cutoffs and faint
+ones can disappear at high cutoffs. Missing image context can hide an
+exit even when no detected patch touches the block boundary.
+
+Check each candidate against the original volume. A continuation, a
+nearby fiber and several seeds on the same daughter can all appear.
+Inspect the fork in depth before choosing a parent or editing the tree.
+
 ### Trace from a seed
 
 Use `client.trace_seed_preview(**source, seed=seed_xyz)` to preview a branch
@@ -317,6 +348,34 @@ in the crop for the entire fit and trace. The default uses image coordinates
 throughout. When the paths diverge, check both against the voxels before
 accepting a join. A reproducible path can still cross a gap.
 
+#### Review weak connections across a tree
+
+Use a complete `trace_get` snapshot and raw voxels covering its edges.
+Choose `threshold` in the source image's intensity units using nearby
+background and faint shafts. The helper checks the interpolated signal
+between nodes, including edges whose endpoints are both bright.
+
+```python
+from atlas_agent.trace_sections import find_weak_trace_regions
+
+positions = [node.point.position for node in tree.nodes]
+points = [(p.x, p.y, p.z) for p in positions]
+edges = [(n.parent_index, n.index) for n in tree.nodes if n.HasField("parent_index")]
+regions = find_weak_trace_regions(
+    block.as_numpy(), points, edges, origin_xyz=block.origin, threshold=threshold,
+)
+for region in regions:
+    print(edges[region.weakest_edge], region.minimum_xyz, region.minimum)
+    print([points[i] for i in region.anchor_indices])
+```
+
+Edges are grouped through shared dim nodes. A node reaching the threshold
+separates neighboring groups and serves as an anchor. Inspect the image
+around each group. For two anchors, [check for a nearby bend](#check-whether-a-weak-join-follows-a-bend).
+Groups with more anchors merit junction review. Those with fewer can
+include fading tips. A long edge can span several dips, and an off-center
+trace can cross a dark voxel on a continuous branch. No edits are made.
+
 #### Compare independent paths
 
 Compare traces from different seed locations, including a path that arrives
@@ -349,6 +408,65 @@ path. It checks separation and direction between samples too. Try finer
 spacing to check a short match. Shallow crossings and closely parallel
 fibers can agree for a stretch. Inspect the unmatched ends, nearby branches
 and raw signal before treating a shared stretch as the same fiber.
+
+#### Check a candidate against a reviewed route
+
+Use `covers_trace_path` to find trials containing an entire reviewed stretch,
+even when the seed trace continues beyond it or runs in reverse. Supply two
+ordered XYZ paths in base voxels. For an attachment, include the proposed
+parent first if you want to check the connecting edge too.
+
+```python
+from atlas_agent.trace_spans import covers_trace_path
+
+matches = covers_trace_path(
+    candidate_xyz, reviewed_xyz, spacing_xyz=(1, 1, ratio),
+    tolerance=distance_limit, step=sample_spacing,
+)
+```
+
+Both distances use the units of the spacing. Consecutive identical
+positions count once after scaling. Each path needs at least two distinct
+positions. The check follows one contiguous section of the candidate,
+retaining every corner. A finer step can reveal a match missed with coarse
+sampling. Check the parent, image support, radii and any extra geometry
+separately before accepting a branch.
+
+#### Locate a possible fork from a seed
+
+A trial can follow the parent well past the fork. Its closest point to
+the parent may lie far along that shared stretch. With the original seed,
+inspect the approach in both directions along the trial.
+
+```python
+from atlas_agent.trace_approach import sample_trace_approach
+
+profile = sample_trace_approach(
+    candidate_xyz, parent_xyzr, seed_xyz,
+    spacing_xyz=(1, 1, ratio), step=sample_spacing,
+)
+i = profile.first_contact
+if i is None:
+    nearest = profile.distance.argmin()
+    print("Closest approach with a gap", profile.distance[nearest])
+elif i == profile.seed_index:
+    print("Try a seed farther out on the daughter")
+else:
+    print(profile.candidate_xyz[i], profile.parent_xyz[i], profile.parent_arc[i])
+```
+
+Use ordered XYZ voxel positions and a single possible parent path.
+Each edge must increase the cumulative length in floating point. If a
+trial repeats a position at that precision, inspect the vertices and
+their radii before using a simplified copy for centerline analysis.
+Parent radii and sample spacing use XY voxel units with the spacing
+above. Contact means that a sampled center lies within the radius at its
+nearest parent centerline position. Inspect the full distance and radius
+profiles, especially when the fibers separate again. Check another seed,
+the image in depth and the other outgoing arm before choosing a join.
+Compare nearby parents independently. Even several fits can start on
+the same neighboring fiber or cross a gap earlier along the route.
+Leave the branch open when none of the proposed joins is convincing.
 
 #### Check whether a weak join follows a bend
 

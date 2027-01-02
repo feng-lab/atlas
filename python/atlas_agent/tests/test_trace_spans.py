@@ -2,11 +2,96 @@ import unittest
 
 try:
     import numpy as np
-    from atlas_agent.trace_spans import match_trace_spans
+    from atlas_agent.trace_spans import covers_trace_path, match_trace_spans
 except ModuleNotFoundError as exc:
     if exc.name not in {"numpy", "scipy"}:
         raise
     np = None
+
+
+@unittest.skipIf(np is None, "Trace comparisons require NumPy and SciPy")
+class TraceCoverageTest(unittest.TestCase):
+    def covers(self, candidate, guide, **overrides):
+        options = {"spacing_xyz": (1, 1, 1), "tolerance": 0, "step": 1}
+        return covers_trace_path(candidate, guide, **(options | overrides))
+
+    def test_either_direction_and_unused_ends(self):
+        candidate = [[-2, 1, 0], [0, 0, 0], [8, 0, 0], [10, 3, 0]]
+        guide = [[1, 0, 0], [3, 0, 0], [6, 0, 0]]
+        for c in (candidate, candidate[::-1]):
+            for g in (guide, guide[::-1]):
+                self.assertTrue(self.covers(c, g))
+        self.assertFalse(self.covers(guide, candidate))
+        self.assertFalse(self.covers(candidate, guide, step=10))
+
+    def test_zero_tolerance_reversal_with_fractional_coordinates(self):
+        path = [[1.1, 3.4, 7.1], [4.6, 9.8, 8.3], [9.2, 5.6, 7.9]]
+        self.assertTrue(self.covers(path, path[::-1], step=0.65, spacing_xyz=(1, 1, 5)))
+
+    def test_fractional_spacing_preserves_step_and_inclusive_tolerance(self):
+        path = [[0, 2, 1], [3, 2, 1]]
+        guide = [[1, 3, 1], [3, 3, 1]]
+        for d in (1, 0.1, 0.17):
+            options = {"spacing_xyz": (d, d, 3 * d), "step": d, "tolerance": d}
+            for p in (path, path[::-1]):
+                self.assertTrue(self.covers(p, guide, **options))
+                outside = [[1, 3.000001, 1], guide[-1]]
+                self.assertFalse(self.covers(p, outside, **options))
+
+    def test_no_shortcut_across_detour_or_reversal(self):
+        guide = [[0, 0, 0], [4, 0, 0], [8, 0, 0]]
+        for corner in ([6, 4, 0], [2, 0, 0]):
+            candidate = [*guide[:2], corner, guide[-1]]
+            self.assertFalse(self.covers(candidate, guide, tolerance=0.5))
+            self.assertFalse(self.covers(candidate, guide, tolerance=0.5, step=20))
+            self.assertFalse(self.covers(guide, candidate, tolerance=0.5, step=20))
+
+    def test_later_visit_can_cover_the_whole_guide(self):
+        path = [[0, 0, 0], [2, 0, 0], [2, 4, 0], [0, 0, 0], [6, 0, 0]]
+        self.assertTrue(self.covers(path, [[0, 0, 0], [6, 0, 0]]))
+
+    def test_consecutive_repeats_preserve_corners_and_cannot_create_a_span(self):
+        a, b, c = [0, 0, 0], [2, 1, 0], [4, 0, 0]
+        trial = [a, a, b, b, c, c]
+        self.assertTrue(self.covers(trial, [c, b, b, a]))
+        self.assertFalse(self.covers(trial, [a, c], step=10))
+        self.assertFalse(self.covers([a, a, [9, 0, 0]], [a, b], step=10, tolerance=2.5))
+
+    def test_positions_coincident_only_after_scaling(self):
+        z = 1.5000000000000004
+        a, b = [0, 0, z], [0, 0, np.nextafter(z, np.inf)]
+        end = [3, 0, z]
+        self.assertNotEqual(a, b)
+        self.assertEqual(a[2] * 1.5, b[2] * 1.5)
+        opts = {"spacing_xyz": (1, 1, 1.5)}
+        self.assertTrue(self.covers([a, b, end], [a, end], **opts))
+        with self.assertRaises(ValueError):
+            self.covers([a, b], [a, end], **opts)
+
+    def test_spacing_and_nonzero_candidate_span(self):
+        guide = [[0, 0, 0], [3, 0, 0]]
+        path = [[0, 0, 1], [3, 0, 1]]
+        self.assertTrue(self.covers(path, guide, tolerance=1))
+        self.assertFalse(self.covers(path, guide, tolerance=1, spacing_xyz=(1, 1, 5)))
+        self.assertFalse(
+            self.covers([[1, 0, 0], [20, 0, 0]], guide, step=30, tolerance=2)
+        )
+
+    def test_invalid_paths_and_parameters(self):
+        p = [[0, 0, 0], [3, 0, 0]]
+        for q in [[], p[:1], [p[0], p[0]], [[0, 0], [1, 2]], [p[0], [4, 3, np.nan]]]:
+            with self.assertRaises(ValueError):
+                self.covers(p, q)
+            with self.assertRaises(ValueError):
+                self.covers(q, p)
+        for opts in [
+            {"tolerance": -1},
+            {"step": 0},
+            {"step": np.nan},
+            {"spacing_xyz": [0, 1, 1]},
+        ]:
+            with self.assertRaises(ValueError):
+                self.covers(p, p, **opts)
 
 
 @unittest.skipIf(np is None, "Trace comparisons require NumPy and SciPy")

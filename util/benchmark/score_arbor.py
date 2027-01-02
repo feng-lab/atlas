@@ -58,12 +58,16 @@ class Arbor:
                 if tree.ids[i] > tree.ids[path[-1]]:
                     path.reverse()
                 xyz = tree.xyz[path]
-                arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))]
-                if arc[-1] == 0:
+                lengths = np.linalg.norm(np.diff(xyz, axis=0), axis=1)
+                # Accumulated rounding in the interpolation offsets can
+                # otherwise shorten a subdivided arm at the span threshold.
+                total = math.fsum(lengths)
+                if total == 0:
                     continue
-                count = math.ceil(2 * arc[-1] / tolerance)
-                step = arc[-1] / count
+                count = math.ceil(2 * total / tolerance)
+                step = total / count
                 pos = (np.arange(count) + 0.5) * step
+                arc = np.r_[0, np.cumsum(lengths)]
                 j = np.searchsorted(arc, pos, side="right")
                 t = (pos - arc[j - 1]) / (arc[j] - arc[j - 1])
                 samples.append(xyz[j - 1] + t[:, None] * (xyz[j] - xyz[j - 1]))
@@ -147,6 +151,7 @@ def _runs(a, b, forward, reverse, tolerance):
         + 1
     )
     runs = defaultdict(list)
+    minimum = 2 * tolerance
     for indices in np.split(src, cuts):
         if not len(indices):
             continue
@@ -156,7 +161,11 @@ def _runs(a, b, forward, reverse, tolerance):
         # point. Require progress along both centerlines.
         span = (len(indices) - 1) * a.step[branch]
         projected = abs(forward[indices[-1]] - forward[indices[0]]) * b.step[target]
-        if min(span, projected) >= 2 * tolerance:
+        progress = min(span, projected)
+        # Subtracting translated coordinates can round an exact span down.
+        # Use the local coordinate scale for this inclusive boundary.
+        scale = abs(a.xyz[indices[0]]).max() + minimum
+        if progress > 0 and progress + _roundoff(scale) >= minimum:
             runs[branch, target].append(indices)
     return {key: np.concatenate(parts) for key, parts in runs.items()}
 

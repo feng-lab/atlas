@@ -106,6 +106,22 @@ class ArborTest(unittest.TestCase):
         b = a.replace("3 0 0 ", "3 0.0011 0.999999394999817 ")
         self.assertEqual(len(self.compare(a, b, 1)["stretches"]), 1)
 
+    def test_inclusive_span_after_translation(self):
+        # Five half-unit samples span exactly two units between end samples.
+        for start, end in ((0, 2.5), (1.6, 4.1), (1023.1, 1025.6)):
+            with self.subTest(start=start):
+                arm = f"1 3 {start} 0 0 1 -1\n2 3 {end} 0 0 1 1\n"
+                self.assertEqual(len(self.compare(arm, arm, 1)["stretches"]), 1)
+        short = "1 3 1023.1 0 0 1 -1\n2 3 1025.599999999 0 0 1 1\n"
+        self.assertFalse(self.compare(short, short, 1)["stretches"])
+
+    def test_inclusive_span_after_subdivision(self):
+        # The 1.5 by 2 diagonal has length 2.5 regardless of subdivision.
+        arm = "".join(
+            f"{k + 1} 3 {1.5 * k / 50} {2 * k / 50} 0 1 {k or -1}\n" for k in range(51)
+        )
+        self.assertEqual(len(self.compare(arm, arm, 1)["stretches"]), 1)
+
     def test_radius_positive_interpolated_and_unscaled(self):
         a = "1 3 0 0 0 1 -1\n2 3 10 0 0 3 1\n"
         b = "4 3 10 0 0 6 3\n3 3 5 0 0 4 2\n2 3 0 0 0 2 -1\n"

@@ -8,6 +8,102 @@ from numpy.typing import ArrayLike
 from scipy.spatial import cKDTree
 
 
+def _refine(points, spacing, step):
+    path = np.asarray(points, dtype=float)
+    if (
+        path.ndim != 2
+        or path.shape[1] != 3
+        or len(path) < 2
+        or not np.isfinite(path).all()
+    ):
+        raise ValueError("Expected at least two finite XYZ points")
+    # Native trials can repeat a point. Scaling can also round distinct
+    # coordinates to the same position. Neither adds a physical span.
+    physical = path * spacing
+    keep = np.r_[True, np.any(physical[1:] != physical[:-1], axis=1)]
+    lengths = np.hypot.reduce(np.diff(path[keep], axis=0) * spacing, axis=1)
+    path = physical[keep]
+    if not lengths.size or not np.isfinite(lengths).all():
+        raise ValueError("Each path must have a finite, nonzero physical span")
+    # Keep every corner, even when the requested step is longer than a detour.
+    # A quotient just above an integer (e.g. 3 * 0.1 / 0.1) must
+    # not shift every sample by subdividing the edge one extra time.
+    steps = lengths / float(step)
+    counts = np.maximum(1, np.ceil(steps * (1 - 8 * np.finfo(float).eps)))
+    if counts.sum() >= np.iinfo(np.intp).max:
+        raise ValueError("step is too small for the path length")
+    # Compute both weights from integer offsets. Reversing a candidate then
+    # produces identical samples even at zero tolerance.
+    counts = counts.astype(np.intp)
+    edges = np.repeat(np.arange(len(counts)), counts)
+    starts = np.r_[0, counts.cumsum()]
+    offsets = np.arange(len(edges)) - starts[edges]
+    sizes = counts[edges]
+    left = ((sizes - offsets) / sizes)[:, None]
+    right = (offsets / sizes)[:, None]
+    return np.vstack((left * path[edges] + right * path[edges + 1], path[-1]))
+
+
+def _covers(tree, guide, tolerance):
+    # Scaling and interpolating the two paths independently round their
+    # coordinates before the distance test. Keep zero tolerance exact.
+    radii = np.full(len(guide), tolerance, dtype=float)
+    if tolerance > 0:
+        scale = np.maximum(tolerance, np.max(np.abs(guide), axis=1))
+        radii += 8 * np.finfo(float).eps * scale
+    # A cell can follow the preceding guide point, candidate point or both.
+    # Keep the earliest possible start so we can require a nonzero candidate span.
+    previous = {}
+    for row, point in enumerate(guide):
+        current = {}
+        for i in tree.query_ball_point(point, radii[row], return_sorted=True):
+            start = min(
+                previous.get(i, tree.n),
+                previous.get(i - 1, tree.n),
+                current.get(i - 1, tree.n),
+                i if row == 0 else tree.n,
+            )
+            if start < tree.n:
+                current[i] = start
+        if not current:
+            return False
+        previous = current
+    return any(start < end for end, start in previous.items())
+
+
+def covers_trace_path(
+    candidate_xyz: ArrayLike,
+    guide_xyz: ArrayLike,
+    *,
+    spacing_xyz: ArrayLike,
+    tolerance: float,
+    step: float,
+) -> bool:
+    """Does a contiguous part of the candidate follow the entire guide in order?
+
+    Either traversal direction is allowed. Use XYZ voxel positions and physical
+    units for the tolerance and maximum sample spacing. The discrete Fréchet
+    test collapses consecutive identical physical positions and retains
+    every corner. Positive tolerances include coordinate roundoff. A passing
+    correspondence stays within tolerance between samples too, by linear
+    interpolation of paired edges.
+    A coarse step can miss a valid match. A match cannot establish uniqueness,
+    image support or the correct parent at a junction.
+    """
+    spacing = np.asarray(spacing_xyz, dtype=float)
+    if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0):
+        raise ValueError("spacing_xyz must contain three finite positive values")
+    if not np.isscalar(tolerance) or not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("tolerance must be finite and nonnegative")
+    if not np.isscalar(step) or not np.isfinite(step) or step <= 0:
+        raise ValueError("step must be finite and positive")
+    candidate = cKDTree(_refine(candidate_xyz, spacing, step))
+    guide = _refine(guide_xyz, spacing, step)
+    return _covers(candidate, guide, tolerance) or _covers(
+        candidate, guide[::-1], tolerance
+    )
+
+
 @dataclass(frozen=True)
 class TraceSpan:
     """An ordered correspondence, with distances from each input's first node.

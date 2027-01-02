@@ -1,11 +1,15 @@
 """Analytic checks for SWC centerline and connectivity scores."""
 
+import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 try:
-    from util.benchmark.score_tracing import compare_paths, score, score_fork
+    from util.benchmark.score_tracing import compare_paths, main, score, score_fork
 except ModuleNotFoundError as exc:
     if exc.name not in ("numpy", "scipy"):
         raise
@@ -118,6 +122,199 @@ class ForkTest(unittest.TestCase):
         self.assertTrue(collapsed["prediction_is_fork"])
         self.assertIsNone(collapsed["ambiguous"])
         self.assertEqual(collapsed["legs"], [])
+
+
+class RouteTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.ref = Path(directory.name) / "reference.swc"
+        self.pred = Path(directory.name) / "prediction.swc"
+        self.ref.write_text(crossing(), encoding="utf-8")
+        self.pred.write_text(crossing(swapped=True), encoding="utf-8")
+
+    def test_crossing_keeps_geometry_but_changes_ancestry(self):
+        baseline = score(self.ref, self.pred, 0.5)
+        self.assertNotIn("routes", baseline)
+        self.assertEqual(baseline["f1"], 1)
+        result = score(self.ref, self.pred, 0.5, routes=[(7, 7), (4, 4)])
+        changed, unchanged = result.pop("routes")
+        self.assertEqual(result, baseline)
+        self.assertEqual(changed["node_distance"], 0)
+        self.assertEqual(changed["root_distance"], 0)
+        self.assertLess(changed["recall"], 1)
+        self.assertLess(changed["precision"], 1)
+        self.assertEqual(unchanged["f1"], 1)
+
+    def test_tip_routes_expose_swapped_arms_despite_identical_centerlines(self):
+        baseline = score(self.ref, self.pred, 0.5)
+        result = score(self.ref, self.pred, 0.5, tip_routes=True)
+        routes = result.pop("routes")
+        self.assertEqual(result.pop("unmatched_reference_tips"), [])
+        self.assertEqual(result.pop("unmatched_prediction_tips"), [])
+        self.assertEqual(result, baseline)
+        self.assertEqual(result["f1"], 1)
+        self.assertEqual(len(routes), result["matched_tips"])
+        root, unchanged, left, right = routes
+        self.assertIsNone(root["f1"])
+        self.assertEqual(unchanged["f1"], 1)
+        self.assertLess(left["f1"], 1)
+        self.assertLess(right["f1"], 1)
+        with self.assertRaisesRegex(ValueError, "either"):
+            score(self.ref, self.pred, 0.5, routes=[(7, 7)], tip_routes=True)
+
+    def test_tip_routes_use_ids_and_leave_ties_unmatched(self):
+        self.ref.write_text(LINE, encoding="ascii")
+        self.pred.write_text(
+            "90 3 10 0 1 1 30\n30 3 5 0 0 1 10\n10 3 0 0 0 1 -1\n40 3 10 0 -1 1 30\n",
+            encoding="ascii",
+        )
+        args = [
+            "score_tracing",
+            str(self.ref),
+            str(self.pred),
+            "--tolerance",
+            "2",
+            "--tip-routes",
+        ]
+        with patch("sys.argv", args), redirect_stdout(StringIO()) as output:
+            main()
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["unmatched_reference_tips"], [2])
+        self.assertEqual(result["unmatched_prediction_tips"], [40, 90])
+        self.assertEqual(result["matched_tips"], 1)
+        self.assertEqual(result["routes"][0]["prediction_node"], 10)
+        for other in [["--fork"], ["--route", "1", "10"]]:
+            with (
+                patch("sys.argv", args + other),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                main()
+
+    def test_common_start_ignores_root_placement_and_preserves_tip_pairs(self):
+        self.ref.write_text(FORK, encoding="ascii")
+        self.pred.write_text(
+            "40 3 0 5 0 1 20\n30 3 5 0 0 1 -1\n20 3 0 0 0 1 30\n10 3 -5 0 0 1 20\n",
+            encoding="ascii",
+        )
+        before = score(self.ref, self.pred, 0.5, tip_routes=True)
+        args = [
+            "score_tracing",
+            str(self.ref),
+            str(self.pred),
+            "--tolerance",
+            "0.5",
+            "--tip-routes",
+            "--route-from",
+            "2",
+            "20",
+        ]
+        with patch("sys.argv", args), redirect_stdout(StringIO()) as output:
+            main()
+        after = json.loads(output.getvalue())
+        self.assertLess(before.pop("routes")[-1]["f1"], 1)
+        routes = after.pop("routes")
+        self.assertEqual(before, after)
+        self.assertEqual([row["prediction_node"] for row in routes], [10, 30, 40])
+        for row in routes:
+            self.assertEqual(row["root_distance"], 10)
+            self.assertEqual(row["start_distance"], 0)
+            self.assertEqual(row["reference_length"], 5)
+            self.assertEqual(row["prediction_length"], 5)
+            self.assertEqual(row["f1"], 1)
+
+    def test_routes_from_internal_node_retain_crossing_and_zero_length(self):
+        routes = score(
+            self.ref,
+            self.pred,
+            0.5,
+            routes=[(2, 2), (7, 7), (4, 4), (2, 1)],
+            route_from=(2, 2),
+        )["routes"]
+        self.assertIsNone(routes[0]["f1"])
+        self.assertLess(routes[1]["f1"], 1)
+        self.assertEqual(routes[2]["f1"], 1)
+        self.assertEqual(routes[3]["f1"], 0)
+        self.assertEqual(routes[3]["prediction_length"], 2)
+
+    def test_disconnected_landmark_is_explicitly_unscored(self):
+        self.pred.write_text(crossing(joined=False), encoding="ascii")
+        good, split = score(
+            self.ref,
+            self.pred,
+            0.5,
+            (1, 2, 1),
+            routes=[(1, 1), (8, 8)],
+            route_from=(2, 5),
+        )["routes"]
+        self.assertAlmostEqual(good["start_distance"], 20**0.5)
+        self.assertTrue(good["prediction_connected"])
+        self.assertTrue(split["reference_connected"])
+        self.assertFalse(split["prediction_connected"])
+        self.assertIsNone(split["f1"])
+
+    def test_route_start_validation(self):
+        with self.assertRaisesRegex(ValueError, "prediction"):
+            score(self.ref, self.pred, 1, tip_routes=True, route_from=(1, 99))
+        with self.assertRaisesRegex(ValueError, "requires"):
+            score(self.ref, self.pred, 1, route_from=(1, 1))
+        args = ["score_tracing", str(self.ref), str(self.pred), "--tolerance", "1"]
+        for mode in ([], ["--fork"]):
+            with (
+                patch("sys.argv", args + mode + ["--route-from", "1", "1"]),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                main()
+
+    def test_tip_routes_with_no_matches(self):
+        self.pred.write_text("", encoding="ascii")
+        result = score(self.ref, self.pred, 1, tip_routes=True)
+        self.assertEqual(result["routes"], [])
+        self.assertEqual(result["unmatched_reference_tips"], [1, 4, 7, 8])
+        self.assertEqual(result["unmatched_prediction_tips"], [])
+
+    def test_component_roots_internal_landmarks_and_spacing(self):
+        self.pred.write_text(
+            "90 3 0 0 2 1 30\n10 3 8 0 0 1 -1\n30 3 0 0 1 1 -1\n40 3 0 0 3 1 90\n",
+            encoding="utf-8",
+        )
+        result = score(
+            self.ref, self.pred, 1, (1, 1, 3), routes=[(2, 90), (1, 10), (2, 10)]
+        )
+        route, roots, missing = result["routes"]
+        self.assertEqual((route["reference_root"], route["prediction_root"]), (1, 30))
+        self.assertEqual((route["reference_node"], route["prediction_node"]), (2, 90))
+        self.assertEqual(route["prediction_length"], 3)
+        self.assertEqual(route["reference_length"], 2)
+        self.assertEqual(route["root_distance"], 5)
+        self.assertAlmostEqual(route["node_distance"], 40**0.5)
+        self.assertEqual(route["f1"], 0)
+        self.assertIsNone(roots["f1"])
+        self.assertIsNone(missing["precision"])
+        self.assertEqual(missing["recall"], 0)
+        self.assertEqual(missing["f1"], 0)
+
+    def test_cli_routes_are_repeatable_and_exclude_fork_mode(self):
+        args = ["score_tracing", str(self.ref), str(self.pred), "--tolerance", "1"]
+        args += ["--route", "7", "7", "--route", "4", "4"]
+        with patch("sys.argv", args), redirect_stdout(StringIO()) as output:
+            main()
+        routes = json.loads(output.getvalue())["routes"]
+        self.assertEqual([r["reference_node"] for r in routes], [7, 4])
+        with (
+            patch("sys.argv", args + ["--fork"]),
+            redirect_stderr(StringIO()),
+            self.assertRaises(SystemExit) as error,
+        ):
+            main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_missing_landmark(self):
+        for pair, side in [((90, 2), "reference"), ((2, 90), "prediction")]:
+            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, side):
+                score(self.ref, self.pred, 1, routes=[pair])
 
 
 class ScoreTracingTest(unittest.TestCase):

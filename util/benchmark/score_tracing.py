@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import chain, permutations
 from pathlib import Path
@@ -92,6 +93,28 @@ class Forest:
     def segments(self):
         parent = np.array(self.parents, dtype=int)
         return _segments(self.xyz[parent != -1], self.xyz[parent[parent != -1]])
+
+    def route_parents(self, start):
+        """Orient paths toward a chosen node without changing the SWC."""
+        if start is None:
+            return self.parents
+        # Every node off the start-to-root chain already points toward it.
+        parents = self.parents.copy()
+        previous = -1
+        while start != -1:
+            parents[start] = previous
+            previous, start = start, self.parents[start]
+        return parents
+
+    def root_path(self, index, parents=None):
+        """Follow validated parent links from a landmark to the selected root."""
+        if parents is None:
+            parents = self.parents
+        path = []
+        while index != -1:
+            path.append(index)
+            index = parents[index]
+        return self.xyz[path[::-1]]
 
     def fork(self):
         """Return the junction and three paths from their tips, ignoring orientation."""
@@ -276,13 +299,16 @@ def _pairs(sizes):
     return sum(n * (n - 1) // 2 for n in sizes)
 
 
-def _topology(ref, pred, tolerance):
+def _matched_tips(ref, pred, tolerance):
     nearest = _nearest(ref, pred, tolerance)
     reverse = _nearest(pred, ref, tolerance)
+    return {a: b for a, b in nearest.items() if reverse.get(b) == a}
+
+
+def _topology(ref, pred, matches):
     groups = defaultdict(list)
-    for a, b in nearest.items():
-        if reverse.get(b) == a:
-            groups[ref.components[a], pred.components[b]].append((a, b))
+    for a, b in matches.items():
+        groups[ref.components[a], pred.components[b]].append((a, b))
     ref_counts, pred_counts = Counter(), Counter()
     shared = missing = extra = informative = 0
     for (r, p), group in groups.items():
@@ -382,14 +408,99 @@ def compare_paths(paths, tolerance: float, spacing=(1.0, 1.0, 1.0)):
     }
 
 
-def score(reference: Path, prediction: Path, tolerance: float, spacing=(1.0, 1.0, 1.0)):
+def _routes(ref, pred, pairs, tolerance, route_from):
+    left = {node: i for i, node in enumerate(ref.ids)}
+    right = {node: i for i, node in enumerate(pred.ids)}
+
+    def indices(a, b):
+        if a not in left:
+            raise ValueError(f"Unknown reference SWC node ID {a}")
+        if b not in right:
+            raise ValueError(f"Unknown prediction SWC node ID {b}")
+        return left[a], right[b]
+
+    u, v = indices(*route_from) if route_from is not None else (None, None)
+    reference_parents = ref.route_parents(u)
+    prediction_parents = pred.route_parents(v)
+    result = []
+    for a, b in pairs:
+        i, j = indices(a, b)
+        ri, rj = ref.components[i], pred.components[j]
+        row = {
+            "reference_node": a,
+            "prediction_node": b,
+            "reference_root": ref.ids[ri],
+            "prediction_root": pred.ids[rj],
+            "root_distance": math.dist(ref.xyz[ri], pred.xyz[rj]),
+            "node_distance": math.dist(ref.xyz[i], pred.xyz[j]),
+        }
+        result.append(row)
+        if route_from is not None:
+            row.update(
+                reference_start=ref.ids[u],
+                prediction_start=pred.ids[v],
+                start_distance=math.dist(ref.xyz[u], pred.xyz[v]),
+                reference_connected=ref.components[u] == ri,
+                prediction_connected=pred.components[v] == rj,
+            )
+            if not row["reference_connected"] or not row["prediction_connected"]:
+                # A disconnected destination has no route from this landmark.
+                row.update(
+                    reference_length=None,
+                    prediction_length=None,
+                    precision=None,
+                    recall=None,
+                    f1=None,
+                )
+                continue
+        x = ref.root_path(i, reference_parents)
+        y = pred.root_path(j, prediction_parents)
+        row.update(
+            _geometry(_segments(x[:-1], x[1:]), _segments(y[:-1], y[1:]), tolerance)
+        )
+    return result
+
+
+def score(
+    reference: Path,
+    prediction: Path,
+    tolerance: float,
+    spacing=(1.0, 1.0, 1.0),
+    *,
+    routes: Iterable[tuple[int, int]] = (),
+    tip_routes: bool = False,
+    route_from: tuple[int, int] | None = None,
+):
+    """Compare paths to explicit ID pairs or the topology score's matched tips.
+
+    By default paths start at the component roots. Use route_from to supply
+    corresponding start IDs. Destinations in other components are unscored.
+    A degree-one starting node is itself a tip with a zero-length route.
+    """
     ref, pred, spacing = _read_pair(reference, prediction, tolerance, spacing)
-    return dict(
+    matches = _matched_tips(ref, pred, tolerance)
+    result = dict(
         tolerance=tolerance,
         spacing=spacing.tolist(),
         **_geometry(ref.segments(), pred.segments(), tolerance),
-        **_topology(ref, pred, tolerance),
+        **_topology(ref, pred, matches),
     )
+    pairs = list(routes)
+    if tip_routes:
+        if pairs:
+            raise ValueError("Choose either explicit routes or tip_routes")
+        pairs = sorted((ref.ids[i], pred.ids[j]) for i, j in matches.items())
+        result["unmatched_reference_tips"] = sorted(
+            ref.ids[i] for i in set(ref.tips).difference(matches)
+        )
+        result["unmatched_prediction_tips"] = sorted(
+            pred.ids[j] for j in set(pred.tips).difference(matches.values())
+        )
+    if pairs or tip_routes:
+        result["routes"] = _routes(ref, pred, pairs, tolerance, route_from)
+    elif route_from is not None:
+        raise ValueError("route_from requires explicit routes or tip_routes")
+    return result
 
 
 def score_fork(
@@ -462,12 +573,39 @@ def main():
     parser.add_argument(
         "--spacing", type=float, nargs=3, metavar=("X", "Y", "Z"), default=(1, 1, 1)
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--fork",
         action="store_true",
         help="Compare the three tip-to-junction paths of two isolated forks",
     )
+    mode.add_argument(
+        "--tip-routes",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Compare root paths to mutually unique nearest tips and list unmatched tip IDs",
+    )
+    mode.add_argument(
+        "--route",
+        dest="routes",
+        type=int,
+        nargs=2,
+        metavar=("REFERENCE_ID", "PREDICTION_ID"),
+        action="append",
+        default=argparse.SUPPRESS,
+        help="Also compare root paths to corresponding SWC node IDs. Repeat for more pairs.",
+    )
+    parser.add_argument(
+        "--route-from",
+        type=int,
+        nargs=2,
+        metavar=("REFERENCE_ID", "PREDICTION_ID"),
+        default=argparse.SUPPRESS,
+        help="Start --route or --tip-routes at these SWC nodes instead of the file roots",
+    )
     options = vars(parser.parse_args())
+    if "route_from" in options and not ("routes" in options or "tip_routes" in options):
+        parser.error("--route-from requires --route or --tip-routes")
     measure = score_fork if options.pop("fork") else score
     try:
         print(json.dumps(measure(**options), indent=2, allow_nan=False))

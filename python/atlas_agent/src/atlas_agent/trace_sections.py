@@ -1,4 +1,7 @@
-"""Optional NumPy sampling for read-only inspection of an ordered SWC path."""
+"""Optional NumPy sampling for read-only inspection of SWC paths and trees."""
+
+from collections import defaultdict
+from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -139,14 +142,19 @@ def trace_edge_minima(
     volume, points, origin = _path_inputs(volume_zyx, points_xyz, origin_xyz)
     if len(points) < 2:
         raise ValueError("points_xyz must contain at least two points")
-    values = np.full(len(points) - 1, np.nan)
-    xyz = np.full((len(values), 3), np.nan)
     local = points - origin
+    return _edge_minima(volume, local[:-1], local[1:], origin)
+
+
+def _edge_minima(volume, start, end, origin):
+    values = np.full(len(start), np.nan)
+    xyz = np.full((len(values), 3), np.nan)
     last = np.array(volume.shape[::-1]) - 1
-    inside = np.all((local >= 0) & (local <= last), axis=1)
-    edges = np.flatnonzero(inside[:-1] & inside[1:])
+    edges = np.flatnonzero(
+        np.all((start >= 0) & (start <= last) & (end >= 0) & (end <= last), axis=1)
+    )
     if edges.size:
-        cells = [_cell_breaks(local[i], local[i + 1]) for i in edges]
+        cells = [_cell_breaks(start[i], end[i]) for i in edges]
         lo = np.vstack([cell[:-1] for cell in cells])
         hi = np.vstack([cell[1:] for cell in cells])
         low, pos = _cell_minima(volume, lo, hi)
@@ -159,6 +167,97 @@ def trace_edge_minima(
                 xyz[i] = pos[j] + origin
             offset = stop
     return values, xyz
+
+
+@dataclass(frozen=True)
+class WeakTraceRegion:
+    """Indices refer to the supplied edge and point arrays, not SWC IDs."""
+
+    edge_indices: tuple[int, ...]
+    anchor_indices: tuple[int, ...]
+    weakest_edge: int
+    minimum: float
+    minimum_xyz: tuple[float, float, float]
+
+
+def find_weak_trace_regions(
+    volume_zyx: np.ndarray,
+    points_xyz: ArrayLike,
+    edges: ArrayLike,
+    *,
+    origin_xyz: ArrayLike,
+    threshold: float,
+) -> list[WeakTraceRegion]:
+    """Group edges dipping below a raw intensity through shared dim nodes.
+
+    Each row of edges is a pair of zero-based indices into points_xyz. Each
+    edge is a review unit, even if it crosses multiple dips. Edges sharing
+    a node at or above threshold stop there and report it as an anchor.
+    A region can have any number of anchors, including none. All requested
+    edges must have complete signal. Values within interpolation roundoff
+    of the threshold count as reaching it. This check makes no edits.
+    """
+    volume, points, origin = _path_inputs(volume_zyx, points_xyz, origin_xyz)
+    level = np.asarray(threshold)
+    if level.ndim or level.dtype.kind not in "iuf" or not np.isfinite(level):
+        raise ValueError("threshold must be a finite real number")
+    links = np.asarray(edges)
+    if links.shape in ((0,), (0, 2)):
+        return []
+    if (
+        links.ndim != 2
+        or links.shape[1] != 2
+        or links.dtype.kind not in "iu"
+        or np.any(links < 0)
+        or np.any(links >= len(points))
+    ):
+        raise ValueError("edges must contain pairs of valid point indices")
+
+    local = points - origin
+    values, xyz = _edge_minima(volume, local[links[:, 0]], local[links[:, 1]], origin)
+    if not np.isfinite(values).all():
+        raise ValueError("All edges need finite signal inside the volume")
+
+    # Apply the same small allowance as inspect_trace_connection. Otherwise
+    # even a constant-intensity diagonal can register a dip of one ulp.
+    cutoff = float(level) - 16 * np.finfo(float).eps * abs(float(level))
+    dim = _trilinear(volume, local) < cutoff
+    weak = np.flatnonzero(values < cutoff).tolist()
+    incident = defaultdict(list)
+    for i in weak:
+        for node in links[i]:
+            if dim[node]:
+                incident[node].append(i)
+
+    regions = []
+    unseen = set(weak)
+    for first in weak:
+        if first not in unseen:
+            continue
+        unseen.remove(first)
+        group = [first]
+        anchors = set()
+        for i in group:
+            for node in links[i]:
+                if not dim[node]:
+                    anchors.add(int(node))
+                    continue
+                for j in incident.pop(node, ()):
+                    if j in unseen:
+                        unseen.remove(j)
+                        group.append(j)
+        group.sort()
+        lowest = min(group, key=values.__getitem__)
+        regions.append(
+            WeakTraceRegion(
+                tuple(group),
+                tuple(sorted(anchors)),
+                lowest,
+                float(values[lowest]),
+                tuple(map(float, xyz[lowest])),
+            )
+        )
+    return regions
 
 
 def _section_inputs(volume_zyx, points_xyz, origin_xyz, spacing_xyz, half_width, step):

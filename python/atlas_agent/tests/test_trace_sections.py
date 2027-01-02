@@ -6,7 +6,11 @@ except ModuleNotFoundError:
     np = None
 else:
     from atlas_agent.scene_rpc import TraceVoxelBlock
-    from atlas_agent.trace_sections import sample_trace_sections, trace_edge_minima
+    from atlas_agent.trace_sections import (
+        find_weak_trace_regions,
+        sample_trace_sections,
+        trace_edge_minima,
+    )
 
 
 @unittest.skipIf(np is None, "Trace sections require NumPy")
@@ -67,6 +71,68 @@ class TraceSectionsTest(unittest.TestCase):
         self.assertTrue((values <= dense + 1e-12).all())
         self.assertTrue((dense - values <= (8 + 6 + 5) / 20000).all())
         np.testing.assert_allclose(_trilinear(volume, xyz), values)
+
+    def test_weak_edges_meet_only_at_a_dim_node(self):
+        # The two dips share a bright node exactly at threshold. A third
+        # branch meets the left dip at a dim fork, even with reversed links.
+        image = np.array([[[90, 10, 50, 5, 85], [80, 70, 80, 80, 80]]])
+        points = [[10, 20, 1], [11, 20, 1], [12, 20, 1], [14, 20, 1], [11, 21, 1]]
+        edges = [(1, 0), (2, 3), (2, 1), (4, 1)]
+        left, right = find_weak_trace_regions(
+            image, points, edges, origin_xyz=(10, 20, 1), threshold=50
+        )
+        self.assertEqual(left.edge_indices, (0, 2, 3))
+        self.assertEqual(left.anchor_indices, (0, 2, 4))
+        self.assertEqual(left.minimum, 10)
+        self.assertEqual(right.edge_indices, (1,))
+        self.assertEqual(right.anchor_indices, (2, 3))
+        self.assertEqual(right.minimum_xyz, (13, 20, 1))
+        self.assertEqual(right.minimum, 5)
+
+    def test_disconnected_overlapping_paths_and_unanchored_tails(self):
+        image = np.array([[[30, 8, 3]]])
+        points = [[0, 0, 0], [1, 0, 0], [2, 0, 0], [1, 0, 0]]
+        tail, isolated = find_weak_trace_regions(
+            image, points, [(0, 1), (1, 2), (3, 3)], origin_xyz=(0, 0, 0), threshold=10
+        )
+        self.assertEqual(tail.edge_indices, (0, 1))
+        self.assertEqual(tail.anchor_indices, (0,))
+        self.assertEqual(tail.weakest_edge, 1)
+        self.assertEqual(isolated.edge_indices, (2,))
+        self.assertEqual(isolated.anchor_indices, ())
+
+    def test_threshold_plateau_is_not_a_gap(self):
+        # The interpolant 2 + 13(x+y) equals 15 along this diagonal.
+        for a, b in [(0, 1), (1, 0)]:
+            image = np.array([[[2, 15], [15, 28]]], dtype=float)
+            args = (image, [[1, 0, 0], [0, 1, 0]], [(a, b)])
+            self.assertEqual(
+                find_weak_trace_regions(*args, origin_xyz=(0, 0, 0), threshold=15), []
+            )
+            image[0, 0, 0] -= 1e-8
+            (dip,) = find_weak_trace_regions(*args, origin_xyz=(0, 0, 0), threshold=15)
+            self.assertEqual(dip.anchor_indices, (0, 1))
+            self.assertAlmostEqual(dip.minimum, 15 - 2.5e-9, places=12)
+
+    def test_weak_region_requires_observed_edges(self):
+        def scan(edges, threshold=10):
+            return find_weak_trace_regions(
+                np.array([[[10, 20, np.nan]]]),
+                [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
+                edges,
+                origin_xyz=[0, 0, 0],
+                threshold=threshold,
+            )
+
+        self.assertEqual(scan([]), [])
+        self.assertEqual(scan(np.empty((0, 2))), [])
+        self.assertEqual(scan([(1, 0)]), [])
+        for edges in [[(0, 2)], [(1, 3)], [(1, -1)], [(1, 4)], [(0.1, 1)], [1, 0]]:
+            with self.subTest(edges=edges), self.assertRaises(ValueError):
+                scan(edges)
+        for t in (np.nan, np.inf, [10], True):
+            with self.subTest(t=t), self.assertRaises(ValueError):
+                scan([], t)
 
     def test_oblique_sections_in_anisotropic_voxels(self):
         # Trilinear interpolation reproduces this field at every fractional XYZ.

@@ -112,7 +112,7 @@ Tracing (Seeded + Auto)
   - “Interactive Tracing” (2D + 3D): section 5.7
   - “Automatic Tracing and Background Tasks”: section 5.8
 - Keep references out of candidate generation during tracing benchmarks. Review connectivity,
-  branch placement and widths separately using the [tracing evaluation protocol](TRACING_ROADMAP.md#branches-with-different-terminal-extents).
+  branch placement and widths separately using the [tracing evaluation protocol](TRACING_STUDIES.md#branches-with-different-terminal-extents).
 - Core tracing algorithms are implemented in `src/img/` and integrated into the app UI in `src/atlas/`.
 
 Linear Assignment Solver
@@ -353,7 +353,7 @@ and builds a sparse index. Each restart needs the preceding value because differ
 span rows, planes and channels. Workers share checkpoints and keep independent read buffers.
 Keep [Vaa3D project import](USER_GUIDE.md#42-images) explicit because Bio-Formats also uses
 `.ano`. Resolve links relative to the project and preserve SWC coordinates in source voxels.
-See the [tracing roadmap](TRACING_ROADMAP.md) for validation and evaluation.
+See the [Vaa3D import checks](TRACING_STUDIES.md#1-image-and-project-import-verified) and [tracing roadmap](TRACING_ROADMAP.md).
 
 ### Native CZI mosaics
 
