@@ -106,6 +106,22 @@ def find_trace_exits(
     A patch touching a block face may be incomplete. Missing context can
     also hide exits entirely. A peak suggests a trial, never a parent.
     """
+    exits, _ = _scan_trace_exits(
+        volume_zyx,
+        paths_xyzr,
+        origin_xyz=origin_xyz,
+        spacing_xyz=spacing_xyz,
+        threshold=threshold,
+        offset=offset,
+        width=width,
+    )
+    return exits
+
+
+def _scan_trace_exits(
+    volume_zyx, paths_xyzr, *, origin_xyz, spacing_xyz, threshold, offset, width
+) -> tuple[list[TraceExit], int]:
+    """Also count qualifying voxels inside the original paths, before dilation."""
     volume = np.asarray(volume_zyx)
     if volume.ndim != 3 or not volume.size or volume.dtype.kind not in "iuf":
         raise ValueError("volume_zyx must be a nonempty real numeric 3D array")
@@ -123,16 +139,26 @@ def find_trace_exits(
     if offset < 0 or width <= 0 or not np.isfinite(reach):
         raise ValueError("Require offset >= 0, width > 0 and finite reach")
 
-    foreground = np.isfinite(volume) & (volume >= threshold)
+    foreground = volume >= threshold
+    if volume.dtype.kind == "f":
+        foreground &= np.isfinite(volume)
     core, inner, outer = _path_masks(
         foreground, paths_xyzr, origin, spacing, float(offset), reach
     )
+    # Release full-volume masks before allocating the integer labels.
+    del foreground
+    supported = int(np.count_nonzero(core))
+    if not supported:
+        return [], 0
     inside = ndimage.binary_propagation(core, mask=inner)
+    del core
     band = outer & ~inner
+    del outer, inner
     # Require face connectivity before grouping. A diagonal neighbor alone
     # must never promote a disconnected bright fiber to a seed.
     contact = band & ndimage.binary_dilation(inside)
     reached = ndimage.binary_propagation(contact, mask=band)
+    del inside, contact, band
     labels, _ = ndimage.label(reached, structure=np.ones((3, 3, 3), bool))
     exits = []
     for i, box in enumerate(ndimage.find_objects(labels), 1):
@@ -151,4 +177,4 @@ def find_trace_exits(
                 boundary,
             )
         )
-    return sorted(exits, key=lambda peak: (-peak.intensity, peak.xyz[::-1]))
+    return sorted(exits, key=lambda peak: (-peak.intensity, peak.xyz[::-1])), supported

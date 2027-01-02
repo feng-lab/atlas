@@ -65,7 +65,7 @@ Key References
 - Image Paging & Progressive Rendering: [Atlas_Image_Paging_and_Progressive_Rendering.md](Atlas_Image_Paging_and_Progressive_Rendering.md)
 - [Vulkan rendering roadmap](VULKAN_RENDERING_ROADMAP.md) tracks the next correctness, performance and architecture changes and how to verify each one.
 - Vulkan Multi-Device Rendering Design: [VULKAN_MULTI_GPU_DESIGN.md](VULKAN_MULTI_GPU_DESIGN.md)
-- Agents Overview and Tools: [AGENTS_GUIDE.md](AGENTS_GUIDE.md)
+- [Agent tools](AGENTS_GUIDE.md) and [migration to portable skills](AGENT_ROADMAP.md)
 
 Volume Ray Setup
 
@@ -182,6 +182,9 @@ Entry Points
     (`src/img/zneutubetraceinteractive.*`).
   - Take the GUI host snapshot when tracing starts. Apply the result only while the source and writable
     host revision still match and the task has not been cancelled.
+  - Share the tracing implementation between the [standalone skill](../.agents/skills/atlas-tracing/SKILL.md)
+    and [Python tools](../python/atlas_agent/README.md#trace-neurons-with-an-existing-agent).
+    Keep inspection of saved projects independent of chat clients, model credentials and the running GUI.
   - Keep durable SWC checkpoints, evidence and review decisions in the
     [Python tracing session](../python/atlas_agent/README.md#persistent-tracing-sessions).
     Treat live object IDs, revisions and proposal tokens as local to the running server.

@@ -47,6 +47,13 @@ class TracingSessionTest(unittest.TestCase):
             self.project, client=self.client, image=self.image, soma=(1, 2, 3), radius=2
         )
 
+    def test_full_volume_rechecks_native_metadata(self):
+        saved = TracingSession.open(self.project)
+        block = self.client.trace_voxels.return_value
+        block.spacing = (1, 1, 1)
+        with self.assertRaisesRegex(ValueError, "metadata changed"):
+            saved.read_volume(self.client)
+
     def checkpoint_edit(self):
         edited = deepcopy(self.tree)
         edited.state.version.revision = "t/2"

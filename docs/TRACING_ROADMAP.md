@@ -12,6 +12,8 @@ both alternatives. Record unresolved choices. Give agents room to test many
 seeds and edits. Measure computation and reviewer effort separately and
 prioritize reconstruction quality.
 
+See the [agent roadmap](AGENT_ROADMAP.md) for host integration and migration.
+
 ## Starting point
 
 Atlas already supports [live tracing from Python](../python/atlas_agent/README.md#live-tracing-from-python).
@@ -26,6 +28,14 @@ inspection. After an Atlas restart, the two [Gold166 development trees](TRACING_
 reopened with identical geometry and topology. Both an independent trial
 and a trial with a host were replayed and accepted on private trees.
 The original whole-cell reconstructions still required study-specific scripts.
+
+The [portable tracing skill](../.agents/skills/atlas-tracing/SKILL.md)
+gives a local agent the same Python workflow without requiring an Atlas chat
+account or an Atlas-specific model provider. Saved projects support whole-tree
+topology inspection and an interactive centerline map. The [whole-tree review trial](TRACING_STUDIES.md#blind-synthetic-trial-and-full-volume-review)
+checked missing branches and terminal signal. A fresh agent recovered the
+synthetic fork while avoiding a brighter crossing at another depth. It still
+wrote image-specific analysis code.
 
 ## Implementation priorities
 
@@ -44,9 +54,9 @@ The original whole-cell reconstructions still required study-specific scripts.
    [slice15](TRACING_STUDIES.md#whole-neuron-study-on-slice15) and the
    [reversed Gold166 attachment](TRACING_STUDIES.md#whole-neuron-study-on-gold166)
    without supplying disputed coordinates, node IDs or a human reference.
-3. **Make the workflow available to a new agent.** Document the Python
-   operations and expose them through agent tools and the CLI. Keep human
-   review and correction available in Atlas.
+3. **Simplify handoff and review.** Let someone start with a target in Atlas
+   and resume with a fresh agent. Keep human review and correction available
+   in Atlas.
    **Check** that a fresh agent can start from an image and a target marker,
    hand off a project and deliver a reviewed SWC with the remaining questions
    using only the documented workflow.

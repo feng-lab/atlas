@@ -2,7 +2,62 @@
 
 `atlas-agent` is a CLI that connects to a running Atlas instance over gRPC and lets you control it via an LLM-powered streaming tool loop (OpenAI Responses API + tool-calling).
 
-## Requirements
+## Trace neurons with an existing agent
+
+[Atlas Tracing](../../.agents/skills/atlas-tracing/SKILL.md) is a standalone
+skill for a local agent with file and command access. It can inspect saved
+projects, prepare a visual review, and use Atlas for live tracing. The skill
+runs locally without a model account. For natural-language tasks, sign in
+or supply an API key in the agent you use. Keep credentials out of prompts,
+skills and project files. The agent can send tool results and images to its
+model provider. Check your data sharing requirements before using real images.
+
+For example, ask your agent to **open the saved project, compare the two full
+trees, show the unresolved attachments and export a map of the reviewed tree**.
+For live work, start Atlas and identify the image and target neuron.
+
+A repository checkout includes the skill. To distribute it separately, run
+`python util/build_tracing_skill.py atlas-tracing.zip` from the repository root.
+Extract the entire `atlas-tracing` folder into the host's skills directory.
+The ZIP contains the tracing modules and instructions. Saved-project operations
+need only Python 3.12+. The [live workflow](../../.agents/skills/atlas-tracing/references/live.md)
+covers dependencies and numerical tools.
+
+### Choose an agent
+
+- [Codex](https://learn.chatgpt.com/docs/auth) supports local work with
+  ChatGPT sign-in or an OpenAI API key.
+- For other providers, [OpenCode](https://opencode.ai/docs/providers/)
+  supports provider credentials and custom endpoints. Use `/connect` to
+  configure the provider and `/models` to select a model.
+
+Both can discover `.agents/skills/atlas-tracing/SKILL.md` in a trusted
+project. Open the project in the agent and allow the local operations you
+need. Check that the selected model can call tools and interpret results.
+For visual review it should also accept images. Test with a non-sensitive
+example before relying on a new model.
+
+### Local commands
+
+If using this Python package, `atlas-trace` exposes the same commands as
+the skill's `scripts/atlas_trace.py`. Both `start` and `support` contact a
+running Atlas. Other commands work offline.
+Each command returns JSON. The following example selects a saved working copy.
+
+```sh
+atlas-trace status PROJECT
+atlas-trace inspect PROJECT --branch Reviewed --summary
+atlas-trace report PROJECT trace.html --branch Reviewed
+```
+
+The local HTML map includes centerlines and radii. Select a node to see its
+route to the root. Use the source image to judge biological connectivity.
+Use [whole-tree image review](../../.agents/skills/atlas-tracing/references/live.md#check-the-complete-arbor-against-the-source)
+to inspect possible missing branches and terminal profiles. Install the
+`tracing` extra for numerical analysis. See [persistent tracing sessions](#persistent-tracing-sessions)
+for iterative work and the [agent roadmap](../../docs/AGENT_ROADMAP.md) for migration plans.
+
+## Chat client requirements
 
 - Python 3.12+
 - Atlas is controlled via a local gRPC server at `localhost:50051`
@@ -83,7 +138,10 @@ including the parent at the original revision. `snapshot(snapshot_id)` and
 `export(path, snapshot_id=...)` also work on earlier revisions. Each path in
 the saved tree ends at a fork or tip. An isolated root yields one point.
 
-Reconnect with the same source file on the Atlas machine. Atlas creates
+Reconnect with the same source file on the Atlas machine. If it moved, use
+`saved.connect(client, image=new_path)` to verify it and use that location for
+this session. `SceneClient(launch_if_missing=False)` requires an already
+running Atlas. Reconnecting creates
 a new private tree with fresh live IDs and an empty undo history. The project
 keeps saved checkpoints. If a connection or disk write fails during an edit,
 inspect the live tree and the last checkpoint before retrying.
@@ -701,7 +759,8 @@ Keep it private when the source data are sensitive.
 
 ## Configuration
 
-The agent requires an OpenAI-compatible API key:
+The following settings apply only to the built-in `atlas-agent` chat loop.
+The standalone tracing skill and `atlas-trace` do not read them.
 
 - `OPENAI_API_KEY` (required)
 - `OPENAI_BASE_URL` (optional) if you use a non-default endpoint (OpenAI-compatible providers)

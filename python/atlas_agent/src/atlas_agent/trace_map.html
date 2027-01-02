@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas · Neuron map</title>
+<style>
+  * {box-sizing:border-box}
+  body {margin:0; background:#101721; color:#e6eff9; font:14px/1.45 system-ui,sans-serif; color-scheme:dark}
+  main {max-width:1600px; margin:auto; padding:24px}
+  header, nav, footer, .row {display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:12px}
+  h1 {font-size:23px; letter-spacing:-.025em; margin:4px 0; overflow-wrap:anywhere}
+  small {text-transform:uppercase; letter-spacing:.15em; font-weight:650; color:#8baac7}
+  #stats {display:flex; gap:22px; flex-wrap:wrap; font-variant-numeric:tabular-nums}
+  #stats b {display:block; font-weight:550; font-size:19px; color:#e8f1ff}
+  #stats, p, footer, label {color:#a8bcd1; font-size:13px}
+  section {border:1px solid #344456; border-radius:12px; overflow:hidden; background:#0a1018; margin:20px 0 12px}
+  nav {padding:12px 16px; border-bottom:1px solid #263447; background:#152131}
+  button, select {cursor:pointer; font:inherit; background:#1a2a3e; border:1px solid #39506a; color:inherit; border-radius:6px; padding:5px 11px}
+  button:hover, select:hover {border-color:#86dcd7}
+  button[aria-pressed=true] {background:#bdece7; border-color:#bdece7; color:#101f2e}
+  canvas {display:block; width:100%; height:clamp(330px,65vh,1100px); touch-action:none; cursor:crosshair}
+  .row {gap:6px}
+  .detail {padding:13px 16px; background:#152131; color:#d6e5f5; font-variant-numeric:tabular-nums; overflow-wrap:anywhere}
+  footer {gap:8px}
+  p {margin:0}
+  @media (max-width:600px) {main{padding:14px} #stats{gap:14px} nav{padding:10px} canvas{height:50vh}}
+</style>
+<main>
+  <header>
+    <div><small id="snapshot"></small><h1 id="name"></h1></div>
+    <div id="stats"></div>
+  </header>
+  <section>
+    <nav>
+      <div class="row" id="planes"><button>XY</button><button>XZ</button><button>YZ</button></div>
+      <div class="row">
+        <label for="markers">Show</label>
+        <select id="markers"><option value="forks">Forks</option><option value="tips">Tips</option><option value="roots">Roots</option><option value="none">Tree only</option></select>
+        <button id="prev" aria-label="Previous landmark">←</button><button id="next" aria-label="Next landmark">→</button>
+      </div>
+      <div class="row"><button id="out" aria-label="Zoom out">−</button><button id="in" aria-label="Zoom in">+</button><button id="fit">Fit</button></div>
+    </nav>
+    <canvas aria-label="Projected neuron. Select a node to highlight the path to its root."></canvas>
+    <div class="detail" id="info" aria-live="polite"></div>
+  </section>
+  <footer><p>Drag to pan · Scroll to zoom · Click a node to follow its path to the root</p>
+    <p id="spacing"></p></footer>
+</main>
+<script>
+"use strict";
+const data = /*ATLAS_TRACE*/;
+const {xyzr, parents, summary} = data, spacing = summary.spacing_xyz;
+const $ = id => document.getElementById(id);
+$("snapshot").textContent = "Atlas  /  Neuron map    ·    Snapshot " + data.snapshot_id;
+$("name").textContent = data.branch;
+const fmt = n => n.toLocaleString("en-US", {maximumSignificantDigits: 6, useGrouping: false});
+for (const [key,label] of [["node_count","Nodes"],["root_count","Roots"],["fork_count","Forks"],["tip_count","Tips"],["path_count","Paths"]]) {
+  const item = document.createElement("div"), value = document.createElement("b");
+  value.textContent = summary[key].toLocaleString("en-US");
+  item.append(value,label); $("stats").append(item);
+}
+$("spacing").textContent = "XYZ spacing  " + spacing.map(fmt).join(" × ") + "   ·   Centerlines only";
+const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d");
+const planes = [...$("planes").children];
+let axes = [0,1], zoom, dx, dy, selected = null, pan = null;
+const physical = xyzr.map(p => spacing.map((s,k) => p[k] * s));
+function point(i) {
+  return [dx + physical[i][axes[0]] * zoom, dy + physical[i][axes[1]] * zoom];
+}
+function fit() {
+  const {min,max} = summary.bounds_xyz;
+  const [w,h] = [canvas.clientWidth, canvas.clientHeight];
+  const size = axes.map(k => (max[k]-min[k])*spacing[k]);
+  zoom = size.every(v => v===0) ? 1 : Math.min((w-60)/size[0], (h-60)/size[1]);
+  [dx,dy] = axes.map((k,j) => ([w,h][j] - (min[k]+max[k])*spacing[k]*zoom)/2);
+  draw();
+}
+function dot(i,r,color) {
+  ctx.beginPath(); ctx.arc(...point(i),r,0,Math.PI*2); ctx.fillStyle=color;ctx.fill();
+}
+function draw() {
+  ctx.clearRect(0,0,canvas.clientWidth,canvas.clientHeight);
+  ctx.strokeStyle="#87aeca";ctx.lineWidth=1.25;ctx.beginPath();
+  parents.forEach((p,i) => {if(p!==null){ctx.moveTo(...point(p));ctx.lineTo(...point(i));}});
+  ctx.stroke();
+  const marks = data[$("markers").value] || [];
+  for(const i of marks) dot(i,3.4,"#58e0ce");
+  for(const i of data.roots) dot(i,5,"#f7bf62");
+  if(selected===null){
+    $("info").textContent = "Total length  " + fmt(summary.total_length) + " spacing units    ·    Gold marks each component root";
+    return;
+  }
+  let root = selected, length = 0;
+  ctx.beginPath();ctx.moveTo(...point(root));
+  while(parents[root]!==null) {
+    const p = parents[root];
+    length += Math.hypot(...spacing.map((s,k) => s*(xyzr[root][k]-xyzr[p][k])));
+    root=p;ctx.lineTo(...point(root));
+  }
+  ctx.strokeStyle="#ffbb60";ctx.lineWidth=2.7;ctx.stroke();
+  dot(selected,6,"#fff");dot(selected,3.5,"#e1643e");
+  const p=xyzr[selected];
+  $("info").textContent = "Node " + selected + "   ·   XYZ (" + p.slice(0,3).map(fmt).join(", ") +
+    ")   ·   Radius " + fmt(p[3]) + " XY voxels   ·   To root " + root + "   ·   " + fmt(length) + " spacing units";
+}
+function focusMark(direction) {
+  const marks=data[$("markers").value];
+  if(!marks?.length) return;
+  const k=marks.indexOf(selected);
+  selected=marks[k<0 ? (direction>0 ? 0 : marks.length-1) : (k+direction+marks.length)%marks.length];
+  const [x,y]=point(selected);
+  if(x<10 || y<10 || x>canvas.clientWidth-10 || y>canvas.clientHeight-10){
+    dx+=canvas.clientWidth/2-x;dy+=canvas.clientHeight/2-y;
+  }
+  draw();
+}
+function markers() {
+  $("prev").disabled=$("next").disabled=!data[$("markers").value]?.length;
+  selected=null;draw();
+}
+planes.forEach(button=>button.onclick=()=>{
+  for(const b of planes) b.setAttribute("aria-pressed",String(b===button));
+  axes=[...button.textContent].map(a=>"XYZ".indexOf(a));fit();
+});
+$("markers").onchange=markers;$("prev").onclick=()=>focusMark(-1);$("next").onclick=()=>focusMark(1);
+function scale(f,x=canvas.clientWidth/2,y=canvas.clientHeight/2) {
+  zoom*=f;dx=x+(dx-x)*f;dy=y+(dy-y)*f;draw();
+}
+$("in").onclick=()=>scale(1.4);$("out").onclick=()=>scale(1/1.4);
+$("fit").onclick=()=>{selected=null;fit();};
+canvas.onwheel=e=>{e.preventDefault();scale(e.deltaY<0?1.15:1/1.15,e.offsetX,e.offsetY);};
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);pan=[e.clientX,e.clientY,dx,dy];};
+canvas.onpointermove=e=>{if(pan){dx=pan[2]+e.clientX-pan[0];dy=pan[3]+e.clientY-pan[1];draw();}};
+canvas.onpointercancel=()=>{pan=null;};
+canvas.onpointerup=e=>{
+  if(!pan)return;
+  const moved=Math.hypot(e.clientX-pan[0],e.clientY-pan[1]);pan=null;
+  if(moved>4)return;
+  let best=12;selected=null;
+  xyzr.forEach((_,i)=>{
+    const [x,y]=point(i),distance=Math.hypot(x-e.offsetX,y-e.offsetY);
+    if(distance<best){best=distance;selected=i;}
+  });draw();
+};
+new ResizeObserver(()=>{
+  const ratio=window.devicePixelRatio||1;
+  canvas.width=Math.round(canvas.clientWidth*ratio);canvas.height=Math.round(canvas.clientHeight*ratio);
+  ctx.setTransform(ratio,0,0,ratio,0,0);fit();
+}).observe(canvas);
+if (!data.forks.length) $("markers").value=data.tips.length?"tips":"roots";
+planes[0].click();markers();
+</script>
+</html>

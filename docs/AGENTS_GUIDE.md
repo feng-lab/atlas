@@ -1,6 +1,11 @@
 Atlas Agents Guide
 
-This guide includes:
+For neuron tracing, use the [standalone skill](../python/atlas_agent/README.md#trace-neurons-with-an-existing-agent)
+with a local agent. The agent manages the model and credentials. Saved-project
+commands also work without a model. See the [agent roadmap](AGENT_ROADMAP.md)
+for the transition to portable skills.
+
+This guide covers the built-in scene and animation chat client, including
 - System overview and concepts
 - Tooling stability contract
 - Tooling reference (strict inputs)

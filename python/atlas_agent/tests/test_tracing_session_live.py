@@ -4,7 +4,6 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 import grpc
 from atlas_agent.scene_rpc import SceneClient, export_trace_swc
@@ -21,11 +20,7 @@ else:
 )
 class LiveTracingSessionTest(unittest.TestCase):
     def start_session(self):
-        # Never launch the user's regular Atlas on connection failure.
-        with patch(
-            "atlas_agent.scene_rpc._resolve_install_dir_for_launch", return_value=None
-        ):
-            client = SceneClient(address="127.0.0.1:50051")
+        client = SceneClient(address="127.0.0.1:50051", launch_if_missing=False)
         self.addCleanup(client._tmpdir.cleanup)
         self.addCleanup(client._channel.close)
         self.assertFalse(
@@ -164,3 +159,19 @@ class LiveTracingSessionTest(unittest.TestCase):
         self.assertEqual(len(competing.tree().nodes), 1)
         self.assertEqual(TracingSession.open(project).snapshot(), main.snapshot())
         self.assertEqual(len(main.decisions()), 1)
+
+    def test_relocated_image_verified_without_changing_project_path(self):
+        client, work, project, main, owned = self.start_session()
+        original = Path(main.config["image"])
+        moved = work / "other.v3draw"
+        moved.write_bytes(b"unrelated")
+        session = TracingSession.open(project)
+        with self.assertRaises(ValueError):
+            session.connect(client, image=moved)
+        moved.write_bytes(original.read_bytes())
+        session.connect(client, image=moved)
+        owned.extend([session.source["image_id"], session.version.tree_id])
+        self.assertNotEqual(session.source["image_id"], main.source["image_id"])
+        self.assertEqual(session.tree().nodes, main.tree().nodes)
+        self.assertEqual(Path(session.config["image"]), moved.resolve())
+        self.assertEqual(TracingSession.open(project).config, main.config)

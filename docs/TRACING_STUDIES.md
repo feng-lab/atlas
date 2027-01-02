@@ -9,6 +9,7 @@ for the reusable workflow and its acceptance criteria.
 - [Comparing branches with different terminal extents](#branches-with-different-terminal-extents)
 - [Whole-neuron reconstructions on slice15](#whole-neuron-study-on-slice15)
 - [Independent whole-neuron reconstructions on Gold166](#whole-neuron-study-on-gold166)
+- [Blind synthetic trial and full-volume review](#blind-synthetic-trial-and-full-volume-review)
 
 ## Starting point
 
@@ -882,3 +883,33 @@ centerline F1 between versions at 0.4 µm. All 58 matched tip routes still
 agreed at 1 µm because the disputed tip itself was unmatched. Inspect
 unmatched tips from both trees and compare paths from shared interior
 points. Keep these checks separate from decisions about the soma.
+
+## Blind synthetic trial and full-volume review
+
+A fresh agent received the packaged tracing skill, a synthetic stack,
+the soma location and approximate radius, and voxel spacing. The expected
+arbor and scoring code stayed outside the workspace until the SWC and
+snapshot were frozen. The agent inspected projections and raw signal,
+tried native seed fits and retained both the partial and complete native
+alternatives. It used custom Python for component analysis, profile fitting
+and guided placement on the regular shafts.
+
+The export matched the saved project byte for byte. Its trunk, fork and
+two tips had the intended connectivity and positions. Each traced path
+projected monotonically along its intended segment and the largest deviation
+was below 1e-12 voxel. Shaft radii matched the synthetic half-height widths.
+A brighter fiber crossing in projection stayed separate. Whole-tree review
+found a single exit on the partial native tree at the omitted arm. Three
+unclipped passes over the final tree found none. This controlled case tests
+the workflow. The straight segments and smooth profiles make it unusually
+easy to fit. Independent API-host and human comparisons remain open.
+
+On the existing Gold166 091202c2 development reconstruction, the same review
+covered all 10,051 nodes and 59 tips. A band from 0.3 to 0.6 µm beyond the
+traced surface returned 2,264 connected patches at raw signal 40 and 281 at
+100. Patches include signal from neighboring structures and thick shafts.
+Fourteen terminal profiles left the source on at least one outward sample
+through 2.4 µm. One inward profile reached a junction before the full
+distance. Keep those missing samples distinct from measured background.
+These runs evaluated image support for an existing trace. They did not
+reconstruct this cell anew.

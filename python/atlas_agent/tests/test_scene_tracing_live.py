@@ -9,7 +9,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 import grpc
 from atlas_agent.scene_rpc import SceneClient, export_trace_swc
@@ -150,11 +149,7 @@ class LiveTracingTest(unittest.TestCase):
         self.assertEqual(superseded.exception.code(), grpc.StatusCode.ABORTED)
 
     def load_fixture(self, write):
-        # Prevent SceneClient from launching a regular user session on connection failure.
-        with patch(
-            "atlas_agent.scene_rpc._resolve_install_dir_for_launch", return_value=None
-        ):
-            client = SceneClient(address="127.0.0.1:50051")
+        client = SceneClient(address="127.0.0.1:50051", launch_if_missing=False)
         self.addCleanup(client._tmpdir.cleanup)
         self.addCleanup(client._channel.close)
         self.assertFalse(

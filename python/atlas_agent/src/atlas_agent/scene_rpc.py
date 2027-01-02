@@ -422,6 +422,7 @@ class SceneClient:
     # When true, validate user-supplied parameter values against the server's
     # JSON Schemas before sending them over RPC.
     strict_schema_validation: bool = True
+    launch_if_missing: bool = field(default=True, kw_only=True)
     _tmpdir: Any = None
     _pb2: Any = None
     _pb2_grpc: Any = None
@@ -452,6 +453,9 @@ class SceneClient:
         detected = _try_get_atlas_dir_from_rpc(
             self._channel, timeout_sec=DEFAULT_RPC_BOOTSTRAP_TIMEOUT_SEC
         )
+        if not detected and not self.launch_if_missing:
+            self._channel.close()
+            raise RuntimeError(f"No running Atlas RPC server at {self.address}")
         if not detected:
             install = _resolve_install_dir_for_launch(atlas_dir_hint=self.atlas_dir)
             if install is None:

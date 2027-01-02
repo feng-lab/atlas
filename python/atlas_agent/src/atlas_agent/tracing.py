@@ -11,10 +11,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
-from google.protobuf.json_format import MessageToDict
-
-from .scene_rpc import SceneClient, trace_swc_text
+if TYPE_CHECKING:
+    from .scene_rpc import SceneClient
 
 _SCHEMA = """
 CREATE TABLE project (config TEXT NOT NULL);
@@ -48,6 +48,8 @@ def _require_text(text):
 
 
 def _result(proposal):
+    from google.protobuf.json_format import MessageToDict
+
     # Proposal IDs expire and object IDs are local to this running Atlas.
     data = MessageToDict(proposal, preserving_proto_field_name=True)
     for key in ("proposal_id", "version", "seed_source"):
@@ -77,6 +79,8 @@ def _matches(client, object_id, kind, path):
 
 
 def _working_copy(client, swc, *, verify):
+    from .scene_rpc import trace_swc_text
+
     # Import through Atlas, then detach from the transient filename. No saved
     # user tree or existing scene object is used as a writable working copy.
     with TemporaryDirectory() as tmp:
@@ -101,7 +105,7 @@ def _file_stamp(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def _identify(client, path, channel, time, *, expected=None):
+def _identify(client, path, channel, time, *, expected=None, size=(1, 1, 1)):
     stamp = _file_stamp(path)
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -116,7 +120,7 @@ def _identify(client, path, channel, time, *, expected=None):
         raise ValueError("Ambiguous image, expected a single image at this path")
     image_id = matches[0] if matches else _load(client, path)
     source = {"image_id": image_id, "channel": channel, "time": time}
-    block = client.trace_voxels(**source, origin=(0, 0, 0), size=(1, 1, 1))
+    block = client.trace_voxels(**source, origin=(0, 0, 0), size=size)
     identity = {
         "sha256": digest,
         "channel": channel,
@@ -127,7 +131,7 @@ def _identify(client, path, channel, time, *, expected=None):
     }
     if _file_stamp(path) != stamp or (expected and identity != expected):
         raise ValueError("Project image or source metadata changed")
-    return identity, source, stamp
+    return identity, source, stamp, block
 
 
 def _insert_snapshot(db, parent, swc, note):
@@ -227,12 +231,14 @@ class TracingSession:
         spacing=None,
     ):
         """Start main at a known soma in native XYZ voxels on a single local image."""
+        from .scene_rpc import trace_swc_text
+
         session = cls(directory, "main")
         path = Path(image).expanduser().resolve(strict=True)
         session._path.parent.mkdir(parents=True, exist_ok=True)
         session._path.touch(exist_ok=False)
         try:
-            identity, source, stamp = _identify(client, path, channel, time)
+            identity, source, stamp, _ = _identify(client, path, channel, time)
             soma = tuple(map(float, soma))
             xyz = list(identity["spacing"] if spacing is None else map(float, spacing))
             if len(xyz) != 3 or any(v <= 0 or not math.isfinite(v) for v in xyz):
@@ -316,19 +322,43 @@ class TracingSession:
             raise RuntimeError("Image changed, reconnect to verify the source")
         return self._source.copy()
 
-    def connect(self, client: SceneClient):
-        """Verify the original image and restore a private working copy."""
+    def _locate(self, client, image, *, size=(1, 1, 1)):
+        expected = self._config["source"]
+        path = (
+            Path(self._config["image"] if image is None else image)
+            .expanduser()
+            .resolve(strict=True)
+        )
+        _, source, stamp, block = _identify(
+            client,
+            path,
+            expected["channel"],
+            expected["time"],
+            expected=expected,
+            size=size,
+        )
+        return path, source, stamp, block
+
+    def read_volume(self, client: SceneClient, *, image=None):
+        """Read the verified full source without creating an editable tree.
+
+        This can load the image in Atlas. The entire channel at the saved
+        time point must fit in memory. For local probes use trace_voxels.
+        """
+        size = tuple(self._config["source"]["volume_size"])
+        path, source, _, block = self._locate(client, image, size=size)
+        if not _matches(client, source["image_id"], "Image", path):
+            raise RuntimeError("Image changed while reading the volume")
+        return block
+
+    def connect(self, client: SceneClient, *, image=None):
+        """Restore a private tree. An optional relocated image must match exactly."""
         if self._client:
             raise RuntimeError("Already connected, open a new session to resume")
-        image = self._config["source"]
-        _, source, stamp = _identify(
-            client,
-            Path(self._config["image"]),
-            image["channel"],
-            image["time"],
-            expected=image,
-        )
+        path, source, stamp, _ = self._locate(client, image)
         version = _working_copy(client, self._swc().encode("ascii"), verify=True)
+        # The location is specific to this machine. Keep the saved project portable.
+        self._config = self._config | {"image": str(path)}
         self._bind(client, source, stamp, version)
         return self
 
@@ -448,6 +478,8 @@ class TracingSession:
         return self._child(name, head, version)
 
     def _save(self, db, version, note, *, branch=None):
+        from .scene_rpc import trace_swc_text
+
         tree = _tree(self.client, version)
         if not tree.nodes:
             raise ValueError("Cannot checkpoint an empty SWC")

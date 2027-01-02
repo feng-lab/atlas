@@ -36,6 +36,7 @@ tracing = ["numpy", "scipy"]
 Homepage = "https://github.com/feng-lab/atlas"
 
 [project.scripts]
+"atlas-trace" = "atlas_agent.trace_cli:main"
 "atlas-agent" = "atlas_agent.cli:main"
 
 [tool.setuptools]
@@ -53,6 +54,7 @@ include = [
 "atlas_agent" = [
   "codegen_allowlist.txt",
   "trace_review.html",
+  "trace_map.html",
   # gRPC stubs are compiled at runtime against the running Atlas app's proto.
 ]
 

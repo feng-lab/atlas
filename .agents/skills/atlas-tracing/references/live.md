@@ -1,0 +1,130 @@
+# Working with a local Atlas
+
+Open a tracing-enabled Atlas on the same machine first. The skill's start
+command connects to the running application and reads its scene protocol. Select a stable local image file. Live work uses Python 3.12+ with
+`grpcio-tools` and its dependencies. The numerical tools also use NumPy and
+SciPy. Use a suitable local Python environment or let uv supply these
+dependencies. The first uv run can require network access.
+
+With known native soma coordinates and a radius in XY voxels, create a
+project once. Replace the placeholders. Use `--spacing DX DY DZ` only with
+known calibration. Channel and time are zero-based.
+
+```sh
+uv run --script scripts/atlas_trace.py start PROJECT --image IMAGE --soma X Y Z --radius R
+```
+
+For iterative work keep a connected Python process for a batch of trials.
+Open the shell in this skill's scripts folder. In a portable installation
+the local Python modules are beside `atlas_trace.py`. In a source checkout
+the bootstrap import below locates them. A suitable interpreter can run
+the example directly. With uv the equivalent environment is
+`uv run --no-project --python 3.12 --with grpcio-tools --with numpy --with scipy python`.
+Use absolute paths for projects and images.
+
+```python
+import atlas_trace
+from atlas_agent.scene_rpc import SceneClient
+from atlas_agent.tracing import TracingSession
+from atlas_agent.trace_topology import inspect_topology
+
+client = SceneClient(launch_if_missing=False)
+# For a new project, start directly here instead of running the start command.
+# session = TracingSession.create(project, client=client, image=image,
+#                                 soma=xyz, radius=radius, spacing=spacing)
+saved = TracingSession.open(project, branch=working_copy)
+session = saved.connect(client)
+graph = session.snapshot()
+report = inspect_topology(graph, spacing_xyz=session.config["spacing"])
+```
+
+For a moved source use `saved.connect(client, image=new_path)`. Atlas checks
+the original file digest and metadata. The location override lasts for this
+session. If starting from a confirmed shaft without a known soma, inspect the image
+with the client first. Keep the target identity explicit. Never invent a
+soma to satisfy a command. Each connect rechecks the file and creates a
+new private tree. Save before ending a session. Do not discard unsaved
+scene objects on behalf of other writers.
+
+- `session.tree()` reads the pinned live tree. Use
+  `client.trace_capture(**session.source, width=w, height=h)` to inspect
+  the current 3D view. `client.trace_pick(frame=frame, x=x, y=y)` probes
+  all candidate depths at a saved pixel. Check which objects are visible.
+- `client.trace_voxels(**session.source, origin=xyz, size=extent)` returns
+  raw base-level signal. The box must be in bounds. Its `as_numpy()` view
+  is indexed ZYX. Local measurements remain in full-image coordinates.
+- Try seeds in the middle of well-supported shafts. Test several scales
+  when necessary. For thick structures also try approaching from thinner
+  parts. Preserve native radii. The soma's internal SWC links can be schematic.
+
+```python
+trials = session.trace_seeds(seeds_xyz, dense_output=True)
+# Independent growth can use seed_relative, seed_radius and fit_scale.
+alternatives = session.trace_seeds(
+    seeds_xyz, independent=True, seed_relative=True, dense_output=True,
+)
+```
+
+Each trial has an ID, snapshot, parameters and native result. Inspect
+`trial["result"].get("rejection")` before calling
+`session.trial_path(trial["id"])`. This gives XYZR and includes any
+original parent. Use `trace_spans.match_trace_spans` for shared stretches,
+`trace_sections.find_weak_trace_regions` for dim links or
+`trace_exits.find_trace_exits` for missing branches. These modules are in
+`atlas_agent`. Use consistent distance and radius units.
+
+For a gap test `session.trace_to(parent_index=i, target=xyz, radius=r,
+method="smart_pinned")` against the surrounding signal. When alternatives
+remain plausible keep a record with `session.review(trial_id,
+decision="deferred", reason=why, evidence=measurements)`. Evidence must be
+JSON-compatible. Apply a reviewed fit with `session.accept(trial_id,
+reason=why)`. For an independent trial supply a new `as_branch` name and
+keep the returned session. This preserves the original tree.
+
+After each accepted edit re-read the graph and recompute candidate indices.
+If a stale revision or changed fit is reported, inspect the saved and live
+states before editing again. Use `session.checkpoint(state, note=why)`
+for edits made with native client methods. Keep an independent working
+copy for competing reconstructions, using `session.fork(new_name)` or
+`session.import_swc(path, name=new_name)`.
+
+For image-backed review use `export_trace_review` from
+`atlas_agent.trace_review` with the complete recommended tree, a source
+description, and `TraceReviewSite` records containing raw voxel blocks and
+absolute focus coordinates. The viewer embeds those voxels, so keep it local
+by default. For geometry alone use the offline `report` command.
+
+## Check the complete arbor against the source
+
+When the full channel and several volume-sized masks fit in memory, run
+the following from the skill folder. This may open the verified source in
+Atlas. It reads the saved snapshot without creating or editing an SWC.
+
+```sh
+uv run --script scripts/atlas_trace.py support PROJECT --branch NAME --expect-snapshot ID \
+  --threshold SIGNAL --offset OFFSET --width WIDTH --distances D1 D2 D3
+```
+
+For a short report add `--summary`. Save full JSON locally for repeated
+inspection of individual patches and profiles. Check
+`supported_voxels_in_tree` first. If zero, no voxels inside the traced
+tubes reached the threshold. Review the source, alignment and threshold
+before interpreting an empty result.
+
+Choose a raw signal level from background and shaft measurements. Offset
+from the surface of the traced tubes, band width and increasing positive
+distances use the saved spacing units. The tool assumes equal XY spacing.
+For a relocated file supply `--image PATH`. To reuse the same full volume
+for several passes in Python, call
+`atlas_agent.trace_support.inspect_trace_support(volume_zyx, graph, spacing_xyz=spacing, threshold=level, offset=offset, width=width, distances=distances)`.
+
+- Inspect bright patches leaving the union of all paths. Compare thresholds
+  and scales. A face-connected signal must reach the band and can include
+  other neurons. Verify each candidate in depth before assigning a parent.
+  Gaps, faint fibers and clipped bands can hide continuations.
+- Inspect every end, including a single-child root and isolated nodes.
+  Negative distances follow the tree inward as far as the next root or
+  fork. Positive distances follow the last edge straight out. Check for
+  bends and a fading tip before extending or trimming. A missing sample
+  has an explicit reason. It supplies no evidence of darkness.
+- Recheck after edits. Zero exits alone cannot establish completeness.
