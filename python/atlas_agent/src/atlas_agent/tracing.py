@@ -9,6 +9,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import batched, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -78,11 +79,11 @@ def _matches(client, object_id, kind, path):
     )
 
 
-def _working_copy(client, swc, *, verify):
+@contextmanager
+def _temporary_tree(client, swc, *, verify):
     from .scene_rpc import trace_swc_text
 
-    # Import through Atlas, then detach from the transient filename. No saved
-    # user tree or existing scene object is used as a writable working copy.
+    # Let Atlas parse the SWC. A preview needs only the temporary import.
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / "snapshot.swc"
         path.write_bytes(swc)
@@ -93,11 +94,17 @@ def _working_copy(client, swc, *, verify):
                 raise ValueError("Cannot resume an empty SWC")
             if verify and trace_swc_text(tree).encode("ascii") != swc:
                 raise ValueError("Atlas loaded a different SWC geometry or node order")
-            return client.trace_duplicate(version=tree.state.version).version
+            yield tree.state.version
         finally:
             # Never discard unsaved changes, even to the temporary import.
             if _matches(client, tree_id, "Swc", path.resolve()):
                 client.remove_objects([tree_id])
+
+
+def _working_copy(client, swc, *, verify):
+    with _temporary_tree(client, swc, verify=verify) as version:
+        # Edits require a private tree detached from the temporary filename.
+        return client.trace_duplicate(version=version).version
 
 
 def _file_stamp(path):
@@ -105,7 +112,9 @@ def _file_stamp(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def _identify(client, path, channel, time, *, expected=None, size=(1, 1, 1)):
+def _identify(
+    client, path, channel, time, *, expected=None, origin=(0, 0, 0), size=(1, 1, 1)
+):
     stamp = _file_stamp(path)
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -120,7 +129,7 @@ def _identify(client, path, channel, time, *, expected=None, size=(1, 1, 1)):
         raise ValueError("Ambiguous image, expected a single image at this path")
     image_id = matches[0] if matches else _load(client, path)
     source = {"image_id": image_id, "channel": channel, "time": time}
-    block = client.trace_voxels(**source, origin=(0, 0, 0), size=size)
+    block = client.trace_voxels(**source, origin=origin, size=size)
     identity = {
         "sha256": digest,
         "channel": channel,
@@ -138,6 +147,11 @@ def _insert_snapshot(db, parent, swc, note):
     return db.execute(
         "INSERT INTO snapshots(parent,swc,note) VALUES(?,?,?)", (parent, swc, note)
     ).lastrowid
+
+
+def _position(point):
+    # Protobuf JSON omits zero-valued scalars.
+    return tuple(point["position"].get(k, 0.0) for k in "xyz")
 
 
 def _trial(row):
@@ -315,14 +329,17 @@ class TracingSession:
 
     @property
     def source(self):
+        self._check_source()
+        return self._source.copy()
+
+    def _check_source(self):
         path = Path(self._config["image"])
         if not _matches(self.client, self._source["image_id"], "Image", path):
             raise RuntimeError("Atlas image changed, reconnect to verify the source")
         if _file_stamp(path) != self._stamp:
             raise RuntimeError("Image changed, reconnect to verify the source")
-        return self._source.copy()
 
-    def _locate(self, client, image, *, size=(1, 1, 1)):
+    def _locate(self, client, image, *, origin=(0, 0, 0), size=(1, 1, 1)):
         expected = self._config["source"]
         path = (
             Path(self._config["image"] if image is None else image)
@@ -335,6 +352,7 @@ class TracingSession:
             expected["channel"],
             expected["time"],
             expected=expected,
+            origin=origin,
             size=size,
         )
         return path, source, stamp, block
@@ -343,10 +361,14 @@ class TracingSession:
         """Read the verified full source without creating an editable tree.
 
         This can load the image in Atlas. The entire channel at the saved
-        time point must fit in memory. For local probes use trace_voxels.
+        time point must fit in memory. For local probes use read_block.
         """
         size = tuple(self._config["source"]["volume_size"])
-        path, source, _, block = self._locate(client, image, size=size)
+        return self.read_block(client, origin=(0, 0, 0), size=size, image=image)
+
+    def read_block(self, client: SceneClient, *, origin, size, image=None):
+        """Read a verified block in full image coordinates without creating an SWC."""
+        path, source, _, block = self._locate(client, image, origin=origin, size=size)
         if not _matches(client, source["image_id"], "Image", path):
             raise RuntimeError("Image changed while reading the volume")
         return block
@@ -361,6 +383,22 @@ class TracingSession:
         self._config = self._config | {"image": str(path)}
         self._bind(client, source, stamp, version)
         return self
+
+    @contextmanager
+    def _preview_session(self, client: SceneClient, *, image=None):
+        """Evaluate candidates in a temporary session without leaving a new SWC.
+
+        Use connect instead for edits. The working copy here is a read-only
+        host for native previews. Trials remain in the original project.
+        """
+        path, source, stamp, _ = self._locate(client, image)
+        with _temporary_tree(
+            client, self._swc().encode("ascii"), verify=True
+        ) as version:
+            saved = self._child(self.branch, self.snapshot_id, None)
+            saved._config = saved._config | {"image": str(path)}
+            saved._bind(client, source, stamp, version)
+            yield saved
 
     def tree(self):
         """Fetch the current SWC at its pinned Atlas revision."""
@@ -397,6 +435,10 @@ class TracingSession:
                 raise KeyError("Unknown snapshot")
             return row[0]
 
+    def snapshot_digest(self):
+        """Distinguish trees with the same local branch and ID across projects."""
+        return hashlib.sha256(self._swc().encode("ascii")).hexdigest()
+
     def snapshot(self, snapshot_id=None) -> TraceSnapshot:
         """Read the saved geometry for numerical review, even without Atlas."""
         xyzr, types, parents = [], [], []
@@ -423,17 +465,8 @@ class TracingSession:
         if include_parent and "parent_index" in result:
             base = self.snapshot(trial["snapshot_id"])
             points.append(base.xyzr[int(result["parent_index"])])
-        # Protobuf JSON omits zero-valued scalars.
         for point in result["chain"]:
-            pos = point["position"]
-            points.append(
-                (
-                    pos.get("x", 0.0),
-                    pos.get("y", 0.0),
-                    pos.get("z", 0.0),
-                    point.get("radius", 0.0),
-                )
-            )
+            points.append((*_position(point), point.get("radius", 0.0)))
         return points
 
     def export(self, path, *, snapshot_id=None):
@@ -550,6 +583,57 @@ class TracingSession:
             proposals,
         )
 
+    def explore_seeds(
+        self,
+        seeds,
+        *,
+        independent=False,
+        fit_scales=None,
+        seed_radii=None,
+        seed_relative=False,
+        dense_output=False,
+        batch_size=1,
+    ):
+        """Yield saved native trials for every seed, scale and starting radius.
+
+        The default makes one RPC per fit so even dense chains do not share
+        a reply size limit. Completed batches survive an interrupted search.
+        Omit either axis to use the native default for that parameter.
+        """
+        seeds = [tuple(map(float, seed)) for seed in seeds]
+        if not seeds or any(
+            len(s) != 3 or not all(map(math.isfinite, s)) for s in seeds
+        ):
+            raise ValueError("Expected one or more finite XYZ seeds")
+
+        def settings(values):
+            if values is None:
+                return (None,)
+            values = tuple(map(float, values))
+            if not values or any(not math.isfinite(v) or v <= 0 for v in values):
+                raise ValueError("Expected positive finite scales and radii")
+            return values
+
+        scales, radii = settings(fit_scales), settings(seed_radii)
+        if not independent and (
+            seed_relative or any(s not in (None, 1) for s in scales)
+        ):
+            raise ValueError("Wider or seed-relative fits require independent trials")
+        initial = self.snapshot_id
+        for batch in batched(seeds, batch_size):
+            for scale, radius in product(scales, radii):
+                # A Python caller may edit this session between yields.
+                if self.snapshot_id != initial:
+                    raise RuntimeError("Snapshot changed during seed exploration")
+                yield from self.trace_seeds(
+                    batch,
+                    independent=independent,
+                    fit_scale=scale,
+                    seed_radius=radius,
+                    seed_relative=seed_relative,
+                    dense_output=dense_output,
+                )
+
     def trace_to(
         self, *, parent_index, target, radius, method="smart", z_to_xy_ratio=None
     ):
@@ -615,6 +699,68 @@ class TracingSession:
                 db, trial["id"], decision, _require_text(reason), _json(evidence)
             )
 
+    def _current_trial(self, trial_id):
+        trial = self.trial(trial_id)
+        if trial["snapshot_id"] != self.snapshot_id:
+            raise ValueError("Trial belongs to an earlier snapshot")
+        if trial["result"].get("rejection"):
+            raise ValueError("Atlas rejected this trial")
+        return trial
+
+    def attach_trial(
+        self, trial_id, *, parent_index, first, last, reason, evidence=None
+    ):
+        """Append a reviewed interval of an independent fit, in either direction.
+
+        Indices are inclusive, starting at zero in the saved native chain.
+        The reviewer chooses the connecting edge. Preserve the original fit,
+        including radii, without refitting or joining other nearby fibers.
+        """
+        trial = self._current_trial(trial_id)
+        if not trial["params"].get("independent"):
+            raise ValueError("Select a saved independent seed trial")
+        _require_text(reason)
+        chain = trial["result"]["chain"]
+        for index, count in (
+            (first, len(chain)),
+            (last, len(chain)),
+            (parent_index, len(self.snapshot().parents)),
+        ):
+            if type(index) is not int or not 0 <= index < count:
+                raise ValueError("Invalid parent or trial node index")
+        evidence = _json(
+            {
+                "parent_index": parent_index,
+                "first": first,
+                "last": last,
+                "review": evidence,
+            }
+        )
+        direction = 1 if first <= last else -1
+        nodes = []
+        for index in range(first, last + direction, direction):
+            point = chain[index]
+            parent = (
+                {"batch_parent_index": len(nodes) - 1}
+                if nodes
+                else {"parent_index": parent_index}
+            )
+            nodes.append(
+                parent
+                | {
+                    "position": _position(point),
+                    "radius": point["radius"],
+                    "type": int(point.get("type", 0)),
+                }
+            )
+        # Check the live image as well as the pinned host version before publishing.
+        self._check_source()
+        with self._db(write=True) as db:
+            state = self.client.trace_append_nodes(version=self.version, nodes=nodes)
+            head = self._save(db, state.version, reason)
+            self._decide(db, trial["id"], "attached", reason, evidence, head)
+        self._snapshot_id, self._version = head, deepcopy(state.version)
+
     def accept(
         self,
         trial_id,
@@ -629,11 +775,7 @@ class TracingSession:
         Independent fits start their own named tree. A host edit advances only
         this branch. No saved token or old scene ID can authorize an edit.
         """
-        trial = self.trial(trial_id)
-        if trial["snapshot_id"] != self.snapshot_id:
-            raise ValueError("Trial belongs to an earlier snapshot")
-        if trial["result"].get("rejection"):
-            raise ValueError("Atlas rejected this trial")
+        trial = self._current_trial(trial_id)
         _require_text(reason)
         evidence = _json(evidence)
         params = trial["params"]

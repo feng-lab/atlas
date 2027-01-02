@@ -14,6 +14,67 @@ known calibration. Channel and time are zero-based.
 uv run --script scripts/atlas_trace.py start PROJECT --image IMAGE --soma X Y Z --radius R
 ```
 
+## Trace and review through the commands
+
+Use `--branch NAME` for any working copy other than main. Pin the snapshot
+returned by `status` with `--expect-snapshot`. Reinspect the tree after every
+edit. Its node indices may change. To bring in a complete alternative in
+the same native voxel frame, run `import PROJECT FILE.swc --as-branch NAME`
+through the script. Atlas parses the SWC. An import does not verify that
+the file belongs to this neuron.
+
+```sh
+uv run --script scripts/atlas_trace.py seeds PROJECT --seed X Y Z --seed X2 Y2 Z2 --independent --seed-relative --dense --fit-scales 1 1.5 --expect-snapshot ID
+uv run --script scripts/atlas_trace.py guide PROJECT --parent P --target X Y Z --radius R --method smart_pinned --expect-snapshot ID
+uv run --script scripts/atlas_trace.py trials PROJECT --id TRIAL
+uv run --script scripts/atlas_trace.py bridge PROJECT TRIAL --parent P --node FIRST --radius DISTANCE --expect-snapshot ID
+```
+
+- For native placement on the host omit `--independent`, `--seed-relative`
+  and `--fit-scales`. Optionally supply `--radii R1 R2` in lateral voxels.
+  Each seed is tested at every requested scale and initial radius. One
+  fit per RPC keeps dense paths separate. Increase `--batch-size` to group
+  seeds per request. Completed batches remain accessible via `trials`
+  if a later RPC fails.
+- For missing branches use the [candidate scan](#compare-possible-branches-at-several-signal-levels).
+  For weak links run `weak PROJECT --threshold SIGNAL` with the same
+  script. It examines all saved edges and reports groups of dips below
+  the raw intensity level, their anchors and minima. It needs the full
+  channel in memory and finite signal on all edges. Check a guided fit
+  against the source, especially if a forced endpoint spans a gap.
+- Compare trials as described in the skill. Use `bridge` to check the
+  connection from tree node P to a selected zero-based trial chain index.
+  It reads the verified source around that segment. Its radius uses
+  **spacing units**. Compare direct and best nearby minimum intensity,
+  check the returned XYZ route, and consider other parents. A bright
+  detour may belong to another neuron. Store the JSON with the decision.
+
+Choose **one** appropriate action for the reviewed state. Keep unresolved
+choices in the project. Supply an optional local JSON file with
+`--evidence` to any decision. The project stores a copy of its contents.
+
+```sh
+uv run --script scripts/atlas_trace.py review PROJECT TRIAL --decision deferred --reason "Check the crossing in depth"
+uv run --script scripts/atlas_trace.py accept PROJECT TRIAL --reason "The native extension follows the shaft" --expect-snapshot ID
+uv run --script scripts/atlas_trace.py attach PROJECT TRIAL --parent P --nodes FIRST LAST --reason "Verified this interval and junction" --evidence bridge.json --expect-snapshot ID
+```
+
+`review` also supports `rejected` and works offline. `accept` replays the
+native proposal, checking that it matches the original. Independent fits
+require `--as-branch NEW_NAME` to become their own trees. For an independent
+fit that crosses the desired junction, `attach` adds only the explicitly
+reviewed chain interval to the pinned host. The new edge runs from P to
+FIRST. FIRST and LAST are inclusive, and descending indices reverse the
+order. The original samples and radii are retained. Review the connecting
+edge and both ends before choosing this edit. It does no refitting.
+
+Run `support` again to check for missed continuations. Inspect weak links,
+forks and competing reconstructions before exporting. After changes,
+evaluate new trials against the updated host. CLI edits leave private
+SWCs in Atlas. For many edits reuse one connected Python session.
+
+## Iterative Python use
+
 For iterative work keep a connected Python process for a batch of trials.
 Open the shell in this skill's scripts folder. In a portable installation
 the local Python modules are beside `atlas_trace.py`. In a source checkout
@@ -158,25 +219,16 @@ A thin band can miss a step in Z. Look at the clipping and spacing flags.
   Use the complete tree to evaluate the attachments separately. Check
   the image across any proposed bridge. Never infer a join from a group ID.
 
-From the skill's scripts folder, after connecting as above, use the
-saved JSON to visit one peak per group per round. Larger patches come
-first within each group. The iterator includes every distal patch.
+To trace distal peaks directly, use the full report on the original
+working copy and snapshot. Optionally select group IDs with
+`--groups ID1 ID2`. The tool visits one peak per group per round,
+larger patches first within a group. All selected peaks are included.
 
-```python
-import json
-from pathlib import Path
-from atlas_agent.trace_candidates import iter_candidate_seeds
-
-report = json.loads(Path(report_path).read_text())
-assert (report["branch"], report["snapshot_id"]) == (session.branch, session.snapshot_id)
-assert report["source"] == session.config["source"]
-assert report["summary"]["spacing_xyz"] == session.config["spacing"]
-level = report["levels"][level_index]
-for peak in iter_candidate_seeds(level):
-    trials = session.trace_seeds([peak["xyz"]], independent=True,
-                                 seed_relative=True, dense_output=True)
+```sh
+uv run --script scripts/atlas_trace.py seeds PROJECT --branch NAME --expect-snapshot ID \
+  --candidates candidates.json --threshold LOW --independent --seed-relative --dense
 ```
 
-Use the report only with its original project. After edits regenerate it
-for the new snapshot. Try other thresholds and reaches, especially if a
-shaft fades near the fork. A more distant peak can miss a weak neck.
+The scan must match the source, spacing, branch, snapshot and SWC checksum.
+Regenerate old reports that lack a checksum. Compare thresholds and
+reaches, especially where a shaft fades near the fork.

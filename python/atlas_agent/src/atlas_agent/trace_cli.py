@@ -94,6 +94,110 @@ def _parser():
     trials.add_argument(
         "--id", type=int, help="Include full native geometry for this trial"
     )
+    compare = saved("compare", "Compare two saved trees in the same project")
+    compare.add_argument("other", help="Second branch name")
+    compare.add_argument("--expect-other-snapshot", type=int)
+    fits = saved("compare-trials", "Compare selected native fits and host overlaps")
+    fits.add_argument("ids", type=int, nargs="+")
+    for cmd in (compare, fits):
+        cmd.add_argument(
+            "--tolerance",
+            type=float,
+            required=True,
+            help="Maximum separation in spacing units",
+        )
+        cmd.add_argument(
+            "--step", type=float, required=True, help="Sample pitch in spacing units"
+        )
+        cmd.add_argument(
+            "--max-angle",
+            type=float,
+            required=True,
+            help="Maximum local angle in degrees after alignment",
+        )
+        cmd.add_argument("--summary", action="store_true")
+
+    seeds = saved("seeds", "Save native trials without editing the tree")
+    inputs = seeds.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
+        "--seed", type=float, nargs=3, action="append", metavar=("X", "Y", "Z")
+    )
+    inputs.add_argument(
+        "--candidates", type=Path, help="Full candidates JSON for this snapshot"
+    )
+    seeds.add_argument(
+        "--threshold", type=float, help="Raw level to select from --candidates"
+    )
+    seeds.add_argument(
+        "--groups",
+        type=int,
+        nargs="+",
+        help="Restrict to specific groups at this level",
+    )
+    seeds.add_argument(
+        "--independent", action="store_true", help="Trace without host constraints"
+    )
+    seeds.add_argument("--seed-relative", action="store_true")
+    seeds.add_argument("--fit-scales", type=float, nargs="+")
+    seeds.add_argument(
+        "--radii", type=float, nargs="+", help="Initial radii in lateral voxels"
+    )
+    seeds.add_argument("--dense", action="store_true", help="Keep native samples")
+    seeds.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="Seeds per RPC and saved batch (default 1)",
+    )
+    guide = saved("guide", "Save a guided extension trial from a chosen parent")
+    guide.add_argument(
+        "--target", type=float, required=True, nargs=3, metavar=("X", "Y", "Z")
+    )
+    guide.add_argument("--radius", type=float, required=True)
+    guide.add_argument(
+        "--method", choices=("smart", "smart_pinned", "plain"), default="smart"
+    )
+    review = saved("review", "Record a decision without editing the tree")
+    review.add_argument("--decision", choices=("deferred", "rejected"), required=True)
+    accept = saved("accept", "Replay and accept a native proposal")
+    accept.add_argument("--as-branch", help="New branch name for an independent fit")
+    accept.add_argument("--allow-disconnected", action="store_true")
+    attach = saved("attach", "Append a reviewed interval of an independent trial")
+    attach.add_argument(
+        "--nodes",
+        type=int,
+        nargs=2,
+        required=True,
+        metavar=("FIRST", "LAST"),
+        help="Inclusive zero-based chain indices in attachment order",
+    )
+    weak = saved("weak", "Locate weak edges in the complete saved tree")
+    weak.add_argument("--threshold", type=float, required=True)
+    bridge = saved("bridge", "Check the image between a tree node and a trial node")
+    bridge.add_argument("id", type=int, help="Trial ID")
+    bridge.add_argument(
+        "--node", type=int, required=True, help="Zero-based trial chain index"
+    )
+    bridge.add_argument(
+        "--radius", type=float, required=True, help="Search radius in spacing units"
+    )
+    for cmd in (guide, attach, bridge):
+        cmd.add_argument(
+            "--parent", type=int, required=True, help="Zero-based node in pinned host"
+        )
+    for cmd in (accept, attach, review):
+        cmd.add_argument("id", type=int, help="Saved trial ID")
+        cmd.add_argument("--reason", required=True)
+        cmd.add_argument(
+            "--evidence", type=Path, help="Local JSON to store with this decision"
+        )
+    load = saved(
+        "import", "Import a native-coordinate SWC as a new branch through Atlas"
+    )
+    load.add_argument("swc", type=Path)
+    load.add_argument("--as-branch", required=True)
+    for cmd in (seeds, guide, accept, attach, load, weak, bridge):
+        cmd.add_argument("--image", type=Path, help="Relocated copy of the same image")
     saved("fork", "Create an independent working copy").add_argument("name")
     saved(
         "report", "Create an offline interactive map of the complete tree"
@@ -102,6 +206,113 @@ def _parser():
         "output", type=Path
     )
     return parser
+
+
+def _compare(args, session):
+    try:
+        from .trace_compare import compare_trace_trees
+        from .trace_trials import compare_trace_trials
+    except ImportError as exc:
+        raise RuntimeError("Comparison requires NumPy and SciPy") from exc
+    options = {
+        "tolerance": args.tolerance,
+        "step": args.step,
+        "max_angle_degrees": args.max_angle,
+    }
+    info = _identity(session)
+    if args.action == "compare-trials":
+        report = compare_trace_trials(session, args.ids, **options)
+    else:
+        other = TracingSession.open(args.project, branch=args.other)
+        if (
+            args.expect_other_snapshot is not None
+            and other.snapshot_id != args.expect_other_snapshot
+        ):
+            raise ValueError(
+                f"Expected second snapshot {args.expect_other_snapshot}, found {other.snapshot_id}"
+            )
+        info["other"] = _identity(other)
+        report = compare_trace_trees(
+            session.snapshot(),
+            other.snapshot(),
+            spacing_xyz=session.config["spacing"],
+            **options,
+        )
+    return info | ({"summary": report["summary"]} if args.summary else report)
+
+
+def _seeds(args, session):
+    if args.seed:
+        if args.threshold is not None or args.groups is not None:
+            raise ValueError("Use --threshold and --groups only with --candidates")
+        return args.seed
+    try:
+        from .trace_candidates import candidate_seeds
+    except ImportError as exc:
+        raise RuntimeError("Candidate selection requires NumPy and SciPy") from exc
+    return candidate_seeds(
+        session,
+        json.loads(args.candidates.read_text(encoding="utf-8")),
+        threshold=args.threshold,
+        groups=args.groups,
+    )
+
+
+def _decision(args):
+    return {
+        "reason": args.reason,
+        "evidence": (
+            json.loads(args.evidence.read_text(encoding="utf-8"))
+            if args.evidence
+            else None
+        ),
+    }
+
+
+def _work(args, session, client):
+    if args.action in ("seeds", "guide"):
+        with session._preview_session(client, image=args.image) as host:
+            if args.action == "guide":
+                trial = host.trace_to(
+                    parent_index=args.parent,
+                    target=args.target,
+                    radius=args.radius,
+                    method=args.method,
+                )
+                trials = [trial]
+            else:
+                trials = host.explore_seeds(
+                    _seeds(args, host),
+                    independent=args.independent,
+                    seed_relative=args.seed_relative,
+                    fit_scales=args.fit_scales,
+                    seed_radii=args.radii,
+                    dense_output=args.dense,
+                    batch_size=args.batch_size,
+                )
+            return _identity(host) | {"trials": [_trial_summary(t) for t in trials]}
+    if args.action == "import":
+        with session._preview_session(client, image=args.image) as host:
+            return _identity(host.import_swc(args.swc, name=args.as_branch))
+    session.connect(client, image=args.image)
+    if args.action == "attach":
+        session.attach_trial(
+            args.id,
+            parent_index=args.parent,
+            first=args.nodes[0],
+            last=args.nodes[1],
+            **_decision(args),
+        )
+    elif args.action == "accept":
+        session = session.accept(
+            args.id,
+            as_branch=args.as_branch,
+            allow_disconnected=args.allow_disconnected,
+            **_decision(args),
+        )
+    else:
+        raise AssertionError(args.action)
+    return _identity(session) | {"trial_id": args.id}
 
 
 def _live(args, session=None):
@@ -115,14 +326,37 @@ def _live(args, session=None):
         ) from exc
     try:
         client = SceneClient(launch_if_missing=False)
+        if session is not None and args.action not in (
+            "support",
+            "candidates",
+            "weak",
+            "bridge",
+        ):
+            return _work(args, session, client)
         if session is not None:
             try:
                 from .trace_candidates import inspect_trace_candidates
+                from .trace_connection import inspect_trial_connection
+                from .trace_sections import inspect_weak_edges
                 from .trace_support import inspect_trace_support
             except ImportError as exc:
                 raise RuntimeError("Image review requires NumPy and SciPy") from exc
+            if args.action == "bridge":
+                return _identity(session) | inspect_trial_connection(
+                    session,
+                    client,
+                    args.id,
+                    parent_index=args.parent,
+                    node_index=args.node,
+                    radius=args.radius,
+                    image=args.image,
+                )
             volume = session.read_volume(client, image=args.image).as_numpy()
             graph = session.snapshot()
+            if args.action == "weak":
+                return _identity(session) | inspect_weak_edges(
+                    volume, graph, threshold=args.threshold
+                )
             options = {
                 "spacing_xyz": session.config["spacing"],
                 "offset": args.offset,
@@ -137,6 +371,7 @@ def _live(args, session=None):
                     reach=args.reach,
                 )
                 report["source"] = session.config["source"]
+                report["snapshot_sha256"] = session.snapshot_digest()
                 if args.summary:
                     for level in report["levels"]:
                         del level["groups"]
@@ -191,6 +426,16 @@ def _report(session, path):
         out.write(template.replace("/*ATLAS_TRACE*/", payload))
 
 
+def _trial_summary(t):
+    return {
+        "id": t["id"],
+        "snapshot_id": t["snapshot_id"],
+        "params": t["params"],
+        "chain_nodes": len(t["result"].get("chain", ())),
+        "rejection": t["result"].get("rejection"),
+    }
+
+
 def _run(args):
     if args.action == "start":
         return _live(args)
@@ -201,7 +446,24 @@ def _run(args):
         raise ValueError(
             f"Expected snapshot {args.expect_snapshot}, found {session.snapshot_id}"
         )
-    if args.action in {"support", "candidates"}:
+    if args.action in {"guide", "attach", "bridge"} and args.expect_snapshot is None:
+        raise ValueError("Pin the parent with --expect-snapshot")
+    if args.action in {"compare", "compare-trials"}:
+        return _compare(args, session)
+    if args.action == "review":
+        session.review(args.id, decision=args.decision, **_decision(args))
+        return _identity(session) | {"trial_id": args.id, "decision": args.decision}
+    if args.action in {
+        "support",
+        "candidates",
+        "weak",
+        "bridge",
+        "seeds",
+        "guide",
+        "accept",
+        "attach",
+        "import",
+    }:
         return _live(args, session)
     info = _identity(session)
     if args.action == "status":
@@ -226,16 +488,7 @@ def _run(args):
                 "trial": session.trial(args.id),
                 "decisions": [r for r in reviews if r["trial_id"] == args.id],
             }
-        trials = [
-            {
-                "id": t["id"],
-                "snapshot_id": t["snapshot_id"],
-                "params": t["params"],
-                "chain_nodes": len(t["result"].get("chain", ())),
-                "rejection": t["result"].get("rejection"),
-            }
-            for t in session.trials()
-        ]
+        trials = [_trial_summary(t) for t in session.trials()]
         return info | {"trials": trials, "decisions": reviews}
     raise AssertionError(args.action)
 

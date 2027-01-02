@@ -201,3 +201,136 @@ class TraceCommandTest(unittest.TestCase):
         missing = self.project / "missing"
         self.command("status", missing, fail=True)
         self.assertFalse(missing.exists())
+
+    def test_review_persists_evidence_and_indices_require_pinning(self):
+        trial = self.fixture.trial()
+        evidence = self.project / "evidence.json"
+        evidence.write_text('{"signal": 100}')
+        self.command(
+            "review",
+            self.project,
+            trial["id"],
+            "--decision",
+            "deferred",
+            "--reason",
+            "Recheck the join",
+            "--evidence",
+            evidence,
+        )
+        evidence.unlink()
+        saved = self.command("trials", self.project, "--id", trial["id"])
+        self.assertEqual(saved["decisions"][0]["evidence"], {"signal": 100})
+        self.command(
+            "attach",
+            self.project,
+            trial["id"],
+            "--parent",
+            0,
+            "--nodes",
+            0,
+            1,
+            "--reason",
+            "attach",
+            fail=True,
+        )
+        self.command(
+            "guide",
+            self.project,
+            "--parent",
+            0,
+            "--target",
+            3,
+            2,
+            1,
+            "--radius",
+            1,
+            fail=True,
+        )
+
+    def test_offline_comparisons_and_image_checks(self):
+        try:
+            from atlas_agent.trace_candidates import candidate_seeds
+        except ModuleNotFoundError as exc:
+            if exc.name in {"numpy", "scipy"}:
+                self.skipTest("Comparison requires NumPy and SciPy")
+            raise
+        from atlas_agent.scene_rpc import TraceVoxelBlock
+
+        first = self.fixture.trial()
+        second = self.fixture.trial()
+        opts = ["--step", 1, "--tolerance", 1, "--max-angle", 30]
+        self.command("fork", self.project, "alternative")
+        result = self.command(
+            "compare", self.project, "alternative", *opts, "--summary"
+        )
+        self.assertEqual(
+            result["other"], {"branch": "alternative", "snapshot_id": self.head}
+        )
+        self.command(
+            "compare",
+            self.project,
+            "alternative",
+            *opts,
+            "--expect-other-snapshot",
+            self.head + 1,
+            fail=True,
+        )
+        fits = self.command(
+            "compare-trials", self.project, first["id"], second["id"], *opts
+        )
+        self.assertEqual(fits["summary"]["trial_count"], 2)
+        client = self.fixture.client
+
+        def constant(origin, size, **kwargs):
+            x, y, z = size
+            return TraceVoxelBlock(
+                origin, size, (20, 30, 40), (1, 1, 3), "u1", bytes([30]) * (x * y * z)
+            )
+
+        client.trace_voxels.side_effect = constant
+        with patch("atlas_agent.scene_rpc.SceneClient", return_value=client):
+            review = self.command(
+                "bridge",
+                self.project,
+                first["id"],
+                "--parent",
+                0,
+                "--node",
+                0,
+                "--expect-snapshot",
+                self.head,
+                "--radius",
+                1,
+            )
+            self.assertEqual(review["direct_minimum"], 30)
+            self.assertEqual(review["endpoints_xyz"], [[1, 2, 3], [1, 7, 3]])
+            self.assertEqual(client.trace_voxels.call_args.kwargs["size"], (3, 8, 3))
+            self.assertEqual(client.trace_voxels.call_args.kwargs["origin"], (0, 1, 2))
+            weak = self.command("weak", self.project, "--threshold", 5)
+            self.assertEqual(weak["regions"], [])
+            full = self.command(
+                "candidates",
+                self.project,
+                "--thresholds",
+                20,
+                "--reach",
+                4,
+                "--offset",
+                1,
+                "--width",
+                4,
+            )
+        session = self.fixture.session
+        seeds = candidate_seeds(session, full, threshold=20)
+        self.assertTrue(seeds)
+        with self.assertRaisesRegex(ValueError, "group"):
+            candidate_seeds(session, full, threshold=20, groups=[-1])
+        with self.assertRaisesRegex(ValueError, "Regenerate"):
+            candidate_seeds(
+                session, full | {"snapshot_sha256": "other tree"}, threshold=20
+            )
+        with self.assertRaisesRegex(ValueError, "Regenerate"):
+            candidate_seeds(
+                session, full | {"snapshot_id": self.head + 1}, threshold=20
+            )
+        client.trace_duplicate.assert_not_called()

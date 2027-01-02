@@ -188,6 +188,10 @@ Entry Points
   - Keep durable SWC checkpoints, evidence and review decisions in the
     [Python tracing session](../python/atlas_agent/README.md#persistent-tracing-sessions).
     Treat live object IDs, revisions and proposal tokens as local to the running server.
+    Pin trial comparisons and edits to the originating snapshot. Preserve native samples and
+    the reviewer's chosen interval and direction when attaching part of an independent fit.
+    Keep image evidence separate from geometric correspondence. See the
+    [tracing development workflow](TRACING_ROADMAP.md#how-we-develop-tracing).
   - Keep [Scene RPC](SCENE_SERVER.md#interactive-neuron-tracing) a wrapper. Validate requests and safe voxel access,
     bind work to the source and document revision, then return the shared implementation's result.
     Keep fitting, attachment, resampling and edits in the ordinary tracer and editor. Keep choices between

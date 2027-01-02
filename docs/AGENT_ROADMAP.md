@@ -30,7 +30,11 @@ a human. Keep the work usable when the model or host changes.
    and SWC export. Build it with the [packaging instructions](../python/atlas_agent/README.md#trace-neurons-with-an-existing-agent).
    Check the packaged copy outside the checkout. Scripted tool calls through
    OpenCode tested host integration only.
-2. **Independent trials.** The [first blind synthetic trial](TRACING_STUDIES.md#blind-synthetic-trial-and-full-volume-review)
+2. **Whole-neuron reconstruction.** Follow the [tracing roadmap](TRACING_ROADMAP.md).
+   Use the documented project commands for reconstruction and handoff.
+   Bring missing operations and fixes into the shared library and skill
+   before repeating the affected steps.
+3. **Independent trials.** The [first blind synthetic trial](TRACING_STUDIES.md#blind-synthetic-trial-and-full-volume-review)
    passed with custom analysis. For each trial give a fresh agent the packaged skill, an unseen
    synthetic image, calibration, a target landmark and an output location.
    Withhold references, expected structure and scoring code. Verify the
@@ -40,13 +44,6 @@ a human. Keep the work usable when the model or host changes.
    user-configured API host using synthetic data first. Record host, model,
    tool access, interventions, evidence and failure cases. Do not infer
    model quality from protocol tests.
-3. **Whole-neuron reconstruction.** Follow the [tracing roadmap](TRACING_ROADMAP.md).
-   First review signal leaving the complete arbor and the support around
-   its ends. Then compare independent trees and preserve competing
-   attachments. Complete real cases without specimen-specific tracing code.
-   Evaluate blind cases separately from familiar development images.
-   Review disagreements with the raw volume before drawing conclusions
-   about human performance. Accuracy comes first.
 4. **Scene and animation migration.** [Timeline range planning](AGENTS_GUIDE.md#preview-timeline-changes-from-python)
    now works independently of chat. The existing tools use the same code.
    Continue with scene inspection and camera checks. Provide an animation skill

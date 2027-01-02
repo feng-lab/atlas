@@ -57,6 +57,8 @@ class TracingSkillTest(unittest.TestCase):
                 "trace_topology",
                 "trace_support",
                 "trace_candidates",
+                "trace_compare",
+                "trace_trials",
             ):
                 self.assertIn(f"atlas-tracing/scripts/atlas_agent/{name}.py", names)
             self.assertFalse(any(Path(n).name.startswith("chat_") for n in names))

@@ -224,3 +224,57 @@ def inspect_trace_connection(
         path_xyz=path,
         bounds_clipped=clipped,
     )
+
+
+def inspect_trial_connection(
+    session, client, trial_id, *, parent_index, node_index, radius, image=None
+):
+    """Measure a proposed bridge to an unedited trial without assigning ownership."""
+    session._current_trial(trial_id)
+    graph = session.snapshot()
+    chain = session.trial_path(trial_id, include_parent=False)
+    if not (0 <= parent_index < len(graph.xyzr) and 0 <= node_index < len(chain)):
+        raise ValueError("Invalid parent or trial node index")
+    if not np.isfinite(radius) or radius < 0:
+        raise ValueError("Expected a finite nonnegative search radius")
+    points = np.array([graph.xyzr[parent_index][:3], chain[node_index][:3]])
+    config = session.config
+    shape = np.asarray(config["source"]["volume_size"])
+    spacing = np.asarray(config["spacing"])
+    if (
+        not np.isfinite(points).all()
+        or np.any(points < 0)
+        or np.any(points > shape - 1)
+    ):
+        raise ValueError("Both endpoints must lie inside the source image")
+    # Include the endpoint interpolation cells and the entire search corridor.
+    extent = radius / spacing
+    lo = np.maximum(0, np.floor(points.min(axis=0) - extent)).astype(int)
+    hi = np.minimum(shape - 1, np.ceil(points.max(axis=0) + extent)).astype(int)
+    block = session.read_block(
+        client,
+        origin=tuple(lo.tolist()),
+        size=tuple((hi - lo + 1).tolist()),
+        image=image,
+    )
+    match = inspect_trace_connection(
+        block.as_numpy(),
+        points,
+        origin_xyz=block.origin,
+        spacing_xyz=spacing,
+        radius=radius,
+    )
+    return {
+        "trial_id": trial_id,
+        "parent_index": parent_index,
+        "node_index": node_index,
+        "endpoints_xyz": points.tolist(),
+        "spacing_xyz": spacing.tolist(),
+        "radius": radius,
+        "endpoint_signals": match.endpoint_signals.tolist(),
+        "direct_minimum": match.direct_minimum,
+        "direct_minimum_xyz": match.direct_minimum_xyz.tolist(),
+        "supported_minimum": match.supported_minimum,
+        "path_xyz": match.path_xyz.tolist(),
+        "bounds_clipped": match.bounds_clipped,
+    }

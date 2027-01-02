@@ -321,3 +321,29 @@ def sample_trace_sections(
         xyz[slots] = grid
         values[slots] = _trilinear(volume, grid - origin)
     return values, xyz
+
+
+def inspect_weak_edges(volume_zyx, snapshot, *, threshold):
+    """Locate groups of weak links, including their saved parent/child indices."""
+    from dataclasses import asdict
+
+    edges = snapshot.edges
+    regions = find_weak_trace_regions(
+        volume_zyx,
+        [p[:3] for p in snapshot.xyzr],
+        edges,
+        origin_xyz=(0, 0, 0),
+        threshold=threshold,
+    )
+    return {
+        "threshold": threshold,
+        "edge_count": len(edges),
+        "regions": [
+            asdict(r)
+            | {
+                "edges": [edges[i] for i in r.edge_indices],
+                "weakest_pair": edges[r.weakest_edge],
+            }
+            for r in regions
+        ],
+    }

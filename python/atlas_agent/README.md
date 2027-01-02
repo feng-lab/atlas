@@ -19,8 +19,8 @@ For live work, start Atlas and identify the image and target neuron.
 A repository checkout includes the skill. To distribute it separately, run
 `python util/build_tracing_skill.py atlas-tracing.zip` from the repository root.
 Extract the entire `atlas-tracing` folder into the host's skills directory.
-The ZIP contains the tracing modules and instructions. Saved-project operations
-need only Python 3.12+. The [live workflow](../../.agents/skills/atlas-tracing/references/live.md)
+The ZIP contains the tracing modules and instructions. Basic inspection and export
+need only Python 3.12+. Comparisons also need NumPy and SciPy. The [live workflow](../../.agents/skills/atlas-tracing/references/live.md)
 covers dependencies and numerical tools.
 
 ### Choose an agent
@@ -40,14 +40,27 @@ example before relying on a new model.
 ### Local commands
 
 If using this Python package, `atlas-trace` exposes the same commands as
-the skill's `scripts/atlas_trace.py`. `start`, `support` and `candidates`
-contact a running Atlas. Other commands work offline.
-Each command returns JSON. The following example selects a saved working copy.
+the skill's `scripts/atlas_trace.py`. Each command returns JSON. Install
+the `tracing` extra for numerical analysis.
+
+| Work | Commands | Needs a running Atlas |
+|---|---|---|
+| Inspect and share saved work | `status`, `inspect`, `trials`, `report`, `export` | No |
+| Create a working copy or record a decision | `fork`, `review` | No |
+| Compare two working copies or selected fits | `compare`, `compare-trials` | No |
+| Create a project or load another SWC | `start`, `import` | Yes |
+| Check the source image | `support`, `candidates`, `weak`, `bridge` | Yes |
+| Evaluate or apply a reviewed fit | `seeds`, `guide`, `accept`, `attach` | Yes |
+
+For example, inspect a saved working copy and compare it with a second
+one in the same image frame. Choose the tolerance and sampling pitch in
+the project's calibrated spacing units.
 
 ```sh
 atlas-trace status PROJECT
 atlas-trace inspect PROJECT --branch Reviewed --summary
 atlas-trace report PROJECT trace.html --branch Reviewed
+atlas-trace compare PROJECT Alternative --branch Reviewed --tolerance DISTANCE --step PITCH --max-angle DEGREES
 ```
 
 The local HTML map includes centerlines and radii. Select a node to see its
@@ -55,9 +68,9 @@ route to the root. Use the source image to judge biological connectivity.
 Use [whole-tree image review](../../.agents/skills/atlas-tracing/references/live.md#check-the-complete-arbor-against-the-source)
 to inspect possible missing branches and terminal profiles. Compare
 [connected signal at several thresholds](../../.agents/skills/atlas-tracing/references/live.md#compare-possible-branches-at-several-signal-levels)
-to select native seed trials across the arbor. Install the
-`tracing` extra for numerical analysis. See [persistent tracing sessions](#persistent-tracing-sessions)
-for iterative work and the [agent roadmap](../../docs/AGENT_ROADMAP.md) for migration plans.
+to select native seed trials across the arbor. The [command workflow](../../.agents/skills/atlas-tracing/references/live.md#trace-and-review-through-the-commands)
+covers evaluating fits, checking a proposed join and applying a reviewed
+interval. See the [agent roadmap](../../docs/AGENT_ROADMAP.md) for migration plans.
 
 ## Chat client requirements
 
@@ -109,7 +122,18 @@ For a faint connection, `worker.trace_to(parent_index=i, target=xyz,
 radius=r, method="smart_pinned")` records a guided trial for the same review.
 To grow paths without a host, pass `independent=True` to `trace_seeds`.
 Accept such a path with `as_branch="candidate"` to get a new independent
-session. It can be compared with the target before joining by hand.
+session. To retain just a reviewed interval on the host, use
+`worker.attach_trial(trial_id, parent_index=p, first=i, last=j, reason=reason)`
+on a current independent trial. Indices refer to the saved native chain.
+Choose the connecting edge explicitly. Both endpoints are included and
+descending indices reverse the interval.
+
+`worker.explore_seeds(seed_positions, independent=True, fit_scales=scales,
+seed_radii=radii)` yields each saved trial. Compare the resulting IDs on
+the same snapshot with `atlas_agent.trace_trials.compare_trace_trials`.
+Use `atlas_agent.trace_compare.compare_trace_trees` on two snapshots.
+Both take `tolerance`, `step` and `max_angle_degrees`. Supply `spacing_xyz`
+for tree comparison. See the [interpretation guide](../../.agents/skills/atlas-tracing/SKILL.md#compare-trees-and-trials-offline).
 
 ```python
 worker.review(other_id, decision="deferred", reason="Check the crossing in depth")

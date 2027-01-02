@@ -14,6 +14,20 @@ prioritize reconstruction quality.
 
 See the [agent roadmap](AGENT_ROADMAP.md) for host integration and migration.
 
+## How we develop tracing
+
+Build reusable operations into the documented Python library, CLI and
+portable skill first. Exercise them on saved projects before starting a
+new reconstruction. Run tracing studies through the same interfaces users
+receive. Keep specimen details, reference annotations and evaluation code
+separate from the tracing workflow.
+
+When a study exposes a gap, isolate it with the smallest useful case.
+Bring the improvement back into the framework, add a regression check and
+repeat the affected step through the public interface. A local workaround
+alone leaves the problem open. Use the completion checks below to decide
+when to move on.
+
 ## Starting point
 
 Atlas already supports [live tracing from Python](../python/atlas_agent/README.md#live-tracing-from-python).
@@ -37,11 +51,11 @@ checked missing branches and terminal signal. A fresh agent recovered the
 synthetic fork while avoiding a brighter crossing at another depth. It still
 wrote image-specific analysis code.
 
-The [withheld-branch study](TRACING_STUDIES.md#withheld-branches-in-a-complete-arbor)
-found seed candidates for all four missing arms. The next check is to
-select and connect native alternatives using the raw signal and retained
-tree before comparing with any omitted path. Check for ambiguous contacts
-and a premature stop even when a candidate is long.
+The [command workflow](../.agents/skills/atlas-tracing/references/live.md#trace-and-review-through-the-commands)
+now supports multi-seed trials, guided extensions, image checks, reviewed
+attachments and comparison. The [framework checks](TRACING_STUDIES.md#portable-framework-checks)
+cover the synthetic fork and known disagreements in two whole neurons.
+Finding a seed or a matching segment does not establish ownership.
 
 ## Implementation priorities
 
@@ -52,14 +66,12 @@ and a premature stop even when a candidate is long.
    arbor helps distinguish neighboring cells.
    **Check** that an agent can reconstruct and export a complete development
    neuron without writing specimen-specific tracing code.
-2. **Compare independent trees.** Locate missing branches, differing
-   attachments and duplicated shafts. Check unmatched tips on both sides
-   and compare routes from shared interior points to the soma. Preserve
-   alternative placements and their evidence when ownership is uncertain.
-   **Check** that the comparison finds the known disputes on
-   [slice15](TRACING_STUDIES.md#whole-neuron-study-on-slice15) and the
-   [reversed Gold166 attachment](TRACING_STUDIES.md#whole-neuron-study-on-gold166)
-   without supplying disputed coordinates, node IDs or a human reference.
+2. **Review independent trees.** The geometric comparison finds the known
+   attachment disputes in saved trees without supplied sites or annotations.
+   Use those findings to inspect the source, check for duplicate shafts and
+   preserve alternative placements when ownership remains uncertain.
+   **Check** that a reviewer can locate, evaluate and record a disputed
+   attachment with the packaged tools.
 3. **Simplify handoff and review.** Let someone start with a target in Atlas
    and resume with a fresh agent. Keep human review and correction available
    in Atlas.

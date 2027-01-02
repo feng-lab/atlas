@@ -178,3 +178,28 @@ def iter_candidate_seeds(level):
         if peak is not None:
             yield {"group_id": group_id, **peak}
             pending.append((group_id, peaks))
+
+
+def candidate_seeds(session, report, *, threshold, groups=None):
+    """Select distal seed positions from a full, pinned CLI candidate report."""
+    config = session.config
+    if (
+        report["branch"] != session.branch
+        or report["snapshot_id"] != session.snapshot_id
+        or report.get("snapshot_sha256") != session.snapshot_digest()
+        or report["source"] != config["source"]
+        or report["summary"]["spacing_xyz"] != config["spacing"]
+    ):
+        raise ValueError("Regenerate candidates for the current source and saved tree")
+    level = next((v for v in report["levels"] if v["threshold"] == threshold), None)
+    if level is None or "groups" not in level:
+        raise ValueError("Choose --threshold from a full candidates report")
+    if groups is not None:
+        wanted = set(groups)
+        if not wanted.issubset(g["id"] for g in level["groups"]):
+            raise ValueError("Unknown candidate group at this threshold")
+        level = level | {"groups": [g for g in level["groups"] if g["id"] in wanted]}
+    seeds = [p["xyz"] for p in iter_candidate_seeds(level)]
+    if not seeds:
+        raise ValueError("No distal patches to trace in this selection")
+    return seeds

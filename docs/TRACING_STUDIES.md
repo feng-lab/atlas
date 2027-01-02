@@ -969,3 +969,32 @@ fit overlapped path 53 continuously for only 4.0 µm. Check local image
 support and where a path connects before accepting an edit. These are
 development controls on a previous reconstruction. Neither biological
 ownership nor human performance can be inferred from this comparison.
+
+## Portable framework checks
+
+These are development regressions on familiar data. Run the distributed
+skill outside the checkout. Use the [command workflow](../.agents/skills/atlas-tracing/references/live.md#trace-and-review-through-the-commands).
+Keep the archived projects unchanged. Neither comparison requires input
+landmarks, disputed node IDs or a human annotation.
+
+- **Gold166** — Compare Reviewed and Alternative with tolerance 1 µm,
+  pitch 0.5 µm and maximum angle 40 degrees. All 58 unique tip pairs
+  have complete route agreement. One tip per tree lacks a unique match.
+  Of 10 reversed stretches, two are mutually closest at the interior
+  anchors. Both point to the same reversed attachment on paths 70 and
+  82. Rootward route F1 there is about 0.264. A fresh agent found the
+  competing junctions from the package alone. The summary now groups
+  these stretches and includes both endpoint pairs.
+- **slice15** — Import D and E through Atlas. At provisional spacing
+  (1, 1, 5.0472259346), tolerance 10, pitch 5 and maximum angle 40 degrees,
+  three of 61 mutually paired tips have route F1 below 0.95. The values
+  0.372, 0.609 and 0.933 identify the previously changed connections.
+  The reporting threshold is specific to this check.
+- **Synthetic fork** — Starting at the soma, run candidate discovery,
+  compare native scales, accept a guided stem, attach a reviewed interval
+  in reverse order and accept a hosted fit for the other arm. Inspect the
+  whole result against the image. The first right tip stopped early. A
+  guided extension removed the remaining signal exit at raw level 80,
+  offset 2 and width 5. The exported tree had one root, one fork and two
+  tips on the target plane. The brighter crossing in a different plane
+  stayed separate. This checks the editing workflow on a known fixture.

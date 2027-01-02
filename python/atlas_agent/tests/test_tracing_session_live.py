@@ -175,3 +175,42 @@ class LiveTracingSessionTest(unittest.TestCase):
         self.assertEqual(session.tree().nodes, main.tree().nodes)
         self.assertEqual(Path(session.config["image"]), moved.resolve())
         self.assertEqual(TracingSession.open(project).config, main.config)
+
+    def test_reviewed_trials_from_temporary_host(self):
+        client, _, project, main, _ = self.start_session()
+        before = {obj.id for obj in client.list_objects().objects}
+        with TracingSession.open(project)._preview_session(client) as preview:
+            guided = preview.trace_to(
+                parent_index=0, target=(32, 19, 16), radius=2, method="plain"
+            )
+        self.assertEqual({obj.id for obj in client.list_objects().objects}, before)
+        main.accept(guided["id"], reason="Approach the first tube")
+        with TracingSession.open(project)._preview_session(client) as preview:
+            fits = list(
+                preview.explore_seeds(
+                    [(32, 64, 16)],
+                    independent=True,
+                    fit_scales=(1, 1.5),
+                    seed_relative=True,
+                    dense_output=True,
+                )
+            )
+        self.assertEqual({obj.id for obj in client.list_objects().objects}, before)
+        path = main.trial_path(fits[0]["id"])
+        self.assertGreater(len(path), 2)
+        # Attach toward increasing Y, whatever order the fitter returned.
+        start, end = sorted((0, len(path) - 1), key=lambda i: path[i][1])
+        main.attach_trial(
+            fits[0]["id"],
+            parent_index=1,
+            first=start,
+            last=end,
+            reason="Selected low-Z fiber",
+        )
+        resumed = TracingSession.open(project)
+        self.assertEqual(
+            resumed.snapshot().xyzr[2:], tuple(path if start == 0 else path[::-1])
+        )
+        self.assertEqual(resumed.snapshot().parents[2], 1)
+        self.assertEqual(main.tree().state.node_count, len(path) + 2)
+        self.assertEqual(resumed.decisions()[-1]["result_id"], resumed.snapshot_id)

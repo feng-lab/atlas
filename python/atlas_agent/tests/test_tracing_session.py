@@ -206,3 +206,102 @@ class TracingSessionTest(unittest.TestCase):
             self.session.accept(trial["id"], reason="Rejected")
         self.client.trace_seed_preview.assert_not_called()
         self.client.trace_commit.assert_not_called()
+
+    def test_exploration_keeps_completed_batches_and_checks_parameters(self):
+        trial = self.pb.TraceProposal(rejection="No foreground")
+        self.client.trace_seed_previews.side_effect = [
+            [trial, trial],
+            [trial, trial],
+            RuntimeError("interrupted"),
+        ]
+        session = self.session
+        seeds = [[1, 2, 3], [1, 3, 3], [1, 4, 3]]
+        with self.assertRaisesRegex(ValueError, "independent"):
+            list(session.explore_seeds(seeds, fit_scales=(1, 2)))
+        self.client.trace_seed_previews.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            list(
+                session.explore_seeds(
+                    seeds,
+                    independent=True,
+                    fit_scales=[1, 2],
+                    seed_radii=[2],
+                    batch_size=2,
+                )
+            )
+        saved = TracingSession.open(self.project).trials()
+        self.assertEqual(len(saved), 4)
+        self.assertEqual([s["params"]["seed"] for s in saved], seeds[:2] * 2)
+        self.assertEqual([s["params"]["fit_scale"] for s in saved], [1, 1, 2, 2])
+        self.assertTrue(all(s["result"]["rejection"] for s in saved))
+
+    def test_exploration_stops_if_caller_edits_between_batches(self):
+        self.client.trace_seed_previews.return_value = [
+            self.pb.TraceProposal(rejection="No foreground")
+        ]
+        search = self.session.explore_seeds([(1, 2, 3), (4, 5, 6)])
+        next(search)
+        self.checkpoint_edit()
+        with self.assertRaisesRegex(RuntimeError, "Snapshot changed"):
+            next(search)
+        self.client.trace_seed_previews.assert_called_once()
+
+    def test_attach_requires_independent_trial_and_records_reviewed_interval(self):
+        session = self.session
+        trial = self.trial()
+
+        def attach(trial_id, first=2):
+            session.attach_trial(
+                trial_id,
+                first=first,
+                last=1,
+                parent_index=0,
+                reason="From the junction",
+                evidence={"raw": 4},
+            )
+
+        with self.assertRaisesRegex(ValueError, "independent"):
+            attach(trial["id"])
+        proposal = self.pb.TraceProposal()
+        for x in (3, 2, 1):
+            proposal.chain.add(position={"x": x, "y": 1}, radius=x + 1, type=3)
+        self.client.trace_seed_previews.return_value = [proposal]
+        (trial,) = session.trace_seeds([(2, 1, 0)], independent=True)
+        with self.assertRaisesRegex(ValueError, "index"):
+            attach(trial["id"], -1)
+        self.client.trace_append_nodes.assert_not_called()
+        edited = deepcopy(self.tree)
+        edited.state.version.revision = "t/2"
+        edited.state.node_count = 3
+        for i, j in enumerate((2, 1)):
+            edited.nodes.add(index=i + 1, parent_index=i).point.CopyFrom(
+                proposal.chain[j]
+            )
+        self.client.trace_get.return_value = edited
+        self.client.trace_append_nodes.return_value = edited.state
+        attach(trial["id"])
+        call = self.client.trace_append_nodes.call_args
+        self.assertEqual(
+            call.kwargs["nodes"],
+            [
+                {"parent_index": 0, "position": (1, 1, 0), "radius": 2, "type": 3},
+                {
+                    "batch_parent_index": 0,
+                    "position": (2, 1, 0),
+                    "radius": 3,
+                    "type": 3,
+                },
+            ],
+        )
+        saved = TracingSession.open(self.project)
+        self.assertEqual(saved.snapshot().parents, (None, 0, 1))
+        (decision,) = saved.decisions()
+        self.assertEqual(decision["result_id"], saved.snapshot_id)
+        self.assertEqual(
+            decision["evidence"],
+            {"first": 2, "last": 1, "parent_index": 0, "review": {"raw": 4}},
+        )
+        self.assertEqual(saved.trial(trial["id"]), trial)
+        with self.assertRaisesRegex(ValueError, "earlier"):
+            attach(trial["id"])
+        self.client.trace_append_nodes.assert_called_once()

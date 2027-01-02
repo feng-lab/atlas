@@ -15,7 +15,7 @@ and exports local unless the user requests sharing.
 
 Run the bundled script relative to this skill with Python 3.12 or later.
 If the default interpreter is older, `uv python find --offline '>=3.12'`
-can locate a suitable installed interpreter. The saved-project commands
+can locate a suitable installed interpreter. Basic inspection, review decisions and export
 work offline with just the Python standard library. Read the JSON
 yourself and give the user a concise assessment in their own terms.
 
@@ -47,17 +47,45 @@ For visual review, give the user the standalone HTML map. It contains the
 saved centerlines, topology and radii. Source voxels and file paths stay
 out of the map. Projection overlap alone does not establish a connection.
 
-When comparing trees, check unmatched tips on both sides and the direction
-toward the root at shared interior locations. From the scripts directory,
-`import atlas_trace` then `from atlas_agent.tracing import TracingSession`.
-Read `TracingSession.open(project, branch=name).snapshot()` for `xyzr`,
-`parents` and directed `edges`. Indices are local to each snapshot. Compare
-by position and continuity. Copies can have identical shafts with the
-opposite attachment. Independent traces can have different node spacings.
+## Compare trees and trials offline
+
+Use Python with NumPy and SciPy, or replace `python3` with `uv run --script`.
+The two trees must be branches of the same project. Trial IDs must belong
+to the specified branch at its current snapshot. Record tolerances and
+snapshot numbers alongside the evidence.
+
+```sh
+python3 scripts/atlas_trace.py compare PROJECT OTHER --branch NAME --expect-snapshot ID --expect-other-snapshot OTHER_ID --step PITCH --tolerance DISTANCE --max-angle DEGREES
+python3 scripts/atlas_trace.py compare-trials PROJECT ID1 ID2 --branch NAME --expect-snapshot SNAPSHOT --step PITCH --tolerance DISTANCE --max-angle DEGREES
+```
+
+Use calibrated distances and a positive sampling pitch fine enough to
+resolve short overlaps. Choose a local angle below 90 degrees. Coarse
+sampling can miss a match and neighboring parallel fibers can match.
+Use `--summary` for counts and a list of `reversed_path_pairs` with
+endpoint coordinates. This groups mutually closest reversed stretches
+by path pair. Save full JSON to review all competing matches and the
+corresponding entries in `shared` at the listed zero-based indices.
+
+- Check unmatched tips on **both** trees. Tail length ends at the first
+  contact with any opposing centerline, possibly a crossing. Only mutually
+  unique tips in tolerance enter `tip_pairs`.
+- Check `shared` for reversed stretches and route differences even when
+  paired tips agree. Each route runs from its component root to a tip or
+  shared interior point. `route_f1` measures centerline agreement along
+  those routes. Check the longest gaps and root placement. A
+  `mutually_closest` pair has no equally close or closer competing path
+  at the tested anchors. Several stretches can flag one disagreement.
+- In a trial comparison, review supported intervals and `tree_overlaps`.
+  Distinct seed positions and repeated fits from one seed are different
+  evidence. Arclength starts at the first native chain point, excluding
+  any parent bridge. Reversed traversal alone is normal for seed fits.
+  Preserve plausible alternatives until checked against the image.
 
 ## Live tracing and review
 
-Read [the live workflow](references/live.md) before working in Atlas.
+Read [the live workflow](references/live.md) for seed searches, guided
+trials, connection checks and applying reviewed edits through Atlas.
 Use one editable copy per writer. Inspect the complete arbor against the
 full volume to establish ownership. Use depth profiles and local sections
 to resolve contacts. Compare independent native seed fits and guided edits.
